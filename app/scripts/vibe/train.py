@@ -290,10 +290,16 @@ def train(backend, exclude, target_precision, min_tracks=None, refresh=False,
         cap = PIECES_MAX_NEW if pieces_max_new is None else pieces_max_new
         vectors = pieces.ensure(keep_rows, max_new=cap)
         have = [i for i, r in enumerate(keep_rows) if r["videoId"] in vectors]
-        coverage = len(have) / len(keep_rows) if keep_rows else 0.0
-        print(f"\nPiece vectors for {len(have)} of {len(keep_rows)} training "
+        # Videos YouTube has removed since their snippet was fetched can never
+        # get piece vectors; counting them kept coverage at 88% for good.
+        gone = pieces.unavailable_ids()
+        countable = [r for r in keep_rows if r["videoId"] in vectors or r["videoId"] not in gone]
+        coverage = len(have) / len(countable) if countable else 0.0
+        print(f"\nPiece vectors for {len(have)} of {len(countable)} fetchable training "
               f"tracks ({coverage:.0%}; the piece model is tried from "
-              f"{PIECES_MIN_COVERAGE:.0%})")
+              f"{PIECES_MIN_COVERAGE:.0%})"
+              + (f"; {len(keep_rows) - len(countable)} more are gone from YouTube"
+                 if len(countable) < len(keep_rows) else ""))
         if coverage >= PIECES_MIN_COVERAGE:
             print(f"Evaluating the piece model ({pieces.BACKEND}, plus artist vote)")
             Xp = model.track_inputs(vectors, [keep_rows[i] for i in have])

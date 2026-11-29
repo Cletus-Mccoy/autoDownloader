@@ -116,9 +116,11 @@ def toy_training(monkeypatch):
     monkeypatch.setattr(train, "ensure_embeddings", lambda *a, **k: 0)
     monkeypatch.setattr(train.sweep, "load_cached", lambda *a, **k: (X1, y, {}, sizes))
     monkeypatch.setattr(train.sweep, "load_cached_rows", lambda *a, **k: rows)
-    covered = {"n": len(rows)}
+    covered = {"n": len(rows), "gone": set()}
     monkeypatch.setattr(pieces, "ensure", lambda rs, max_new=None: {
         r["videoId"]: vectors[r["videoId"]] for r in rs[:covered["n"]]})
+    monkeypatch.setattr(pieces, "unavailable_ids", lambda: covered["gone"])
+    covered["rows"] = rows
     return covered
 
 
@@ -134,6 +136,76 @@ def test_train_keeps_the_one_vector_model_while_pieces_backfill(toy_training):
     toy_training["n"] = 40                      # 40 of 72 tracks: under the bar
     *_, meta = train.train("effnet", [], 0.9, nested=True, pieces_enabled=True)
     assert meta["backend"] == "effnet" and set(meta["candidates"]) == {"effnet"}
+
+
+def test_videos_gone_from_youtube_do_not_hold_the_piece_model_back(toy_training):
+    # 60 of 72 have piece vectors; the other 12 are removed videos (marked
+    # unavailable), which can never get any. 60 of 60 fetchable is enough.
+    toy_training["n"] = 60
+    toy_training["gone"] = {r["videoId"] for r in toy_training["rows"][60:]}
+    *_, meta = train.train("effnet", [], 0.9, nested=True, pieces_enabled=True)
+    assert pieces.BACKEND in meta["candidates"]
+
+
+@pytest.fixture
+def unavailable_store(piece_cache, monkeypatch):
+    from vibe import audio
+    monkeypatch.setattr(audio, "_unavailable_path", lambda: str(piece_cache / "unavailable.json"))
+    return audio
+
+
+def _failing_fetch(reasons):
+    """Every fetch fails; the reason is yt-dlp's, or an unclear one by default."""
+    def fetch(vid, cookies):
+        pieces.FETCH_ERRORS[vid] = reasons.get(vid, "ERROR: [youtube] x: Sign in to confirm")
+        return None
+    return fetch
+
+
+def _write_tmp(vid):
+    path = os.path.join(pieces.config.DATA_DIR, f"{vid}.m4a")
+    open(path, "wb").write(b"x")
+    return path
+
+
+def test_removed_videos_are_remembered_and_skipped_next_run(unavailable_store):
+    tracks = [{"videoId": v} for v in ("dead1", "dead2", "flaky")]
+    reasons = {"dead1": "ERROR: [youtube] dead1: Video unavailable. This video has been removed",
+               "dead2": "ERROR: [youtube] dead2: Private video. Sign in if you've been granted access"}
+    pieces.ensure(tracks, sources={}, embed_fn=lambda p: np.ones((9, 4)),
+                  fetch_fn=_failing_fetch(reasons))
+    # every fetch failed: only the ones YouTube calls gone are marked
+    assert set(unavailable_store.load_unavailable()) == {"dead1", "dead2"}
+
+    asked = []
+    pieces.ensure(tracks, sources={}, embed_fn=lambda p: np.ones((9, 4)),
+                  fetch_fn=lambda vid, c: asked.append(vid))
+    assert asked == ["flaky"], "a video marked unavailable was fetched again"
+
+
+def test_unclear_failures_are_marked_only_when_other_fetches_worked(unavailable_store):
+    tracks = [{"videoId": v} for v in ("good", "odd")]
+
+    def fetch(vid, cookies):
+        if vid == "good":
+            return _write_tmp(vid)
+        pieces.FETCH_ERRORS[vid] = "ERROR: [youtube] odd: Requested format is not available"
+        return None
+
+    pieces.ensure(tracks, sources={}, embed_fn=lambda p: np.ones((9, 4)), fetch_fn=fetch)
+    assert set(unavailable_store.load_unavailable()) == {"odd"}
+
+
+def test_fetch_full_keeps_the_reason(piece_cache, monkeypatch):
+    import subprocess as sp
+    from vibe import audio
+    monkeypatch.setattr(audio, "yt_dlp_binary", lambda: "yt-dlp")
+    monkeypatch.setattr(pieces, "FULL_AUDIO_DIR", str(piece_cache / "full"))
+    monkeypatch.setattr(pieces.subprocess, "run", lambda *a, **k: sp.CompletedProcess(
+        a, 1, "", "WARNING: x\nERROR: [youtube] abcdefghijk: Video unavailable\n"))
+    assert pieces.fetch_full("abcdefghijk") is None
+    assert "Video unavailable" in pieces.FETCH_ERRORS["abcdefghijk"]
+    assert pieces._is_gone(pieces.FETCH_ERRORS["abcdefghijk"])
 
 
 def test_the_piece_model_must_place_more_without_losing_precision():

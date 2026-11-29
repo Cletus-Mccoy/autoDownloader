@@ -22,6 +22,7 @@ videoId; shorter tracks have fewer rows.
 """
 
 import os
+import re
 import subprocess
 
 import numpy as np
@@ -125,8 +126,21 @@ def downloaded_files(base=None):
     return found
 
 
+# Why the last fetch of a video failed: yt-dlp's last ERROR line, or "timeout".
+# ensure() reports these and remembers the ones YouTube calls permanent.
+FETCH_ERRORS = {}
+
+# yt-dlp wording for a video that is gone (removed, private, blocked), as
+# opposed to a broken run (dead session, outdated yt-dlp, throttling).
+GONE = ("video unavailable", "private video", "has been removed", "copyright",
+        "account associated with this video has been terminated",
+        "not available in your country", "this video is not available")
+
+
 def fetch_full(video_id, cookies_path=None):
-    """Download one whole track as m4a for embedding. Returns the path or None."""
+    """Download one whole track as m4a for embedding. Returns the path or None;
+    on failure the reason is in FETCH_ERRORS[video_id]."""
+    import shutil
     from .audio import yt_dlp_binary
     os.makedirs(FULL_AUDIO_DIR, exist_ok=True)
     out = os.path.join(FULL_AUDIO_DIR, f"{video_id}.m4a")
@@ -138,13 +152,34 @@ def fetch_full(video_id, cookies_path=None):
            "--extractor-args", "youtube:player_client=web,web_music,android",
            "--no-warnings", "--sleep-interval", "1", "--max-sleep-interval", "3",
            f"https://music.youtube.com/watch?v={video_id}"]
+    if shutil.which("node"):      # as the snippet fetcher and the downloader do
+        cmd += ["--js-runtimes", "node"]
     if cookies_path:
         cmd += ["--cookies", cookies_path]
     try:
-        subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     except subprocess.TimeoutExpired:
+        FETCH_ERRORS[video_id] = "timeout"
         return None
-    return out if os.path.exists(out) and os.path.getsize(out) > 0 else None
+    if os.path.exists(out) and os.path.getsize(out) > 0:
+        return out
+    errors = [l for l in (result.stderr or "").splitlines() if "ERROR" in l]
+    FETCH_ERRORS[video_id] = (errors[-1] if errors else
+                              (result.stderr or "").strip()[-200:] or f"exit {result.returncode}")
+    return None
+
+
+def _is_gone(reason):
+    reason = (reason or "").lower()
+    return any(g in reason for g in GONE)
+
+
+def unavailable_ids():
+    """Videos the fetchers have marked unavailable and not yet due for a retry."""
+    import datetime
+    from .audio import load_unavailable
+    now = datetime.datetime.utcnow().isoformat()
+    return {vid for vid, m in load_unavailable().items() if (m.get("retry_after") or "") > now}
 
 
 def ensure(tracks, max_new=None, fetch=True, sources=None, embed_fn=None, fetch_fn=None):
@@ -160,6 +195,15 @@ def ensure(tracks, max_new=None, fetch=True, sources=None, embed_fn=None, fetch_
     wanted = [t for t in tracks if t["videoId"] not in cache]
     if wanted:
         sources = downloaded_files() if sources is None else sources
+        # A video YouTube no longer serves (removed, private) is skipped until
+        # its retry date, unless it is downloaded: without this the same few
+        # hundred dead videos took every slot of the nightly cap, every night.
+        gone = unavailable_ids() if fetch else set()
+        skipped = [t for t in wanted if t["videoId"] in gone and t["videoId"] not in sources]
+        if skipped:
+            wanted = [t for t in wanted if t not in skipped]
+            print(f"Pieces ({BACKEND}): {len(skipped)} skipped as unavailable on YouTube "
+                  "(retried after their retry date)")
         # Downloaded tracks first: they cost no YouTube request.
         wanted.sort(key=lambda t: t["videoId"] not in sources)
         deferred = 0
@@ -185,11 +229,16 @@ def ensure(tracks, max_new=None, fetch=True, sources=None, embed_fn=None, fetch_
             os.replace(tmp, cache_path())
 
         failed = 0
+        fetched, fetch_failed = 0, []
         for i, t in enumerate(wanted, 1):
             vid = t["videoId"]
             path, temporary = sources.get(vid), False
             if path is None and fetch:
                 path, temporary = fetch_fn(vid, cookies), True
+                if path is None:
+                    fetch_failed.append(vid)
+                else:
+                    fetched += 1
             if path is None:
                 failed += 1
                 continue
@@ -214,4 +263,33 @@ def ensure(tracks, max_new=None, fetch=True, sources=None, embed_fn=None, fetch_
         save()
         if failed:
             print(f"  {failed} track(s) could not be embedded")
+        if fetch_failed:
+            _report_fetch_failures(fetch_failed, fetched)
     return {t["videoId"]: cache[t["videoId"]] for t in tracks if t["videoId"] in cache}
+
+
+def _report_fetch_failures(failed_ids, fetched):
+    """Say why fetches failed, and remember the videos that are gone.
+
+    A video yt-dlp reports as removed or private is marked unavailable, like
+    the snippet fetcher does, so it waits for its retry date. Other failures
+    are only marked when some fetches in the same run worked: a run where
+    nothing worked is a broken run (dead session, outdated yt-dlp), not a
+    library of dead videos.
+    """
+    from collections import Counter
+    from .audio import mark_unavailable
+    reasons = {vid: FETCH_ERRORS.get(vid, "no reason recorded") for vid in failed_ids}
+
+    def short(r):
+        r = re.sub(r"\[youtube\] [\w-]{11}: ", "", r)
+        return r.replace("ERROR: ", "")[:90]
+
+    print(f"  {len(failed_ids)} whole-track fetch(es) failed, {fetched} worked. Reasons:")
+    for reason, n in Counter(short(r) for r in reasons.values()).most_common(5):
+        print(f"    {n:4}  {reason}")
+    gone = [vid for vid, r in reasons.items() if _is_gone(r)]
+    mark = gone + ([vid for vid in failed_ids if vid not in gone] if fetched else [])
+    if mark:
+        mark_unavailable(mark)
+        print(f"  {len(mark)} marked unavailable until their retry date")

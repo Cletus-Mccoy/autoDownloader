@@ -88,6 +88,14 @@ def _load_effnet():
             "(pip install essentia-tensorflow)"
         ) from e
 
+    # TensorflowPredict logs "No network created, or last created network has
+    # been deleted..." at WARNING level on every call. With 9 pieces a track
+    # that was 1.6 million lines (128 MB) in one nightly log; nothing in it is
+    # actionable, and real failures still raise.
+    import essentia
+    essentia.log.warningActive = False
+    essentia.log.infoActive = False
+
     _effnet_model = TensorflowPredictEffnetDiscogs(
         graphFilename=model_file, output="PartitionedCall:1"
     )
