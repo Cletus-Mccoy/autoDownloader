@@ -127,3 +127,35 @@ the nightly fetch cap.
 Everything lands in `app/data/vibe/`, covered by the existing `app/data/*`
 gitignore rule — including the generated `cookies.txt`, which carries
 account-wide session tokens. Do not move this data outside `app/data/`.
+
+## Local import
+
+`scripts/vibe_local_import.py` files audio you already have (a CD rip, a bought
+download) the same way the nightly sort files liked tracks: drop the files into
+the import dir (`LOCAL_IMPORT_DIR`, default `/app/import`, any folder depth) and
+run it. It loads the last training run's model and thresholds and calls
+`route.decide`, so a file is filed only when its best playlist clears that
+playlist's threshold. The piece model scores the whole file; a one-vector model
+scores the middle snippet, as its training snippets were cut.
+
+- **Filed:** moved into `downloads/<playlist folder>/Artist - Title.ext`. The
+  player picks it up on its next scan. It has no videoId, so housekeeping counts
+  it as unreadable and never moves it.
+- **Not sure:** moved to the review dir (`LOCAL_REVIEW_DIR`, default
+  `/app/local-review`) with the top 3 playlists in the state file and the
+  decision ledger; file it by hand.
+- **Duplicate** of a library track (same title, similar artist, length within
+  3 s): left in the import dir.
+- **Failed** (could not decode or embed): left in the import dir and retried on
+  the next run.
+
+The state file `data/vibe/local_import_state.json` keeps the sha256 of every
+handled file, so later batches only touch new ones. Nothing is overwritten (a
+name clash gets ` (1)`), nothing goes to YouTube, and a dry run is the default:
+
+```bash
+python /app/scripts/vibe_local_import.py            # report only
+python /app/scripts/vibe_local_import.py --execute  # move the files
+```
+
+The container needs the import and review dirs mounted for this to be useful.
