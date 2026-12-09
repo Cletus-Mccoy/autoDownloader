@@ -18,7 +18,7 @@ import threading
 
 from concurrent.futures import ThreadPoolExecutor
 
-from download import get_cookie_header, write_cookies_file
+from download import get_cookie_header, player_client_args, write_cookies_file
 
 from . import config
 
@@ -152,7 +152,7 @@ def fetch_one(track, cookies_path=None):
         "-x", "--audio-format", config.SNIPPET_FORMAT,
         "--audio-quality", config.SNIPPET_BITRATE,
         "--output", os.path.join(config.AUDIO_DIR, "%(id)s.%(ext)s"),
-        "--extractor-args", "youtube:player_client=web,web_music,android",
+        *player_client_args(),
         "--no-warnings",
         "--ignore-errors",
         "--no-abort-on-error",

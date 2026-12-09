@@ -199,3 +199,13 @@ def test_download_url_targets_singles_and_honours_quality(tmp_path, monkeypatch)
     assert "https://music.youtube.com/watch?v=abc" in cmd
     assert any("/Singles/" in c for c in cmd)
     assert "-b:a 192k" in cmd[cmd.index("--postprocessor-args") + 1]
+
+
+def test_player_client_args_default_lets_ytdlp_choose(monkeypatch):
+    monkeypatch.delenv("YTDLP_PLAYER_CLIENT", raising=False)
+    assert dl.player_client_args() == []
+
+
+def test_player_client_args_site_override(monkeypatch):
+    monkeypatch.setenv("YTDLP_PLAYER_CLIENT", " web,web_music ")
+    assert dl.player_client_args() == ["--extractor-args", "youtube:player_client=web,web_music"]

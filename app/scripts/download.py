@@ -41,6 +41,20 @@ def yt_dlp_binary():
     return shutil.which("yt-dlp") or "yt-dlp"
 
 
+def player_client_args():
+    """yt-dlp's --extractor-args for the YouTube player clients, or nothing.
+
+    Empty YTDLP_PLAYER_CLIENT (the default) lets yt-dlp pick its own clients.
+    A forced list broke every logged-in download with yt-dlp 2026.12.06: with
+    cookies it drops android, and the web clients then fail with
+    "cannot access local variable 'new_player_ytcfg'". yt-dlp's own choice
+    (with node as the JS runtime) downloads. A site can still force a list,
+    for example YTDLP_PLAYER_CLIENT=web,web_music.
+    """
+    clients = os.getenv("YTDLP_PLAYER_CLIENT", "").strip()
+    return ["--extractor-args", f"youtube:player_client={clients}"] if clients else []
+
+
 def get_cookie_header():
     """The current session's cookie header, rotated values included."""
     try:
@@ -181,7 +195,7 @@ def download_playlist(playlist):
         "--yes-playlist",
         "--ignore-errors",
         "--no-abort-on-error",
-        "--extractor-args", "youtube:player_client=web,web_creator,web_music,android",
+        *player_client_args(),
         "--no-warnings",
         "--js-runtimes", "node",
         "--audio-multistreams",
