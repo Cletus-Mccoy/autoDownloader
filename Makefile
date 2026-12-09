@@ -1,6 +1,8 @@
 -include .env
 export
 
+# Docker Hub account; .env or the environment can override it (card 22).
+DOCKER_USER ?= cletusmccoy
 IMAGE     = auto-downloader
 REGISTRY  = $(DOCKER_USER)/$(IMAGE)
 TAG       = latest
