@@ -142,6 +142,7 @@ def fetch_full(video_id, cookies_path=None):
     on failure the reason is in FETCH_ERRORS[video_id]."""
     import shutil
     from .audio import yt_dlp_binary
+    from download import player_client_args
     os.makedirs(FULL_AUDIO_DIR, exist_ok=True)
     out = os.path.join(FULL_AUDIO_DIR, f"{video_id}.m4a")
     if os.path.exists(out) and os.path.getsize(out) > 0:
@@ -149,7 +150,7 @@ def fetch_full(video_id, cookies_path=None):
     cmd = [yt_dlp_binary(), "-f", "bestaudio/best", "--no-playlist",
            "-x", "--audio-format", "m4a",
            "--output", os.path.join(FULL_AUDIO_DIR, "%(id)s.%(ext)s"),
-           "--extractor-args", "youtube:player_client=web,web_music,android",
+           *player_client_args(),
            "--no-warnings", "--sleep-interval", "1", "--max-sleep-interval", "3",
            f"https://music.youtube.com/watch?v={video_id}"]
     if shutil.which("node"):      # as the snippet fetcher and the downloader do
