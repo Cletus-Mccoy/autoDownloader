@@ -5,7 +5,8 @@ name: ci
 # FORGE_URL. pip goes through the runner's download cache (PIP_INDEX_URL is set
 # by the runner). The sorter's numpy/scikit-learn/joblib are installed; the
 # tests never load essentia, so the TensorFlow-sized wheel is left out.
-# No credentials belong in this file: the runner executes PR code.
+# No credentials belong in this file: the runner executes PR code. The image job reads
+# the Docker Hub secrets only on a push to main.
 
 on:
   pull_request:
@@ -32,3 +33,50 @@ jobs:
 
       - name: Test
         run: cd /work/app && python -m pytest -q -p no:warnings
+
+  # The image, built after the tests on every PR and push; pushed to Docker Hub only from a push to main (a
+  # pull_request run executes untrusted code and never sees the secrets). DOCKERHUB_USERNAME and DOCKERHUB_TOKEN are
+  # repo secrets the forge deploy sets from the vault (homelab forgejo_actions_secrets, card 1345). Without the token
+  # the push step says so and skips, so a missing secret never fails CI. Tags: latest and the short sha, as make push.
+  image:
+    needs: test
+    runs-on: homelab-ci
+    container:
+      image: docker:29.10.1-cli
+    env:
+      DOCKER_HOST: tcp://172.17.0.1:2375
+    steps:
+      - name: Fetch the source archive
+        run: |
+          set -euo pipefail
+          mkdir -p /work
+          wget -qO- --header="Authorization: token ${{ github.token }}" \
+            "${FORGE_URL}/api/v1/repos/${{ github.repository }}/archive/${{ github.sha }}.tar.gz" \
+            | tar xz --strip-components=1 -C /work
+      - name: Build
+        run: |
+          set -euo pipefail
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/Cletus-Mccoy/autoDownloader" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            -t "auto-downloader:${{ github.sha }}" /work/app
+      - name: Push to Docker Hub (push to main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DH_USER}" ] || [ -z "${DH_TOKEN}" ]; then
+            echo "no Docker Hub secrets on this repo (forge deploy, forgejo_actions_secrets): image built, not pushed"
+            exit 0
+          fi
+          HUB="docker.io/${DH_USER}/auto-downloader"
+          SHORT="$(echo "${{ github.sha }}" | cut -c1-7)"
+          echo "${DH_TOKEN}" | docker login docker.io -u "${DH_USER}" --password-stdin
+          for t in "${SHORT}" latest; do
+            docker tag "auto-downloader:${{ github.sha }}" "${HUB}:${t}"
+            docker push "${HUB}:${t}"
+          done
+          docker image inspect --format 'digest {{ index .RepoDigests 0 }}' "${HUB}:${SHORT}" || true
+          docker logout docker.io >/dev/null || true
