@@ -53,3 +53,21 @@ def test_retry_after_expiry_is_attempted_again(tmp_path, monkeypatch):
     monkeypatch.setattr(audio, "fetch_one", lambda t, c=None: calls.append(t["videoId"]) or None)
     audio.fetch_many([_t("old"), _t("x")], workers=1)
     assert calls == ["old", "x"]
+
+
+def test_capped_run_takes_turns_between_playlists(tmp_path, monkeypatch):
+    """Labelled tracks arrive playlist by playlist; a first run that takes only
+    the first playlist gives training a single class, which it cannot fit."""
+    _setup(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(audio, "fetch_one",
+                        lambda t, c=None: calls.append(t["videoId"]) or f"/x/{t['videoId']}")
+    tracks = [{**_t(f"{label}{i}"), "label": label}
+              for label, n in (("a", 6), ("b", 1), ("c", 3)) for i in range(n)]
+
+    audio.fetch_many(tracks, workers=1, max_new=5)
+    assert calls == ["a0", "b0", "c0", "a1", "c1"]
+
+    calls.clear()
+    audio.fetch_many([_t("z1"), _t("z2"), _t("z3")], workers=1, max_new=2)
+    assert calls == ["z1", "z2"]      # no labels: the given order
