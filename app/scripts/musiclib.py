@@ -534,7 +534,17 @@ class Library:
                 "FROM playlists p LEFT JOIN playlist_tracks pt ON pt.playlist_id=p.id "
                 "LEFT JOIN tracks t ON t.id=pt.track_id GROUP BY p.id "
                 "ORDER BY (p.kind='local') DESC, p.name COLLATE NOCASE").fetchall()
-        return [dict(r) for r in rows]
+            # Up to four covers per playlist, in playlist order, for the card's
+            # 2x2 mosaic (card 3).
+            covers = {}
+            for r in c.execute(
+                    "SELECT playlist_id, track_id FROM ("
+                    " SELECT pt.playlist_id, t.id AS track_id, ROW_NUMBER() OVER ("
+                    "  PARTITION BY pt.playlist_id ORDER BY pt.position) AS n"
+                    " FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id"
+                    " WHERE t.has_art=1) WHERE n<=4 ORDER BY playlist_id, n"):
+                covers.setdefault(r["playlist_id"], []).append(r["track_id"])
+        return [{**dict(r), "art_track_ids": covers.get(r["id"], [])} for r in rows]
 
     def get_playlist(self, pid):
         with self._conn() as c:

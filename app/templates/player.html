@@ -578,12 +578,20 @@ async function refreshSidebarPlaylists() {
 
 async function renderPlaylists() {
     await refreshSidebarPlaylists();
-    const card = p => `<div class="card" data-pl="${p.id}" data-kind="${p.kind}" data-name="${esc(p.name)}">
-        ${artEl(p.art_track_id ? { id: p.art_track_id, has_art: 1 } : null, 'w-full aspect-square rounded mb-2')}
-        <div class="text-sm font-semibold truncate">${esc(p.name)}</div>
-        <div class="text-xs text-gray-500">${p.tracks} track${p.tracks === 1 ? '' : 's'}${p.kind === 'folder' ? ' · from downloads' : ''}</div></div>`;
-    $('content').innerHTML = `<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-        <div class="card flex items-center justify-center text-sm text-gray-400 aspect-square" style="border-style:dashed" data-newpl="1">＋ New playlist</div>
+    // Four track covers in a 2x2 mosaic once a playlist has four with art,
+    // one cover before that (card 3).
+    const cover = p => {
+        const ids = p.art_track_ids || [];
+        if (ids.length >= 4) return `<div class="grid grid-cols-2 w-full aspect-square rounded overflow-hidden mb-2">
+            ${ids.slice(0, 4).map(id => artEl({ id, has_art: 1 }, 'w-full aspect-square')).join('')}</div>`;
+        return artEl(p.art_track_id ? { id: p.art_track_id, has_art: 1 } : null, 'w-full aspect-square rounded mb-2');
+    };
+    const card = p => `<div class="card !p-2" data-pl="${p.id}" data-kind="${p.kind}" data-name="${esc(p.name)}">
+        ${cover(p)}
+        <div class="text-xs font-semibold truncate" title="${esc(p.name)}">${esc(p.name)}</div>
+        <div class="text-[11px] text-gray-500 truncate">${p.tracks} track${p.tracks === 1 ? '' : 's'}${p.kind === 'folder' ? ' · from downloads' : ''}</div></div>`;
+    $('content').innerHTML = `<div class="grid gap-3" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))">
+        <div class="card !p-2 flex items-center justify-center text-sm text-gray-400 aspect-square" style="border-style:dashed" data-newpl="1">＋ New playlist</div>
         ${sidePlaylists.map(card).join('')}</div>`;
 }
 

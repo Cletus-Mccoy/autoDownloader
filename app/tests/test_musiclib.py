@@ -304,3 +304,22 @@ def test_roots_info(tmp_path):
 def test_media_endpoints(lib_client):
     assert lib_client.get("/api/library/roots").status_code == 200
     assert "moves" in lib_client.get("/api/library/organize/preview").get_json()
+
+
+def test_playlists_carry_up_to_four_covers_in_order(tmp_path):
+    # Card 3: the playlist card shows a 2x2 mosaic of its first four covers.
+    root = tmp_path / "dl"
+    for i in range(6):
+        _wav(root / "PL" / f"Artist - Track {i}.wav")
+    library = Library(str(tmp_path / "data" / "library.db"), [(str(root), "ytmusic")])
+    library.scan()
+    with library._conn() as c:                    # wavs carry no art: mark some
+        c.execute("UPDATE tracks SET has_art=1 WHERE title != 'Track 1'")
+    pid = library.create_playlist("Mix")
+    ids = {t["title"]: t["id"] for t in library.list_tracks(limit=50)["tracks"]}
+    order = [ids[f"Track {i}"] for i in (5, 1, 4, 3, 2, 0)]
+    library.add_to_playlist(pid, order)
+    mix = next(p for p in library.playlists() if p["id"] == pid)
+    assert mix["art_track_ids"] == [ids["Track 5"], ids["Track 4"], ids["Track 3"], ids["Track 2"]]
+    empty = library.create_playlist("Empty")
+    assert next(p for p in library.playlists() if p["id"] == empty)["art_track_ids"] == []
