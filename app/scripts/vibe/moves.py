@@ -47,9 +47,28 @@ def move_track(ytmusic, lib, video_id, source, target):
                  or live_set_video_id(ytmusic, source_id, video_id))
     if not placement:
         raise ValueError(f"the track is not in {source!r} on YouTube Music")
-    ytmusic.add_playlist_items(target_id, [video_id], duplicates=False)
-    ytmusic.remove_playlist_items(source_id, [{"videoId": video_id,
-                                               "setVideoId": placement}])
+    # The target may hold the track already: it sat in two playlists, or an
+    # earlier move added it and failed to remove it. YouTube refuses to add a
+    # duplicate with HTTP 400 "Precondition check failed" (card 19). Ask
+    # YouTube, not the cache, whether the target has it: trusting a stale cache
+    # would remove the source placement of a track that is nowhere else.
+    try:
+        ytmusic.add_playlist_items(target_id, [video_id], duplicates=False)
+    except Exception:
+        if not live_set_video_id(ytmusic, target_id, video_id):
+            raise
+    try:
+        ytmusic.remove_playlist_items(source_id, [{"videoId": video_id,
+                                                   "setVideoId": placement}])
+    except Exception:
+        # A cached placement id goes stale when the track left and came back
+        # since the last refresh; YouTube rejects it the same way. Retry once
+        # with the placement YouTube lists now.
+        fresh = live_set_video_id(ytmusic, source_id, video_id)
+        if not fresh or fresh == placement:
+            raise
+        ytmusic.remove_playlist_items(source_id, [{"videoId": video_id,
+                                                   "setVideoId": fresh}])
 
 
 def relocate_in_library(lib, video_id, source, target):

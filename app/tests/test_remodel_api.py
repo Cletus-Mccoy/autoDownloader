@@ -9,6 +9,10 @@ import pytest
 from vibe import moves
 
 
+class PreconditionFailed(Exception):
+    """What ytmusicapi raises when YouTube answers HTTP 400 Precondition check failed."""
+
+
 class FakeYT:
     def __init__(self, fail=False, live=None):
         self.calls, self.fail = [], fail
@@ -22,9 +26,15 @@ class FakeYT:
         if self.fail:
             raise RuntimeError("session rejected")
         self.calls.append(("add", pid, tuple(ids)))
+        live_ids = {t["videoId"] for t in self.live.get(pid, [])}
+        if not duplicates and live_ids & set(ids):
+            raise PreconditionFailed("Server returned HTTP 400: Bad Request. Precondition check failed.")
 
     def remove_playlist_items(self, pid, items):
         self.calls.append(("remove", pid, tuple((i["videoId"], i["setVideoId"]) for i in items)))
+        live = {(t["videoId"], t["setVideoId"]) for t in self.live.get(pid, [])}
+        if self.live.get(pid) is not None and not all((i["videoId"], i["setVideoId"]) in live for i in items):
+            raise PreconditionFailed("Server returned HTTP 400: Bad Request. Precondition check failed.")
 
 
 def _lib():
@@ -54,6 +64,37 @@ def test_move_track_asks_youtube_when_the_cache_is_older_than_the_placement():
     yt = FakeYT(live={"p240": [{"videoId": "v9", "setVideoId": "s9"}]})
     moves.move_track(yt, lib, "v9", "28. 240 SOUND", "28. BOUNCE")
     assert yt.calls == [("get", "p240"), ("add", "pb", ("v9",)), ("remove", "p240", (("v9", "s9"),))]
+
+
+def test_move_track_into_a_playlist_that_already_has_it_only_removes_the_source():
+    # Card 19: the track sat in both playlists. YouTube refuses the duplicate
+    # add; the move still takes it out of the source.
+    yt = FakeYT(live={"pb": [{"videoId": "v1", "setVideoId": "sb"}]})
+    moves.move_track(yt, _lib(), "v1", "28. 240 SOUND", "28. BOUNCE")
+    assert yt.calls == [("add", "pb", ("v1",)), ("get", "pb"),
+                        ("remove", "p240", (("v1", "s1"),))]
+
+
+def test_move_track_keeps_the_source_when_the_add_fails_for_another_reason():
+    yt = FakeYT(fail=True)
+    with pytest.raises(RuntimeError):
+        moves.move_track(yt, _lib(), "v1", "28. 240 SOUND", "28. BOUNCE")
+    assert not [c for c in yt.calls if c[0] == "remove"]
+
+
+def test_move_track_retries_the_removal_with_the_live_placement():
+    # The cached placement id is stale: the track left and came back since the
+    # last refresh, so YouTube knows it under another setVideoId.
+    yt = FakeYT(live={"p240": [{"videoId": "v1", "setVideoId": "s1-new"}]})
+    moves.move_track(yt, _lib(), "v1", "28. 240 SOUND", "28. BOUNCE")
+    assert yt.calls[-1] == ("remove", "p240", (("v1", "s1-new"),))
+
+
+def test_relocate_in_library_keeps_one_entry_when_the_target_had_it():
+    lib = _lib(); lib["playlists"][1]["tracks"] = [{"videoId": "v1", "setVideoId": "sb"}]
+    moves.relocate_in_library(lib, "v1", "28. 240 SOUND", "28. BOUNCE")
+    assert [t["videoId"] for t in lib["playlists"][1]["tracks"]] == ["v1"]
+    assert [t["videoId"] for t in lib["playlists"][0]["tracks"]] == ["v2"]
 
 
 def test_relocate_in_library_records_a_track_the_cache_never_saw():
