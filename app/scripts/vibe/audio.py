@@ -17,6 +17,7 @@ import sys
 import threading
 
 from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 
 from download import get_cookie_header, player_client_args, write_cookies_file
 
@@ -173,6 +174,21 @@ def fetch_one(track, cookies_path=None):
     return snippet_path(video_id) if is_cached(video_id) else None
 
 
+def spread_over_labels(tracks):
+    """Reorder tracks so the playlists ("label") take turns.
+
+    The labelled tracks come playlist by playlist, so cutting the list at the
+    nightly cap gave a first run 50 tracks of the first playlist only, and
+    training needs at least two. Order within a playlist is kept; tracks
+    without a label form one group and keep their order too.
+    """
+    groups = {}
+    for track in tracks:
+        groups.setdefault(track.get("label"), []).append(track)
+    return [t for turn in zip_longest(*groups.values())
+            for t in turn if t is not None]
+
+
 def fetch_many(tracks, workers=3, max_new=None):
     """Fetch snippets for many tracks. Returns {videoId: path} for successes.
 
@@ -182,7 +198,8 @@ def fetch_many(tracks, workers=3, max_new=None):
 
     max_new caps how many new downloads a single run may make, so a scheduled
     job can't balloon. What gets skipped is reported rather than silently
-    dropped; the next run picks it up.
+    dropped; the next run picks it up. A capped run spreads the cap over the
+    playlists, so training can start on a partly filled cache.
 
     Workers default low on purpose: YouTube throttles parallel clients, and a
     rate-limited run poisons the cache with failures rather than going faster.
@@ -206,7 +223,7 @@ def fetch_many(tracks, workers=3, max_new=None):
     deferred = 0
     if max_new is not None and len(pending) > max_new:
         deferred = len(pending) - max_new
-        pending = pending[:max_new]
+        pending = spread_over_labels(pending)[:max_new]
 
     print(f"Audio: {len(cached)} cached, {len(pending)} to fetch "
           f"({workers} workers)")
