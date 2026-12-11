@@ -542,7 +542,7 @@ function renderReview() {
                 <div class="text-[10px] text-gray-600 text-center mt-0.5">${t.kind === 'misfiled' ? 'misfiled' : 'on the border'}</div></div>
             <div class="flex gap-1.5 flex-none">
                 <button class="btn btn-primary" data-act="move" data-v="${esc(t.videoId)}" data-cur="${esc(t.current)}" title="Move to ${esc(t.other)}">Move</button>
-                <select class="field !py-1 w-[4.5rem]" data-act="moveto" data-v="${esc(t.videoId)}" data-cur="${esc(t.current)}" title="Move to another playlist" aria-label="Move to another playlist">
+                <select class="field !py-1 w-[16rem]" data-act="moveto" data-v="${esc(t.videoId)}" data-cur="${esc(t.current)}" title="Move to another playlist" aria-label="Move to another playlist">
                     <option value="">To…</option>${dests.filter(n => n !== t.current).map(n => `<option value="${esc(n)}">${esc(parts(n).code)} · ${esc(parts(n).label)}</option>`).join('')}</select>
                 <button class="btn btn-ghost" data-act="dismiss" data-v="${esc(t.videoId)}" data-cur="${esc(t.current)}" title="It belongs where it is" aria-label="Dismiss">✕</button></div>
         </div>`;

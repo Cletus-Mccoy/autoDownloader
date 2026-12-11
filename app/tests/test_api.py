@@ -556,3 +556,10 @@ def test_sorter_review_marks_the_playing_track(client):
     assert 'data-row="${esc(t.videoId)}"' in html
     assert "function markPlaying()" in html and ".row-playing" in html
     assert "addEventListener(ev, markPlaying)" in html
+def test_sorter_review_move_dropdown_fits_a_playlist_name(client):
+    # Card 15: at 4.5rem the To… dropdown showed a chosen playlist cut to its
+    # first letters; 16rem fits "72 · RNB / CHANSON / SWING / RAGGA".
+    import re
+    html = client.get("/sort/stats").get_data(as_text=True)
+    m = re.search(r'<select class="field !py-1 w-\[([\d.]+)rem\]" data-act="moveto"', html)
+    assert m and float(m.group(1)) >= 16
