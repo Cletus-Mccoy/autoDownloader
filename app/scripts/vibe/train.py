@@ -279,6 +279,10 @@ def train(backend, exclude, target_precision, min_tracks=None, refresh=False,
         print("Too few usable tracks to learn: "
               + ", ".join(f"{l} ({c})" for l, c in thin))
 
+    if len(np.unique(y)) < 2:
+        raise SystemExit("Not enough to learn from yet: training needs at least "
+                         "2 playlists with enough fetched tracks. The next runs "
+                         "fetch more.")
     print(f"Training on {len(y)} tracks across {len(np.unique(y))} playlists")
     current = evaluate(X, y, sizes, target_precision, nested, min_folds, tolerance)
     chosen, chosen_backend = current, backend
