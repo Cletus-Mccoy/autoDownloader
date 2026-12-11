@@ -547,3 +547,12 @@ def test_player_hosts_sorter_pages(client):
     for path in ("/sort", "/sort/misfiled", "/sort/duplicates", "/sort/stats"):
         assert f'data-path="{path}"' in html
     assert "prompt(" not in html and "confirm(" not in html.replace("askConfirm(", "").replace("confirm: ", "")
+
+
+def test_sorter_review_marks_the_playing_track(client):
+    # Card 18: review rows carry their videoId, and the player marks the row
+    # and button of the track it plays after every render.
+    html = client.get("/sort/stats").get_data(as_text=True)
+    assert 'data-row="${esc(t.videoId)}"' in html
+    assert "function markPlaying()" in html and ".row-playing" in html
+    assert "addEventListener(ev, markPlaying)" in html

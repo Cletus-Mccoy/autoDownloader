@@ -31,6 +31,9 @@
         .tab { padding:10px 14px; font-size:13px; font-weight:600; color:#9ca3af; border-bottom:2px solid transparent; white-space:nowrap; cursor:pointer; background:none; }
         .tab:hover { color:#fff; }
         .tab[aria-selected=true] { color:#fff; border-bottom-color:#818cf8; }
+        /* The track that is playing: its row is marked and its button shows pause (card 18). */
+        .row-playing { background:rgba(99,102,241,.14) !important; box-shadow:inset 3px 0 0 #818cf8; }
+        .play-on { background:#4f46e5 !important; color:#fff !important; }
         .field { background:#0b1220; border:1px solid #374151; border-radius:9px; padding:6px 10px; font-size:12px; color:#e5e7eb; }
         .bar { height:6px; border-radius:99px; background:#1f2937; overflow:hidden; }
         .bar > i { display:block; height:100%; border-radius:99px; }
@@ -134,6 +137,7 @@ const S = {
     rv: {kind: 'misfiled', current: '', other: '', q: '', shown: 40},
     dismissed: new Set(store.get('dismissed', [])),
     moved: new Set(), movesMade: 0,
+    playing: null,            // videoId in the player (card 18)
     splitSel: null, splitDetail: {},
     soundQ: '',
 };
@@ -165,11 +169,32 @@ function toast(msg, undo) {
 
 function play(videoId, label) {
     const a = $('audio');
+    // The playing track's own button pauses and resumes it.
+    if (S.playing === videoId && a.src) { a.paused ? a.play().catch(() => {}) : a.pause(); return; }
+    S.playing = videoId;
     $('player').classList.remove('hidden');
     $('player-label').textContent = label;
     a.src = `/api/sort/preview/${videoId}`;
     a.onerror = () => toast('No cached snippet for that track.');
     a.play().catch(() => {});
+    markPlaying();
+}
+
+// Mark the row and button of the track in the player: lit while it plays,
+// the row stays marked while paused. Runs after every render, so a re-render
+// (a move, a filter) keeps the mark (card 18).
+function markPlaying() {
+    const a = $('audio'), id = S.playing, on = id && !a.paused && !a.ended;
+    document.querySelectorAll('[data-act="play"]').forEach(b => {
+        const mine = id && b.dataset.id === id;
+        b.classList.toggle('play-on', !!(mine && on));
+        b.innerHTML = mine && on ? '&#10074;&#10074;' : '&#9654;&#xFE0E;';
+        b.setAttribute('aria-label', mine && on ? 'Pause snippet' : 'Play snippet');
+        b.setAttribute('aria-pressed', mine && on ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-row]').forEach(r => {
+        r.classList.toggle('row-playing', !!(id && r.dataset.row === id));
+    });
 }
 const playBtn = (t, extra = '') => t.has_preview === false
     ? `<a href="https://music.youtube.com/watch?v=${esc(t.videoId)}" target="_blank" rel="noopener"
@@ -503,7 +528,7 @@ function renderReview() {
 
     const rows = shown.map((t, i) => {
         const w = Math.min(100, Math.abs(t.margin) / 0.15 * 100);
-        return `<div class="flex items-center gap-3 px-4 py-2.5 border-t border-gray-800/70 hover:bg-gray-800/30">
+        return `<div data-row="${esc(t.videoId)}" class="flex items-center gap-3 px-4 py-2.5 border-t border-gray-800/70 hover:bg-gray-800/30">
             ${playBtn(t)}
             <div class="min-w-0 flex-1">
                 <div class="text-[13px] text-gray-100 truncate" title="${esc((t.artist || '?') + ' — ' + (t.title || '?'))}">${esc(t.title || '?')}</div>
@@ -694,6 +719,7 @@ function render() {
     view.innerHTML = {overview: renderOverview, playlists: renderPlaylists, overlap: renderOverlap,
                       review: renderReview, splits: renderSplits, sound: renderSound}[S.tab]();
     if (S.tab === 'splits') loadSplitDetail();
+    markPlaying();
     scrollTo(0, scroll);
 }
 
@@ -746,7 +772,7 @@ document.addEventListener('click', async e => {
             if (t.tab) go(t.tab);
             break; }
         case 'play': play(d.id, d.label); break;
-        case 'stop': $('audio').pause(); $('player').classList.add('hidden'); break;
+        case 'stop': $('audio').pause(); $('player').classList.add('hidden'); S.playing = null; markPlaying(); break;
         case 'sort':
             S.plSort = {key: d.key, dir: S.plSort.key === d.key ? -S.plSort.dir : (d.key === 'playlist' ? 1 : -1)};
             render(); break;
@@ -808,6 +834,8 @@ document.addEventListener('keydown', e => {
     $('tab-' + S.tab).focus();
 });
 window.addEventListener('resize', () => { if (S.tab === 'splits' && S.splitDetail[S.splitSel]) drawScatter(S.splitDetail[S.splitSel].points); });
+
+['play', 'pause', 'ended'].forEach(ev => $('audio').addEventListener(ev, markPlaying));
 
 // ── Boot ──────────────────────────────────────────────────────────────
 (async function boot() {
