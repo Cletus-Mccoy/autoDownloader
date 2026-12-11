@@ -102,3 +102,27 @@ def test_failed_youtube_move_leaves_the_file(client, player_env, monkeypatch):
     r = client.post(f"/api/library/tracks/{ids['T1']}/move", json={"target": DST})
     assert r.status_code == 500
     assert (src / "A - T1.wav").exists()
+
+
+def test_a_review_move_takes_the_file_along(client, player_env):
+    # Card 17: a move from the review pages left the file behind, the nightly
+    # download fetched a second copy, and the player showed the track twice.
+    flask_module, yt, ids, src, dst = player_env
+    r = client.post("/api/sort/remodel/move",
+                    json={"videoId": VID, "current": SRC, "target": DST})
+    assert r.status_code == 200, r.get_json()
+    assert (dst / "A - T1.wav").exists() and not (src / "A - T1.wav").exists()
+    assert f"youtube {VID}" in (dst / "downloaded.txt").read_text()
+    assert f"youtube {VID}" not in (src / "downloaded.txt").read_text()
+    row = flask_module.get_library().get_track(ids["T1"])
+    assert row["relpath"].startswith(dst.name + "/")
+
+
+def test_a_review_move_leaves_the_file_when_the_target_has_it(client, player_env):
+    _, _, _, src, dst = player_env
+    dst.mkdir(parents=True, exist_ok=True)
+    (dst / "downloaded.txt").write_text(f"youtube {VID}\n")
+    r = client.post("/api/sort/remodel/move",
+                    json={"videoId": VID, "current": SRC, "target": DST})
+    assert r.status_code == 200, r.get_json()
+    assert (src / "A - T1.wav").exists() and not (dst / "A - T1.wav").exists()

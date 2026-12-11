@@ -32,6 +32,12 @@ _NOISE = re.compile(
     r"|hd|hq|4k|free\s+download|free\s+dl|out\s+now|premiere)\b"
 )
 _NONWORD = re.compile(r"[^a-z0-9]+")
+# Words that join artists: "Skepsis x Kanine ft. Takura" names the same three
+# artists as "Skepsis, Kanine, Takura".
+_JOINERS = re.compile(r"\b(x|ft|feat|featuring|vs)\b")
+# "Artist - Title" in the title field: a music video uploaded by a channel
+# (artist "UKF") rather than the artist's own song upload.
+_DASH = re.compile(r"\s[-\u2013\u2014]\s")
 
 
 def song_key(title):
@@ -40,6 +46,22 @@ def song_key(title):
     text = _BRACKETS.sub(" ", text)
     text = _NOISE.sub(" ", text)
     return _NONWORD.sub(" ", text).strip()
+
+
+def song_keys(track):
+    """Every key a track can match a re-upload on: its artist and title, and,
+    for a channel's "Artist - Title" upload, the artist named in the title."""
+    artist, title = track.get("artist") or "", track.get("title") or ""
+    candidates = [f"{artist} {title}"]
+    parts = _DASH.split(title, maxsplit=1)
+    if len(parts) == 2:
+        candidates.append(f"{parts[0]} {parts[1]}")
+    keys = []
+    for text in candidates:
+        key = " ".join(_JOINERS.sub(" ", song_key(text)).split())
+        if key and key not in keys:
+            keys.append(key)
+    return keys
 
 
 def find_duplicates(lib, exclude=None):
@@ -73,22 +95,41 @@ def find_duplicates(lib, exclude=None):
     # Tier C: same song under a different videoId. The key must include the
     # artist — generic titles like "Closer", "Fantasy" and "Vision" are shared
     # by completely unrelated tracks, and matching on title alone produced far
-    # more false pairs than real re-uploads.
-    by_song = {}
+    # more false pairs than real re-uploads. A channel upload names the artist
+    # in its title ("UKF": "Skepsis x Kanine ft. Takura - Again (Official
+    # Music Video)"), so it gets a second key from that (card 17). Copies that
+    # share any key form one group.
+    parent = {}
+
+    def find(v):
+        while parent.setdefault(v, v) != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+
+    first_with_key = {}
     for video_id, entries in placements.items():
-        track = entries[0][1]
-        key = song_key(f"{track.get('artist') or ''} {track.get('title') or ''}")
-        if not key:
-            continue
-        by_song.setdefault(key, {})[video_id] = {
-            "track": track,
-            "playlists": sorted({t for t, _ in entries}),
-        }
+        for key in song_keys(entries[0][1]):
+            if key in first_with_key:
+                parent[find(video_id)] = find(first_with_key[key])
+            else:
+                first_with_key[key] = video_id
+                find(video_id)
+
+    groups = {}
+    for video_id in placements:
+        if video_id in parent:
+            groups.setdefault(find(video_id), []).append(video_id)
 
     reuploads = []
-    for key, copies in by_song.items():
-        if len(copies) > 1:
-            reuploads.append({"key": key, "copies": copies})
+    for root, ids in groups.items():
+        if len(ids) < 2:
+            continue
+        key = song_keys(placements[root][0][1])[0]
+        reuploads.append({"key": key, "copies": {
+            vid: {"track": placements[vid][0][1],
+                  "playlists": sorted({t for t, _ in placements[vid]})}
+            for vid in ids}})
     reuploads.sort(key=lambda g: -len(g["copies"]))
 
     return {"within": within, "across": across, "reuploads": reuploads,

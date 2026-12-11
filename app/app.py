@@ -1173,7 +1173,35 @@ def sort_remodel_move():
                                     body.get("title"), body.get("artist"))
     if error:
         return jsonify({"error": error[0]}), error[1]
+    _relocate_download(video_id, current, target)
     return jsonify({"ok": True})
+
+
+def _relocate_download(video_id, current, target):
+    """Let the downloaded file follow a YouTube move into the target's folder.
+
+    Without this a review move left the file in the old folder, and the nightly
+    download fetched a second copy into the new one: the player then showed the
+    track twice, and the duplicate finder, which reads the playlists, saw
+    nothing (card 17). Returns {old relpath: new relpath}; empty when there was
+    no file to move, or when the target folder already has the track (that
+    leftover is housekeeping's to quarantine, never a second copy here)."""
+    from scripts.download import folder_name
+    from scripts.housekeeping import ARCHIVE, read_archive, relocate_one
+    src, dst = folder_name(current), folder_name(target)
+    if video_id in read_archive(os.path.join(DOWNLOAD_DIR, dst, ARCHIVE)):
+        return {}
+    try:
+        moved = relocate_one(DOWNLOAD_DIR, video_id, src, dst)
+    except OSError as e:  # the YouTube move stands; housekeeping catches up
+        app.logger.warning("move %s: file not relocated: %s", video_id, e)
+        return {}
+    if moved:
+        library = get_library()
+        for old, new in moved.items():   # same ids, so a playing track keeps playing
+            library.note_moved(DOWNLOAD_DIR, old, new)
+        library.scan_async()             # rebuilds the folder playlists
+    return moved
 
 
 def _move_between_playlists(video_id, current, target, title=None, artist=None):
@@ -1286,20 +1314,9 @@ def player_track_move(track_id):
         return jsonify({"error": error[0]}), error[1]
 
     from scripts.download import folder_name
-    from scripts.housekeeping import relocate_one
     relpath = None
     if folder and folder == folder_name(current):
-        try:
-            moved = relocate_one(DOWNLOAD_DIR, vid, folder, folder_name(target))
-        except OSError as e:  # the YouTube move stands; the nightly run catches up
-            app.logger.warning("move %s: file not relocated: %s", vid, e)
-            moved = {}
-        if moved:
-            library = get_library()
-            for old, new in moved.items():   # same ids, so a playing track keeps playing
-                library.note_moved(row["root"], old, new)
-            relpath = moved.get(row["relpath"])
-            library.scan_async()             # rebuilds the folder playlists
+        relpath = _relocate_download(vid, current, target).get(row["relpath"])
     return jsonify({"ok": True, "from": current, "to": target, "relpath": relpath})
 
 

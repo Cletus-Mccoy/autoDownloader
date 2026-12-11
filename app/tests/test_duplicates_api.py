@@ -140,3 +140,25 @@ def test_skipped_group_stays_hidden(client, dupes_env):
     key = [g["key"] for g in client.get("/api/sort/duplicates").get_json()["groups"] if g["tier"] == "C"][0]
     client.post("/api/sort/duplicates/skip", json={"key": key})
     assert not any(g["key"] == key for g in client.get("/api/sort/duplicates").get_json()["groups"])
+
+
+def test_channel_upload_naming_the_artist_in_its_title_is_a_reupload():
+    # Card 17: the song upload and a channel's music video of it sat in one
+    # playlist, and the finder matched on the artist field only.
+    from scripts.vibe.dedupe import find_duplicates
+    lib = {"playlists": [{"title": "52. DUBSTEP", "tracks": [
+        _t("song", "s1", "Again", "Skepsis, Kanine, Takura"),
+        _t("video", "s2", "Skepsis x Kanine ft. Takura - Again (Official Music Video)", "UKF"),
+        _t("other", "s3", "Again", "Someone Else"),
+    ]}]}
+    groups = find_duplicates(lib)["reuploads"]
+    assert [sorted(g["copies"]) for g in groups] == [["song", "video"]]
+
+
+def test_same_title_by_different_artists_is_not_a_reupload():
+    from scripts.vibe.dedupe import find_duplicates
+    lib = {"playlists": [{"title": "P", "tracks": [
+        _t("a", "s1", "Closer", "AIROD"), _t("b", "s2", "CLOSER", "Esca"),
+        _t("c", "s3", "Esca - Remedy", "Some Channel"), _t("d", "s4", "Closer - Esca", "X"),
+    ]}]}
+    assert find_duplicates(lib)["reuploads"] == []
