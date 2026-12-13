@@ -18,20 +18,41 @@ jobs:
     runs-on: python312
     steps:
       - name: Checkout from the forge
+        env:
+          JOB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git clone -q "http://x-access-token:${{ github.token }}@${FORGE_URL#http://}/${{ github.repository }}.git" /work
+          # The job token never goes into a URL: git sends it as an Authorization header scoped to this repo, through
+          # GIT_CONFIG_* env, so it is not on a command line or in .git/config.
+          repo_url="${FORGE_URL}/${{ github.repository }}.git"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${repo_url}.extraHeader"
+          GIT_CONFIG_VALUE_0="Authorization: Basic $(printf 'x-access-token:%s' "${JOB_TOKEN}" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+          git clone -q "${repo_url}" /work
           cd /work
           git fetch -q origin "${{ github.ref }}"
           git checkout -q FETCH_HEAD
 
+      # A push whose tree a green pull_request run already tested (a fast-forward merge, or a squash of an up-to-date
+      # branch) skips the steps below and still ends green, so the image job still runs; the log names the pull request
+      # run. Any doubt or error runs them (card 1449, scripts/ci/tested-tree.py).
+      - name: Tree already tested by its pull request?
+        id: tested
+        continue-on-error: true
+        env:
+          JOB_TOKEN: ${{ github.token }}
+          REQUIRED_CHECK: 'ci / test (pull_request)'
+        run: python3 /work/scripts/ci/tested-tree.py
+
       - name: Install
+        if: ${{ steps.tested.outputs.tested != 'true' }}
         run: |
           set -euo pipefail
           cd /work/app
           pip install -q --root-user-action=ignore -r requirements.txt numpy scikit-learn joblib
 
       - name: Test
+        if: ${{ steps.tested.outputs.tested != 'true' }}
         run: cd /work/app && python -m pytest -q -p no:warnings
 
   # The image, built after the tests on every PR and push; pushed to Docker Hub only from a push to main (a
