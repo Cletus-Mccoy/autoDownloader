@@ -5,6 +5,16 @@ playlist clears that playlist's threshold moves into the playlist's folder in th
 library, next to the downloaded tracks; the player picks it up on its next scan.
 Anything the model is not sure about moves to the review dir for a manual pass.
 
+  own folders    by default a file goes to the playlist's download folder. With a
+                 library dir (LOCAL_IMPORT_LIBRARY_DIR, --library-dir) and a folder map
+                 (LOCAL_IMPORT_FOLDER_MAP, --folder-map: a JSON file of playlist title ->
+                 folder below the library dir) local files go to folders of their own,
+                 e.g. a genre layout next to the downloads. With a map, a playlist that
+                 has no entry sends its files to review.
+  small batches  --limit N handles at most N new files per run (the rest wait).
+  undo           --undo moves the files of the last --execute run back to where they
+                 were in the import dir (--undo-run picks an older run by its stamp).
+
   same model     route.decide with the bundle and thresholds of the last training
                  run, piece model or one-vector model, whichever won. A piece
                  model scores the whole file (its 9 loudest pieces); a one-vector
@@ -20,6 +30,7 @@ Anything the model is not sure about moves to the review dir for a manual pass.
 
     python app/scripts/vibe_local_import.py            # dry run
     python app/scripts/vibe_local_import.py --execute  # move the files
+    python app/scripts/vibe_local_import.py --undo     # move the last run's files back
 """
 
 import argparse
@@ -37,6 +48,8 @@ from . import config
 
 IMPORT_DIR = os.getenv("LOCAL_IMPORT_DIR", "/app/import")
 REVIEW_DIR = os.getenv("LOCAL_REVIEW_DIR", "/app/local-review")
+LIBRARY_DIR = os.getenv("LOCAL_IMPORT_LIBRARY_DIR", "")
+FOLDER_MAP = os.getenv("LOCAL_IMPORT_FOLDER_MAP", "")
 STATE_FILE = "local_import_state.json"
 PIECES_BACKEND = "effnet-loud9"   # pieces.BACKEND, without importing essentia here
 AUDIO_EXTS = {".mp3", ".m4a", ".flac", ".opus", ".ogg", ".oga", ".wav", ".mka", ".webm", ".aac"}
@@ -126,6 +139,28 @@ def _unique(path):
     return path
 
 
+def load_folder_map(path):
+    """{playlist title: folder below the library dir} from a JSON object, or None without a path.
+
+    A folder must stay inside the library dir: absolute paths and '..' are refused."""
+    if not path:
+        return None
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise SystemExit(f"Folder map {path}: expected a JSON object of playlist -> folder")
+    out = {}
+    for playlist, folder in data.items():
+        if playlist.startswith("_"):          # room for comments: "_note": "..."
+            continue
+        raw = str(folder).strip()
+        folder = raw.rstrip("/")
+        if not folder or os.path.isabs(raw) or ".." in folder.split("/"):
+            raise SystemExit(f"Folder map {path}: {playlist!r} -> {folder!r} must be a folder below the library dir")
+        out[playlist] = folder
+    return out
+
+
 def mid_window(path, out_path, seconds=None):
     """The middle `seconds` of a file as mono WAV (ffmpeg), like the training snippets."""
     seconds = seconds or config.SNIPPET_SECONDS
@@ -161,14 +196,18 @@ def embedder(backend):
 
 
 def run(bundle, thresholds, execute=False, import_dir=None, review_dir=None, library_dir=None,
-        embed_fn=None, shortlist=3, log=print):
-    """Score every new file in import_dir and file it. Returns the counts."""
+        embed_fn=None, shortlist=3, log=print, folder_map=None, limit=None):
+    """Score every new file in import_dir and file it. Returns the counts.
+
+    folder_map: {playlist: folder below library_dir}; a placed file whose playlist is not in
+    it goes to review. Without a map the playlist's download folder is used.
+    limit: handle at most this many new files; the rest stay for the next run."""
     from download import BASE_DIR, folder_name
     from . import route
 
     import_dir = import_dir or IMPORT_DIR
     review_dir = review_dir or REVIEW_DIR
-    library_dir = library_dir or BASE_DIR
+    library_dir = library_dir or LIBRARY_DIR or BASE_DIR
     embed_fn = embed_fn or embedder(bundle.get("backend", "mfcc"))
     if not os.path.isdir(import_dir):
         raise SystemExit(f"Import dir not found: {import_dir}")
@@ -193,6 +232,10 @@ def run(bundle, thresholds, execute=False, import_dir=None, review_dir=None, lib
     if not todo:
         log(f"Nothing new in {import_dir}.")
         return counts
+    if limit is not None and len(todo) > limit:
+        log(f"{len(todo)} new file(s); this run handles {limit}, the rest wait for the next run.")
+        counts["waiting"] = len(todo) - limit
+        todo = todo[:limit]
 
     existing = [tags(p) for p in audio_files(library_dir, skip=(import_dir, review_dir))]
     log(f"{len(todo)} new or changed file(s); library has {len(existing)} tracks; "
@@ -225,12 +268,21 @@ def run(bundle, thresholds, execute=False, import_dir=None, review_dir=None, lib
         track = {"videoId": vid, "artist": artist, "title": title}
         placed, queued = route.decide({vid: vector}, [track], bundle, thresholds, shortlist)
         ext = os.path.splitext(path)[1].lower()
+        folder = None
         if placed:
             p = placed[0]
-            dest = os.path.join(library_dir, folder_name(p["playlist"]),
+            folder = folder_name(p["playlist"]) if folder_map is None else folder_map.get(p["playlist"])
+            if folder is None:
+                log(f"  ? {label} -> review (sure of {p['playlist']} {p['confidence']:.0%}, "
+                    f"but the folder map has no folder for it)")
+        if folder is not None:
+            dest = os.path.join(library_dir, folder,
                                 _safe_name(f"{artist} - {title}" if artist else title) + ext)
             status, options = "filed", p["options"]
-            log(f"  + {label} -> {p['playlist']} ({p['confidence']:.0%} >= {p['threshold']:.0%})")
+            log(f"  + {label} -> {folder} ({p['playlist']} {p['confidence']:.0%} >= {p['threshold']:.0%})")
+        elif placed:
+            dest = os.path.join(review_dir, os.path.basename(path))
+            status, options = "review", p["options"]
         else:
             dest = os.path.join(review_dir, os.path.basename(path))
             status, options = "review", (queued[0]["options"] if queued else [])
@@ -258,16 +310,66 @@ def run(bundle, thresholds, execute=False, import_dir=None, review_dir=None, lib
     return counts
 
 
+def undo(import_dir=None, run_at=None, execute=False, log=print):
+    """Move the files of one --execute run (the last one, or the one stamped run_at) back to
+    their place in the import dir and forget them, so the next run sees them as new.
+    A file that is gone or changed since is left alone and reported. Returns the counts."""
+    import_dir = import_dir or IMPORT_DIR
+    state = load_state()
+    done = state["files"]
+    moved = [(d, r) for d, r in done.items() if r.get("status") in ("filed", "review") and r.get("target")]
+    if not moved:
+        log("No filed or reviewed files in the state: nothing to undo.")
+        return {"back": 0, "missing": 0}
+    run_at = run_at or max(r["at"] for _, r in moved)
+    counts = {"back": 0, "missing": 0}
+    for digest, record in moved:
+        if record["at"] != run_at:
+            continue
+        src, dest = record["target"], os.path.join(import_dir, record["path"])
+        if not os.path.isfile(src) or os.path.getsize(src) != record.get("size"):
+            log(f"  ! {record['label']}: not at {src} any more (or changed), left alone")
+            counts["missing"] += 1
+            continue
+        log(f"  < {record['label']}: {src} -> {dest}")
+        if execute:
+            dest = _unique(dest)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                os.replace(src, dest)
+            except OSError:
+                shutil.move(src, dest)
+            del done[digest]
+        counts["back"] += 1
+    if execute:
+        save_state(state)
+    log(f"Run {run_at}: {counts['back']} back to {import_dir}, {counts['missing']} left alone.")
+    return counts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--execute", action="store_true", help="move the files; otherwise only report")
     parser.add_argument("--import-dir", default=None)
     parser.add_argument("--review-dir", default=None)
+    parser.add_argument("--library-dir", default=None, help="where filed files go (default: the downloads)")
+    parser.add_argument("--folder-map", default=None, help="JSON file: playlist title -> folder below the library dir")
+    parser.add_argument("--limit", type=int, default=None, help="handle at most N new files this run")
+    parser.add_argument("--undo", action="store_true", help="move the last --execute run's files back (with --execute)")
+    parser.add_argument("--undo-run", default=None, help="with --undo: the run's stamp, from the state file")
     args = parser.parse_args()
+    if args.undo:
+        undo(import_dir=args.import_dir, run_at=args.undo_run, execute=args.execute)
+        if not args.execute:
+            print("DRY RUN: nothing moved. Run again with --execute.")
+        return
     from . import route
     bundle, thresholds = route.load_bundle()
-    counts = run(bundle, thresholds, execute=args.execute, import_dir=args.import_dir, review_dir=args.review_dir)
+    counts = run(bundle, thresholds, execute=args.execute, import_dir=args.import_dir, review_dir=args.review_dir,
+                 library_dir=args.library_dir, folder_map=load_folder_map(args.folder_map or FOLDER_MAP),
+                 limit=args.limit)
     print(f"\n{counts['filed']} filed, {counts['review']} to review, {counts['duplicate']} duplicate, "
-          f"{counts['failed']} failed, {counts['unchanged']} already handled")
+          f"{counts['failed']} failed, {counts['unchanged']} already handled"
+          + (f", {counts['waiting']} waiting for the next run" if counts.get("waiting") else ""))
     if not args.execute:
         print("DRY RUN: nothing moved. Run again with --execute.")
