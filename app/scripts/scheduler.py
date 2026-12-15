@@ -40,6 +40,21 @@ SORTER_ENABLED = os.getenv("VIBE_SORTER", "true").lower() == "true"
 # Caps the nightly download of preview snippets. A backlog just drains over
 # several nights rather than one run fetching thousands of files.
 SORTER_MAX_NEW_AUDIO = os.getenv("VIBE_MAX_NEW_AUDIO", "50")
+# Local import as a nightly step (scripts/vibe_local_import.py), after the
+# retrain so it files with the newest model: "off" (default), "dry-run" (only
+# report in the run log) or "execute". LOCAL_IMPORT_NIGHTLY_LIMIT caps the
+# files per night, so a big import folder drains over several nights.
+LOCAL_IMPORT_NIGHTLY = os.getenv("LOCAL_IMPORT_NIGHTLY", "off").strip().lower()
+LOCAL_IMPORT_NIGHTLY_LIMIT = os.getenv("LOCAL_IMPORT_NIGHTLY_LIMIT", "200")
+LOCAL_IMPORT_DIR = os.getenv("LOCAL_IMPORT_DIR", "/app/import")
+
+
+def local_import_argv():
+    """The nightly local import command, or None when it is off or has no import folder."""
+    if LOCAL_IMPORT_NIGHTLY not in ("dry-run", "execute") or not os.path.isdir(LOCAL_IMPORT_DIR):
+        return None
+    argv = [sys.executable, "/app/scripts/vibe_local_import.py", "--limit", str(LOCAL_IMPORT_NIGHTLY_LIMIT)]
+    return argv + ["--execute"] if LOCAL_IMPORT_NIGHTLY == "execute" else argv
 
 
 # sys.executable, never a bare "python3": cron runs this with PATH=/usr/bin:/bin,
@@ -92,6 +107,9 @@ def run_downloader():
             # disagrees with. Nothing moves here; the review page does that.
             _step("Finding misfiled tracks",
                   [sys.executable, "/app/scripts/vibe_remodel.py", "plan"], f)
+            argv = local_import_argv()
+            if argv:
+                _step(f"Filing local files ({LOCAL_IMPORT_NIGHTLY})", argv, f)
 
         ok = _step("Downloading playlists",
                    [sys.executable, "/app/scripts/download.py"], f)
