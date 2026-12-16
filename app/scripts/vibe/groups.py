@@ -1,0 +1,348 @@
+"""Sub-groups inside a playlist, found by sound, kept as extra playlists.
+
+A broad playlist often holds several sounds: "Hiphop" can be UK rap, 90s
+gangsta and jazzy boom-bap at once. overlap.split_summary asks whether a
+playlist is secretly two; this asks how many it is, lets the owner name the
+groups, and turns every confirmed group into a playlist file.
+
+The groups are a layer on top of the sorter, never part of it:
+
+- The sorter still files every track into exactly one playlist. Nothing here
+  changes a YouTube playlist, a file on disk or the model.
+- A track can be in several group playlists: it joins every group of its own
+  playlist whose sound it is close enough to, not only the nearest one.
+- Playlists point at tracks, never at folders (PLAN_music_player: file layout
+  and playlist membership are separate concerns). The output is plain .m3u
+  with paths relative to the file, which any player reads.
+
+Steps, each its own command in vibe_groups.py:
+
+1. discover   k-means with 2..MAX_K groups per playlist on the effnet vectors
+              (cosine). k-means always finds groups, even in one shapeless
+              cloud, so a split counts only when every group has MIN_GROUP
+              tracks and its silhouette beats chance: the same playlist
+              redrawn as one Gaussian cloud with the same spread, cut the
+              same way, by MIN_GAIN. Otherwise the playlist is "one sound".
+              Writes groups.json, a proposal only.
+2. name       optional: an OpenAI-compatible LLM proposes a short name per
+              group from its most typical tracks.
+3. confirm    the owner keeps groups under names of their choice. A confirmed
+              group stores its centroid and cutoff, so it stays the same group
+              when the library grows: later runs never re-cluster it.
+4. playlists  writes one .m3u per confirmed group from the downloaded files.
+"""
+
+import datetime
+import json
+import os
+import re
+
+import numpy as np
+
+from . import config
+from .overlap import _unit
+from .typical import _single_label
+
+GROUPS_FILE = os.path.join(config.DATA_DIR, "groups.json")
+CONFIRMED_FILE = os.path.join(config.DATA_DIR, "groups_confirmed.json")
+
+MIN_TRACKS = 30          # a playlist smaller than this is not split
+MIN_GROUP = 10           # every group must have at least this many tracks
+MAX_K = 6
+MIN_GAIN = 0.03          # the split must beat chance (one cloud of the same
+                         # spread, cut the same way) by this much silhouette
+NULL_DRAWS = 3
+CUTOFF_PERCENTILE = 25   # a track joins a group when it is at least as close
+                         # as the group's own 25th-percentile member
+EXAMPLES = 10
+MARKER = "#VIBE-GROUPS"  # first comment line of every playlist file we write
+
+
+# ---------------------------------------------------------------- vectors ---
+
+def track_vectors(raw):
+    """{videoId: unit vector}; a piece cache (n, dim) is averaged first."""
+    out = {}
+    for vid, v in raw.items():
+        v = np.asarray(v, dtype=np.float32)
+        if v.ndim == 2:
+            v = _unit(v).mean(axis=0)
+        n = float(np.linalg.norm(v))
+        if n > 0:
+            out[vid] = v / n
+    return out
+
+
+def playlist_tracks(lib, vectors, exclude=(), min_tracks=MIN_TRACKS):
+    """{title: (rows, unit matrix)} of single-label tracks with a vector."""
+    out = {}
+    for title, tracks in sorted(_single_label(lib, exclude).items()):
+        if title in config.EXCLUDED_TITLES:
+            continue
+        rows = [t for t in tracks if t["videoId"] in vectors]
+        if len(rows) < min_tracks:
+            continue
+        out[title] = (rows, np.vstack([vectors[t["videoId"]] for t in rows]))
+    return out
+
+
+# --------------------------------------------------------------- discover ---
+
+def _kmeans(M, k, seed):
+    from sklearn.cluster import KMeans
+    km = KMeans(n_clusters=k, n_init=10, random_state=seed).fit(M)
+    return km.labels_, _unit(km.cluster_centers_)
+
+
+def _silhouette(M, labels):
+    from sklearn.metrics import silhouette_score
+    return float(silhouette_score(M, labels, metric="cosine"))
+
+
+def null_silhouette(M, k, draws=NULL_DRAWS, seed=0):
+    """Silhouette k-means reaches on one cloud with M's mean and covariance."""
+    rng = np.random.default_rng(seed)
+    centred = M - M.mean(axis=0)
+    n = len(M)
+    scores = []
+    for _ in range(draws):
+        fake = _unit(M.mean(axis=0) + rng.standard_normal((n, n)) @ centred / np.sqrt(n))
+        labels, _ = _kmeans(fake, k, seed)
+        if len(set(labels)) < 2:
+            continue
+        scores.append(_silhouette(fake, labels))
+    return float(np.mean(scores)) if scores else 0.0
+
+
+def split(M, max_k=MAX_K, min_group=MIN_GROUP, min_gain=MIN_GAIN, seed=0):
+    """(labels, centroids, silhouette, chance) of the best split, or None for one sound."""
+    best = None
+    for k in range(2, max_k + 1):
+        if len(M) < k * min_group:
+            break
+        labels, centres = _kmeans(M, k, seed)
+        if np.bincount(labels, minlength=k).min() < min_group:
+            continue
+        sil = _silhouette(M, labels)
+        gain = sil - null_silhouette(M, k, seed=seed)
+        if best is None or gain > best[4]:
+            best = (labels, centres, sil, sil - gain, gain)
+    if best is None or best[4] < min_gain:
+        return None
+    return best[:4]
+
+
+def _describe(rows, M, labels, centres, examples=EXAMPLES):
+    groups = []
+    for c in range(len(centres)):
+        idx = np.where(labels == c)[0]
+        sims = M[idx] @ centres[c]
+        ranked = idx[np.argsort(-sims)]
+        groups.append({
+            "number": c + 1,
+            "size": int(len(idx)),
+            "cohesion": round(float(sims.mean()), 3),
+            "cutoff": round(float(np.percentile(sims, CUTOFF_PERCENTILE)), 4),
+            "centroid": [round(float(x), 6) for x in centres[c]],
+            "examples": [{"videoId": rows[i]["videoId"],
+                          "artist": rows[i].get("artist"),
+                          "title": rows[i].get("title")} for i in ranked[:examples]],
+            "proposed_name": None,
+        })
+    # Biggest first, so group 1 is the playlist's main sound.
+    groups.sort(key=lambda g: -g["size"])
+    for n, g in enumerate(groups, 1):
+        g["number"] = n
+    return groups
+
+
+def discover(lib, vectors, exclude=(), skip=(), **kw):
+    """{title: proposal} for every playlist big enough to split."""
+    out = {}
+    for title, (rows, M) in playlist_tracks(lib, vectors, exclude).items():
+        if title in skip:
+            continue
+        found = split(M, **kw)
+        if found is None:
+            out[title] = {"tracks": len(rows), "verdict": "one sound", "groups": []}
+            continue
+        labels, centres, sil, chance = found
+        out[title] = {"tracks": len(rows), "verdict": f"{len(centres)} groups",
+                      "silhouette": round(sil, 3), "chance": round(chance, 3),
+                      "groups": _describe(rows, M, labels, centres)}
+    return out
+
+
+# ------------------------------------------------------------- membership ---
+
+def members(rows, M, group):
+    """Tracks of the playlist close enough to a group, closest first."""
+    centre = np.asarray(group["centroid"], dtype=np.float32)
+    centre = centre / max(float(np.linalg.norm(centre)), 1e-12)
+    sims = M @ centre
+    keep = np.where(sims >= group["cutoff"])[0]
+    return [rows[i] for i in keep[np.argsort(-sims[keep])]]
+
+
+def memberships(lib, vectors, confirmed, exclude=()):
+    """{group name: [track]} for every confirmed group."""
+    tracks = playlist_tracks(lib, vectors, exclude, min_tracks=1)
+    out = {}
+    for title, groups in confirmed.items():
+        if title not in tracks:
+            continue
+        rows, M = tracks[title]
+        for g in groups:
+            out[g["name"]] = members(rows, M, g)
+    return out
+
+
+# ---------------------------------------------------------------- confirm ---
+
+def parse_names(spec):
+    """"1=Jazzy boom-bap,3=90s gangsta" -> {1: "Jazzy boom-bap", 3: "90s gangsta"}."""
+    out = {}
+    for part in (spec or "").split(","):
+        if not part.strip():
+            continue
+        num, sep, name = part.partition("=")
+        if not sep or not num.strip().isdigit() or not name.strip():
+            raise ValueError(f"expected number=name, got {part.strip()!r}")
+        out[int(num)] = name.strip()
+    return out
+
+
+def confirm(proposals, confirmed, title, names):
+    """Keep the named groups of one playlist; returns the new confirmed dict.
+
+    Replaces earlier confirmed groups of that playlist. A group name must be
+    unique across all playlists: it is the playlist file's name.
+    """
+    prop = proposals.get(title)
+    if not prop or not prop.get("groups"):
+        raise ValueError(f"no groups proposed for {title!r}")
+    by_number = {g["number"]: g for g in prop["groups"]}
+    taken = {g["name"].lower() for t, gs in confirmed.items() if t != title for g in gs}
+    kept = []
+    for num, name in sorted(names.items()):
+        if num not in by_number:
+            raise ValueError(f"{title!r} has no group {num}")
+        if name.lower() in taken or name.lower() in {k["name"].lower() for k in kept}:
+            raise ValueError(f"group name {name!r} is already used")
+        g = by_number[num]
+        kept.append({"name": name, "centroid": g["centroid"], "cutoff": g["cutoff"],
+                     "confirmed_at": datetime.date.today().isoformat()})
+    new = dict(confirmed)
+    if kept:
+        new[title] = kept
+    else:
+        new.pop(title, None)
+    return new
+
+
+# --------------------------------------------------------------- playlists ---
+
+def safe_name(name):
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", name).strip(" .")
+    return re.sub(r"\s+", " ", name) or "group"
+
+
+def write_playlists(groups, files, out_dir):
+    """Write <name>.m3u per group; returns {name: tracks written}.
+
+    files is {videoId: absolute path}; a track without a file is left out.
+    Paths are relative to out_dir, so the files work wherever the library is
+    mounted. Earlier files of ours (MARKER line) that no group owns any more
+    are removed; any other .m3u in out_dir is never touched.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    written, keep = {}, set()
+    for name, tracks in sorted(groups.items()):
+        lines = ["#EXTM3U", f"{MARKER} {name}"]
+        count = 0
+        for t in tracks:
+            path = files.get(t["videoId"])
+            if not path:
+                continue
+            label = f"{t.get('artist') or '?'} - {t.get('title') or '?'}"
+            lines += [f"#EXTINF:-1,{label}", os.path.relpath(path, out_dir)]
+            count += 1
+        fname = safe_name(name) + ".m3u"
+        keep.add(fname)
+        tmp = os.path.join(out_dir, fname + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        os.replace(tmp, os.path.join(out_dir, fname))
+        written[name] = count
+    for fname in os.listdir(out_dir):
+        if not fname.endswith(".m3u") or fname in keep:
+            continue
+        path = os.path.join(out_dir, fname)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            head = fh.read(200).splitlines()
+        if len(head) > 1 and head[1].startswith(MARKER):
+            os.remove(path)
+    return written
+
+
+# -------------------------------------------------------------------- name ---
+
+def name_prompt(title, groups):
+    lines = [f'A music playlist called "{title}" splits by sound into these groups. '
+             "For each group give a short English name (2 to 4 words) for its sub-genre "
+             "or vibe, different from the others. Answer with JSON only, like "
+             '{"1": "name", "2": "name"}.', ""]
+    for g in groups:
+        songs = "; ".join(f"{e.get('artist') or '?'} - {e.get('title') or '?'}"
+                          for e in g["examples"])
+        lines.append(f"Group {g['number']} ({g['size']} songs): {songs}")
+    return "\n".join(lines)
+
+
+def parse_name_reply(text, numbers):
+    """{number: name} from an LLM reply; missing or bad entries are left out."""
+    match = re.search(r"\{.*\}", text or "", re.S)
+    if not match:
+        return {}
+    try:
+        data = json.loads(match.group(0))
+    except ValueError:
+        return {}
+    out = {}
+    for key, value in data.items():
+        if str(key).strip().isdigit() and int(key) in numbers and isinstance(value, str):
+            name = value.strip()[:60]
+            if name:
+                out[int(key)] = name
+    return out
+
+
+def ask_llm(prompt, url, model, key=None, timeout=120):
+    """One chat completion from an OpenAI-compatible endpoint; returns the text."""
+    import urllib.request
+    body = json.dumps({"model": model, "temperature": 0.2,
+                       "messages": [{"role": "user", "content": prompt}]}).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=body,
+                                 headers={"Content-Type": "application/json"})
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.load(resp)
+    return data["choices"][0]["message"]["content"]
+
+
+# ------------------------------------------------------------------- files ---
+
+def load(path, default):
+    if not os.path.exists(path):
+        return default
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=1, ensure_ascii=False)
+    os.replace(tmp, path)
