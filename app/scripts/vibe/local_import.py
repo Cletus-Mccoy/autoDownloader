@@ -12,6 +12,9 @@ Anything the model is not sure about moves to the review dir for a manual pass.
                  e.g. a genre layout next to the downloads. With a map, a playlist that
                  has no entry sends its files to review.
   small batches  --limit N handles at most N new files per run (the rest wait).
+  folder model   when a local-folder model exists (vibe_local_train.py: trained on
+                 labelled local folders), it is used instead of the playlist model and
+                 a sure pick goes straight to the folder of that name (--model picks).
   undo           --undo moves the files of the last --execute run back to where they
                  were in the import dir (--undo-run picks an older run by its stamp).
 
@@ -347,6 +350,21 @@ def undo(import_dir=None, run_at=None, execute=False, log=print):
     return counts
 
 
+def pick_model(choice, folder_map_path):
+    """(bundle, thresholds, folder map) for the import. The local-folder model files into the
+    folder named by its class, so its map is the identity (the folder map is not used)."""
+    from . import local_train, route
+    local = local_train.load_local_bundle() if choice in ("auto", "local") else None
+    if choice == "local" and local is None:
+        raise SystemExit("No local-folder model yet. Run: python app/scripts/vibe_local_train.py")
+    if local is not None:
+        bundle, thresholds = local
+        print(f"Using the local-folder model ({len(bundle['classes'])} folders, trained {bundle.get('trained_at', '?')})")
+        return bundle, thresholds, {str(c): str(c) for c in bundle["classes"]}
+    bundle, thresholds = route.load_bundle()
+    return bundle, thresholds, load_folder_map(folder_map_path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--execute", action="store_true", help="move the files; otherwise only report")
@@ -355,6 +373,8 @@ def main():
     parser.add_argument("--library-dir", default=None, help="where filed files go (default: the downloads)")
     parser.add_argument("--folder-map", default=None, help="JSON file: playlist title -> folder below the library dir")
     parser.add_argument("--limit", type=int, default=None, help="handle at most N new files this run")
+    parser.add_argument("--model", choices=("auto", "local", "playlists"), default="auto",
+                        help="auto: the local-folder model when it exists, else the playlist model")
     parser.add_argument("--undo", action="store_true", help="move the last --execute run's files back (with --execute)")
     parser.add_argument("--undo-run", default=None, help="with --undo: the run's stamp, from the state file")
     args = parser.parse_args()
@@ -363,11 +383,9 @@ def main():
         if not args.execute:
             print("DRY RUN: nothing moved. Run again with --execute.")
         return
-    from . import route
-    bundle, thresholds = route.load_bundle()
+    bundle, thresholds, folder_map = pick_model(args.model, args.folder_map or FOLDER_MAP)
     counts = run(bundle, thresholds, execute=args.execute, import_dir=args.import_dir, review_dir=args.review_dir,
-                 library_dir=args.library_dir, folder_map=load_folder_map(args.folder_map or FOLDER_MAP),
-                 limit=args.limit)
+                 library_dir=args.library_dir, folder_map=folder_map, limit=args.limit)
     print(f"\n{counts['filed']} filed, {counts['review']} to review, {counts['duplicate']} duplicate, "
           f"{counts['failed']} failed, {counts['unchanged']} already handled"
           + (f", {counts['waiting']} waiting for the next run" if counts.get("waiting") else ""))

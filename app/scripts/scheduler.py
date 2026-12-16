@@ -49,6 +49,17 @@ LOCAL_IMPORT_NIGHTLY_LIMIT = os.getenv("LOCAL_IMPORT_NIGHTLY_LIMIT", "200")
 LOCAL_IMPORT_DIR = os.getenv("LOCAL_IMPORT_DIR", "/app/import")
 
 
+LOCAL_TRAIN_FOLDERS = os.getenv("LOCAL_TRAIN_FOLDERS", "").strip()
+
+
+def local_train_argv():
+    """The nightly local-folder training command, or None when no folders are configured.
+    Folder and batch size come from LOCAL_TRAIN_DIR/LOCAL_TRAIN_FOLDERS/LOCAL_TRAIN_MAX_NEW."""
+    if not LOCAL_TRAIN_FOLDERS:
+        return None
+    return [sys.executable, "/app/scripts/vibe_local_train.py", "--nested"]
+
+
 def local_import_argv():
     """The nightly local import command, or None when it is off or has no import folder."""
     if LOCAL_IMPORT_NIGHTLY not in ("dry-run", "execute") or not os.path.isdir(LOCAL_IMPORT_DIR):
@@ -107,6 +118,9 @@ def run_downloader():
             # disagrees with. Nothing moves here; the review page does that.
             _step("Finding misfiled tracks",
                   [sys.executable, "/app/scripts/vibe_remodel.py", "plan"], f)
+            argv = local_train_argv()
+            if argv:
+                _step("Learning from local folders", argv, f)
             argv = local_import_argv()
             if argv:
                 _step(f"Filing local files ({LOCAL_IMPORT_NIGHTLY})", argv, f)
