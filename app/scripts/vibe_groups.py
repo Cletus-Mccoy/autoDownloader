@@ -43,6 +43,8 @@ def _inputs(backend):
 def _print(proposals, confirmed):
     for title, p in proposals.get("playlists", {}).items():
         sil = f", silhouette {p['silhouette']}" if p.get("silhouette") is not None else ""
+        if p.get("stability") is not None:
+            sil += f", stability {p['stability']}"
         mark = "  [confirmed]" if title in confirmed else ""
         print(f"## {title}: {p['tracks']} tracks, {p['verdict']}{sil}{mark}")
         for g in p.get("groups", []):

@@ -23,6 +23,8 @@ Steps, each its own command in vibe_groups.py:
               tracks and its silhouette beats chance: the same playlist
               redrawn as one Gaussian cloud with the same spread, cut the
               same way, by MIN_GAIN. Otherwise the playlist is "one sound".
+              The split must also come back on random 80% samples
+              (MIN_STABILITY), else it is reported "unstable", not proposed.
               Writes groups.json, a proposal only.
 2. name       optional: an OpenAI-compatible LLM proposes a short name per
               group from its most typical tracks.
@@ -52,6 +54,9 @@ MAX_K = 6
 MIN_GAIN = 0.03          # the split must beat chance (one cloud of the same
                          # spread, cut the same way) by this much silhouette
 NULL_DRAWS = 3
+MIN_STABILITY = 0.6      # the split must come back on random 80% samples:
+                         # mean adjusted Rand index over STABILITY_RUNS
+STABILITY_RUNS = 5
 CUTOFF_PERCENTILE = 25   # a track joins a group when it is at least as close
                          # as the group's own 25th-percentile member
 EXAMPLES = 10
@@ -115,6 +120,24 @@ def null_silhouette(M, k, draws=NULL_DRAWS, seed=0):
     return float(np.mean(scores)) if scores else 0.0
 
 
+def stability(M, labels, k, runs=STABILITY_RUNS, share=0.8, seed=0):
+    """How well the split survives losing a fifth of the tracks (adjusted Rand, 0..1).
+
+    Beating chance says the groups are real somewhere; this says they are the
+    same groups each time. A split that reshuffles on a random 80% sample
+    would give playlists that change with every new like.
+    """
+    from sklearn.metrics import adjusted_rand_score
+    rng = np.random.default_rng(seed + 1)
+    labels = np.asarray(labels)
+    scores = []
+    for r in range(runs):
+        idx = rng.choice(len(M), int(len(M) * share), replace=False)
+        sub, _ = _kmeans(M[idx], k, seed + r + 1)
+        scores.append(adjusted_rand_score(labels[idx], sub))
+    return float(np.mean(scores))
+
+
 def split(M, max_k=MAX_K, min_group=MIN_GROUP, min_gain=MIN_GAIN, seed=0):
     """(labels, centroids, silhouette, chance) of the best split, or None for one sound."""
     best = None
@@ -168,8 +191,13 @@ def discover(lib, vectors, exclude=(), skip=(), **kw):
             out[title] = {"tracks": len(rows), "verdict": "one sound", "groups": []}
             continue
         labels, centres, sil, chance = found
+        stab = stability(M, labels, len(centres))
+        if stab < MIN_STABILITY:
+            out[title] = {"tracks": len(rows), "verdict": "unstable", "stability": round(stab, 3),
+                          "groups": []}
+            continue
         out[title] = {"tracks": len(rows), "verdict": f"{len(centres)} groups",
-                      "silhouette": round(sil, 3), "chance": round(chance, 3),
+                      "silhouette": round(sil, 3), "chance": round(chance, 3), "stability": round(stab, 3),
                       "groups": _describe(rows, M, labels, centres)}
     return out
 

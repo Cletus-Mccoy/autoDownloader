@@ -51,6 +51,19 @@ def test_discover_finds_the_three_sounds_and_leaves_one_sound_alone():
     assert first == {"u"}
 
 
+def test_clear_groups_are_stable():
+    lib, vectors = _library(np.random.default_rng(4))
+    out = groups.discover(lib, vectors)
+    assert out["H"]["stability"] >= groups.MIN_STABILITY
+
+
+def test_an_unstable_split_is_not_proposed(monkeypatch):
+    lib, vectors = _library(np.random.default_rng(5))
+    monkeypatch.setattr(groups, "stability", lambda *a, **k: 0.2)
+    out = groups.discover(lib, vectors)
+    assert out["H"]["verdict"] == "unstable" and out["H"]["groups"] == []
+
+
 def test_piece_vectors_are_averaged_to_one_unit_vector():
     raw = {"a": np.array([[1.0, 0.0], [0.0, 1.0]]), "b": np.array([3.0, 4.0])}
     v = groups.track_vectors(raw)
