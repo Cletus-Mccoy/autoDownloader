@@ -55,6 +55,7 @@ NULL_DRAWS = 3
 CUTOFF_PERCENTILE = 25   # a track joins a group when it is at least as close
                          # as the group's own 25th-percentile member
 EXAMPLES = 10
+BORDER = 0.02            # a track also joins a group this close to its nearest
 MARKER = "#VIBE-GROUPS"  # first comment line of every playlist file we write
 
 
@@ -175,25 +176,39 @@ def discover(lib, vectors, exclude=(), skip=(), **kw):
 
 # ------------------------------------------------------------- membership ---
 
-def members(rows, M, group):
-    """Tracks of the playlist close enough to a group, closest first."""
-    centre = np.asarray(group["centroid"], dtype=np.float32)
-    centre = centre / max(float(np.linalg.norm(centre)), 1e-12)
-    sims = M @ centre
-    keep = np.where(sims >= group["cutoff"])[0]
-    return [rows[i] for i in keep[np.argsort(-sims[keep])]]
+def _centres(gs):
+    C = np.vstack([np.asarray(g["centroid"], dtype=np.float32) for g in gs])
+    return _unit(C)
+
+
+def members(rows, M, gs):
+    """{group name: [track]} for the confirmed groups of one playlist.
+
+    A track joins a group when it is at least as close as the group's own
+    CUTOFF_PERCENTILE member (cutoff) and the group is its nearest one, or
+    within BORDER of it. The second rule keeps a loose group (low cutoff) from
+    swallowing tracks that clearly belong to a tighter neighbour, while a
+    track truly between two sounds still joins both. A track below every
+    cutoff joins none and stays only in its playlist.
+    """
+    S = M @ _centres(gs).T
+    best = S.max(axis=1)
+    out = {}
+    for j, g in enumerate(gs):
+        sims = S[:, j]
+        keep = np.where((sims >= g["cutoff"]) & (sims >= best - BORDER))[0]
+        out[g["name"]] = [rows[i] for i in keep[np.argsort(-sims[keep])]]
+    return out
 
 
 def memberships(lib, vectors, confirmed, exclude=()):
     """{group name: [track]} for every confirmed group."""
     tracks = playlist_tracks(lib, vectors, exclude, min_tracks=1)
     out = {}
-    for title, groups in confirmed.items():
-        if title not in tracks:
-            continue
-        rows, M = tracks[title]
-        for g in groups:
-            out[g["name"]] = members(rows, M, g)
+    for title, gs in confirmed.items():
+        if title in tracks and gs:
+            rows, M = tracks[title]
+            out.update(members(rows, M, gs))
     return out
 
 

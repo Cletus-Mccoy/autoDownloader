@@ -68,8 +68,8 @@ def test_confirmed_group_keeps_its_members_and_a_track_can_join_two_groups():
     # A track halfway between two sounds joins both groups.
     border = {"videoId": "x0", "title": "x0", "artist": "x"}
     lib["playlists"][0]["tracks"].append(border)
-    v = np.zeros(8)
-    v[0] = v[2] = 1.0
+    c1, c3 = (np.asarray(g["centroid"]) for g in confirmed["H"])
+    v = c1 / np.linalg.norm(c1) + c3 / np.linalg.norm(c3)
     vectors["x0"] = v / np.linalg.norm(v)
     # widen the cutoffs a little so the border track qualifies
     for g in confirmed["H"]:
@@ -81,6 +81,17 @@ def test_confirmed_group_keeps_its_members_and_a_track_can_join_two_groups():
     assert "x0" in uk and "x0" in bb
     assert all(i.startswith(("u", "x")) for i in uk)
     assert all(i.startswith(("j", "x")) for i in bb)
+
+
+def test_a_loose_group_does_not_swallow_a_tight_neighbour():
+    """A low cutoff alone would let group 1 take every track; nearest-first stops it."""
+    lib, vectors = _library(np.random.default_rng(3))
+    proposals = groups.discover(lib, vectors)
+    confirmed = groups.confirm(proposals, {}, "H", {1: "Loose", 2: "Tight"})
+    confirmed["H"][0]["cutoff"] = -1.0       # loose: everything clears its bar
+    found = groups.memberships(lib, vectors, confirmed)
+    assert not any(t["videoId"] in {x["videoId"] for x in found["Loose"]} for t in found["Tight"])
+    assert len(found["Tight"]) >= 15
 
 
 def test_confirm_refuses_unknown_groups_and_duplicate_names():
