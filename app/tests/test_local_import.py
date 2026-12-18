@@ -129,3 +129,62 @@ def test_the_decision_ledger_records_execute_runs(dirs):
     _run(dirs, {"Artist A - Sure Thing.mp3": 0.95})
     rows = [json.loads(l) for l in open(os.path.join(config.REPORT_DIR, "decisions.jsonl"))]
     assert rows and rows[0]["kind"] == "local-import" and rows[0]["status"] == "filed"
+
+
+def test_a_folder_map_files_into_its_own_folders_and_unmapped_playlists_go_to_review(dirs):
+    _file(dirs["import"], "Artist A - Sure Thing.mp3", b"1")
+    _file(dirs["import"], "Artist C - Other Way.mp3", b"2")
+    counts = local_import.run(BUNDLE, THRESHOLDS, import_dir=str(dirs["import"]), review_dir=str(dirs["review"]),
+                              library_dir=str(dirs["library"]), folder_map={"ONE": "Genre one/sub"},
+                              embed_fn=lambda p: np.array([0.95 if "Sure" in p else 0.05]), execute=True,
+                              log=lambda *_: None)
+    assert counts["filed"] == 1 and counts["review"] == 1
+    assert (dirs["library"] / "Genre one" / "sub" / "Artist A - Sure Thing.mp3").exists()
+    assert (dirs["review"] / "Artist C - Other Way.mp3").exists()       # TWO has no folder in the map
+
+
+def test_a_folder_map_refuses_folders_outside_the_library(tmp_path):
+    bad = tmp_path / "map.json"
+    for folder in ("/etc", "../up", "a/../../b", ""):
+        bad.write_text(json.dumps({"ONE": folder}))
+        with pytest.raises(SystemExit):
+            local_import.load_folder_map(str(bad))
+    bad.write_text(json.dumps({"_note": "comments are skipped", "ONE": "House/"}))
+    assert local_import.load_folder_map(str(bad)) == {"ONE": "House"}
+    assert local_import.load_folder_map("") is None
+
+
+def test_a_limit_handles_only_that_many_and_the_rest_waits(dirs):
+    for i in range(3):
+        _file(dirs["import"], f"Artist {i} - Song {i}.mp3", bytes([i]))
+    counts = local_import.run(BUNDLE, THRESHOLDS, import_dir=str(dirs["import"]), review_dir=str(dirs["review"]),
+                              library_dir=str(dirs["library"]), embed_fn=lambda p: np.array([0.95]),
+                              execute=True, limit=2, log=lambda *_: None)
+    assert counts["filed"] == 2 and counts["waiting"] == 1
+    assert len(list(dirs["import"].rglob("*.mp3"))) == 1
+
+
+def test_undo_moves_the_last_run_back_and_forgets_it(dirs):
+    _file(dirs["import"], "sub/Artist A - Sure Thing.mp3", b"1")
+    _file(dirs["import"], "Artist B - Maybe.mp3", b"2")
+    _run(dirs, {"Artist A - Sure Thing.mp3": 0.95, "Artist B - Maybe.mp3": 0.5})
+    assert not list(dirs["import"].rglob("*.mp3"))
+    dry = local_import.undo(import_dir=str(dirs["import"]), log=lambda *_: None)
+    assert dry["back"] == 2 and not list(dirs["import"].rglob("*.mp3"))   # a dry undo moves nothing
+    counts = local_import.undo(import_dir=str(dirs["import"]), execute=True, log=lambda *_: None)
+    assert counts == {"back": 2, "missing": 0}
+    assert (dirs["import"] / "sub" / "Artist A - Sure Thing.mp3").read_bytes() == b"1"
+    assert (dirs["import"] / "Artist B - Maybe.mp3").exists()
+    assert json.load(open(local_import.state_path()))["files"] == {}
+    again = _run(dirs, {"Artist A - Sure Thing.mp3": 0.95, "Artist B - Maybe.mp3": 0.5})
+    assert again["filed"] == 1 and again["review"] == 1                 # seen as new again
+
+
+def test_undo_leaves_a_file_alone_that_was_moved_or_changed_since(dirs):
+    _file(dirs["import"], "Artist A - Sure Thing.mp3", b"1")
+    _run(dirs, {"Artist A - Sure Thing.mp3": 0.95})
+    from download import folder_name
+    filed = dirs["library"] / folder_name("ONE") / "Artist A - Sure Thing.mp3"
+    filed.write_bytes(b"retagged, longer")
+    counts = local_import.undo(import_dir=str(dirs["import"]), execute=True, log=lambda *_: None)
+    assert counts == {"back": 0, "missing": 1} and filed.exists()
