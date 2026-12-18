@@ -322,10 +322,12 @@ def _normalize_headers_raw(raw: str) -> str:
     made requests refuse to send anything ("Invalid ... return character(s) in
     header value"), which the auth check reported as expired credentials.
     HTTP/2 pseudo-headers (:authority, :method, …) are dropped.
+
+    Several Cookie lines are joined into one (see _join_cookie_lines).
     """
     lines = [l for l in raw.splitlines() if l.strip()]
     if any(": " in line for line in lines):
-        return "\n".join(l.strip() for l in lines)
+        return "\n".join(_join_cookie_lines([l.strip() for l in lines]))
     result = []
     i = 0
     while i < len(lines):
@@ -337,7 +339,31 @@ def _normalize_headers_raw(raw: str) -> str:
             i += 2
         else:
             i += 1
-    return "\n".join(result)
+    return "\n".join(_join_cookie_lines(result))
+
+
+def _join_cookie_lines(lines):
+    """Join every 'Cookie: ...' line into one, at the place of the first.
+
+    Over HTTP/2 a browser may send the cookies as several cookie headers, and
+    Firefox then lists one Cookie entry per header in its (non-raw) copy.
+    ytmusicapi builds a dict from the lines, so only the last Cookie line
+    survived: the sign-in cookies (SID, SAPISID, ...) were often in an earlier
+    one, and the login failed although the paste looked complete.
+    """
+    crumbs, out, at, label = [], [], None, None
+    for line in lines:
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "cookie":
+            if at is None:
+                at, label = len(out), name.strip()
+                out.append(None)
+            crumbs += [c.strip() for c in value.split(";") if c.strip()]
+        else:
+            out.append(line)
+    if at is not None:
+        out[at] = f"{label}: " + "; ".join(crumbs)
+    return out
 
 
 @app.route("/auth/headers", methods=["POST"])
