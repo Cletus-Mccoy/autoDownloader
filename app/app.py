@@ -1107,6 +1107,229 @@ def sort_split():
     return jsonify(_json_safe(detail))
 
 
+# ── Sub-groups inside a playlist (vibe/groups.py) from the Sorter page ──────
+# The groups layer: discover proposes how many sounds a playlist holds, the
+# owner names and confirms them here instead of on the command line. Nothing
+# here changes a YouTube playlist, a file or the sorter model; writing the
+# group playlists stays the separate `vibe_groups.py playlists` step.
+
+GROUP_NAME_MAX = 60
+_groups_job = {"state": "idle", "steps": [], "started": None, "finished": None,
+               "error": None}
+_groups_job_lock = threading.Lock()
+_groups_thread = None
+
+
+def _groups_files():
+    return f"{VIBE_DIR}/groups.json", f"{VIBE_DIR}/groups_confirmed.json"
+
+
+def _groups_llm_configured():
+    return bool(os.getenv("VIBE_LLM_URL") and os.getenv("VIBE_LLM_MODEL"))
+
+
+def _has_preview(video_id):
+    audio_dir = os.path.join(VIBE_DIR, "audio")
+    return any(os.path.exists(os.path.join(audio_dir, f"{video_id}.{ext}"))
+               for ext in ("m4a", "wav"))
+
+
+def _save_confirmed(confirmed):
+    from scripts.vibe import groups
+    groups.save(_groups_files()[1], confirmed)
+
+
+def _clean_group_name(value):
+    name = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not name:
+        raise ValueError("a group needs a name")
+    if len(name) > GROUP_NAME_MAX:
+        raise ValueError(f"a group name is at most {GROUP_NAME_MAX} characters")
+    return name
+
+
+def _groups_job_run(steps):
+    """Run vibe_groups.py steps one after the other, at idle priority."""
+    script = os.path.join(_SCRIPTS_DIR, "vibe_groups.py")
+    env = {**os.environ, "VIBE_DATA_DIR": VIBE_DIR,
+           # The NAS is shared: a few threads, lowest priority.
+           "OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"}
+    error = None
+    for step in steps:
+        with _groups_job_lock:
+            _groups_job["step"] = step
+        try:
+            nice = ["nice", "-n", "19"] if shutil.which("nice") else []
+            proc = subprocess.run(
+                [*nice, sys.executable, script, *step.split()], env=env, cwd=_SCRIPTS_DIR,
+                capture_output=True, text=True, timeout=3600)
+        except subprocess.TimeoutExpired:
+            error = f"{step}: took longer than an hour"
+            break
+        if proc.returncode != 0:
+            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+            error = f"{step}: " + (" / ".join(tail) or f"exit {proc.returncode}")
+            break
+    with _groups_job_lock:
+        _groups_job.update(state="failed" if error else "done", error=error, step=None,
+                           finished=datetime.datetime.now().isoformat(timespec="seconds"))
+
+
+def _groups_job_start(steps):
+    """Start a background run; False when one is already running."""
+    global _groups_thread
+    with _groups_job_lock:
+        if _groups_job["state"] == "running":
+            return False
+        _groups_job.update(state="running", steps=list(steps), step=None, error=None,
+                           started=datetime.datetime.now().isoformat(timespec="seconds"),
+                           finished=None)
+    _groups_thread = threading.Thread(target=_groups_job_run, args=(list(steps),), daemon=True)
+    _groups_thread.start()
+    return True
+
+
+@app.route("/api/sort/groups")
+def sort_groups():
+    """The proposed groups per playlist, the confirmed ones, and the background run."""
+    from scripts.vibe import groups
+    proposals_file, confirmed_file = _groups_files()
+    proposals = groups.load(proposals_file, {})
+    confirmed = groups.load(confirmed_file, {})
+    playlists = {}
+    for title, prop in (proposals.get("playlists") or {}).items():
+        gs = []
+        for g in prop.get("groups") or []:
+            gs.append({**{k: v for k, v in g.items() if k != "centroid"},
+                       "examples": [{**e, "has_preview": _has_preview(e["videoId"])}
+                                    for e in g.get("examples") or []]})
+        playlists[title] = {**prop, "groups": gs}
+    with _groups_job_lock:
+        job = dict(_groups_job)
+    return jsonify(_json_safe({
+        "at": proposals.get("at"),
+        "playlists": playlists,
+        "confirmed": {t: [{"name": g["name"], "confirmed_at": g.get("confirmed_at")} for g in gs]
+                      for t, gs in confirmed.items()},
+        "job": job,
+        "llm": _groups_llm_configured(),
+    }))
+
+
+@app.route("/api/sort/groups/members")
+def sort_groups_members():
+    """The tracks of each confirmed group of one playlist, nearest first."""
+    from scripts.vibe import groups
+    title = request.args.get("playlist", "")
+    confirmed = groups.load(_groups_files()[1], {})
+    if title not in confirmed:
+        return jsonify({"error": f"no confirmed groups for {title!r}"}), 404
+    state = _overlap_state()
+    if state is None:
+        return jsonify({"error": "nothing embedded yet"}), 404
+    lib, raw, exclude = state["vectors"]
+    found = groups.memberships(lib, groups.track_vectors(raw), {title: confirmed[title]},
+                               exclude=exclude)
+    return jsonify({"playlist": title, "groups": {
+        name: [{"videoId": t["videoId"], "artist": t.get("artist"), "title": t.get("title"),
+                "has_preview": _has_preview(t["videoId"])} for t in tracks]
+        for name, tracks in found.items()}})
+
+
+@app.route("/api/sort/groups/confirm", methods=["POST"])
+def sort_groups_confirm():
+    """Keep the named groups of one playlist: {playlist, names: {number: name}}.
+
+    Groups left out are not kept. Replaces earlier confirmed groups of that
+    playlist, as the command line does.
+    """
+    from scripts.vibe import groups
+    body = request.get_json(silent=True) or {}
+    title = body.get("playlist") or ""
+    try:
+        names = {}
+        for num, name in (body.get("names") or {}).items():
+            if not str(num).isdigit():
+                raise ValueError(f"group number expected, got {num!r}")
+            names[int(num)] = _clean_group_name(name)
+        if not names:
+            raise ValueError("keep at least one group, or reject the proposal")
+        proposals_file, confirmed_file = _groups_files()
+        confirmed = groups.confirm((groups.load(proposals_file, {}).get("playlists") or {}),
+                                   groups.load(confirmed_file, {}), title, names)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    _save_confirmed(confirmed)
+    return jsonify({"playlist": title, "groups": [g["name"] for g in confirmed.get(title, [])]})
+
+
+@app.route("/api/sort/groups/rename", methods=["POST"])
+def sort_groups_rename():
+    """Rename one confirmed group: {playlist, name, new_name}."""
+    from scripts.vibe import groups
+    body = request.get_json(silent=True) or {}
+    title, old = body.get("playlist") or "", body.get("name") or ""
+    confirmed = groups.load(_groups_files()[1], {})
+    group = next((g for g in confirmed.get(title, []) if g["name"] == old), None)
+    if group is None:
+        return jsonify({"error": f"{title!r} has no confirmed group {old!r}"}), 404
+    try:
+        new = _clean_group_name(body.get("new_name"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    taken = {g["name"].lower() for gs in confirmed.values() for g in gs if g is not group}
+    if new.lower() in taken:
+        return jsonify({"error": f"group name {new!r} is already used"}), 400
+    group["name"] = new
+    _save_confirmed(confirmed)
+    return jsonify({"playlist": title, "groups": [g["name"] for g in confirmed[title]]})
+
+
+@app.route("/api/sort/groups/remove", methods=["POST"])
+def sort_groups_remove():
+    """Drop one confirmed group ({playlist, name}) or all of a playlist ({playlist})."""
+    from scripts.vibe import groups
+    body = request.get_json(silent=True) or {}
+    title, name = body.get("playlist") or "", body.get("name")
+    confirmed = groups.load(_groups_files()[1], {})
+    if title not in confirmed:
+        return jsonify({"error": f"no confirmed groups for {title!r}"}), 404
+    if name is None:
+        confirmed.pop(title)
+    else:
+        kept = [g for g in confirmed[title] if g["name"] != name]
+        if len(kept) == len(confirmed[title]):
+            return jsonify({"error": f"{title!r} has no confirmed group {name!r}"}), 404
+        if kept:
+            confirmed[title] = kept
+        else:
+            confirmed.pop(title)
+    _save_confirmed(confirmed)
+    return jsonify({"playlist": title, "groups": [g["name"] for g in confirmed.get(title, [])]})
+
+
+@app.route("/api/sort/groups/discover", methods=["POST"])
+def sort_groups_discover():
+    """Look for groups again in the background, then name them when an LLM is set.
+
+    {redo: true} also re-splits playlists that already have confirmed groups
+    (their confirmed groups stay until confirmed again). {only: "name"} only
+    asks for names.
+    """
+    body = request.get_json(silent=True) or {}
+    if body.get("only") == "name":
+        if not _groups_llm_configured():
+            return jsonify({"error": "naming needs VIBE_LLM_URL and VIBE_LLM_MODEL"}), 400
+        steps = ["name"]
+    else:
+        steps = ["discover --redo" if body.get("redo") else "discover"]
+        if _groups_llm_configured():
+            steps.append("name")
+    if not _groups_job_start(steps):
+        return jsonify({"error": "a run is already going"}), 409
+    return jsonify({"started": steps}), 202
+
+
 def _remodel_rows():
     import csv
     if not os.path.exists(REMODEL_REVIEW_FILE):

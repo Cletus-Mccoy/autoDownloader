@@ -139,12 +139,13 @@ const S = {
     moved: new Set(), movesMade: 0,
     playing: null,            // videoId in the player (card 18)
     splitSel: null, splitDetail: {},
+    groups: null, groupSel: null, groupEdit: {}, groupMembers: {},
     soundQ: '',
 };
 
 const TABS = [
     ['overview', 'Overview'], ['playlists', 'Playlists'], ['overlap', 'Overlap'],
-    ['review', 'Review'], ['splits', 'Splits'], ['sound', 'Sound'],
+    ['review', 'Review'], ['splits', 'Splits'], ['groups', 'Groups'], ['sound', 'Sound'],
 ];
 
 // ── Tooltip / toast / player ──────────────────────────────────────────
@@ -255,6 +256,10 @@ function attentionItems() {
             title: `${esc(parts(split[0]).label)} looks like two playlists`,
             body: `Two clusters of ${split[1].sizes.join(' and ')} tracks, clearly apart.`});
     }
+    const waiting = groupsWaiting();
+    if (waiting) items.push({tab: 'groups', tone: 'info',
+        title: `${plural(waiting, 'playlist')} ${waiting === 1 ? 'holds' : 'hold'} groups waiting for names`,
+        body: 'Keep the sounds you hear as groups, under names of your own.'});
     const p = S.stats.pipeline || {};
     if (p.awaiting_embedding > 0) {
         const nights = p.nightly_cap ? Math.ceil(p.awaiting_embedding / p.nightly_cap) : null;
@@ -624,7 +629,8 @@ async function loadSplitDetail() {
     const d = S.splitDetail[name], s = S.overlap.splits[name], [cls, label] = splitVerdict(s);
     if (d.error) { el.innerHTML = empty('Could not load', esc(d.error)); return; }
     el.innerHTML = `<div class="card p-5">
-        <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2><span class="chip ${cls}">${label}</span></div>
+        <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2><span class="chip ${cls}">${label}</span>
+            <button class="btn ml-auto" data-act="to-groups" data-name="${esc(name)}" title="See how many sounds it holds and name them">Name its groups →</button></div>
         <div class="text-[12px] text-gray-500 mb-3">${s.tracks} tracks · clusters ${s.separation.toFixed(2)} apart · smaller side holds ${pct(s.balance)}</div>
         <canvas id="scatter" class="w-full rounded-xl" style="height:320px;background:#0b1220;border:1px solid #1f2937" role="img"
             aria-label="Scatter plot of the playlist's tracks in two clusters"></canvas>
@@ -673,6 +679,214 @@ function drawScatter(points) {
     cv.onclick = e => { const p = near(e); if (p) play(p.videoId, p.label); };
 }
 
+// ── Groups ────────────────────────────────────────────────────────────
+// A broad playlist often holds several sounds. The nightly-free discovery run
+// (vibe/groups.py) proposes how many, with names from the local model when one
+// is set; here the owner keeps groups under names of their own, renames or
+// drops them later. Confirmed groups never re-cluster, so they stay the same
+// groups as the library grows. Nothing here touches YouTube or a file.
+const groupsDismissed = new Set(store.get('groupsDismissed', []));
+const proposalKey = name => name + '|' + ((S.groups && S.groups.at) || '');
+
+function groupOrder(name) {
+    const g = S.groups, p = g.playlists[name], conf = g.confirmed[name];
+    if (p && p.groups.length && !conf && !groupsDismissed.has(proposalKey(name))) return 0;  // waiting
+    if (conf) return 1;
+    if (p && p.groups.length) return 2;   // set aside for now
+    if (p && p.verdict === 'unstable') return 3;
+    return 4;
+}
+function groupChip(name) {
+    const g = S.groups, p = g.playlists[name], conf = g.confirmed[name];
+    if (conf) return ['chip-ok', plural(conf.length, 'group')];
+    if (!p) return ['chip-mute', 'Not checked'];
+    if (p.groups.length) return groupsDismissed.has(proposalKey(name)) ? ['chip-mute', 'Set aside'] : ['chip-info', p.verdict];
+    if (p.verdict === 'unstable') return ['chip-warn', 'Unstable'];
+    return ['chip-mute', 'One sound'];
+}
+function groupsWaiting() {
+    if (!S.groups) return 0;
+    return Object.keys(S.groups.playlists).filter(n => groupOrder(n) === 0).length;
+}
+
+function jobLine() {
+    const j = S.groups.job || {}, at = S.groups.at;
+    if (j.state === 'running') return `<span class="chip chip-info">Running</span><span class="text-[12px] text-gray-400">${esc(j.step || j.steps.join(', '))}… this takes a few minutes; the page updates by itself.</span>`;
+    if (j.state === 'failed') return `<span class="chip chip-bad">Last run failed</span><span class="text-[12px] text-gray-400">${esc(j.error || '')}</span>`;
+    return `<span class="text-[12px] text-gray-500">${at ? 'Last looked ' + esc(at.replace('T', ' ')) : 'Not looked for groups yet.'}</span>`;
+}
+
+function renderGroups() {
+    const g = S.groups;
+    if (!g) return skeleton();
+    const running = g.job && g.job.state === 'running';
+    const names = [...new Set([...Object.keys(g.playlists), ...Object.keys(g.confirmed)])]
+        .sort((a, b) => groupOrder(a) - groupOrder(b) || byNumber(a, b));
+    const actions = `<button class="btn btn-primary" data-act="grp-discover" ${running ? 'disabled' : ''}>Look for groups</button>
+        ${g.llm ? `<button class="btn" data-act="grp-name" ${running ? 'disabled' : ''} title="Ask the local model for names again">Suggest names</button>` : ''}
+        <button class="btn btn-ghost" data-act="grp-redo" ${running ? 'disabled' : ''} title="Also look again inside playlists that already have groups">Look again everywhere</button>`;
+    const head = `<div class="card p-4 mb-5 flex flex-wrap items-center gap-3">${jobLine()}<div class="ml-auto flex items-center gap-2">${actions}</div></div>`;
+    if (!names.length) return head + empty('No proposals yet', 'Press Look for groups: every playlist with 30 or more embedded tracks is checked for sounds of its own.')
+        + help(groupsHelp());
+    if (!S.groupSel || !names.includes(S.groupSel)) S.groupSel = names[0];
+    const list = names.map(n => {
+        const [cls, label] = groupChip(n), on = n === S.groupSel, p = g.playlists[n];
+        return `<button data-act="grp-sel" data-name="${esc(n)}" class="w-full text-left p-3 rounded-xl border ${on ? 'border-indigo-500/70 bg-indigo-500/5' : 'border-gray-800 hover:bg-gray-800/40'} transition-colors">
+            <div class="flex items-center gap-2"><span class="text-[13px] text-gray-100 font-medium truncate">${esc(parts(n).label)}</span><span class="chip ${cls} ml-auto flex-none">${esc(label)}</span></div>
+            ${p ? `<div class="text-[11px] text-gray-500 mt-1 num">${p.tracks} tracks</div>` : ''}</button>`;
+    }).join('');
+    return head + `<div class="grid lg:grid-cols-[320px_1fr] gap-5">
+        <div class="card p-4 lg:max-h-[78vh] lg:overflow-y-auto">
+            <div class="eyebrow mb-3">Playlists, waiting first</div>
+            <div class="space-y-2">${list}</div></div>
+        <div class="min-w-0">${groupDetail(S.groupSel)}</div></div>` + help(groupsHelp());
+}
+
+function groupsHelp() {
+    return 'A split is only proposed when every group has at least 10 tracks, the groups are clearly more apart than one shapeless cloud of the same spread would be, and they come back the same on random samples. Keep the groups you hear, give them your own names, and leave out the rest. A track can belong to two groups when it sits right between them. Groups are a layer on top of your playlists: the sorter, YouTube and your files stay as they are.';
+}
+
+function exampleRows(examples) {
+    return examples.map(t => `<div class="flex items-center gap-2 py-1">${playBtn(t)}<span class="text-xs text-gray-300 truncate" title="${esc((t.artist || '?') + ' — ' + (t.title || '?'))}">${esc(t.artist || '?')} — ${esc(t.title || '?')}</span></div>`).join('');
+}
+
+function groupDetail(name) {
+    const g = S.groups, p = g.playlists[name], conf = g.confirmed[name];
+    let html = '';
+    if (conf) html += confirmedCard(name, conf);
+    if (p && p.groups.length) html += conf
+        ? `<details class="card px-5 py-3 mb-5"><summary class="text-[12px] text-gray-400"><span class="caret">▸</span> The last run proposed ${esc(p.verdict)} here: open to keep a different set (it replaces the groups above)</summary>
+            <div class="-mx-5 -mb-3 mt-3">${proposalCard(name, p, true)}</div></details>`
+        : proposalCard(name, p, false);
+    else if (!conf && p) html += `<div class="card p-5"><h2 class="text-sm font-semibold text-white mb-1">${esc(name)}</h2>
+        <div class="text-[12px] text-gray-400">${p.verdict === 'unstable'
+            ? `The groups found here change from one sample to the next (stability ${p.stability}), so none are proposed. They would shift with every new like.`
+            : 'One sound: no split beats what one cloud of the same spread would give.'}</div></div>`;
+    return html;
+}
+
+function proposalCard(name, p, hasConfirmed) {
+    const edit = S.groupEdit[proposalKey(name)] || (S.groupEdit[proposalKey(name)] = Object.fromEntries(
+        p.groups.map(x => [x.number, {keep: true, name: x.proposed_name || ''}])));
+    const dismissed = groupsDismissed.has(proposalKey(name));
+    const cards = p.groups.map(x => {
+        const e = edit[x.number];
+        return `<div class="rounded-xl border ${e.keep ? 'border-gray-700' : 'border-gray-800 opacity-60'} p-3.5">
+            <div class="flex items-center gap-2 mb-2">
+                <input type="checkbox" class="accent-indigo-500" data-act="grp-keep" data-k="${esc(proposalKey(name))}" data-n="${x.number}" ${e.keep ? 'checked' : ''} aria-label="Keep group ${x.number}">
+                <input class="field flex-1 min-w-0" maxlength="60" data-act="grp-label" data-k="${esc(proposalKey(name))}" data-n="${x.number}"
+                    value="${esc(e.name)}" placeholder="Name for group ${x.number}" aria-label="Name for group ${x.number}">
+            </div>
+            <div class="text-[11px] text-gray-500 num mb-2">${x.size} tracks · cohesion ${x.cohesion.toFixed(2)}${x.proposed_name ? ` · suggested: ${esc(x.proposed_name)}` : ''}</div>
+            <div class="eyebrow mb-1">Most typical</div>${exampleRows(x.examples.slice(0, 5))}
+            ${x.examples.length > 5 ? `<details><summary class="text-[11px] text-indigo-300 mt-1"><span class="caret">▸</span> ${x.examples.length - 5} more</summary>${exampleRows(x.examples.slice(5))}</details>` : ''}</div>`;
+    }).join('');
+    return `<div class="card p-5 mb-5">
+        <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2>
+            <span class="chip chip-info">${esc(p.verdict)}</span>${dismissed ? '<span class="chip chip-mute">Set aside</span>' : ''}
+            <div class="ml-auto flex items-center gap-2">
+            <button class="btn btn-primary" data-act="grp-confirm" data-name="${esc(name)}">Keep the ticked groups</button>
+            ${dismissed ? `<button class="btn btn-ghost" data-act="grp-undismiss" data-name="${esc(name)}">Show as waiting again</button>`
+                        : `<button class="btn btn-ghost" data-act="grp-dismiss" data-name="${esc(name)}" title="Hide until the next run finds groups again">Not now</button>`}
+            </div></div>
+        <div class="text-[12px] text-gray-500 mb-4">${p.tracks} tracks · silhouette ${p.silhouette} against ${p.chance} for one cloud · stability ${p.stability}
+            ${hasConfirmed ? ' · <span class="text-amber-300">keeping these replaces the confirmed groups above</span>' : ''}</div>
+        <div class="grid sm:grid-cols-2 gap-4">${cards}</div></div>`;
+}
+
+function confirmedCard(name, conf) {
+    const members = S.groupMembers[name];
+    const rows = conf.map(x => {
+        const tracks = members && members.groups ? members.groups[x.name] : null;
+        return `<div class="rounded-xl border border-gray-800 p-3.5">
+            <div class="flex items-center gap-2">
+                <input class="field flex-1 min-w-0" maxlength="60" value="${esc(x.name)}" data-act="grp-rename-in" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Group name">
+                <button class="btn" data-act="grp-rename" data-name="${esc(name)}" data-old="${esc(x.name)}">Rename</button>
+                <button class="btn btn-ghost" data-act="grp-remove" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Remove group">✕</button></div>
+            <div class="text-[11px] text-gray-500 mt-1.5 num">${tracks ? plural(tracks.length, 'track') : ''}${x.confirmed_at ? (tracks ? ' · ' : '') + 'kept ' + esc(x.confirmed_at) : ''}</div>
+            ${tracks ? `<details class="mt-1"><summary class="text-[11px] text-indigo-300"><span class="caret">▸</span> Tracks</summary>
+                <div class="max-h-72 overflow-y-auto mt-1">${exampleRows(tracks)}</div></details>` : ''}</div>`;
+    }).join('');
+    return `<div class="card p-5 mb-5">
+        <div class="flex flex-wrap items-center gap-2 mb-3"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2><span class="chip chip-ok">${plural(conf.length, 'confirmed group')}</span>
+            <div class="ml-auto flex gap-2">${members ? '' : `<button class="btn" data-act="grp-members" data-name="${esc(name)}">Show tracks</button>`}
+            <button class="btn btn-ghost" data-act="grp-forget" data-name="${esc(name)}">Remove all groups</button></div></div>
+        ${members && members.error ? `<div class="text-[12px] text-amber-300 mb-2">${esc(members.error)}</div>` : ''}
+        <div class="grid sm:grid-cols-2 gap-4">${rows}</div></div>`;
+}
+
+let groupsPoll;
+async function loadGroups() {
+    clearTimeout(groupsPoll);
+    const before = S.groups && S.groups.job ? S.groups.job.state : null;
+    try { S.groups = await (await fetch('/api/sort/groups')).json(); }
+    catch (e) { S.groups = S.groups || {playlists: {}, confirmed: {}, job: {state: 'failed', error: 'could not load'}}; }
+    const now = S.groups.job ? S.groups.job.state : null;
+    if (now === 'running') groupsPoll = setTimeout(loadGroups, 4000);
+    // Re-render on the first load and when a run starts or ends, never in
+    // between, so a name being typed is not wiped by the poll.
+    if (before !== now || before === null) {
+        if (before === 'running' && now !== 'running') { S.groupEdit = {}; S.groupMembers = {}; toast(now === 'done' ? 'Done looking for groups.' : 'The run failed.'); }
+        if (S.tab === 'groups' || S.tab === 'overview') render(); else renderTabs();
+    }
+}
+
+async function groupsPost(path, body) {
+    const r = await fetch('/api/sort/groups/' + path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { toast(esc(d.error || ('Failed: ' + r.status))); return null; }
+    return d;
+}
+
+async function groupsAction(act, d, el) {
+    switch (act) {
+        case 'grp-sel': S.groupSel = d.name; render(); break;
+        case 'grp-discover': case 'grp-redo': case 'grp-name': {
+            if (act === 'grp-redo' && !confirm('Look again inside every playlist, also the ones with groups? Their groups stay until you keep new ones.')) break;
+            const body = act === 'grp-name' ? {only: 'name'} : {redo: act === 'grp-redo'};
+            if (await groupsPost('discover', body)) { S.groups.job = {state: 'running', steps: [], step: null}; render(); loadGroups(); }
+            break; }
+        case 'grp-confirm': {
+            const edit = S.groupEdit[proposalKey(d.name)] || {}, names = {};
+            for (const [n, e] of Object.entries(edit)) if (e.keep) {
+                if (!e.name.trim()) { toast(`Group ${n} needs a name, or untick it.`); return; }
+                names[n] = e.name.trim();
+            }
+            if (!Object.keys(names).length) { toast('Tick at least one group, or press Not now.'); return; }
+            el.disabled = true;
+            const r = await groupsPost('confirm', {playlist: d.name, names});
+            el.disabled = false;
+            if (r) { delete S.groupMembers[d.name]; await loadGroupsNow(); toast(`Kept ${plural(r.groups.length, 'group')} for <b>${esc(parts(d.name).label)}</b>`); }
+            break; }
+        case 'grp-dismiss': groupsDismissed.add(proposalKey(d.name)); store.set('groupsDismissed', [...groupsDismissed]); render(); break;
+        case 'grp-undismiss': groupsDismissed.delete(proposalKey(d.name)); store.set('groupsDismissed', [...groupsDismissed]); render(); break;
+        case 'grp-rename': {
+            const input = [...document.querySelectorAll('[data-act="grp-rename-in"]')].find(i => i.dataset.name === d.name && i.dataset.old === d.old);
+            const value = input ? input.value.trim() : '';
+            if (!value || value === d.old) { toast(value ? 'That is already its name.' : 'A group needs a name.'); break; }
+            if (await groupsPost('rename', {playlist: d.name, name: d.old, new_name: value})) { delete S.groupMembers[d.name]; await loadGroupsNow(); toast('Renamed.'); }
+            break; }
+        case 'grp-remove':
+            if (!confirm(`Remove the group ${d.old}? Its tracks stay in ${d.name}.`)) break;
+            if (await groupsPost('remove', {playlist: d.name, name: d.old})) { delete S.groupMembers[d.name]; await loadGroupsNow(); }
+            break;
+        case 'grp-forget':
+            if (!confirm(`Remove every group of ${d.name}? Its tracks stay in the playlist.`)) break;
+            if (await groupsPost('remove', {playlist: d.name})) { delete S.groupMembers[d.name]; await loadGroupsNow(); }
+            break;
+        case 'grp-members': {
+            el.disabled = true;
+            try { S.groupMembers[d.name] = await (await fetch('/api/sort/groups/members?playlist=' + encodeURIComponent(d.name))).json(); }
+            catch (e) { S.groupMembers[d.name] = {error: 'Could not load the tracks.'}; }
+            render(); break; }
+        case 'to-groups': S.groupSel = d.name; go('groups'); break;
+    }
+}
+async function loadGroupsNow() {
+    try { S.groups = await (await fetch('/api/sort/groups')).json(); } catch (e) {}
+    render();
+}
+
 // ── Sound ─────────────────────────────────────────────────────────────
 function renderSound() {
     if (!S.typical) return skeleton();
@@ -705,7 +919,8 @@ function renderSound() {
 
 // ── Shell: tabs, routing, rendering ───────────────────────────────────
 function renderTabs() {
-    const badge = {review: S.overlap ? S.overlap.tracks.filter(t => t.kind === 'misfiled' && !gone(t)).length : 0};
+    const badge = {review: S.overlap ? S.overlap.tracks.filter(t => t.kind === 'misfiled' && !gone(t)).length : 0,
+                   groups: groupsWaiting()};
     $('tabs').innerHTML = TABS.map(([id, label]) => `<button class="tab" role="tab" id="tab-${id}" data-act="tab" data-id="${id}"
         aria-selected="${S.tab === id}" tabindex="${S.tab === id ? 0 : -1}">${label}${badge[id] ? ` <span class="chip chip-warn ml-1 !px-1.5">${badge[id]}</span>` : ''}</button>`).join('');
 }
@@ -717,7 +932,7 @@ function render() {
     view.setAttribute('role', 'tabpanel'); view.setAttribute('aria-labelledby', 'tab-' + S.tab);
     const scroll = scrollY;
     view.innerHTML = {overview: renderOverview, playlists: renderPlaylists, overlap: renderOverlap,
-                      review: renderReview, splits: renderSplits, sound: renderSound}[S.tab]();
+                      review: renderReview, splits: renderSplits, groups: renderGroups, sound: renderSound}[S.tab]();
     if (S.tab === 'splits') loadSplitDetail();
     markPlaying();
     scrollTo(0, scroll);
@@ -800,6 +1015,7 @@ document.addEventListener('click', async e => {
         case 'undo': { const f = $('toast')._undo; $('toast').style.display = 'none'; if (f) f(); break; }
         case 'refresh': S.movesMade = 0; S.overlap = null; render(); loadOverlap(); break;
         case 'split': S.splitSel = d.name; render(); break;
+        default: if (act.startsWith('grp-') || act === 'to-groups') await groupsAction(act, d, el);
     }
 });
 document.addEventListener('input', e => {
@@ -808,10 +1024,12 @@ document.addEventListener('input', e => {
     if (act === 'plq') { S.plQ = e.target.value; keep(); }
     else if (act === 'rvq') { S.rv.q = e.target.value; S.rv.shown = 40; keep(); }
     else if (act === 'soundq') { S.soundQ = e.target.value; keep(); }
+    else if (act === 'grp-label') { const e2 = (S.groupEdit[e.target.dataset.k] || {})[e.target.dataset.n]; if (e2) e2.name = e.target.value; }
 });
 document.addEventListener('change', e => {
     const act = e.target.dataset && e.target.dataset.act;
     if (act === 'rvcur') { S.rv.current = e.target.value; S.rv.pair = null; S.rv.shown = 40; render(); }
+    if (act === 'grp-keep') { const e2 = (S.groupEdit[e.target.dataset.k] || {})[e.target.dataset.n]; if (e2) { e2.keep = e.target.checked; render(); } }
     if (act === 'rvoth') { S.rv.other = e.target.value; S.rv.pair = null; S.rv.shown = 40; render(); }
     if (act === 'moveto' && e.target.value) {
         const d = e.target.dataset;
@@ -846,6 +1064,7 @@ window.addEventListener('resize', () => { if (S.tab === 'splits' && S.splitDetai
     catch (e) { $('view').innerHTML = empty('Could not load stats', 'The server did not answer. Reload to retry.'); return; }
     render();
     loadOverlap();
+    loadGroups();
     try { S.typical = await (await fetch('/api/sort/typical')).json(); } catch (e) { S.typical = {playlists: {}}; }
     if (S.tab === 'sound') render();
 })();

@@ -161,3 +161,29 @@ python /app/scripts/vibe_local_import.py --execute  # move the files
 ```
 
 The container needs the import and review dirs mounted for this to be useful.
+
+## Groups inside a playlist
+
+`groups.py` finds the separate sounds inside a broad playlist (k-means on the
+effnet vectors, only when every group has 10+ tracks, beats one cloud of the
+same spread and comes back on random samples) and keeps the ones the owner
+confirms as groups. A confirmed group stores its centroid and cutoff, so it
+stays the same group as the library grows.
+
+The owner works with them on the **Sorter page, Groups tab**:
+
+- **Look for groups** runs `vibe_groups.py discover` in the background at idle
+  priority (and `name` after it when `VIBE_LLM_URL` and `VIBE_LLM_MODEL` are
+  set). **Look again everywhere** adds `--redo` for playlists that already have
+  groups; their confirmed groups stay until new ones are kept.
+- Each proposal shows its groups with their most typical tracks to play, the
+  suggested names prefilled in editable fields, and a tick per group. **Keep
+  the ticked groups** confirms them under the typed names; **Not now** hides the
+  proposal in that browser until the next run.
+- Confirmed groups can be renamed or removed, and **Show tracks** lists each
+  group's members.
+
+The endpoints are `/api/sort/groups` (GET) and `/api/sort/groups/confirm`,
+`rename`, `remove`, `discover` (POST) plus `/api/sort/groups/members`. Nothing
+there touches YouTube, files or the sorter model. Writing the group playlists
+is still the command `vibe_groups.py playlists --out DIR`.
