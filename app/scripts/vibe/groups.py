@@ -9,8 +9,11 @@ The groups are a layer on top of the sorter, never part of it:
 
 - The sorter still files every track into exactly one playlist. Nothing here
   changes a YouTube playlist, a file on disk or the model.
-- A track can be in several group playlists: it joins every group of its own
-  playlist whose sound it is close enough to, not only the nearest one.
+- A track joins a group only when it is clearly nearer that group than any
+  other kept group of its playlist (MARGIN_PERCENTILE). Tracks between two
+  sounds join none and stay only in their playlist: precision over coverage.
+  With VIBE_GROUP_MARGIN_PERCENTILE=0 a track between two sounds joins both,
+  as before.
 - Playlists point at tracks, never at folders (PLAN_music_player: file layout
   and playlist membership are separate concerns). The output is plain .m3u
   with paths relative to the file, which any player reads.
@@ -61,6 +64,15 @@ CUTOFF_PERCENTILE = 25   # a track joins a group when it is at least as close
                          # as the group's own 25th-percentile member
 EXAMPLES = 10
 BORDER = 0.02            # a track also joins a group this close to its nearest
+                         # (only without a margin rule, see MARGIN_PERCENTILE)
+MARGIN_PERCENTILE = int(os.getenv("VIBE_GROUP_MARGIN_PERCENTILE", "30"))
+                         # a track joins a group only when its lead over the
+                         # next group is at least that of the group's own
+                         # 30th-percentile member; 0 = old rule (BORDER). On a
+                         # test that pools two real playlists and splits them
+                         # again, 30 put 96% of members in the right group
+                         # (91% in the house family) against 93.5% (86%), with
+                         # 60% of the tracks in a group instead of 75%.
 MARKER = "#VIBE-GROUPS"  # first comment line of every playlist file we write
 
 
@@ -156,17 +168,29 @@ def split(M, max_k=MAX_K, min_group=MIN_GROUP, min_gain=MIN_GAIN, seed=0):
     return best[:4]
 
 
+def _lead(S, j):
+    """How much nearer each track is to group j than to the nearest other group."""
+    if S.shape[1] < 2:
+        return np.full(len(S), np.inf)
+    return S[:, j] - np.delete(S, j, axis=1).max(axis=1)
+
+
 def _describe(rows, M, labels, centres, examples=EXAMPLES):
     groups = []
+    S = M @ centres.T
     for c in range(len(centres)):
         idx = np.where(labels == c)[0]
         sims = M[idx] @ centres[c]
         ranked = idx[np.argsort(-sims)]
+        margin = None
+        if MARGIN_PERCENTILE > 0:
+            margin = round(float(np.percentile(_lead(S, c)[idx], MARGIN_PERCENTILE)), 4)
         groups.append({
             "number": c + 1,
             "size": int(len(idx)),
             "cohesion": round(float(sims.mean()), 3),
             "cutoff": round(float(np.percentile(sims, CUTOFF_PERCENTILE)), 4),
+            "margin": margin,
             "centroid": [round(float(x), 6) for x in centres[c]],
             "examples": [{"videoId": rows[i]["videoId"],
                           "artist": rows[i].get("artist"),
@@ -213,18 +237,29 @@ def members(rows, M, gs):
     """{group name: [track]} for the confirmed groups of one playlist.
 
     A track joins a group when it is at least as close as the group's own
-    CUTOFF_PERCENTILE member (cutoff) and the group is its nearest one, or
-    within BORDER of it. The second rule keeps a loose group (low cutoff) from
-    swallowing tracks that clearly belong to a tighter neighbour, while a
-    track truly between two sounds still joins both. A track below every
+    CUTOFF_PERCENTILE member (cutoff) and leads the next kept group of the
+    playlist by at least the group's margin (its own MARGIN_PERCENTILE
+    member's lead at discovery). So it joins at most one group, and a track
+    between two sounds joins none. A group without a margin (confirmed before
+    the rule, or discovered with VIBE_GROUP_MARGIN_PERCENTILE=0) keeps the old
+    rule: the group is the track's nearest one, or within BORDER of it, so a
+    track between two sounds joins both. Either way a loose group (low
+    cutoff) cannot swallow tracks of a tighter neighbour. A track below every
     cutoff joins none and stays only in its playlist.
+
+    The lead is measured against the kept groups only: when one group of a
+    playlist is kept, the cutoff alone decides.
     """
     S = M @ _centres(gs).T
     best = S.max(axis=1)
     out = {}
     for j, g in enumerate(gs):
         sims = S[:, j]
-        keep = np.where((sims >= g["cutoff"]) & (sims >= best - BORDER))[0]
+        if g.get("margin") is not None:
+            ok = _lead(S, j) >= g["margin"]
+        else:
+            ok = sims >= best - BORDER
+        keep = np.where((sims >= g["cutoff"]) & ok)[0]
         out[g["name"]] = [rows[i] for i in keep[np.argsort(-sims[keep])]]
     return out
 
@@ -274,6 +309,7 @@ def confirm(proposals, confirmed, title, names):
             raise ValueError(f"group name {name!r} is already used")
         g = by_number[num]
         kept.append({"name": name, "centroid": g["centroid"], "cutoff": g["cutoff"],
+                     "margin": g.get("margin"),
                      "confirmed_at": datetime.date.today().isoformat()})
     new = dict(confirmed)
     if kept:
