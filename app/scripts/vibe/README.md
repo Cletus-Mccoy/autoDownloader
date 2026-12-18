@@ -85,7 +85,9 @@ steps in order:
    needs no separate store: picking a playlist in the UI *is* the label.
    Labelled tracks without a vector are fetched and embedded as part of this
    step, under the same nightly cap, so a fresh container bootstraps itself
-   over a few nights instead of waiting for someone to run the probe. It
+   over a few nights instead of waiting for someone to run the probe. The
+   playlists take turns under the cap, so training starts after a few nights
+   instead of waiting for the largest playlists to be complete. It
    needs `discogs-effnet-bs64-1.pb` in `data/vibe/` (see `embed.py`).
 2. **Sort** (`vibe_route.py --execute --max-new-audio 50`). Files confident
    tracks, queues the rest. The cap bounds the nightly download; a backlog
