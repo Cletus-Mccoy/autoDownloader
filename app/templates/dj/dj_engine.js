@@ -1,0 +1,506 @@
+/* Resident DJ engine: two decks mixed in the browser with the Web Audio API.
+ *
+ * Each deck: <audio> (pitch kept when the tempo changes) -> trim (replay gain)
+ * -> 3-band EQ -> highpass -> lowpass -> fader -> master, plus a pre-fader
+ * send into a feedback delay for echo-outs. Master: volume -> gentle
+ * compressor -> speakers.
+ *
+ * Timing: the outgoing deck is the clock. A tick (25 ms, from a worker so a
+ * background tab does not slow it down) smooths each deck's currentTime,
+ * starts the incoming deck early and muted, keeps it phase-locked with tiny
+ * playbackRate nudges (seeks only while it is still silent), and schedules
+ * every knob change on the AudioContext clock a little ahead, one beat-grid
+ * point at a time. The maths lives in dj_core.js.
+ */
+(function (root) {
+'use strict';
+const C = root.DJCore;
+
+const TICK_MS = 25;
+const LOOKAHEAD = 1.5;         // seconds of knob changes scheduled ahead of the clock
+const PREROLL = 4.0;           // seconds before the mix the incoming deck starts, muted, to lock
+const SETTLE = 0.3;            // seconds after play/seek before a deck's position is trusted
+const SEEK_ERR = 0.03;         // a muted incoming deck further off than this is seeked, not nudged
+const PRELOAD_AHEAD = 90;      // seconds before the mix the next track's analysis and audio load
+
+/** A tick source that keeps running in a background tab (timers there are
+ * throttled to once a second; a worker's are not). Falls back to setInterval. */
+function makeTicker(fn) {
+    try {
+        const src = `setInterval(() => postMessage(0), ${TICK_MS});`;
+        const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+        w.onmessage = fn;
+        return { stop: () => w.terminate() };
+    } catch (e) {
+        const id = setInterval(fn, TICK_MS);
+        return { stop: () => clearInterval(id) };
+    }
+}
+
+class Deck {
+    constructor(ctx, master, name, keyLock = true) {
+        this.name = name;
+        this.ctx = ctx;
+        const el = this.el = new Audio();
+        el.preload = 'auto';
+        // Key lock: a stretched track keeps its pitch. Chrome does that with
+        // WSOLA, which moves single drum hits by up to ~25 ms when the two
+        // decks run at different rates; keyLock false (vinyl style, pitch
+        // follows tempo) keeps hits sample-tight. See dj_engine_test.html.
+        el.preservesPitch = keyLock; el.mozPreservesPitch = keyLock; el.webkitPreservesPitch = keyLock;
+        const src = ctx.createMediaElementSource(el);
+        this.trim = ctx.createGain();
+        this.low = Object.assign(ctx.createBiquadFilter(), { type: 'lowshelf' }); this.low.frequency.value = 200;
+        this.mid = Object.assign(ctx.createBiquadFilter(), { type: 'peaking' }); this.mid.frequency.value = 1000; this.mid.Q.value = 0.8;
+        this.high = Object.assign(ctx.createBiquadFilter(), { type: 'highshelf' }); this.high.frequency.value = 4000;
+        this.hp = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' }); this.hp.Q.value = 0.9;
+        this.lp = Object.assign(ctx.createBiquadFilter(), { type: 'lowpass' }); this.lp.Q.value = 0.9;
+        this.fader = ctx.createGain();
+        this.echoSend = ctx.createGain();
+        this.delay = ctx.createDelay(4);
+        this.feedback = ctx.createGain();
+        this.echoReturn = ctx.createGain(); this.echoReturn.gain.value = 0.8;
+        src.connect(this.trim).connect(this.low).connect(this.mid).connect(this.high).connect(this.hp).connect(this.lp).connect(this.fader).connect(master);
+        this.lp.connect(this.echoSend).connect(this.delay).connect(this.feedback).connect(this.delay);
+        this.delay.connect(this.echoReturn).connect(master);
+        this.params = { fader: this.fader.gain, low: this.low.gain, mid: this.mid.gain, high: this.high.gain,
+                        hp: this.hp.frequency, lp: this.lp.frequency, echo: this.echoSend.gain };
+        this.tracker = new C.PosTracker();
+        this.clear();
+        el.addEventListener('playing', () => { this.settleUntil = ctx.currentTime + SETTLE; this.tracker.reset(ctx.currentTime, el.currentTime, this.rate); });
+        el.addEventListener('seeked', () => { this.settleUntil = ctx.currentTime + SETTLE; this.tracker.reset(ctx.currentTime, el.currentTime, this.rate); });
+    }
+
+    clear() {
+        if (this.offReady) { this.offReady(); this.offReady = null; }   // the last track's load must not report into the next one
+        this.entry = null; this.grid = null; this.started = false; this.ready = null; this.failed = false;
+        this.seeks = 0; this.lastBeat = null; this.settleUntil = Infinity; this.rate = 1; this.drift = null;
+    }
+
+    /** Load a plan entry (track + its grid) without playing it. */
+    load(entry, grid) {
+        this.clear();
+        this.entry = entry; this.grid = grid;
+        this.el.playbackRate = 1;
+        this.trim.gain.value = C.trimGain(grid.replayGain);
+        this.ready = new Promise((resolve, reject) => {
+            const ok = () => { off(); resolve(); }, bad = () => { off(); this.failed = true; reject(new Error('stream failed')); };
+            const off = () => { this.el.removeEventListener('canplay', ok); this.el.removeEventListener('error', bad); };
+            this.el.addEventListener('canplay', ok); this.el.addEventListener('error', bad);
+            this.offReady = off;
+        });
+        this.ready.catch(() => {});
+        this.el.src = this.streamUrl ? this.streamUrl(entry) : `/api/stream/${entry.track_id}`;
+        this.el.load();
+        return this.ready;
+    }
+
+    /** Smoothed position; before the deck has settled, the raw reading. */
+    pos(t) {
+        if (!this.started || this.el.paused || t < this.settleUntil) return this.el.currentTime;
+        const p = this.tracker.at(t);
+        return Number.isFinite(p) ? p : this.el.currentTime;
+    }
+
+    sample(t) { if (this.started && !this.el.paused && t >= this.settleUntil) this.tracker.sample(t, this.el.currentTime); }
+
+    setRate(r, t) {
+        r = C.clampRate(r);
+        if (Math.abs(r - this.rate) < 1e-5) return;
+        this.el.playbackRate = r;
+        this.rate = r;
+        this.tracker.setRate(t, r);
+    }
+
+    /** Put every knob at `values` now, dropping anything still scheduled. */
+    setKnobs(values, t) {
+        for (const p of C.PARAMS) {
+            const ap = this.params[p];
+            ap.cancelScheduledValues(t);
+            ap.setValueAtTime(values[p] != null ? values[p] : C.DEFAULTS[p], t);
+        }
+    }
+
+    stop() { this.el.pause(); this.started = false; }
+}
+
+class DJEngine {
+    /** `hooks.emit(type, fields)` sends a learning event; `hooks.onState(state)` repaints the view;
+     *  `hooks.loadGrid(entry)` resolves the track's full analysis (or null);
+     *  `hooks.streamUrl(entry)` (optional) where a track's audio comes from;
+     *  `hooks.keyLock` (default true) keeps pitch when the tempo changes. */
+    constructor(hooks) {
+        this.hooks = hooks;
+        this.ctx = null;
+        this.mode = 'idle';            // idle | playing | done
+        this.queue = []; this.idx = 0; this.played = [];
+        this.tw = null; this.inTransition = false; this.pendingQueue = null;
+        this.nxtReady = false; this.preloadToken = null;   // next track loaded; guards a preload a re-plan overtook
+        this.lastTransition = null; this.lastStateAt = 0;
+        this.phaseLog = [];            // [outgoing bar, phase error in s] during mixes, for the view and tests
+    }
+
+    /** Must run inside a click handler: browsers only let audio start from one. */
+    unlock() {
+        if (!this.ctx) {
+            const ctx = this.ctx = new (root.AudioContext || root.webkitAudioContext)({ latencyHint: 'playback' });
+            this.volume = ctx.createGain(); this.volume.gain.value = 0.9;
+            this.makeup = ctx.createGain(); this.makeup.gain.value = C.dbToGain(4);   // replay gain pulls tracks down; win it back before the compressor
+            const comp = ctx.createDynamicsCompressor();
+            comp.threshold.value = -10; comp.knee.value = 6; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.25;
+            this.volume.connect(this.makeup).connect(comp).connect(ctx.destination);
+            const keyLock = this.hooks.keyLock !== false;
+            this.decks = [new Deck(ctx, this.volume, 'A', keyLock), new Deck(ctx, this.volume, 'B', keyLock)];
+            if (this.hooks.streamUrl) for (const d of this.decks) d.streamUrl = this.hooks.streamUrl;   // tests feed made-up audio
+            for (const d of this.decks) {
+                d.el.addEventListener('error', () => this.onDeckError(d, d.entry));
+                d.el.addEventListener('ended', () => this.onDeckEnded(d));
+            }
+            this.cur = this.decks[0]; this.nxt = this.decks[1];
+        }
+        if (this.ctx.state !== 'running') this.ctx.resume();
+    }
+
+    setKeyLock(on) {
+        this.hooks.keyLock = on;
+        if (this.decks) for (const d of this.decks) { d.el.preservesPitch = on; d.el.mozPreservesPitch = on; d.el.webkitPreservesPitch = on; }
+    }
+
+    setVolume(v) { if (this.ctx) this.volume.gain.setTargetAtTime(C.clamp(v, 0, 1), this.ctx.currentTime, 0.05); }
+
+    /** Start a new set from a plan response. */
+    async start(plan) {
+        this.unlock();
+        this.stop(true);
+        this.plan = plan; this.planId = plan.plan_id;
+        this.queue = (plan.tracks || []).slice(); this.idx = 0; this.played = [];
+        if (!this.queue.length) throw new Error('The plan has no tracks.');
+        this.mode = 'playing';
+        await this.playNow(this.queue[0], null);
+        this.ticker = makeTicker(() => this.tick());
+    }
+
+    stop(quiet) {
+        if (this.ticker) { this.ticker.stop(); this.ticker = null; }
+        if (this.mode === 'playing' && !quiet && this.cur.entry) this.emit('track_end', { track_id: this.cur.entry.track_id, position: this.cur.el.currentTime });
+        if (this.decks) for (const d of this.decks) { d.stop(); d.clear(); }
+        this.tw = null; this.inTransition = false; this.pendingQueue = null; this.nxtReady = false; this.preloadToken = null;
+        this.mode = 'idle';
+        this.state(true);
+    }
+
+    emit(type, fields) { try { this.hooks.emit(type, fields || {}); } catch (e) { /* learning is best effort */ } }
+
+    async gridFor(entry) {
+        let analysis = null;
+        try { analysis = await this.hooks.loadGrid(entry); } catch (e) { analysis = null; }
+        return C.normalizeGrid(analysis, entry);
+    }
+
+    /** Start a track at once on the current deck, at its own tempo, full volume
+     * (first track, or recovery when a mix could not happen). */
+    async playNow(entry, grid) {
+        const d = this.cur, t = this.ctx.currentTime;
+        grid = grid || await this.gridFor(entry);
+        if (d.entry !== entry) d.load(entry, grid);
+        d.setKnobs(C.DEFAULTS, t);
+        try { await d.ready; } catch (e) { return this.dropCurrent(entry); }
+        d.el.currentTime = C.snapToDownbeat(grid.downbeats, entry.play_from || 0);
+        d.setRate(1, this.ctx.currentTime);
+        d.started = true;
+        try { await d.el.play(); } catch (e) { return this.dropCurrent(entry); }
+        this.trackStarted(d);
+        this.preloadNext();
+    }
+
+    trackStarted(d) {
+        this.played.push(d.entry.track_id);
+        this.emit('track_start', { track_id: d.entry.track_id, position: d.el.currentTime });
+        this.state(true);
+    }
+
+    /** Load the next track's analysis and audio and work out the transition. */
+    async preloadNext() {
+        const entry = this.queue[this.idx + 1];
+        this.tw = null;
+        if (!entry) return;
+        const token = this.preloadToken = {};
+        const grid = await this.gridFor(entry);
+        if (token !== this.preloadToken || this.queue[this.idx + 1] !== entry) return;   // a re-plan came in meanwhile
+        this.nxt.stop();
+        this.nxt.load(entry, grid);
+        this.nxt.setKnobs({ fader: 0 }, this.ctx.currentTime);
+        this.nxt.ready.then(() => { if (token === this.preloadToken) this.nxtReady = true; }, () => {});
+        this.planWindow();
+    }
+
+    /** The transition from the current track into the next one. Moves the mix
+     * point to the next phrase if the planned one is already too close. */
+    planWindow(opts) {
+        const cur = this.cur, nxt = this.nxt;
+        if (!cur.entry || !nxt.entry) { this.tw = null; return; }
+        const o = Object.assign({}, opts);
+        const posA = cur.pos(this.ctx.currentTime);
+        const minPos = posA + (PREROLL + 0.5) * cur.rate;
+        let tw = C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, o);
+        if (tw.startOut < minPos) tw = C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, Object.assign(o, { startOut: C.skipPoint(cur.grid, minPos) }));
+        tw.glideStart = Math.max(tw.glideStart, posA);
+        tw.scheduled = 0;            // grid points whose knob changes are on the clock
+        tw.startedEvent = false;
+        this.tw = tw;
+        if (nxt.started) { nxt.seeks = 0; }   // already running muted: the lock re-aims it
+        this.state(true);
+    }
+
+    // ── the tick ──────────────────────────────────────────────────────────
+    tick() {
+        if (this.mode !== 'playing' || !this.ctx) return;
+        const t = this.ctx.currentTime, cur = this.cur, nxt = this.nxt, tw = this.tw;
+        cur.sample(t); nxt.sample(t);
+        const posA = cur.pos(t);
+        if (cur.el.paused || !cur.started) { this.state(); return; }
+
+        // Tempo of the outgoing deck, changed once per beat: drift back to its
+        // own tempo after the last mix, then glide into the next mix's tempo.
+        const beat = Math.floor(C.beatPhase(cur.grid.beats, posA));
+        if (!this.inTransition && beat !== cur.lastBeat) {
+            cur.lastBeat = beat;
+            let base = 1;
+            if (cur.drift) base = C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, posA) - cur.drift.bar, cur.drift.bars);
+            if (tw) {
+                const glideBase = cur.drift ? C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, tw.glideStart) - cur.drift.bar, cur.drift.bars) : 1;
+                base = posA > tw.glideStart ? C.outgoingRate(posA, glideBase, tw.glideStart, tw.startOut, tw.rateOut) : base;
+            }
+            cur.setRate(base, t);
+        }
+
+        if (!tw) {
+            if (!this.queue[this.idx + 1]) this.state();
+            else if (!this.nxt.entry && !this.preloadToken) this.preloadNext();
+            this.state();
+            return;
+        }
+
+        const toMix = (tw.startOut - posA) / cur.rate;
+        if (!nxt.started && toMix <= PREROLL) {
+            if (nxt.failed) return this.onDeckError(nxt, nxt.entry);
+            if (!this.nxtReady) {
+                // Not loaded yet: push the mix to a later phrase rather than mix in late.
+                this.planWindow();
+                return;
+            }
+            this.startIncoming(t, posA);
+        }
+        if (nxt.started) this.lock(t, posA);
+        this.schedule(t, posA);
+
+        if (!tw.startedEvent && posA >= tw.startOut - 0.01) {
+            tw.startedEvent = true; this.inTransition = true;
+            cur.setRate(tw.rateOut, t);
+            this.emit('transition_start', { track_id: cur.entry.track_id, next_track_id: nxt.entry.track_id, technique: tw.technique, bars: tw.bars, position: posA });
+            this.played.push(nxt.entry.track_id);
+            this.emit('track_start', { track_id: nxt.entry.track_id, position: nxt.pos(t) });
+        }
+        if (this.inTransition && posA >= tw.endOut - 0.005) this.finishTransition(t);
+        this.state();
+    }
+
+    /** Start the incoming deck muted, a few seconds early, where the phase map
+     * says it must be; the lock pulls it the rest of the way. */
+    startIncoming(t, posA) {
+        const nxt = this.nxt, tw = this.tw;
+        const lead = 0.06;                                  // play() takes a moment to sound
+        const target = tw.targetIn(posA + lead * this.cur.rate);
+        if (target < 0) return;                              // its start is still in the future: wait
+        nxt.setKnobs(C.initialValues(tw.curves, 'in'), t);
+        nxt.setRate(tw.baseIn(posA), t);
+        nxt.delay.delayTime.setValueAtTime(tw.curves.echoDelay, t);
+        this.cur.delay.delayTime.setValueAtTime(tw.curves.echoDelay, t);
+        this.cur.feedback.gain.setValueAtTime(tw.curves.echoFeedback, t);
+        nxt.feedback.gain.setValueAtTime(0, t);
+        nxt.el.currentTime = target;
+        nxt.started = true; nxt.seeks = 0; nxt.lastBeat = null;
+        const entry = nxt.entry;
+        nxt.el.play().catch(() => this.onDeckError(nxt, entry));
+    }
+
+    /** Keep the incoming deck on the outgoing deck's beats. Error = how far it
+     * is from where the phase map says it should be. While it is still silent
+     * a big error is fixed by a seek; once it can be heard, only by a rate
+     * nudge of at most 3%, decided once per beat. */
+    lock(t, posA) {
+        const nxt = this.nxt, tw = this.tw;
+        if (t < nxt.settleUntil || nxt.el.paused) return;
+        const posB = nxt.pos(t);
+        const err = posB - tw.targetIn(posA);
+        this.lastPhaseError = err;
+        if (this.inTransition) { this.phaseLog.push([tw.barAt(posA), err]); if (this.phaseLog.length > 2000) this.phaseLog.shift(); }
+        const silentFor = (tw.startOut - posA) / this.cur.rate + tw.firstAudibleBar * tw.durationWall / tw.bars;
+        if (Math.abs(err) > SEEK_ERR && silentFor > 1.0 && nxt.seeks < 3) {
+            nxt.seeks++;
+            nxt.el.currentTime = tw.targetIn(posA + 0.05 * this.cur.rate);
+            return;
+        }
+        const beat = Math.floor(C.beatPhase(nxt.grid.beats, posB));
+        if (beat !== nxt.lastBeat) {
+            nxt.lastBeat = beat;
+            const beatWall = C.beatLength(nxt.grid.beats, posB) / Math.max(0.5, nxt.rate);
+            nxt.setRate(C.nudgeRate(tw.baseIn(posA), err, { horizon: 2 * beatWall }), t);
+        }
+    }
+
+    /** Put the knob changes of every grid point within LOOKAHEAD on the
+     * AudioContext clock. A point's time comes from the outgoing deck's clock,
+     * so every change lands on that deck's beat (steps on its downbeats). */
+    schedule(t, posA) {
+        const tw = this.tw, cur = this.cur, nxt = this.nxt;
+        if (!nxt.started) return;
+        const decks = { out: cur, in: nxt };
+        while (tw.scheduled < tw.points.length) {
+            const p = tw.points[tw.scheduled];
+            const at = t + (p.pos - posA) / cur.rate;
+            if (at > t + LOOKAHEAD) break;
+            const when = Math.max(at, t + 0.005);           // a missed point (busy tab) happens now
+            for (const ev of C.automationEvents(tw.curves, p, tw.scheduled)) {
+                const ap = decks[ev.deck].params[ev.param];
+                if (ev.type === 'set') ap.setValueAtTime(ev.value, when);
+                else if (ev.type === 'exp') ap.exponentialRampToValueAtTime(Math.max(1, ev.value), when);
+                else ap.linearRampToValueAtTime(ev.value, when);
+            }
+            tw.scheduled++;
+        }
+    }
+
+    /** The outgoing deck is done: stop it, the incoming one becomes the
+     * current deck and starts drifting back to its own tempo. */
+    finishTransition(t) {
+        const out = this.cur, inn = this.nxt, tw = this.tw;
+        const posB = inn.pos(t);
+        this.emit('transition_end', { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, position: posB });
+        this.emit('track_end', { track_id: out.entry.track_id, position: out.pos(t) });
+        this.lastTransition = { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars };
+        out.stop();
+        // Its echo tail keeps ringing through the delay; let the feedback die out.
+        out.feedback.gain.setTargetAtTime(0, t + 4 * tw.curves.echoDelay, 0.5);
+        out.setKnobs({ fader: 0 }, t + 0.01);
+        inn.setKnobs(C.DEFAULTS, t + 0.01);
+        inn.drift = { from: inn.rate, bar: C.beatPhase(inn.grid.downbeats, posB), bars: C.driftBarsFor(inn.rate) };
+        inn.lastBeat = null;
+        this.cur = inn; this.nxt = out;
+        out.clear();
+        this.idx++;
+        this.inTransition = false; this.tw = null; this.nxtReady = false; this.preloadToken = null;
+        if (this.pendingQueue) { const q = this.pendingQueue; this.pendingQueue = null; this.applyQueue(q); }
+        else this.preloadNext();
+        this.state(true);
+    }
+
+    // ── user actions ──────────────────────────────────────────────────────
+    /** Skip: a short transition to the next track on the next phrase or downbeat. */
+    skip() {
+        if (this.mode !== 'playing' || this.inTransition || !this.nxt.entry) return false;
+        const posA = this.cur.pos(this.ctx.currentTime);
+        this.emit('skip', { track_id: this.cur.entry.track_id, position: posA });
+        this.planWindow({ transition: C.skipTransition(this.cur.entry.transition), startOut: posA });   // planWindow moves it past the preroll
+        return true;
+    }
+
+    /** A new plan from a nudge. Its first track is the one playing now: keep it
+     * playing, take the new queue after it (after the running mix, if any). */
+    applyPlan(plan) {
+        this.plan = plan; this.planId = plan.plan_id || this.planId;
+        const q = (plan.tracks || []).slice();
+        if (this.inTransition) this.pendingQueue = q; else this.applyQueue(q);
+    }
+
+    applyQueue(tracks) {
+        const curId = this.cur.entry && this.cur.entry.track_id;
+        let start = tracks.findIndex(t => t.track_id === curId);
+        const rest = start >= 0 ? tracks.slice(start + 1) : tracks;
+        const curEntry = start >= 0 ? Object.assign({}, this.cur.entry, tracks[start]) : this.cur.entry;
+        this.queue = this.queue.slice(0, this.idx).concat([curEntry], rest);
+        this.cur.entry = curEntry;
+        const next = rest[0];
+        if (next && this.nxt.entry && this.nxt.entry.track_id === next.track_id) {
+            this.nxt.entry = next;
+            this.planWindow();
+        } else {
+            this.nxt.stop(); this.nxt.clear(); this.nxtReady = false; this.tw = null; this.preloadToken = null;
+            this.preloadNext();
+        }
+        this.state(true);
+    }
+
+    // ── trouble ───────────────────────────────────────────────────────────
+    /** `entry` is the track the error was about: a late second report of the
+     *  same failure (error event and rejected play()) must not drop the next one. */
+    onDeckError(d, entry) {
+        if (this.mode !== 'playing' || !entry || d.entry !== entry) return;
+        if (d === this.nxt && d.entry) {
+            if (this.inTransition) {
+                // The incoming stream broke mid-mix: bring the outgoing deck back up.
+                this.cur.setKnobs(C.DEFAULTS, this.ctx.currentTime);
+                this.inTransition = false;
+            }
+            const bad = d.entry;
+            d.stop(); d.clear(); this.tw = null; this.nxtReady = false; this.preloadToken = null;
+            this.queue.splice(this.idx + 1, 1);
+            this.emit('skip', { track_id: bad.track_id, value: 'stream failed' });
+            this.preloadNext();
+        } else if (d === this.cur) {
+            this.dropCurrent(entry);
+        }
+    }
+
+    /** The current track will not play: move straight on to the next one. */
+    async dropCurrent(bad) {
+        if (!bad || this.cur.entry !== bad) return;
+        this.emit('skip', { track_id: bad.track_id, value: 'stream failed' });
+        this.cur.stop(); this.cur.clear();
+        this.queue.splice(this.idx, 1);
+        const entry = this.queue[this.idx];
+        if (!entry) return this.finishSet();
+        if (this.nxt.entry === entry) { const d = this.cur; this.cur = this.nxt; this.nxt = d; this.nxt.clear(); this.nxt.stop(); }
+        this.tw = null; this.inTransition = false; this.nxtReady = false; this.preloadToken = null;
+        return this.playNow(entry, this.cur.entry === entry ? this.cur.grid : null);
+    }
+
+    onDeckEnded(d) {
+        if (this.mode !== 'playing' || d !== this.cur) return;
+        // Ran out before its mix (last track, or the next one never loaded).
+        this.emit('track_end', { track_id: d.entry.track_id, position: d.el.currentTime });
+        const next = this.queue[this.idx + 1];
+        if (!next) return this.finishSet();
+        const nd = this.nxt;
+        this.idx++;
+        const d2 = this.cur; this.cur = nd; this.nxt = d2; d2.stop(); d2.clear();
+        this.tw = null; this.inTransition = false; this.nxtReady = false; this.preloadToken = null;
+        this.playNow(next, nd.entry === next ? nd.grid : null);
+    }
+
+    finishSet() {
+        if (this.ticker) { this.ticker.stop(); this.ticker = null; }
+        this.mode = 'done';
+        this.state(true);
+    }
+
+    // ── what the view shows ───────────────────────────────────────────────
+    state(force) {
+        if (!this.hooks.onState || !this.ctx) return;
+        const now = performance.now();
+        if (!force && now - this.lastStateAt < 250) return;
+        this.lastStateAt = now;
+        const t = this.ctx.currentTime, cur = this.cur, tw = this.tw;
+        const posA = cur && cur.entry ? cur.pos(t) : 0;
+        this.hooks.onState({
+            mode: this.mode, planId: this.planId, plan: this.plan, queue: this.queue, idx: this.idx,
+            current: cur && cur.entry, grid: cur && cur.grid, position: posA, rate: cur ? cur.rate : 1,
+            inTransition: this.inTransition, window: tw ? { technique: tw.technique, bars: tw.bars, tempo: tw.tempo,
+                startOut: tw.startOut, toMix: (tw.startOut - posA) / (cur.rate || 1) } : null,
+            phaseError: this.inTransition ? this.lastPhaseError : null, lastTransition: this.lastTransition,
+        });
+    }
+}
+
+root.DJEngine = DJEngine;
+})(typeof window !== 'undefined' ? window : globalThis);

@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY ./app.py /app/app.py
 COPY ./musiclib_api.py /app/musiclib_api.py
 COPY ./dj_api.py /app/dj_api.py
+COPY ./dj_view.py /app/dj_view.py
 # Whole directory, not index.html alone — the sorter's page lives here too and
 # naming files one by one silently 404s anything new.
 COPY ./templates/ /app/templates
