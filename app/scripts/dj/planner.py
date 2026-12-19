@@ -35,7 +35,7 @@ MAX_MINUTES = 8 * 60
 BEAM_WIDTH = 6
 EXPAND = 10
 MAX_TRACK_SECONDS = 6 * 60         # a long track is mixed out at a phrase near this point
-MIN_TRACK_SECONDS = 90
+MIN_MIX_SECONDS = 60             # shorter than this between mix-in and mix-out: left out of sets
 ARTIST_GAP = 6
 VOCALS = ("any", "less", "more")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
@@ -302,7 +302,7 @@ def load_pool(library_db, store_path):
             "SELECT track_id, duration, bpm, camelot, energy, danceability, replay_gain, "
             "json_extract(data, '$.mix_in') AS mix_in, json_extract(data, '$.mix_out') AS mix_out, "
             "json_extract(data, '$.intro_end') AS intro_end, json_extract(data, '$.outro_start') AS outro_start, "
-            "json_extract(data, '$.bar_seconds') AS bar_seconds, "
+            "json_extract(data, '$.bar_seconds') AS bar_seconds, json_extract(data, '$.phrases') AS phrases, "
             "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence FROM analysis").fetchall()
     finally:
         dj.close()
@@ -311,8 +311,12 @@ def load_pool(library_db, store_path):
         m = meta.get(r["track_id"])
         if not m or not r["bpm"] or not r["bar_seconds"]:
             continue
+        if (r["mix_out"] or 0) - (r["mix_in"] or 0) < MIN_MIX_SECONDS:
+            continue        # skits and intros: nothing to mix
         playlist = m["playlist"] or (m["relpath"].split("/")[0] if "/" in m["relpath"] else "")
-        pool.append({**dict(r), "title": m["title"], "artist": m["artist"], "playlist": playlist})
+        track = {**dict(r), "title": m["title"], "artist": m["artist"], "playlist": playlist}
+        track["phrases"] = json.loads(r["phrases"]) if r["phrases"] else []
+        pool.append(track)
     add_energy_scores(pool)
     return pool
 
@@ -346,11 +350,24 @@ def tempo_gap(a, b):
     return min(abs(b * k - a) / a * 100 for k in (0.5, 1.0, 2.0))
 
 
+def mix_points(track):
+    """(play_from, mix_out) in seconds. A long track is mixed out at the last
+    phrase start before MAX_TRACK_SECONDS (phrases sit on downbeats); without
+    phrases, at the analysed mix-out."""
+    play_from = float(track.get("mix_in") or 0.0)
+    mix_out = float(track.get("mix_out") or track.get("duration") or 0.0)
+    if mix_out - play_from > MAX_TRACK_SECONDS:
+        limit = play_from + MAX_TRACK_SECONDS
+        earlier = [p for p in track.get("phrases") or [] if play_from + MIN_MIX_SECONDS <= p <= limit]
+        if earlier:
+            mix_out = float(earlier[-1])
+    return play_from, mix_out
+
+
 def playable_seconds(track):
-    """How long the track sounds in a set: mix-in to mix-out, capped for long tracks."""
-    start = track.get("mix_in") or 0.0
-    end = track.get("mix_out") or track.get("duration") or 0.0
-    return max(MIN_TRACK_SECONDS, min(MAX_TRACK_SECONDS, end - start))
+    """How long the track sounds in a set; the beam search and the set clock both use this."""
+    play_from, mix_out = mix_points(track)
+    return max(1.0, mix_out - play_from)
 
 
 class NeutralLearner:
@@ -464,7 +481,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     return finished[0][1]
 
 
-def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True):
+def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None):
     """Length (bars) and technique for going from `out` into `inc`.
 
     Rules first (what is safe), learner second (what has worked for this
@@ -473,14 +490,18 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True):
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
     gap = tempo_gap(out["bpm"], inc["bpm"])
+    direct = abs(inc["bpm"] - out["bpm"]) / out["bpm"] * 100 if out["bpm"] else 100.0
     key_ok = camelot_compatible(out.get("camelot"), inc.get("camelot"))
     confident = min(out.get("downbeat_confidence") or 0, inc.get("downbeat_confidence") or 0) >= 0.7
     bar = out["bar_seconds"] or 2.0
     out_room = max(0.0, ((out.get("duration") or 0) - (out.get("mix_out") or 0)) / bar)
     in_room = max(0.0, ((inc.get("intro_end") or 0) - (inc.get("mix_in") or 0)) / (inc["bar_seconds"] or bar))
-    room = min(out_room, in_room) if in_room else out_room
+    # no intro to blend over means the incoming starts at full energy: keep it short
+    room = min(out_room, in_room) if in_room else min(out_room, 16)
 
-    if gap > 6 or not confident:
+    # half/double time mixes well in the set (tempo_gap) but cannot be beat-matched
+    # bar for bar, so it gets a transition that needs no shared grid
+    if gap > 6 or direct > 6 or not confident:
         allowed = [("echo_out", 4), ("cut", 1)]
     elif not key_ok:
         allowed = [("filter", 16), ("echo_out", 4), ("cut", 1)]
@@ -495,7 +516,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True):
     def fit(bars):
         return max([b for b in (8, 16, 32, 64) if b <= max(room, 8) and b <= bars] or [8])
     allowed = [(tech, bars if tech in ("cut", "echo_out") else fit(bars)) for tech, bars in allowed]
-    context = {"bpm_gap_pct": round(gap, 1), "key_ok": key_ok,
+    context = {"bpm_gap_pct": round(gap, 1), "key_ok": key_ok, "phase": phase or "?",
                "energy_step": round(inc.get("energy01", 0.5) - out.get("energy01", 0.5), 2)}
     ranked = sorted(allowed, key=lambda tb: (1.0 - allowed.index(tb) * 0.15)
                     + _call(learner, "technique_score", tb[0], context), reverse=True)
@@ -504,7 +525,9 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True):
     if explore_allowed and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
         technique, bars = rng.choice(ranked[1:])
         explore = True
-    tempo = out["bpm"] if technique != "cut" else inc["bpm"]
+    # beat-matched techniques run both decks at the outgoing tempo; echo and cut need
+    # no shared grid, so the incoming plays at its own tempo
+    tempo = out["bpm"] if technique in ("blend", "bass_swap", "filter") else inc["bpm"]
     return {"bars": int(bars), "technique": technique, "tempo": round(float(tempo), 2),
             "key_ok": bool(key_ok), "explore": explore}
 
@@ -531,17 +554,13 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
     tracks, clock, last_explored = [], start_seconds, False
     for i, t in enumerate(sequence):
         nxt = sequence[i + 1] if i + 1 < len(sequence) else None
-        play_from = float(t.get("mix_in") or 0.0)
-        mix_out = float(t.get("mix_out") or t.get("duration") or 0.0)
-        if mix_out - play_from > MAX_TRACK_SECONDS:
-            bar = t["bar_seconds"]
-            bars = int((MAX_TRACK_SECONDS) / bar) // 8 * 8          # a phrase boundary near the cap
-            mix_out = play_from + bars * bar
+        play_from, mix_out = mix_points(t)
+        phase = phase_at(event, clock)
         transition = None
         if nxt:
-            transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored)
+            transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
+                                           phase=phase["name"])
             last_explored = transition["explore"]
-        phase = phase_at(event, clock)
         prev_transition = tracks[-1]["transition"] if tracks else None
         tracks.append({
             "track_id": t["track_id"], "title": t["title"], "artist": t["artist"], "playlist": t["playlist"],
@@ -550,7 +569,7 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
             "transition": transition,
             "reasons": _reasons(sequence[i - 1] if i else None, t, phase, prev_transition),
         })
-        clock += max(1.0, mix_out - play_from)
+        clock += playable_seconds(t)
     return tracks
 
 
@@ -565,10 +584,11 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask)
 
     by_id = {t["track_id"]: t for t in pool}
-    played = [i for i in (played or []) if i in by_id]
-    start = by_id[played[-1]] if played else None
-    elapsed = sum(playable_seconds(by_id[i]) for i in played[:-1])
-    sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played[:-1])
+    played = list(played or [])
+    start = by_id.get(played[-1]) if played else None     # the raw last id: what is playing NOW
+    before = played[:-1] if start else played
+    elapsed = sum(playable_seconds(by_id[i]) if i in by_id else 240.0 for i in before)
+    sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
     return {"plan_id": plan_id, "event": event, "tracks": build_plan(event, sequence, learner, rng, elapsed)}
 

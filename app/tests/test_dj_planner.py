@@ -197,14 +197,38 @@ def test_learner_tips_the_choice_and_exploration_is_never_twice_in_a_row():
     assert tracks[-1]["transition"] is None
 
 
-def test_long_tracks_are_mixed_out_near_six_minutes_on_a_phrase():
-    seq = [_t(1, duration=900.0, mix_out=880.0), _t(2)]
+def test_long_tracks_are_mixed_out_on_the_last_phrase_before_six_minutes():
+    phrases = [0.5 + i * 15.61 for i in range(56)]              # slightly drifting real-world grid
+    seq = [_t(1, duration=900.0, mix_out=880.0, phrases=phrases), _t(2)]
     tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]}, seq)
     first = tracks[0]
+    assert first["mix_out"] in [round(p, 3) for p in phrases]  # exactly on an analysed phrase start
     assert first["mix_out"] - first["play_from"] <= planner.MAX_TRACK_SECONDS
-    bars = (first["mix_out"] - first["play_from"]) / (240 / 124.0)
-    assert round(bars) % 8 == 0
-    assert tracks[1]["set_time"] == pytest.approx(first["mix_out"] - first["play_from"], abs=0.2)
+    assert first["mix_out"] == round(max(p for p in phrases if p <= 0.5 + planner.MAX_TRACK_SECONDS), 3)
+    # the set clock and the beam search use the same length
+    assert tracks[1]["set_time"] == pytest.approx(planner.playable_seconds(seq[0]), abs=0.2)
+
+
+def test_half_and_double_time_get_a_transition_without_a_shared_grid():
+    t = planner.choose_transition(_t(1, bpm=87.0), _t(2, bpm=174.0))
+    assert t["technique"] in ("echo_out", "cut") and t["tempo"] == 174.0
+
+
+def test_no_long_blend_into_a_track_without_an_intro():
+    t = planner.choose_transition(_t(1, duration=600.0), _t(2, bpm=125, camelot="9A", intro_end=0.5))
+    assert t["bars"] <= 16
+
+
+def test_the_phase_reaches_the_learner():
+    seen = []
+
+    class Watch(planner.NeutralLearner):
+        def technique_score(self, technique, context):
+            seen.append(context["phase"])
+            return 0.0
+    planner.build_plan({"phases": [{"name": "peak", "minutes": 60, "genres": [], "energy": 0.8}]},
+                       [_t(1), _t(2, bpm=125)], Watch())
+    assert seen and set(seen) == {"peak"}
 
 
 # ── ordering ─────────────────────────────────────────────────────────────
@@ -249,6 +273,27 @@ def test_plan_end_to_end_and_replan_from_the_playing_track(tmp_path, monkeypatch
     assert again["tracks"][0]["track_id"] == played[-1]        # continues from what is playing
     assert not {t["track_id"] for t in again["tracks"][1:]} & set(played)
     assert again["tracks"][0]["set_time"] > 0
+
+
+def test_replan_when_the_playing_track_has_no_analysis(tmp_path, monkeypatch):
+    monkeypatch.delenv("DJ_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("VIBE_LLM_URL", raising=False)
+    lib, store = _make_library(tmp_path)
+    first = planner.plan("house night, 1 hour", lib, store, seed=3)
+    played = [t["track_id"] for t in first["tracks"][:2]] + [99999]   # now playing: unknown to the DJ
+    again = planner.plan("house night, 1 hour", lib, store, played=played, previous=first["event"], seed=4)
+    ids = [t["track_id"] for t in again["tracks"]]
+    assert not set(ids) & set(played)                          # nothing that already played comes back
+    assert again["tracks"][0]["set_time"] > 0
+
+
+def test_tracks_too_short_to_mix_stay_out_of_the_pool(tmp_path):
+    lib, store_path = _make_library(tmp_path)
+    store = Store(store_path)
+    store.save({"id": 1, "root": "/r", "relpath": "House/0.mp3", "size": 10, "mtime": 1.0},
+               {"version": 1, "duration": 40.0, "bpm": 124.0, "camelot": "8A", "energy": -10.0,
+                "danceability": 1.0, "mix_in": 0.5, "mix_out": 0.5, "bar_seconds": 1.935, "phrases": []})
+    assert 1 not in {t["track_id"] for t in planner.load_pool(lib, store_path)}
 
 
 def test_plan_without_analysis_says_so(tmp_path):
