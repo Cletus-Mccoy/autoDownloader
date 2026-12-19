@@ -225,6 +225,60 @@ def test_learner_tips_the_choice_and_exploration_is_never_twice_in_a_row():
     assert tracks[-1]["transition"] is None
 
 
+def test_neutral_learner_explores_only_when_told_to():
+    rng = random.Random(3)
+    assert not any(planner.NeutralLearner().should_explore(rng) for _ in range(200))
+    share = sum(planner.NeutralLearner(explore_share=0.1).should_explore(rng) for _ in range(2000)) / 2000
+    assert 0.06 < share < 0.14
+
+
+class Prefers(planner.NeutralLearner):
+    def __init__(self, prefs=None, lengths=None):
+        super().__init__()
+        self.prefs, self.lengths, self.asked = prefs, lengths, []
+
+    def event_preferences(self, kind):
+        self.asked.append(kind)
+        return self.prefs
+
+    def transition_lengths(self, genre=None, bpm=None, min_count=None):
+        return self.lengths
+
+
+def test_event_preferences_tip_the_fit_but_stay_bounded():
+    phase = {"genres": [], "energy": 0.5, "bpm": [100, 140]}
+    house, techno = _t(1, playlist="House"), _t(2, playlist="Techno")
+    assert planner.fit_score(house, phase) == planner.fit_score(techno, phase)
+    prefs = {"playlists": {"House": 0.9, "Techno": -0.9}, "energy": {"mid": 5.0}, "observations": 12}
+    assert planner.fit_score(house, phase, prefs) > planner.fit_score(techno, phase, prefs)
+    for t in (house, techno):
+        assert abs(planner.fit_score(t, phase, prefs) - planner.fit_score(t, phase)) <= planner.PREF_WEIGHT + 1e-9
+    assert planner.pref_score(house, {"playlists": {}, "energy": {}, "observations": 0}) == 0.0
+
+
+def test_plan_asks_the_learner_for_this_descriptions_preferences(tmp_path):
+    lib, store = _make_library(tmp_path)
+    learner = Prefers({"playlists": {"Techno": 1.0}, "energy": {}, "observations": 20})
+    result = planner.plan("party", lib, store, minutes=30, learner=learner, llm=False, seed=1)
+    neutral = planner.plan("party", lib, store, minutes=30, llm=False, seed=1)
+    assert learner.asked == ["party"]
+    share = lambda r: sum(t["playlist"] == "Techno" for t in r["tracks"]) / len(r["tracks"])
+    assert share(result) >= share(neutral)
+
+
+def test_learned_lengths_set_the_blend_length_only_with_evidence():
+    out, inc = _t(1, duration=600.0, mix_out=400.0), _t(2, bpm=124.5, camelot="8A", intro_end=200.0)
+    rule = planner.choose_transition(out, inc, explore_allowed=False)
+    assert rule["technique"] in ("blend", "bass_swap") and rule["bars"] >= 32
+    none = Prefers(lengths={"level": None, "count": 1, "median_bars": None, "bars": {}, "techniques": {}})
+    assert planner.choose_transition(out, inc, none, explore_allowed=False)["bars"] == rule["bars"]
+    short = Prefers(lengths={"level": "playlist", "count": 9, "median_bars": 7.0, "bars": {}, "techniques": {}})
+    learned = planner.choose_transition(out, inc, short, explore_allowed=False)
+    assert learned["technique"] in ("blend", "bass_swap") and learned["bars"] == 8
+    clash = planner.choose_transition(out, _t(2, bpm=124.5, camelot="2B", intro_end=200.0), short, explore_allowed=False)
+    assert clash["technique"] == "filter" and clash["bars"] == 16          # key clash: the rule stays
+
+
 def test_long_tracks_are_mixed_out_on_the_last_phrase_before_six_minutes():
     phrases = [0.5 + i * 15.61 for i in range(56)]              # slightly drifting real-world grid
     seq = [_t(1, duration=900.0, mix_out=880.0, phrases=phrases), _t(2)]

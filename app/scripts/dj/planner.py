@@ -38,6 +38,8 @@ EXPAND = 10
 MAX_TRACK_SECONDS = 6 * 60         # a long track is mixed out at a phrase near this point
 MIN_MIX_SECONDS = 60             # shorter than this between mix-in and mix-out: left out of sets
 ARTIST_GAP = 6
+PREF_WEIGHT = 0.6                  # at most this much fit score from what earlier, similar evenings liked
+LEARNED_LENGTHS = (8, 16, 32, 64)  # bar sizes a learned overlap length snaps to
 VOCALS = ("any", "less", "more")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
 
@@ -379,8 +381,22 @@ def playable_seconds(track):
     return max(1.0, mix_out - play_from)
 
 
+def energy_bucket(energy):
+    """'low' / 'mid' / 'high' for an energy 0..1 (None without one); the learner's buckets too."""
+    if isinstance(energy, bool) or not isinstance(energy, (int, float)):
+        return None
+    return "low" if energy < 0.4 else "mid" if energy < 0.7 else "high"
+
+
 class NeutralLearner:
-    """Stands in until the learner has data: no opinions, never explores."""
+    """The learner interface with no opinions: every score 0, no preferences, no
+    learned lengths. `explore_share` is how often it asks for an on-purpose
+    experiment: 0 here (step 2 alone never explores); the real learner and its
+    fallback pass dj.learning.EXPLORE_SHARE. build_plan keeps two experiments
+    from following each other."""
+
+    def __init__(self, explore_share=0.0):
+        self.explore_share = explore_share
 
     def track_score(self, track_id):
         return 0.0
@@ -388,11 +404,17 @@ class NeutralLearner:
     def pair_score(self, a, b):
         return 0.0
 
-    def technique_score(self, technique, context):
+    def technique_score(self, technique, context=None):
         return 0.0
 
+    def event_preferences(self, kind):
+        return {"playlists": {}, "energy": {}, "observations": 0}
+
+    def transition_lengths(self, genre=None, bpm=None, min_count=None):
+        return {"level": None, "count": 0, "median_bars": None, "bars": {}, "techniques": {}}
+
     def should_explore(self, rng):
-        return False
+        return self.explore_share > 0 and rng.random() < self.explore_share
 
 
 def _call(learner, name, *args, default=0.0):
@@ -415,9 +437,21 @@ def phase_at(event, seconds):
     return event["phases"][-1]
 
 
-def fit_score(track, phase):
-    """How well a track suits a phase on its own: playlist, energy, BPM range."""
-    score = 0.0
+def pref_score(track, prefs):
+    """What sets described with the same words liked: playlist and energy band
+    scores (-1..1, shrunk by the learner), together at most PREF_WEIGHT either way."""
+    if not prefs:
+        return 0.0
+    playlist = (prefs.get("playlists") or {}).get(track.get("playlist"), 0.0)
+    energy = (prefs.get("energy") or {}).get(energy_bucket(track.get("energy01")), 0.0)
+    clamp = lambda x: max(-1.0, min(1.0, float(x)))
+    return PREF_WEIGHT * (0.6 * clamp(playlist) + 0.4 * clamp(energy))
+
+
+def fit_score(track, phase, prefs=None):
+    """How well a track suits a phase on its own: playlist, energy, BPM range,
+    plus a bounded nudge from earlier evenings like this one (pref_score)."""
+    score = pref_score(track, prefs)
     if phase["genres"]:
         score += 1.0 if track["playlist"] in phase["genres"] else -1.0
     score -= 2.0 * abs(track["energy01"] - phase["energy"])
@@ -440,11 +474,12 @@ def mix_score(prev, track, learner):
     return score
 
 
-def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=0.0, exclude=()):
+def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=0.0, exclude=(), prefs=None):
     """Beam search for an order that fills event['minutes'].
 
     `start`: a track already playing (re-plans continue from it); `start_seconds`
-    is how far into the set we already are.
+    is how far into the set we already are; `prefs`: the learner's
+    event_preferences for this description (see pref_score).
     """
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
@@ -471,7 +506,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             for t in candidates:
                 if t["track_id"] in used or (t["artist"] and t["artist"] in recent):
                     continue
-                s = fit_score(t, phase) + 0.5 * learned[t["track_id"]] + noise[t["track_id"]]
+                s = fit_score(t, phase, prefs) + 0.5 * learned[t["track_id"]] + noise[t["track_id"]]
                 if seq:
                     s += mix_score(seq[-1], t, learner)
                 options.append((s, t))
@@ -524,7 +559,15 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     # never longer than the outro/intro leaves room for (cut and echo need almost none)
     def fit(bars):
         return max([b for b in (8, 16, 32, 64) if b <= max(room, 8) and b <= bars] or [8])
+    # how long DJs overlap in this playlist and tempo band (scanned mixes), once there
+    # is enough of it: it replaces the rule's length for the beat-matched blends
+    learned = _call(learner, "transition_lengths", out.get("playlist"), out.get("bpm"), default=None)
+    median = learned.get("median_bars") if isinstance(learned, dict) and learned.get("level") else None
+    if isinstance(median, (int, float)) and median > 0 and key_ok and gap <= 6:
+        size = min(LEARNED_LENGTHS, key=lambda b: abs(math.log2(b) - math.log2(max(median, 1))))
+        allowed = [(tech, size if tech in ("blend", "bass_swap") else bars) for tech, bars in allowed]
     allowed = [(tech, bars if tech in ("cut", "echo_out") else fit(bars)) for tech, bars in allowed]
+    allowed = list(dict.fromkeys(allowed))      # (bass_swap, 32) and (bass_swap, 16) can land on one size
     context = {"bpm_gap_pct": round(gap, 1), "key_ok": key_ok, "phase": phase or "?",
                "energy_step": round(inc.get("energy01", 0.5) - out.get("energy01", 0.5), 2)}
     ranked = sorted(allowed, key=lambda tb: (1.0 - allowed.index(tb) * 0.15)
@@ -597,7 +640,9 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     start = by_id.get(played[-1]) if played else None     # the raw last id: what is playing NOW
     before = played[:-1] if start else played
     elapsed = sum(playable_seconds(by_id[i]) if i in by_id else 240.0 for i in before)
-    sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played)
+    prefs = _call(learner, "event_preferences", text, default=None) if learner else None
+    sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played,
+                            prefs=prefs if isinstance(prefs, dict) else None)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
     return {"plan_id": plan_id, "event": event, "tracks": build_plan(event, sequence, learner, rng, elapsed)}
 
