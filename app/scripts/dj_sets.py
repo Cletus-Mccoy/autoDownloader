@@ -21,13 +21,26 @@ import sys
 
 from dj import sets
 from dj.store import Store, default_path
-from dj_analyze import MAX_SECONDS, library_tracks, track_path
+from dj_analyze import MAX_SECONDS, PRUNE_MAX_SHARE, library_tracks, track_path
 
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 
 
 def sets_dir(data_dir):
     return os.path.join(data_dir, "dj", "sets")
+
+
+def safe_to_prune(tracks, index):
+    """Same guard as the DJ analysis (dj_analyze.safe_to_prune): an empty or
+    half-read library (library.db missing, a rescan running) must not wipe the
+    fingerprint index, so prune only what looks like normal churn."""
+    if not tracks:
+        return False
+    if not len(index.tracks):
+        return True
+    present = {int(t["id"]) for t in tracks}
+    gone = sum(1 for track_id in index.tracks if track_id not in present)
+    return gone <= PRUNE_MAX_SHARE * len(index.tracks)
 
 
 def index_library(tracks, index, load, limit=200, save=None, out=print, max_seconds=MAX_SECONDS):
@@ -49,7 +62,11 @@ def index_library(tracks, index, load, limit=200, save=None, out=print, max_seco
             out(f"  {track['id']:>6}  FAILED {type(e).__name__}: {e}")
         if save and i % 100 == 0:
             save()
-    index.prune(t["id"] for t in tracks)
+    if safe_to_prune(tracks, index):
+        index.prune(t["id"] for t in tracks)
+    else:
+        out(f"  not pruning: the library lists {len(tracks)} tracks, too few against "
+            f"{len(index.tracks)} fingerprinted (empty or half-read library?)")
     if save:
         save()
     return {"done": done, "failed": failed, "left": len(todo) - len(batch)}
