@@ -111,19 +111,21 @@ def test_parse_event_uses_the_llm_and_falls_back_on_nonsense():
     assert planner.parse_event("x", list(PLAYLISTS), llm=("http://x", "m", None), ask=boom)["source"] == "keywords"
 
 
-def test_llm_config_prefers_dj_settings_then_the_sorters(monkeypatch, tmp_path):
-    for k in ("DJ_LLM_BASE_URL", "DJ_LLM_MODEL", "DJ_LLM_API_KEY", "VIBE_LLM_URL", "VIBE_LLM_MODEL", "VIBE_LLM_KEY_FILE"):
+def test_llm_config_reads_the_key_from_a_file_only(monkeypatch, tmp_path):
+    for k in ("DJ_LLM_BASE_URL", "DJ_LLM_MODEL", "DJ_LLM_KEY_FILE", "DJ_LLM_API_KEY", "VIBE_LLM_URL", "VIBE_LLM_MODEL"):
         monkeypatch.delenv(k, raising=False)
     assert planner.llm_config() is None
+    monkeypatch.setenv("VIBE_LLM_URL", "http://gw/v1")          # the sorter's settings are not borrowed
+    monkeypatch.setenv("VIBE_LLM_MODEL", "utility")
+    assert planner.llm_config() is None
+    monkeypatch.setenv("DJ_LLM_BASE_URL", "http://gw/v1")
+    monkeypatch.setenv("DJ_LLM_MODEL", "utility")
+    monkeypatch.setenv("DJ_LLM_API_KEY", "sk-from-env")          # ignored: keys come from a file
+    assert planner.llm_config() == ("http://gw/v1", "utility", None)
     key = tmp_path / "key"
     key.write_text("sk-test\n")
-    monkeypatch.setenv("VIBE_LLM_URL", "http://gw/v1")
-    monkeypatch.setenv("VIBE_LLM_MODEL", "utility")
-    monkeypatch.setenv("VIBE_LLM_KEY_FILE", str(key))
+    monkeypatch.setenv("DJ_LLM_KEY_FILE", str(key))
     assert planner.llm_config() == ("http://gw/v1", "utility", "sk-test")
-    monkeypatch.setenv("DJ_LLM_BASE_URL", "http://dj/v1")
-    monkeypatch.setenv("DJ_LLM_MODEL", "big")
-    assert planner.llm_config() == ("http://dj/v1", "big", None)
 
 
 def test_replan_keeps_the_event_and_nudges_change_it():
@@ -256,7 +258,7 @@ def test_order_fills_the_time_follows_the_phases_and_varies_artists(tmp_path):
 
 def test_plan_end_to_end_and_replan_from_the_playing_track(tmp_path, monkeypatch):
     monkeypatch.delenv("DJ_LLM_BASE_URL", raising=False)
-    monkeypatch.delenv("VIBE_LLM_URL", raising=False)
+    monkeypatch.delenv("DJ_LLM_MODEL", raising=False)
     lib, store = _make_library(tmp_path)
     first = planner.plan("chill disco start then a techno peak, 1 hour, no gabber", lib, store, seed=3)
     assert first["event"]["source"] == "keywords" and first["event"]["minutes"] == 60
@@ -277,7 +279,7 @@ def test_plan_end_to_end_and_replan_from_the_playing_track(tmp_path, monkeypatch
 
 def test_replan_when_the_playing_track_has_no_analysis(tmp_path, monkeypatch):
     monkeypatch.delenv("DJ_LLM_BASE_URL", raising=False)
-    monkeypatch.delenv("VIBE_LLM_URL", raising=False)
+    monkeypatch.delenv("DJ_LLM_MODEL", raising=False)
     lib, store = _make_library(tmp_path)
     first = planner.plan("house night, 1 hour", lib, store, seed=3)
     played = [t["track_id"] for t in first["tracks"][:2]] + [99999]   # now playing: unknown to the DJ
@@ -314,7 +316,7 @@ def test_plans_are_saved_and_found_again(tmp_path):
 def test_plan_api(client, monkeypatch, tmp_path):
     import app as flask_module
     monkeypatch.delenv("DJ_LLM_BASE_URL", raising=False)
-    monkeypatch.delenv("VIBE_LLM_URL", raising=False)
+    monkeypatch.delenv("DJ_LLM_MODEL", raising=False)
     monkeypatch.setattr(flask_module, "DATA_DIR", str(tmp_path))
     lib, _ = _make_library(tmp_path)
     monkeypatch.setitem(flask_module.app.config, "get_library",

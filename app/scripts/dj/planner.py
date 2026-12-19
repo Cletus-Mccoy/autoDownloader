@@ -218,17 +218,24 @@ def ask_llm(prompt, url, model, key=None, timeout=60):
     return data["choices"][0]["message"]["content"]
 
 
+def _key_from_file(env_name):
+    """The gateway key from the file named by env_name, or None. Keys are only ever
+    read from a file (mounted read-only), never from an environment variable."""
+    path = os.getenv(env_name, "").strip()
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip() or None
+    return None
+
+
 def llm_config():
-    """(url, model, key) or None. DJ_LLM_* when set, else the sorter's own gateway
-    connection (VIBE_LLM_URL / VIBE_LLM_MODEL / VIBE_LLM_KEY_FILE, which the
-    platform role already writes), so no second LLM setup is needed."""
+    """(url, model, key) or None. DJ_LLM_BASE_URL + DJ_LLM_MODEL, the gateway key
+    from DJ_LLM_KEY_FILE: a key is a file, never an environment variable
+    (as VIBE_LLM_KEY_FILE for the group names)."""
     url, model = os.getenv("DJ_LLM_BASE_URL", "").strip(), os.getenv("DJ_LLM_MODEL", "").strip()
-    if url and model:
-        return url, model, os.getenv("DJ_LLM_API_KEY", "").strip() or None
-    url, model = os.getenv("VIBE_LLM_URL", "").strip(), os.getenv("VIBE_LLM_MODEL", "").strip()
     if not (url and model):
         return None
-    key, key_file = None, os.getenv("VIBE_LLM_KEY_FILE", "").strip()
+    key, key_file = None, os.getenv("DJ_LLM_KEY_FILE", "").strip()
     if key_file and os.path.exists(key_file):
         with open(key_file) as f:
             key = f.read().strip() or None
