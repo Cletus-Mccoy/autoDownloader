@@ -18,6 +18,14 @@ Scores land on three things: a track, a pair (a -> b) and a technique in a
 context (bpm gap, key fit, energy step, set phase). The planner reads them via
 load_learner(path); reading never fails, a broken or empty db gives neutral scores.
 
+Who rebuilds: only the nightly job (dj_learn.py) runs rebuild(), which reads every
+event and plan. Web requests (the planner, the "what I learned" panel) never do:
+they read dj_scores and add the events that came in since that build on top, at
+most MAX_LIVE_EVENTS of the newest, in memory only. So feedback from tonight's set
+counts tonight, a request stays cheap however long the history is, and the night
+redoes it properly (those live additions miss what happened before the build, such
+as a mix that started before it, and their self-checks are not stored).
+
 The player's library.db is never opened here.
 """
 
@@ -88,6 +96,8 @@ TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
 MAX_BATCH = 200                 # events per POST
 MAX_TEXT = 200                  # characters of a nudge / value text
 MAX_PLAN_ID = 64
+MAX_ID = 2 ** 31 - 1            # track ids are sqlite rowids; bigger is junk (and an OverflowError past 2**63)
+MAX_LIVE_EVENTS = 300           # events since the last build that a request adds on top of the stored scores
 
 HALF_LIFE_DAYS = 90             # a mix from three months ago counts half
 PRIOR_TRACK = 3.0               # weight of the neutral prior: a lone skip (-1, w1) gives -0.25
@@ -133,8 +143,9 @@ def validate_event(raw, now=None):
 
     for field in ("track_id", "next_track_id"):
         value = raw.get(field)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
-            return None, f"{field} must be a track id"
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int)
+                                  or not 1 <= value <= MAX_ID):
+            return None, f"{field} must be a track id (1..{MAX_ID})"
         event[field] = value
     if kind not in ("nudge", "replan") and event["track_id"] is None:
         return None, f"{kind} needs a track_id"
@@ -177,6 +188,14 @@ def validate_event(raw, now=None):
 
 
 # ── scoring helpers (shared with the planner) ───────────────────────────
+def tempo_gap(a, b):
+    """Smallest relative BPM gap allowing half/double time, in percent: 87 -> 174 is 0.
+    The same definition as planner.tempo_gap, so a context means the same on both sides."""
+    if not a or not b:
+        return 100.0
+    return min(abs(b * k - a) / a * 100 for k in (0.5, 1.0, 2.0))
+
+
 def gap_bucket(pct):
     if pct is None:
         return "?"
@@ -266,7 +285,7 @@ def check_transition(a, b, technique=None, bars=None, mix_out=None, play_from=No
     parts, weights, notes = {}, {}, []
 
     if a.get("bpm") and b.get("bpm"):
-        pct = abs(a["bpm"] - b["bpm"]) / a["bpm"] * 100
+        pct = tempo_gap(a["bpm"], b["bpm"])
         parts["tempo"] = _clamp(1 - 2 * (pct - 1) / 7)
         weights["tempo"] = 0.3 if technique == "cut" else 1.0
         if pct > 4:
@@ -383,19 +402,32 @@ class Learner(NeutralLearner):
         row = c.execute("SELECT value FROM dj_state WHERE key=?", (key,)).fetchone()
         return row[0] if row else None
 
-    def _load(self):
-        """Scores in memory; rebuilt first when events came in since the last rebuild."""
+    def _load(self, now=None):
+        """Scores in memory: the stored ones plus the events since the last build.
+
+        Never rebuilds (that is the nightly job): it reads at most MAX_LIVE_EVENTS new
+        events, only the plans and analyses they mention, and writes nothing."""
         if self._scores is not None:
             return self._scores
-        with self._conn() as c:
-            last = c.execute("SELECT COALESCE(MAX(id), 0) FROM dj_events").fetchone()[0]
-            built = int(self._state(c, "built_upto") or 0)
-        if last != built:
-            self.rebuild()
         scores = defaultdict(dict)
         with self._conn() as c:
             for r in c.execute("SELECT * FROM dj_scores"):
                 scores[r["kind"]][r["key"]] = (r["total"], r["weight"], r["count"], bool(r["explore"]))
+            built = int(self._state(c, "built_upto") or 0)
+            events = [dict(r) for r in c.execute(
+                "SELECT * FROM dj_events WHERE id>? ORDER BY id DESC LIMIT ?", (built, MAX_LIVE_EVENTS))]
+            if events:
+                plans = _read_plans(c, {e["plan_id"] for e in events if e["plan_id"]})
+                analyses = _read_analyses(c, {e[k] for e in events for k in ("track_id", "next_track_id") if e[k]})
+                ids = [e["id"] for e in events]
+                checks = {r["event_id"]: r["score"] for r in c.execute(
+                    f"SELECT event_id, score FROM dj_checks WHERE event_id IN ({', '.join('?' * len(ids))})", ids)}
+        if events:
+            builder = _build(events, time.time() if now is None else now, plans, analyses, checks)
+            for (kind, key), acc in builder.acc.items():
+                total, weight, count, explore = scores[kind].get(key, (0.0, 0.0, 0, False))
+                scores[kind][key] = (total + acc["total"], weight + acc["weight"], count + acc["count"],
+                                     explore or acc["explore"])
         self._scores = scores
         return scores
 
@@ -449,17 +481,7 @@ class Learner(NeutralLearner):
             if recheck:
                 c.execute("DELETE FROM dj_checks")
             checks = {r["event_id"]: r["score"] for r in c.execute("SELECT event_id, score FROM dj_checks")}
-        for e in events:
-            e["value"] = json.loads(e["value"]) if e["value"] is not None else None
-
-        builder = _Builder(now, plans, analyses, checks)
-        groups = defaultdict(list)
-        for e in events:
-            groups[e["plan_id"]].append(e)
-        for plan_id, group in groups.items():
-            group.sort(key=lambda e: (e["at"], e["id"]))
-            builder.walk(plan_id, group)
-
+        builder = _build(events, now, plans, analyses, checks)
         last_id = events[-1]["id"] if events else 0
         with self._conn() as c:
             for event_id, (a, b, result) in builder.new_checks.items():
@@ -486,6 +508,7 @@ class Learner(NeutralLearner):
 
     # the "what I learned" panel
     def summary(self, now=None, limit=5):
+        """As of the last build (built_at): the lists read dj_scores, the counts every event."""
         now = time.time() if now is None else now
         self._load()
         week = now - 7 * 86400
@@ -559,6 +582,21 @@ class Learner(NeutralLearner):
 _PRIORS = {"track": PRIOR_TRACK, "pair": PRIOR_PAIR, "technique": PRIOR_TECHNIQUE, "pref": PRIOR_PREF}
 
 
+def _build(events, now, plans, analyses, checks):
+    """Walk events (rows of dj_events) plan by plan into a _Builder."""
+    for e in events:
+        if isinstance(e["value"], str):
+            e["value"] = json.loads(e["value"])
+    builder = _Builder(now, plans, analyses, checks)
+    groups = defaultdict(list)
+    for e in events:
+        groups[e["plan_id"]].append(e)
+    for plan_id, group in groups.items():
+        group.sort(key=lambda e: (e["at"], e["id"]))
+        builder.walk(plan_id, group)
+    return builder
+
+
 def load_learner(store_path):
     """The planner's entry point. Never raises: a missing or broken db gives a neutral learner."""
     try:
@@ -572,10 +610,18 @@ def load_learner(store_path):
 
 
 # ── reading the rest of dj.db ───────────────────────────────────────────
-def _read_plans(c):
-    """dj_plans is the planner's table; it may not exist yet."""
+def _read_plans(c, plan_ids=None):
+    """dj_plans is the planner's table; it may not exist yet. plan_ids=None reads them all."""
     try:
-        rows = c.execute("SELECT plan_id, request, plan FROM dj_plans").fetchall()
+        if plan_ids is None:
+            rows = c.execute("SELECT plan_id, request, plan FROM dj_plans").fetchall()
+        else:
+            ids = list(plan_ids)
+            rows = []
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                rows += c.execute(f"SELECT plan_id, request, plan FROM dj_plans WHERE plan_id IN "
+                                  f"({', '.join('?' * len(chunk))})", chunk).fetchall()
     except sqlite3.OperationalError:
         return {}
     plans = {}
@@ -715,9 +761,9 @@ class _Builder:
         an_a, an_b = self.analyses.get(a) or {}, self.analyses.get(b) or {}
         gap = None
         if an_a.get("bpm") and an_b.get("bpm"):
-            gap = abs(an_a["bpm"] - an_b["bpm"]) / an_a["bpm"] * 100
+            gap = tempo_gap(an_a["bpm"], an_b["bpm"])
         elif ta and tb and ta.get("bpm") and tb.get("bpm"):
-            gap = abs(ta["bpm"] - tb["bpm"]) / ta["bpm"] * 100
+            gap = tempo_gap(ta["bpm"], tb["bpm"])
         key_ok = planned.get("key_ok")
         if an_a.get("camelot") and an_b.get("camelot"):
             key_ok = camelot_compatible(an_a["camelot"], an_b["camelot"])

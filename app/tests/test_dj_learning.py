@@ -2,6 +2,7 @@
 analyses, turning a set's events into scores, the nightly command and step,
 and the two endpoints."""
 import importlib
+import io
 import json
 import random
 import sqlite3
@@ -82,6 +83,8 @@ def test_validate_accepts_the_contract_events():
     {"type": "transition_end", "track_id": 1, "next_track_id": 2, "bars": 0},
     {"type": "skip", "track_id": 1, "plan_id": "x" * 100},
     {"type": "nudge", "value": {"a": 1}},
+    {"type": "skip", "track_id": 0}, {"type": "skip", "track_id": 10 ** 20},
+    {"type": "transition_start", "track_id": 1, "next_track_id": 2 ** 31},
 ])
 def test_validate_rejects_junk(raw):
     event, error = validate_event(raw, now=NOW)
@@ -108,6 +111,13 @@ def test_context_keys_go_from_coarse_to_fine():
     assert context_keys("cut")[-1] == "cut|gap:?|key:?|step:?|phase:?"
     assert context_keys("cut", {"bpm_gap_pct": -9, "key_ok": False, "energy_step": "down"})[3] == \
         "cut|gap:8+|key:clash|step:down"
+
+
+def test_tempo_gap_allows_half_and_double_time():
+    assert learning.tempo_gap(87.0, 174.0) == 0.0
+    assert learning.tempo_gap(174.0, 87.0) == 0.0
+    assert learning.tempo_gap(124.0, 128.0) == pytest.approx(3.226, abs=0.001)
+    assert learning.tempo_gap(None, 128.0) == 100.0
 
 
 def test_words_drop_short_and_filler_words():
@@ -141,6 +151,12 @@ def test_self_check_cut_ignores_the_overlap_and_minds_key_less():
     blend = check_transition(a, b, "blend", 16)
     assert "overlap" not in cut["parts"]
     assert cut["score"] > blend["score"]
+
+
+def test_self_check_treats_double_time_as_no_gap():
+    assert check_transition(_analysis(bpm=87.0), _analysis(bpm=174.0), "cut", 1)["parts"]["tempo"] == 1.0
+    near = check_transition(_analysis(bpm=124.0), _analysis(bpm=128.0), "cut", 1)
+    assert near["parts"]["tempo"] == pytest.approx(1 - 2 * (3.226 - 1) / 7, abs=0.001)
 
 
 def test_self_check_without_anything_known_is_none():
@@ -197,6 +213,7 @@ def test_a_set_turns_into_scores(tmp_path):
     ctx = {"bpm_gap_pct": 0.8, "key_ok": True, "energy_step": 0.05, "phase": "warm-up"}
     assert learner.technique_score("blend", ctx) > 0
     assert learner.technique_score("echo_out", ctx) == 0.0
+    learner.rebuild()                                 # the nightly run stores the self-checks
     with sqlite3.connect(path) as c:
         checks = c.execute("SELECT track_id, next_track_id, score FROM dj_checks ORDER BY track_id").fetchall()
     assert [(a, b) for a, b, _ in checks] == [(1, 2), (2, 3)]
@@ -225,6 +242,50 @@ def test_scores_follow_new_events_without_a_nightly_run(tmp_path):
     assert learner.track_score(5) == pytest.approx(-0.25, abs=0.01)
     fresh = Learner(learner.path)
     assert fresh.track_score(5) == learner.track_score(5)
+
+
+def test_requests_never_rebuild(tmp_path, monkeypatch):
+    path, learner = _setup(tmp_path)
+    learner.add_events(_set_events())
+    learner.rebuild(now=NOW)
+    stored = Learner(path).pair_score(1, 2)
+    monkeypatch.setattr(Learner, "rebuild", lambda *a, **kw: pytest.fail("a request rebuilt"))
+    learner.add_events([_ev(type="skip", track_id=5, position=5.0)])
+    fresh = Learner(path)
+    assert fresh.track_score(5) == pytest.approx(-0.25, abs=0.01)     # counts before the night
+    assert fresh.pair_score(1, 2) == stored
+    assert fresh.summary(now=NOW)["events"]["total"] == 10
+    assert load_learner(path).track_score(5) == fresh.track_score(5)
+    with sqlite3.connect(path) as c:
+        assert c.execute("SELECT value FROM dj_state WHERE key='built_upto'").fetchone()[0] == "9"
+        assert c.execute("SELECT COUNT(*) FROM dj_scores WHERE kind='track' AND key='5'").fetchone()[0] == 0
+
+
+def test_live_events_are_bounded(tmp_path, monkeypatch):
+    _, learner = _setup(tmp_path)
+    monkeypatch.setattr(learning, "MAX_LIVE_EVENTS", 2)
+    learner.add_events([_ev(type="replay", track_id=4, at=NOW - 30),
+                        _ev(type="skip", track_id=5, position=5.0, at=NOW - 20),
+                        _ev(type="replay", track_id=1, at=NOW - 10)])
+    fresh = Learner(learner.path)
+    assert fresh.track_score(4) == 0.0                # the oldest waits for the nightly run
+    assert fresh.track_score(5) < 0 < fresh.track_score(1)
+    learner.rebuild(now=NOW)
+    assert Learner(learner.path).track_score(4) > 0
+
+
+def test_context_gap_allows_half_and_double_time(tmp_path):
+    path, learner = _setup(tmp_path)
+    store = Store(path)
+    for track_id, bpm in ((6, 87.0), (7, 174.0), (8, 124.0), (9, 128.0)):
+        _save(store, track_id, _analysis(bpm=bpm))
+    learner.add_events([_ev(type="transition_end", track_id=6, next_track_id=7, at=NOW - 20),
+                        _ev(type="transition_end", track_id=8, next_track_id=9, at=NOW - 10)])
+    learner.rebuild(now=NOW)
+    with sqlite3.connect(path) as c:
+        keys = {r[0] for r in c.execute("SELECT key FROM dj_scores WHERE kind='technique'")}
+    assert "blend|gap:0-2" in keys and "blend|gap:2-5" in keys
+    assert "blend|gap:8+" not in keys
 
 
 def test_old_evidence_fades(tmp_path):
@@ -272,6 +333,7 @@ def test_explored_transition_that_works_gets_promoted(tmp_path):
                         _ev(type="transition_end", track_id=4, next_track_id=5),
                         _ev(type="feedback", track_id=4, next_track_id=5, value="good")])
     assert learner.pair_score(2, 3) > learner.pair_score(4, 5) > 0
+    learner.rebuild(now=NOW)                          # the panel shows the last build
     assert learner.summary(now=NOW)["promoted"][0]["from"] == 2
 
 
@@ -370,3 +432,24 @@ def test_events_api_stores_and_rejects(client, monkeypatch, tmp_path):
     learned = client.get("/api/dj/learned").get_json()
     assert learned["events"]["total"] == 3
     assert learned["sentences"]
+
+
+def test_events_api_caps_ids_and_the_real_body_length(client, monkeypatch, tmp_path):
+    import app as flask_module
+    import dj_api
+    monkeypatch.setattr(flask_module, "DATA_DIR", str(tmp_path))
+    huge = {"type": "transition_start", "track_id": 10 ** 20, "next_track_id": 2}
+    assert client.post("/api/dj/events", json=huge).status_code == 400
+    assert client.post("/api/dj/events", json={**huge, "track_id": 1, "next_track_id": 10 ** 20}).status_code == 400
+
+    big = json.dumps([{"type": "nudge", "value": "x" * 150}] * 500).encode()
+    assert len(big) > dj_api.MAX_EVENTS_BODY
+    assert client.post("/api/dj/events", data=big, content_type="application/json").status_code == 413
+    chunked = {"HTTP_TRANSFER_ENCODING": "chunked", "wsgi.input_terminated": True}   # no Content-Length to trust
+    res = client.post("/api/dj/events", input_stream=io.BytesIO(big), content_type="application/json",
+                      environ_overrides=chunked)
+    assert res.status_code == 413
+    small = json.dumps({"type": "replay", "track_id": 4}).encode()
+    res = client.post("/api/dj/events", input_stream=io.BytesIO(small), content_type="application/json",
+                      environ_overrides=chunked)
+    assert res.status_code == 200 and res.get_json()["stored"] == 1
