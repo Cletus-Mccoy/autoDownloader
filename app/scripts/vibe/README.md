@@ -168,7 +168,11 @@ The container needs the import and review dirs mounted for this to be useful.
 effnet vectors, only when every group has 10+ tracks, beats one cloud of the
 same spread and comes back on random samples) and keeps the ones the owner
 confirms as groups. A confirmed group stores its centroid and cutoff, so it
-stays the same group as the library grows.
+stays the same group as the library grows. When the local library and folder
+map are set (`LOCAL_IMPORT_LIBRARY_DIR`, `LOCAL_IMPORT_FOLDER_MAP`), a
+playlist's own files in its mapped folder are clustered with its YouTube tracks
+(those that have a vector from the local-folder model): one library, one set of
+groups. On one library this took the playlists with stable groups from 1 to 8.
 
 The owner works with them on the **Sorter page, Groups tab**:
 
