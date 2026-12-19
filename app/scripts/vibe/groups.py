@@ -32,6 +32,11 @@ Steps, each its own command in vibe_groups.py:
               group stores its centroid and cutoff, so it stays the same group
               when the library grows: later runs never re-cluster it.
 4. playlists  writes one .m3u per confirmed group from the downloaded files.
+5. nightly    the scheduler's step after the downloads: computes the members
+              of every confirmed group (never re-clusters), YouTube tracks and,
+              when configured, local files, and writes group_playlists.json in
+              one piece. Readers (the .m3u export, the player) only read that
+              file. On failure the previous file stays.
 """
 
 import datetime
@@ -47,6 +52,16 @@ from .typical import _single_label
 
 GROUPS_FILE = os.path.join(config.DATA_DIR, "groups.json")
 CONFIRMED_FILE = os.path.join(config.DATA_DIR, "groups_confirmed.json")
+GROUP_PLAYLISTS_FILE = os.path.join(config.DATA_DIR, "group_playlists.json")
+GROUP_PLAYLISTS_VERSION = 1
+# Folder for one .m3u per group, written from group_playlists.json; empty = no export.
+GROUP_PLAYLISTS_M3U_DIR = os.getenv("GROUP_PLAYLISTS_M3U_DIR", "").strip()
+# Where the downloads appear for the .m3u files, when the player sees them at
+# another place than this container does. Example: the downloads are a folder
+# inside the local library on the NAS, but mounted separately here; then
+# <library>/youtube gives .m3u lines like ../youtube/... that the media server
+# can follow. Empty: the downloads dir itself.
+GROUP_PLAYLISTS_M3U_YOUTUBE_DIR = os.getenv("GROUP_PLAYLISTS_M3U_YOUTUBE_DIR", "").strip()
 
 MIN_TRACKS = 30          # a playlist smaller than this is not split
 MIN_GROUP = 10           # every group must have at least this many tracks
@@ -170,7 +185,8 @@ def _describe(rows, M, labels, centres, examples=EXAMPLES):
             "centroid": [round(float(x), 6) for x in centres[c]],
             "examples": [{"videoId": rows[i]["videoId"],
                           "artist": rows[i].get("artist"),
-                          "title": rows[i].get("title")} for i in ranked[:examples]],
+                          "title": rows[i].get("title"),
+                          "source": rows[i].get("_source", "youtube")} for i in ranked[:examples]],
             "proposed_name": None,
         })
     # Biggest first, so group 1 is the playlist's main sound.
@@ -180,10 +196,34 @@ def _describe(rows, M, labels, centres, examples=EXAMPLES):
     return groups
 
 
-def discover(lib, vectors, exclude=(), skip=(), **kw):
-    """{title: proposal} for every playlist big enough to split."""
+def _with_local(lib, vectors, exclude=(), local=None, local_vectors=None, min_tracks=MIN_TRACKS):
+    """playlist_tracks plus the local files of each playlist (local_tracks), counted together."""
+    tracks = playlist_tracks(lib, vectors, exclude, min_tracks=1)
+    local, local_vectors = local or {}, local_vectors or {}
     out = {}
-    for title, (rows, M) in playlist_tracks(lib, vectors, exclude).items():
+    for title in sorted(set(tracks) | set(local)):
+        if title in config.EXCLUDED_TITLES or title in exclude:
+            continue
+        rows = list(tracks.get(title, ([], None))[0])
+        mats = [vectors[r["videoId"]] for r in rows]
+        for r in local.get(title, []):
+            rows.append(r)
+            mats.append(local_vectors[r["videoId"]])
+        if len(rows) >= min_tracks:
+            out[title] = (rows, np.vstack(mats))
+    return out
+
+
+def discover(lib, vectors, exclude=(), skip=(), local=None, local_vectors=None, **kw):
+    """{title: proposal} for every playlist big enough to split.
+
+    With local (local_tracks) a playlist's local files are clustered with its
+    YouTube tracks: one library, so the groups and their centres describe both.
+    A playlist with few YouTube tracks but many local files in its folder can
+    split only this way.
+    """
+    out = {}
+    for title, (rows, M) in _with_local(lib, vectors, exclude, local, local_vectors).items():
         if title in skip:
             continue
         found = split(M, **kw)
@@ -238,6 +278,122 @@ def memberships(lib, vectors, confirmed, exclude=()):
             rows, M = tracks[title]
             out.update(members(rows, M, gs))
     return out
+
+
+# ---------------------------------------------------------------- nightly ---
+
+def _tag_label(path):
+    """(artist, title) from the file's tags, else from an 'Artist - Title' file name."""
+    artist = title = None
+    try:
+        import mutagen
+        tags = mutagen.File(path, easy=True)
+        if tags:
+            artist = (tags.get("artist") or [None])[0]
+            title = (tags.get("title") or [None])[0]
+    except Exception:       # an unreadable tag must not stop the step
+        pass
+    if not (artist and title):
+        stem = os.path.splitext(os.path.basename(path))[0]
+        a, sep, t = stem.partition(" - ")
+        artist, title = (artist or (a.strip() if sep else None)), (title or (t.strip() if sep else stem))
+    return artist, title
+
+
+def local_tracks(library_dir, folder_map, local_vectors):
+    """{playlist: [row]} of local files that have a vector, by the folder map read in reverse.
+
+    A row is a track dict like the library's, with the file key as videoId
+    and two extras: "_source" ("local") and "_path" (absolute). A folder that
+    several playlists map to offers its files to the groups of each.
+    """
+    from .local_train import file_key, scan
+    if not library_dir or not folder_map or not local_vectors:
+        return {}
+    by_folder = {}
+    for playlist, folder in folder_map.items():
+        by_folder.setdefault(folder, []).append(playlist)
+    out = {}
+    for folder, paths in scan(library_dir, sorted(by_folder)).items():
+        rows = []
+        for path in paths:
+            try:
+                key = file_key(path)
+            except OSError:
+                continue
+            if key not in local_vectors:
+                continue
+            artist, title = _tag_label(path)
+            rows.append({"videoId": key, "artist": artist, "title": title,
+                         "_source": "local", "_path": path})
+        for playlist in by_folder[folder]:
+            out.setdefault(playlist, []).extend(rows)
+    return out
+
+
+def _rel(path, root):
+    return os.path.relpath(path, root) if path and root else path
+
+
+def group_playlists(lib, vectors, confirmed, downloaded, roots, local=None,
+                    local_vectors=None, exclude=(), now=None):
+    """The group_playlists.json document for every confirmed group.
+
+    vectors / local_vectors are {id: unit vector}; downloaded is {videoId:
+    absolute path}; local is local_tracks(...). Only membership is computed
+    here: a confirmed group keeps its centroid, cutoff (and margin), nothing
+    is clustered again.
+    """
+    tracks = _with_local(lib, vectors, exclude, local, local_vectors, min_tracks=1)
+    out = []
+    for title in sorted(confirmed):
+        gs = confirmed[title]
+        if not gs:
+            continue
+        rows, M = tracks.get(title, ([], None))
+        found = {g["name"]: [] for g in gs}
+        sims = {}
+        if rows:
+            found = members(rows, M, gs)
+            S = M @ _centres(gs).T
+            for j, g in enumerate(gs):
+                for i, r in enumerate(rows):
+                    sims[(g["name"], r["videoId"])] = float(S[i, j])
+        for g in sorted(gs, key=lambda g: g["name"].lower()):
+            items = []
+            for r in found[g["name"]]:
+                source = r.get("_source", "youtube")
+                path = r.get("_path") if source == "local" else downloaded.get(r["videoId"])
+                items.append({"id": r["videoId"], "source": source,
+                              "artist": r.get("artist"), "title": r.get("title"),
+                              "path": _rel(path, roots.get(source)),
+                              "similarity": round(sims[(g["name"], r["videoId"])], 3)})
+            out.append({"name": g["name"], "playlist": title,
+                        "confirmed_at": g.get("confirmed_at"), "tracks": items})
+    stamp = (now or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"version": GROUP_PLAYLISTS_VERSION, "computed_at": stamp,
+            "roots": {k: v for k, v in roots.items() if v}, "groups": out}
+
+
+def export_m3u(doc, out_dir, youtube_dir=None):
+    """One .m3u per group of a group_playlists.json document; returns {name: tracks written}.
+
+    youtube_dir replaces roots["youtube"] for the .m3u paths only (see
+    GROUP_PLAYLISTS_M3U_YOUTUBE_DIR); the document keeps the real root.
+    """
+    roots = dict(doc.get("roots") or {})
+    if youtube_dir:
+        roots["youtube"] = youtube_dir
+    files, by_group = {}, {}
+    for g in doc.get("groups") or []:
+        rows = []
+        for t in g.get("tracks") or []:
+            root = roots.get(t.get("source"))
+            if t.get("path") and root:
+                files[t["id"]] = os.path.join(root, t["path"])
+            rows.append({"videoId": t["id"], "artist": t.get("artist"), "title": t.get("title")})
+        by_group[g["name"]] = rows
+    return write_playlists(by_group, files, out_dir)
 
 
 # ---------------------------------------------------------------- confirm ---

@@ -162,3 +162,29 @@ def test_name_prompt_and_reply_parsing():
     reply = 'Sure!\n```json\n{"1": "Jazzy boom-bap", "2": "UK rap", "7": "ghost"}\n```'
     assert groups.parse_name_reply(reply, {1, 2}) == {1: "Jazzy boom-bap", 2: "UK rap"}
     assert groups.parse_name_reply("no json here", {1}) == {}
+
+
+def _local_rows(prefix, vecs):
+    rows = [{"videoId": f"lf-{prefix}{i}", "artist": prefix, "title": f"{prefix}{i}",
+             "_source": "local", "_path": f"/lib/{prefix}{i}.mp3"} for i in range(len(vecs))]
+    return rows, groups.track_vectors({r["videoId"]: v for r, v in zip(rows, vecs)})
+
+
+def test_local_files_let_a_playlist_split_that_youtube_alone_cannot():
+    rng = np.random.default_rng(6)
+    lib, vectors = _library(rng)
+    assert groups.discover(lib, vectors)["O"]["verdict"] == "one sound"
+    rows, lvec = _local_rows("n", _cloud(rng, 6, 30))       # a second sound, only on disk
+    out = groups.discover(lib, vectors, local={"O": rows}, local_vectors=lvec)
+    assert out["O"]["verdict"] == "2 groups" and out["O"]["tracks"] == 70
+    local_group = next(g for g in out["O"]["groups"] if g["examples"][0]["source"] == "local")
+    assert all(e["videoId"].startswith("lf-n") for e in local_group["examples"])
+
+
+def test_local_files_count_towards_the_minimum_size():
+    rng = np.random.default_rng(7)
+    lib, vectors = _library(rng)
+    assert "S" not in groups.discover(lib, vectors)                # 8 YouTube tracks: too small
+    rows, lvec = _local_rows("s-local", _cloud(rng, 5, 25))
+    out = groups.discover(lib, vectors, local={"S": rows}, local_vectors=lvec)
+    assert out["S"]["tracks"] == 33
