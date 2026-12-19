@@ -397,6 +397,34 @@ def test_error_events_are_stored_but_never_scored(tmp_path):
     assert learner.summary(now=NOW)["events"]["by_type_this_week"]["error"] == 2
 
 
+def test_old_plans_that_never_played_are_pruned(tmp_path):
+    path, learner = _setup(tmp_path)              # plan p-1 has events below
+    learner.add_events(_set_events())
+    _plan_table(path, "p-old-unplayed", {"tracks": []})
+    _plan_table(path, "p-new-unplayed", {"tracks": []})
+    with sqlite3.connect(path) as c:
+        c.execute("UPDATE dj_plans SET created_at=? WHERE plan_id IN ('p-1', 'p-old-unplayed')", (NOW - 40 * 86400,))
+    assert learner.prune_plans(now=NOW) == 1
+    with sqlite3.connect(path) as c:
+        left = {r[0] for r in c.execute("SELECT plan_id FROM dj_plans")}
+    assert left == {"p-1", "p-new-unplayed"}      # played or recent: kept
+    assert Learner(str(tmp_path / "other" / "dj.db")).prune_plans(now=NOW) == 0     # no dj_plans table yet
+
+
+def test_summary_reads_only_the_plans_it_names(tmp_path, monkeypatch):
+    path, learner = _setup(tmp_path)
+    learner.add_events(_set_events(at=NOW - 3600))
+    learner.rebuild(now=NOW, snapshot=True)
+    for i in range(30):
+        _plan_table(path, f"p-other-{i}", {"tracks": [{"track_id": 900 + i, "artist": "X", "title": str(i)}]})
+    seen = []
+    real = learning._read_plans
+    monkeypatch.setattr(learning, "_read_plans", lambda c, plan_ids=None: seen.append(plan_ids) or real(c, plan_ids))
+    summary = learner.summary(now=NOW)
+    assert summary["top_pairs"][0]["from_name"] == "A - One"
+    assert seen and all(ids is not None and set(ids) <= {"p-1"} for ids in seen)
+
+
 # ── nightly ──────────────────────────────────────────────────────────────
 def test_dj_learn_command(tmp_path, capsys):
     import dj_learn

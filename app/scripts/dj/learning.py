@@ -108,6 +108,7 @@ PRIOR_PAIR = 3.0
 PRIOR_TECHNIQUE = 5.0           # techniques back off to the coarser context, so a few points move less
 PRIOR_PREF = 4.0
 EXPLORE_SHARE = 0.10
+PLAN_KEEP_DAYS = 30             # planned but never played: the nightly job deletes the plan after this
 EXPLORE_BONUS = 1.5             # good evidence on an explored transition weighs more: it gets promoted
 
 W_SAID = 3.0
@@ -477,11 +478,23 @@ class Learner(NeutralLearner):
         return {"events": len(events), "scores": len(builder.acc), "checked": len(builder.new_checks),
                 "changes": changes}
 
+    def prune_plans(self, now=None, days=PLAN_KEEP_DAYS):
+        """Delete saved plans older than `days` that no event points at (planned,
+        never played). Played plans stay: the rebuild reads them. Nightly job only."""
+        now = time.time() if now is None else now
+        with self._conn() as c:
+            try:
+                cur = c.execute("DELETE FROM dj_plans WHERE created_at < ? AND plan_id NOT IN "
+                                "(SELECT plan_id FROM dj_events WHERE plan_id IS NOT NULL)", (now - days * 86400,))
+            except sqlite3.OperationalError:       # the planner never ran: no dj_plans table
+                return 0
+            return cur.rowcount
+
     # the "what I learned" panel
     def summary(self, now=None, limit=5):
-        """As of the last build (built_at): the lists read dj_scores, the counts every event."""
+        """As of the last build (built_at): the lists read dj_scores, the counts every
+        event. Reads only the plans that name the tracks it lists, never all of them."""
         now = time.time() if now is None else now
-        self._load()
         week = now - 7 * 86400
         with self._conn() as c:
             total = c.execute("SELECT COUNT(*) FROM dj_events").fetchone()[0]
@@ -492,9 +505,7 @@ class Learner(NeutralLearner):
             rows = [dict(r) for r in c.execute("SELECT * FROM dj_scores")]
             checks = c.execute("SELECT COUNT(*), AVG(score) FROM dj_checks").fetchone()
             run = c.execute("SELECT at, changes FROM dj_learn_runs ORDER BY id DESC LIMIT 1").fetchone()
-            plans = _read_plans(c)
             built_at = self._state(c, "built_at")
-        names = _names(plans)
 
         def scored(kind, min_count=1):
             out = []
@@ -503,13 +514,17 @@ class Learner(NeutralLearner):
                     out.append((shrink(r["total"], r["weight"], _PRIORS[kind]), r))
             return sorted(out, key=lambda x: -x[0])
 
+        pairs = scored("pair")
+        shown = pairs[:max(limit, 2)] + pairs[::-1][:max(limit, 2)] + [(s, r) for s, r in pairs if r["explore"]][:limit]
+        wanted = {int(x) for _, r in shown for x in r["key"].split(">")}
+        names = _names(self._plans_naming(wanted))
+
         def pair_item(s, r):
             a, b = r["key"].split(">")
             return {"from": int(a), "to": int(b), "from_name": names.get(int(a)), "to_name": names.get(int(b)),
                     "score": round(s, 3), "count": r["count"], "explored": bool(r["explore"]),
                     "why": _why_text(json.loads(r["why"]))}
 
-        pairs = scored("pair")
         techniques = [(s, r) for s, r in scored("technique", 2) if "|" not in r["key"] or r["key"].count("|") == 1]
         sentences = []
         if total == 0:
@@ -548,6 +563,20 @@ class Learner(NeutralLearner):
             "built_at": float(built_at) if built_at else None,
             "sentences": sentences,
         }
+
+
+    def _plans_naming(self, track_ids, max_plans=50):
+        """The newest plans (at most max_plans) whose events mention any of track_ids."""
+        if not track_ids:
+            return {}
+        ids = sorted(track_ids)[:500]
+        marks = ", ".join("?" * len(ids))
+        with self._conn() as c:
+            plan_ids = [r[0] for r in c.execute(
+                f"SELECT plan_id FROM dj_events WHERE plan_id IS NOT NULL AND "
+                f"(track_id IN ({marks}) OR next_track_id IN ({marks})) "
+                f"GROUP BY plan_id ORDER BY MAX(at) DESC LIMIT ?", ids + ids + [max_plans])]
+            return _read_plans(c, plan_ids)
 
 
 _PRIORS = {"track": PRIOR_TRACK, "pair": PRIOR_PAIR, "technique": PRIOR_TECHNIQUE, "pref": PRIOR_PREF}
