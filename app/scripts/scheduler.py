@@ -67,6 +67,19 @@ def dj_analyze_argv():
     return [sys.executable, "/app/scripts/dj_analyze.py", "--limit", str(DJ_ANALYZE_NIGHTLY_LIMIT)]
 
 
+# Resident DJ learning (scripts/dj_learn.py) as a nightly step, after the DJ
+# analysis so mixes of freshly analysed tracks get their self-check: "off"
+# (default) or "on". Cheap: it touches nothing but dj.db.
+DJ_LEARN_NIGHTLY = os.getenv("DJ_LEARN_NIGHTLY", "off").strip().lower()
+
+
+def dj_learn_argv():
+    """The nightly DJ learning command, or None when it is off."""
+    if DJ_LEARN_NIGHTLY not in ("on", "true", "1", "yes"):
+        return None
+    return [sys.executable, "/app/scripts/dj_learn.py"]
+
+
 def local_train_argv():
     """The nightly local-folder training command, or None when no folders are configured.
     Folder and batch size come from LOCAL_TRAIN_DIR/LOCAL_TRAIN_FOLDERS/LOCAL_TRAIN_MAX_NEW."""
@@ -158,6 +171,10 @@ def run_downloader():
         with open(log_file, "a") as f:
             # a hung track or download must not keep the scheduler busy until the next night
             _step("Analysing tracks for the DJ", argv, f, timeout=int(DJ_ANALYZE_NIGHTLY_LIMIT) * 120 + 900)
+    argv = dj_learn_argv()
+    if argv:
+        with open(log_file, "a") as f:
+            _step("Learning from DJ sets", argv, f, timeout=3600)
 
 
 if __name__ == "__main__":

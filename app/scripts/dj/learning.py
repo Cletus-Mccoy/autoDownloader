@@ -1,0 +1,859 @@
+"""The Resident DJ learns from how its sets went (data/dj/dj.db, tables dj_*).
+
+The player view posts one event per thing that happens (track start, skip,
+transition, volume, feedback...). Events are kept append-only in dj_events;
+everything else here is rebuilt from them, so a rebuild can run any number of
+times and always gives the same tables.
+
+Evidence comes in three strengths:
+  - what you say ("good"/"bad")                weight 3: the clearest signal there is
+  - what you do (skip, replay, volume, nudge)  weight 0.3-1.5: real, but a skip may be
+                                               about the mood, not the track
+  - the DJ's own self-check of each mix        weight 1: objective, but only as good as
+                                               the analysis it reads
+Each piece decays with a half-life of HALF_LIFE_DAYS, and every score is a
+Bayesian average that starts at 0 (neutral), so one skip never bans a track.
+
+Scores land on three things: a track, a pair (a -> b) and a technique in a
+context (bpm gap, key fit, energy step, set phase). The planner reads them via
+load_learner(path); reading never fails, a broken or empty db gives neutral scores.
+
+The player's library.db is never opened here.
+"""
+
+import bisect
+import json
+import math
+import os
+import re
+import sqlite3
+import time
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+
+from .analysis import FULL_ENERGY, camelot_compatible
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS dj_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    received_at   REAL NOT NULL,
+    plan_id       TEXT,
+    type          TEXT NOT NULL,
+    track_id      INTEGER,
+    next_track_id INTEGER,
+    position      REAL,
+    value         TEXT,
+    technique     TEXT,
+    bars          INTEGER,
+    at            REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dj_events_plan ON dj_events (plan_id, at);
+CREATE INDEX IF NOT EXISTS idx_dj_events_at ON dj_events (at);
+CREATE TABLE IF NOT EXISTS dj_scores (
+    kind    TEXT NOT NULL,
+    key     TEXT NOT NULL,
+    total   REAL NOT NULL,
+    weight  REAL NOT NULL,
+    count   INTEGER NOT NULL,
+    last_at REAL,
+    explore INTEGER NOT NULL DEFAULT 0,
+    why     TEXT NOT NULL,
+    PRIMARY KEY (kind, key)
+);
+CREATE TABLE IF NOT EXISTS dj_checks (
+    event_id      INTEGER PRIMARY KEY,
+    track_id      INTEGER,
+    next_track_id INTEGER,
+    score         REAL NOT NULL,
+    parts         TEXT NOT NULL,
+    checked_at    REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dj_learn_runs (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    at            REAL NOT NULL,
+    events        INTEGER NOT NULL,
+    last_event_id INTEGER NOT NULL,
+    snapshot      TEXT NOT NULL,
+    changes       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dj_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+"""
+
+EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
+               "feedback", "volume", "replay", "nudge", "replan")
+TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
+MAX_BATCH = 200                 # events per POST
+MAX_TEXT = 200                  # characters of a nudge / value text
+MAX_PLAN_ID = 64
+
+HALF_LIFE_DAYS = 90             # a mix from three months ago counts half
+PRIOR_TRACK = 3.0               # weight of the neutral prior: a lone skip (-1, w1) gives -0.25
+PRIOR_PAIR = 3.0
+PRIOR_TECHNIQUE = 5.0           # techniques back off to the coarser context, so a few points move less
+PRIOR_PREF = 4.0
+EXPLORE_SHARE = 0.10
+EXPLORE_BONUS = 1.5             # good evidence on an explored transition weighs more: it gets promoted
+
+W_SAID = 3.0
+W_SELF_CHECK = 1.0
+
+_WORD = re.compile(r"[a-z0-9]+")
+_STOP = {"the", "and", "with", "for", "from", "end", "start", "around", "some", "set", "music",
+         "party", "night", "evening", "minutes", "min", "hour", "hours", "peak", "chill", "more", "less",
+         "then", "into", "our", "my", "a", "an", "of", "on", "at", "to", "in"}
+
+
+# ── events in ────────────────────────────────────────────────────────────
+def _num(value, low, high):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if not math.isfinite(value) or value < low or value > high:
+        return None
+    return value
+
+
+def validate_event(raw, now=None):
+    """One event from the view -> (clean dict, None) or (None, reason)."""
+    now = time.time() if now is None else now
+    if not isinstance(raw, dict):
+        return None, "an event must be an object"
+    kind = raw.get("type")
+    if kind not in EVENT_TYPES:
+        return None, f"type must be one of {', '.join(EVENT_TYPES)}"
+    event = {"type": kind, "received_at": now}
+
+    plan_id = raw.get("plan_id")
+    if plan_id is not None and (not isinstance(plan_id, str) or len(plan_id) > MAX_PLAN_ID):
+        return None, "plan_id must be a short string"
+    event["plan_id"] = plan_id or None
+
+    for field in ("track_id", "next_track_id"):
+        value = raw.get(field)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            return None, f"{field} must be a track id"
+        event[field] = value
+    if kind not in ("nudge", "replan") and event["track_id"] is None:
+        return None, f"{kind} needs a track_id"
+    if kind.startswith("transition") and event["next_track_id"] is None:
+        return None, f"{kind} needs a next_track_id"
+
+    position = raw.get("position")
+    if position is not None:
+        position = _num(position, 0, 24 * 3600)
+        if position is None:
+            return None, "position must be seconds into the track"
+    event["position"] = position
+
+    technique = raw.get("technique")
+    if technique is not None and technique not in TECHNIQUES:
+        return None, f"technique must be one of {', '.join(TECHNIQUES)}"
+    event["technique"] = technique
+    bars = raw.get("bars")
+    if bars is not None and (isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= 128):
+        return None, "bars must be 1..128"
+    event["bars"] = bars
+
+    value = raw.get("value")
+    if kind == "feedback":
+        if value not in ("good", "bad") and _num(value, -1, 1) is None:
+            return None, "feedback value must be good, bad or a number -1..1"
+    elif kind == "volume":
+        if _num(value, 0, 1) is None:
+            return None, "volume value must be a level 0..1"
+    elif value is not None:
+        if isinstance(value, str):
+            value = value.strip()[:MAX_TEXT]
+        elif _num(value, -1e6, 1e6) is None:
+            return None, "value must be a short text or a number"
+    event["value"] = value
+
+    at = _num(raw.get("at"), 1.5e9, now + 86400) if raw.get("at") is not None else None
+    event["at"] = at if at is not None else now     # a broken client clock falls back to arrival time
+    return event, None
+
+
+# ── scoring helpers (shared with the planner) ───────────────────────────
+def gap_bucket(pct):
+    if pct is None:
+        return "?"
+    pct = abs(pct)
+    return "0-2" if pct <= 2 else "2-5" if pct <= 5 else "5-8" if pct <= 8 else "8+"
+
+
+def step_bucket(step):
+    if isinstance(step, str):
+        return step if step in ("up", "down", "flat") else "?"
+    if step is None or isinstance(step, bool):
+        return "?"
+    return "up" if step > 0.08 else "down" if step < -0.08 else "flat"
+
+
+def context_keys(technique, context=None):
+    """Coarse to fine keys for a technique in a context. Every level is learned,
+    and a query backs off from the finest level to the coarser ones."""
+    context = context or {}
+    key_ok = context.get("key_ok")
+    phase = str(context.get("phase") or "?").strip().lower()[:30] or "?"
+    parts = [f"gap:{gap_bucket(context.get('bpm_gap_pct'))}",
+             f"key:{'ok' if key_ok is True else 'clash' if key_ok is False else '?'}",
+             f"step:{step_bucket(context.get('energy_step'))}",
+             f"phase:{phase}"]
+    keys = [str(technique)]
+    for part in parts:
+        keys.append(f"{keys[-1]}|{part}")
+    return keys
+
+
+def words(text):
+    """Event kind words: 'BBQ with friends' -> ['bbq', 'friends']."""
+    return sorted({w for w in _WORD.findall(str(text or "").lower()) if len(w) >= 3 and w not in _STOP})
+
+
+def shrink(total, weight, prior_weight, prior_mean=0.0):
+    """Bayesian average toward prior_mean, clamped to -1..1."""
+    value = (total + prior_weight * prior_mean) / (weight + prior_weight)
+    return max(-1.0, min(1.0, value))
+
+
+def _clamp(x):
+    return max(-1.0, min(1.0, x))
+
+
+# ── self-check of one transition ────────────────────────────────────────
+def _nearest(times, t):
+    """Index of the time nearest t in a sorted list."""
+    i = bisect.bisect_left(times, t)
+    if i <= 0:
+        return 0
+    if i >= len(times):
+        return len(times) - 1
+    return i if times[i] - t < t - times[i - 1] else i - 1
+
+
+def _on_grid(analysis, t):
+    """+1 on a phrase start, +0.2 on a downbeat only, -1 off the grid; times confidence."""
+    downbeats = analysis.get("downbeats") or []
+    if t is None or not downbeats:
+        return None, None
+    tol = max(0.08, 0.1 * (analysis.get("bar_seconds") or 2.0))
+    phrases = analysis.get("phrases") or []
+    down_conf = analysis.get("downbeat_confidence")
+    down_conf = 0.5 if down_conf is None else down_conf
+    if phrases and abs(phrases[_nearest(phrases, t)] - t) <= tol:
+        phrase_conf = analysis.get("phrase_confidence") or 0.0
+        return down_conf * (0.5 + 0.5 * phrase_conf), "phrase"
+    if abs(downbeats[_nearest(downbeats, t)] - t) <= tol:
+        return 0.2 * down_conf, "downbeat"
+    return -down_conf, "off"
+
+
+def check_transition(a, b, technique=None, bars=None, mix_out=None, play_from=None):
+    """Quality of a played transition from a's and b's analyses: -1..1 plus the parts.
+
+    Parts, each -1..1: tempo gap, Camelot fit, loudness jump (replay gain), whether
+    the mix points sat on phrases/downbeats, and how much of the overlap had both
+    tracks at full energy. A cut needs neither matching tempo nor key and has no
+    overlap, so those parts count less or not at all there.
+    """
+    technique = technique or "blend"
+    bars = bars or 16
+    mix_out = mix_out if mix_out is not None else a.get("mix_out")
+    play_from = play_from if play_from is not None else (b.get("mix_in") or 0.0)
+    parts, weights, notes = {}, {}, []
+
+    if a.get("bpm") and b.get("bpm"):
+        pct = abs(a["bpm"] - b["bpm"]) / a["bpm"] * 100
+        parts["tempo"] = _clamp(1 - 2 * (pct - 1) / 7)
+        weights["tempo"] = 0.3 if technique == "cut" else 1.0
+        if pct > 4:
+            notes.append(f"{pct:.0f}% tempo gap")
+    if a.get("camelot") and b.get("camelot"):
+        ok = camelot_compatible(a["camelot"], b["camelot"])
+        parts["key"] = 1.0 if ok else -1.0
+        weights["key"] = 0.3 if technique in ("cut", "echo_out") else 1.0
+        if not ok:
+            notes.append(f"key clash {a['camelot']} -> {b['camelot']}")
+    gain_a, gain_b = a.get("replay_gain"), b.get("replay_gain")
+    if gain_a is None or gain_b is None:
+        gain_a, gain_b = a.get("energy"), b.get("energy")      # dBFS of the loud part
+    if gain_a is not None and gain_b is not None:
+        jump = abs(gain_a - gain_b)
+        parts["loudness"] = _clamp(1 - 2 * (jump - 1) / 5)
+        weights["loudness"] = 0.7
+        if jump > 3:
+            notes.append(f"loudness jump of {jump:.0f} dB")
+    sides = [s for s in (_on_grid(a, mix_out), _on_grid(b, play_from)) if s[0] is not None]
+    if sides:
+        parts["grid"] = sum(s[0] for s in sides) / len(sides)
+        weights["grid"] = 1.0
+        if any(s[1] == "off" for s in sides):
+            notes.append("a mix point missed the downbeat")
+    energy_a, energy_b = a.get("bar_energy") or [], b.get("bar_energy") or []
+    if technique != "cut" and bars > 1 and energy_a and energy_b \
+            and a.get("downbeats") and b.get("downbeats") and mix_out is not None:
+        ia = _nearest(a["downbeats"], mix_out)
+        ib = _nearest(b["downbeats"], play_from)
+        pairs = list(zip(energy_a[ia:ia + bars], energy_b[ib:ib + bars]))
+        if pairs:
+            clash = sum(1 for x, y in pairs if x >= FULL_ENERGY and y >= FULL_ENERGY) / len(pairs)
+            parts["overlap"] = _clamp(1 - 2 * clash)
+            weights["overlap"] = 1.0 if technique == "blend" else 0.5
+            if clash >= 0.5:
+                notes.append("both tracks at full energy for most of the overlap")
+    total = sum(weights.values())
+    if not total:
+        return None
+    score = sum(parts[k] * weights[k] for k in parts) / total
+    return {"score": round(score, 3), "parts": {k: round(v, 3) for k, v in parts.items()}, "notes": notes}
+
+
+# ── the learner ─────────────────────────────────────────────────────────
+class NeutralLearner:
+    """What the planner gets when there is nothing learned yet: every score 0."""
+
+    def __init__(self):
+        self._last_explored = False
+
+    def track_score(self, track_id):
+        return 0.0
+
+    def pair_score(self, a, b):
+        return 0.0
+
+    def technique_score(self, technique, context=None):
+        return 0.0
+
+    def event_preferences(self, kind):
+        return {"playlists": {}, "energy": {}, "observations": 0}
+
+    def should_explore(self, rng):
+        """About EXPLORE_SHARE of the transitions, never two in a row (per learner, so make one per plan)."""
+        if self._last_explored:
+            self._last_explored = False
+            return False
+        self._last_explored = rng.random() < EXPLORE_SHARE
+        return self._last_explored
+
+
+class Learner(NeutralLearner):
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with self._conn() as c:
+            c.executescript(SCHEMA)
+        self._scores = None
+
+    @contextmanager
+    def _conn(self):
+        conn = sqlite3.connect(self.path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    # events
+    def add_events(self, events):
+        """Store validated events. Returns their ids."""
+        ids = []
+        with self._conn() as c:
+            for e in events:
+                cur = c.execute(
+                    "INSERT INTO dj_events (received_at, plan_id, type, track_id, next_track_id, position, "
+                    "value, technique, bars, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (e["received_at"], e.get("plan_id"), e["type"], e.get("track_id"), e.get("next_track_id"),
+                     e.get("position"), None if e.get("value") is None else json.dumps(e["value"]),
+                     e.get("technique"), e.get("bars"), e["at"]))
+                ids.append(cur.lastrowid)
+        self._scores = None
+        return ids
+
+    # scores
+    def _state(self, c, key):
+        row = c.execute("SELECT value FROM dj_state WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def _load(self):
+        """Scores in memory; rebuilt first when events came in since the last rebuild."""
+        if self._scores is not None:
+            return self._scores
+        with self._conn() as c:
+            last = c.execute("SELECT COALESCE(MAX(id), 0) FROM dj_events").fetchone()[0]
+            built = int(self._state(c, "built_upto") or 0)
+        if last != built:
+            self.rebuild()
+        scores = defaultdict(dict)
+        with self._conn() as c:
+            for r in c.execute("SELECT * FROM dj_scores"):
+                scores[r["kind"]][r["key"]] = (r["total"], r["weight"], r["count"], bool(r["explore"]))
+        self._scores = scores
+        return scores
+
+    def _shrunk(self, kind, key, prior):
+        row = self._load()[kind].get(key)
+        return 0.0 if row is None else shrink(row[0], row[1], prior)
+
+    def track_score(self, track_id):
+        return round(self._shrunk("track", str(track_id), PRIOR_TRACK), 3)
+
+    def pair_score(self, a, b):
+        return round(self._shrunk("pair", f"{a}>{b}", PRIOR_PAIR), 3)
+
+    def technique_score(self, technique, context=None):
+        """Backs off from the finest context to the technique alone: each level's
+        mean is the prior of the next finer level."""
+        table = self._load()["technique"]
+        mean = 0.0
+        for key in context_keys(technique, context):
+            row = table.get(key)
+            if row:
+                mean = shrink(row[0], row[1], PRIOR_TECHNIQUE, mean)
+        return round(mean, 3)
+
+    def event_preferences(self, kind):
+        """{'playlists': {name: score}, 'energy': {'low'|'mid'|'high': score}, 'observations': n}
+        from how tracks did in earlier sets whose description shared a word with `kind`."""
+        table = self._load()["pref"]
+        sums = {"playlist": defaultdict(lambda: [0.0, 0.0]), "energy": defaultdict(lambda: [0.0, 0.0])}
+        seen = 0
+        for word in words(kind):
+            for key, (total, weight, count, _) in table.items():
+                w, what, name = key.split("|", 2)
+                if w == word:
+                    sums[what][name][0] += total
+                    sums[what][name][1] += weight
+                    seen += count
+        return {"playlists": {n: round(shrink(t, w, PRIOR_PREF), 3) for n, (t, w) in sums["playlist"].items()},
+                "energy": {n: round(shrink(t, w, PRIOR_PREF), 3) for n, (t, w) in sums["energy"].items()},
+                "observations": seen}
+
+    # rebuild
+    def rebuild(self, now=None, snapshot=False, recheck=False):
+        """Recompute dj_scores from every event. Same events, same tables.
+        snapshot=True (the nightly run) also records what changed since the last snapshot."""
+        now = time.time() if now is None else now
+        with self._conn() as c:
+            events = [dict(r) for r in c.execute("SELECT * FROM dj_events ORDER BY id")]
+            plans = _read_plans(c)
+            analyses = _read_analyses(c, {e[k] for e in events for k in ("track_id", "next_track_id") if e[k]})
+            if recheck:
+                c.execute("DELETE FROM dj_checks")
+            checks = {r["event_id"]: r["score"] for r in c.execute("SELECT event_id, score FROM dj_checks")}
+        for e in events:
+            e["value"] = json.loads(e["value"]) if e["value"] is not None else None
+
+        builder = _Builder(now, plans, analyses, checks)
+        groups = defaultdict(list)
+        for e in events:
+            groups[e["plan_id"]].append(e)
+        for plan_id, group in groups.items():
+            group.sort(key=lambda e: (e["at"], e["id"]))
+            builder.walk(plan_id, group)
+
+        last_id = events[-1]["id"] if events else 0
+        with self._conn() as c:
+            for event_id, (a, b, result) in builder.new_checks.items():
+                c.execute("INSERT OR REPLACE INTO dj_checks VALUES (?, ?, ?, ?, ?, ?)",
+                          (event_id, a, b, result["score"], json.dumps(result), now))
+            c.execute("DELETE FROM dj_scores")
+            for (kind, key), acc in builder.acc.items():
+                c.execute("INSERT INTO dj_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          (kind, key, acc["total"], acc["weight"], acc["count"], acc["last_at"],
+                           int(acc["explore"]), json.dumps(dict(acc["why"]))))
+            c.execute("INSERT OR REPLACE INTO dj_state VALUES ('built_upto', ?)", (str(last_id),))
+            c.execute("INSERT OR REPLACE INTO dj_state VALUES ('built_at', ?)", (str(now),))
+            changes = []
+            if snapshot:
+                snap = {f"{k}|{key}": [round(shrink(acc["total"], acc["weight"], _PRIORS[k]), 3), acc["count"]]
+                        for (k, key), acc in builder.acc.items() if k in ("track", "pair", "technique")}
+                prev = c.execute("SELECT snapshot FROM dj_learn_runs ORDER BY id DESC LIMIT 1").fetchone()
+                changes = _changes(json.loads(prev[0]) if prev else {}, snap, builder.acc, _names(plans))
+                c.execute("INSERT INTO dj_learn_runs (at, events, last_event_id, snapshot, changes) "
+                          "VALUES (?, ?, ?, ?, ?)", (now, len(events), last_id, json.dumps(snap), json.dumps(changes)))
+        self._scores = None
+        return {"events": len(events), "scores": len(builder.acc), "checked": len(builder.new_checks),
+                "changes": changes}
+
+    # the "what I learned" panel
+    def summary(self, now=None, limit=5):
+        now = time.time() if now is None else now
+        self._load()
+        week = now - 7 * 86400
+        with self._conn() as c:
+            total = c.execute("SELECT COUNT(*) FROM dj_events").fetchone()[0]
+            by_type = {r[0]: r[1] for r in c.execute(
+                "SELECT type, COUNT(*) FROM dj_events WHERE at>=? GROUP BY type", (week,))}
+            sets = c.execute("SELECT COUNT(DISTINCT plan_id) FROM dj_events WHERE at>=? AND plan_id IS NOT NULL",
+                             (week,)).fetchone()[0]
+            rows = [dict(r) for r in c.execute("SELECT * FROM dj_scores")]
+            checks = c.execute("SELECT COUNT(*), AVG(score) FROM dj_checks").fetchone()
+            run = c.execute("SELECT at, changes FROM dj_learn_runs ORDER BY id DESC LIMIT 1").fetchone()
+            plans = _read_plans(c)
+            built_at = self._state(c, "built_at")
+        names = _names(plans)
+
+        def scored(kind, min_count=1):
+            out = []
+            for r in rows:
+                if r["kind"] == kind and r["count"] >= min_count:
+                    out.append((shrink(r["total"], r["weight"], _PRIORS[kind]), r))
+            return sorted(out, key=lambda x: -x[0])
+
+        def pair_item(s, r):
+            a, b = r["key"].split(">")
+            return {"from": int(a), "to": int(b), "from_name": names.get(int(a)), "to_name": names.get(int(b)),
+                    "score": round(s, 3), "count": r["count"], "explored": bool(r["explore"]),
+                    "why": _why_text(json.loads(r["why"]))}
+
+        pairs = scored("pair")
+        techniques = [(s, r) for s, r in scored("technique", 2) if "|" not in r["key"] or r["key"].count("|") == 1]
+        sentences = []
+        if total == 0:
+            sentences.append("Nothing learned yet: play a set and I start learning from what you skip, replay and say.")
+        else:
+            sentences.append(f"This week: {sets} set(s), {sum(by_type.values())} things noticed "
+                             f"({by_type.get('skip', 0)} skips, {by_type.get('feedback', 0)} times you told me "
+                             f"good or bad, {by_type.get('transition_end', 0)} mixes played out).")
+        if checks[0]:
+            sentences.append(f"I checked {checks[0]} of my own mixes; average quality {checks[1]:+.2f} on -1..1.")
+        for s, r in pairs[:2]:
+            if s > 0.15:
+                p = pair_item(s, r)
+                sentences.append(f"{_label(p['from'], names)} into {_label(p['to'], names)} works ({p['why']}).")
+        for s, r in pairs[::-1][:2]:
+            if s < -0.15:
+                p = pair_item(s, r)
+                sentences.append(f"{_label(p['from'], names)} into {_label(p['to'], names)} does not ({p['why']}).")
+        for s, r in techniques[:2]:
+            if s > 0.15:
+                sentences.append(f"{_technique_text(r['key'])} works well ({_why_text(json.loads(r['why']))}).")
+        promoted = [pair_item(s, r) for s, r in pairs if r["explore"] and s > 0.2]
+        if promoted:
+            sentences.append(f"{len(promoted)} experiment(s) paid off and now get picked on their own.")
+        return {
+            "events": {"total": total, "this_week": sum(by_type.values()), "by_type_this_week": by_type},
+            "sets_this_week": sets,
+            "top_pairs": [pair_item(s, r) for s, r in pairs[:limit] if s > 0],
+            "bottom_pairs": [pair_item(s, r) for s, r in pairs[::-1][:limit] if s < 0],
+            "techniques": [{"technique": r["key"], "label": _technique_text(r["key"]), "score": round(s, 3),
+                            "count": r["count"]} for s, r in techniques[:limit]],
+            "promoted": promoted[:limit],
+            "self_check": {"checked": checks[0], "average": round(checks[1], 3) if checks[1] is not None else None},
+            "changes": json.loads(run["changes"]) if run else [],
+            "last_nightly": run["at"] if run else None,
+            "built_at": float(built_at) if built_at else None,
+            "sentences": sentences,
+        }
+
+
+_PRIORS = {"track": PRIOR_TRACK, "pair": PRIOR_PAIR, "technique": PRIOR_TECHNIQUE, "pref": PRIOR_PREF}
+
+
+def load_learner(store_path):
+    """The planner's entry point. Never raises: a missing or broken db gives a neutral learner."""
+    try:
+        if not store_path or not os.path.exists(store_path):
+            return NeutralLearner()
+        learner = Learner(store_path)
+        learner._load()
+        return learner
+    except Exception:
+        return NeutralLearner()
+
+
+# ── reading the rest of dj.db ───────────────────────────────────────────
+def _read_plans(c):
+    """dj_plans is the planner's table; it may not exist yet."""
+    try:
+        rows = c.execute("SELECT plan_id, request, plan FROM dj_plans").fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    plans = {}
+    for r in rows:
+        try:
+            plan = json.loads(r["plan"]) if r["plan"] else {}
+            request = json.loads(r["request"]) if r["request"] else {}
+        except (TypeError, ValueError):
+            continue
+        plan["_request"] = request if isinstance(request, dict) else {}
+        plans[r["plan_id"]] = plan
+    return plans
+
+
+def _read_analyses(c, track_ids):
+    try:
+        out = {}
+        ids = list(track_ids)
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            for r in c.execute(f"SELECT track_id, data FROM analysis WHERE track_id IN "
+                               f"({', '.join('?' * len(chunk))})", chunk):
+                out[r["track_id"]] = json.loads(r["data"])
+        return out
+    except sqlite3.OperationalError:
+        return {}
+
+
+def _names(plans):
+    names = {}
+    for plan in plans.values():
+        for t in plan.get("tracks") or []:
+            if isinstance(t, dict) and t.get("track_id") is not None:
+                label = " - ".join(x for x in (t.get("artist"), t.get("title")) if x)
+                if label:
+                    names[t["track_id"]] = label
+    return names
+
+
+def _label(track_id, names):
+    return f"\"{names[track_id]}\"" if track_id in names else f"track {track_id}"
+
+
+def _why_text(why):
+    top = sorted(why.items(), key=lambda kv: -kv[1])[:3]
+    return ", ".join(f"{reason} x{n}" if n > 1 else reason for reason, n in top) or "no details"
+
+
+def _technique_text(key):
+    parts = key.split("|")
+    text = parts[0].replace("_", " ")
+    labels = {"gap": "bpm gap {}%", "key": "key {}", "step": "energy {}", "phase": "in the {}"}
+    extra = []
+    for p in parts[1:]:
+        name, _, value = p.partition(":")
+        if value != "?":
+            extra.append(labels.get(name, "{}").format(value))
+    return text + (" with " + ", ".join(extra) if extra else "")
+
+
+def _changes(prev, snap, acc, names):
+    """Plain sentences for scores that moved at least 0.15 since the last nightly run."""
+    moved = []
+    for key, (score, count) in snap.items():
+        before = prev.get(key, [0.0, 0])[0]
+        kind, rest = key.split("|", 1)
+        if kind == "technique" and rest.count("|") > 1:
+            continue                    # the finest contexts are too many to list
+        if abs(score - before) >= 0.15:
+            moved.append((abs(score - before), key, before, score))
+    moved.sort(reverse=True)
+    out = []
+    for _, key, before, score in moved[:8]:
+        kind, rest = key.split("|", 1)
+        why = _why_text(dict(acc[(kind, rest)]["why"]))
+        if kind == "pair":
+            a, b = (int(x) for x in rest.split(">"))
+            what = f"{_label(a, names)} into {_label(b, names)}"
+        elif kind == "track":
+            what = _label(int(rest), names)
+        else:
+            what = _technique_text(rest)
+        direction = "went up" if score > before else "went down"
+        out.append(f"{what} {direction} from {before:+.2f} to {score:+.2f} because of: {why}.")
+    return out
+
+
+# ── turning events into evidence ────────────────────────────────────────
+class _Builder:
+    def __init__(self, now, plans, analyses, checks):
+        self.now = now
+        self.plans = plans
+        self.analyses = analyses
+        self.checks = checks            # event_id -> cached self-check score
+        self.new_checks = {}            # event_id -> (a, b, result) computed this time
+        self.acc = defaultdict(lambda: {"total": 0.0, "weight": 0.0, "count": 0, "last_at": None,
+                                        "explore": False, "why": Counter()})
+
+    def add(self, kind, key, value, weight, at, reason, explore=False, plan_words=()):
+        weight *= 0.5 ** (max(0.0, self.now - at) / (HALF_LIFE_DAYS * 86400))
+        if explore and value > 0:
+            weight *= EXPLORE_BONUS
+        for k in ([key] if isinstance(key, str) else key):
+            acc = self.acc[(kind, k)]
+            acc["total"] += value * weight
+            acc["weight"] += weight
+            acc["count"] += 1
+            acc["last_at"] = max(acc["last_at"] or at, at)
+            acc["explore"] = acc["explore"] or explore
+            acc["why"][reason] += 1
+
+    # plan lookups
+    def _plan_track(self, plan, track_id):
+        for i, t in enumerate(plan.get("tracks") or []):
+            if isinstance(t, dict) and t.get("track_id") == track_id:
+                return i, t
+        return None, None
+
+    def _phase_at(self, plan, set_time):
+        phases = (plan.get("event") or {}).get("phases") or []
+        if set_time is None or not phases:
+            return None
+        end = 0.0
+        for p in phases:
+            end += (p.get("minutes") or 0) * 60
+            if set_time < end:
+                return p.get("name")
+        return phases[-1].get("name")
+
+    def transition_info(self, plan, a, b, event=None):
+        """(technique, bars, context, explore, planned) for a -> b from the event, the plan and the analyses."""
+        _, ta = self._plan_track(plan, a)
+        _, tb = self._plan_track(plan, b)
+        planned = (ta or {}).get("transition") or {}
+        technique = (event or {}).get("technique") or planned.get("technique") or "blend"
+        bars = (event or {}).get("bars") or planned.get("bars") or 16
+        an_a, an_b = self.analyses.get(a) or {}, self.analyses.get(b) or {}
+        gap = None
+        if an_a.get("bpm") and an_b.get("bpm"):
+            gap = abs(an_a["bpm"] - an_b["bpm"]) / an_a["bpm"] * 100
+        elif ta and tb and ta.get("bpm") and tb.get("bpm"):
+            gap = abs(ta["bpm"] - tb["bpm"]) / ta["bpm"] * 100
+        key_ok = planned.get("key_ok")
+        if an_a.get("camelot") and an_b.get("camelot"):
+            key_ok = camelot_compatible(an_a["camelot"], an_b["camelot"])
+        step = None
+        if ta and tb and isinstance(ta.get("energy"), (int, float)) and isinstance(tb.get("energy"), (int, float)):
+            step = tb["energy"] - ta["energy"]
+        context = {"bpm_gap_pct": gap, "key_ok": key_ok, "energy_step": step,
+                   "phase": self._phase_at(plan, (tb or {}).get("set_time"))}
+        return technique, bars, context, bool(planned.get("explore")), ta, tb
+
+    def plan_words(self, plan):
+        req = plan.get("_request") or {}
+        return words(f"{(plan.get('event') or {}).get('title') or ''} {req.get('text') or ''}")
+
+    def track_evidence(self, plan, track_id, value, weight, at, reason):
+        self.add("track", str(track_id), value, weight, at, reason)
+        _, t = self._plan_track(plan, track_id)
+        if not t:
+            return
+        keys = []
+        energy = t.get("energy")
+        bucket = None
+        if isinstance(energy, (int, float)):
+            bucket = "low" if energy < 0.4 else "mid" if energy < 0.7 else "high"
+        for w in self.plan_words(plan):
+            if t.get("playlist"):
+                keys.append(f"{w}|playlist|{t['playlist']}")
+            if bucket:
+                keys.append(f"{w}|energy|{bucket}")
+        if keys:
+            self.add("pref", keys, value, weight, at, reason)
+
+    def transition_evidence(self, plan, a, b, value, weight, at, reason, event=None, technique_weight=None):
+        technique, _, context, explore, _, _ = self.transition_info(plan, a, b, event)
+        self.add("pair", f"{a}>{b}", value, weight, at, reason, explore)
+        if technique_weight is None:
+            technique_weight = weight
+        if technique_weight:
+            self.add("technique", context_keys(technique, context), value, technique_weight, at, reason, explore)
+
+    def self_check(self, plan, event):
+        a, b = event["track_id"], event["next_track_id"]
+        if event["id"] in self.checks:
+            return self.checks[event["id"]]
+        an_a, an_b = self.analyses.get(a), self.analyses.get(b)
+        if not an_a or not an_b:
+            return None                 # tried again once both tracks are analysed
+        technique, bars, _, _, ta, tb = self.transition_info(plan, a, b, event)
+        result = check_transition(an_a, an_b, technique, bars,
+                                  mix_out=event.get("position") if event.get("position") is not None
+                                  else (ta or {}).get("mix_out"),
+                                  play_from=(tb or {}).get("play_from"))
+        if result is None:
+            return None
+        self.new_checks[event["id"]] = (a, b, result)
+        self.checks[event["id"]] = result["score"]
+        return result["score"]
+
+    def walk(self, plan_id, events):
+        plan = self.plans.get(plan_id) or {}
+        current = None
+        open_mix = {}                   # (a, b) -> transition_start event
+        mixed_in = {}                   # b -> (a, transition end time)
+        level = None
+        last_nudge = None
+        for e in events:
+            kind, t, at = e["type"], e["track_id"], e["at"]
+            duration = (self.analyses.get(t) or {}).get("duration")
+            if kind == "track_start":
+                current = t
+            elif kind == "track_end":
+                if e["position"] is None or not duration or e["position"] >= 0.5 * duration:
+                    self.track_evidence(plan, t, 0.5, 1.0, at, "played through")
+            elif kind == "skip":
+                pos = e["position"]
+                frac = pos / duration if pos is not None and duration else None
+                early = pos is not None and (pos < 45 or (frac is not None and frac < 0.25))
+                if pos is None:
+                    self.track_evidence(plan, t, -0.6, 1.0, at, "skipped")
+                elif early:
+                    self.track_evidence(plan, t, -1.0, 1.0, at, "skipped early")
+                elif frac is None or frac < 0.75:
+                    self.track_evidence(plan, t, -0.6, 1.0, at, "skipped midway")
+                else:
+                    self.track_evidence(plan, t, -0.1, 0.5, at, "skipped near the end")
+                during = [k for k in open_mix if t in k]
+                for a, b in during:
+                    self.transition_evidence(plan, a, b, -1.0, 1.5, at, "skipped during the mix",
+                                             open_mix.pop((a, b)), technique_weight=1.0)
+                if not during and early and t in mixed_in and at - mixed_in[t][1] < 90:
+                    self.transition_evidence(plan, mixed_in[t][0], t, -0.5, 0.5, at, "skipped soon after the mix",
+                                             technique_weight=0)
+            elif kind == "transition_start":
+                open_mix[(t, e["next_track_id"])] = e
+                score = self.self_check(plan, e)
+                if score is not None:
+                    self.transition_evidence(plan, t, e["next_track_id"], score, W_SELF_CHECK, at, "self-check", e)
+            elif kind == "transition_end":
+                b = e["next_track_id"]
+                start = open_mix.pop((t, b), None)
+                self.transition_evidence(plan, t, b, 0.3, 1.0, at, "mix played out", start or e)
+                mixed_in[b] = (t, at)
+                current = b
+            elif kind == "feedback":
+                v = e["value"]
+                v = 1.0 if v == "good" else -1.0 if v == "bad" else float(v)
+                reason = "you said good" if v > 0 else "you said bad" if v < 0 else "you said so-so"
+                if e["next_track_id"] is not None:
+                    self.transition_evidence(plan, t, e["next_track_id"], v, W_SAID, at, reason, e)
+                else:
+                    self.track_evidence(plan, t, v, W_SAID, at, reason)
+            elif kind == "volume":
+                new = float(e["value"])
+                if level is not None and abs(new - level) >= 0.05:
+                    up = new > level
+                    if open_mix:
+                        a, b = list(open_mix)[-1]
+                        if up:
+                            self.transition_evidence(plan, a, b, 0.2, 0.3, at, "volume up during the mix",
+                                                     technique_weight=0)
+                        else:
+                            self.transition_evidence(plan, a, b, -0.5, 0.7, at, "volume down during the mix")
+                    else:
+                        who = t if t is not None else current
+                        if who is not None:
+                            self.track_evidence(plan, who, 0.3 if up else -0.3, 0.5, at,
+                                                "volume turned up" if up else "volume turned down")
+                level = new
+            elif kind == "replay":
+                self.track_evidence(plan, t, 1.0, 1.5, at, "replayed")
+            elif kind == "nudge":
+                who = t if t is not None else current
+                if who is not None:
+                    self.track_evidence(plan, who, -0.2, 0.3, at, "nudged while it played")
+                last_nudge = at
+            elif kind == "replan":
+                who = t if t is not None else current
+                if who is not None and (last_nudge is None or at - last_nudge > 15):
+                    self.track_evidence(plan, who, -0.2, 0.3, at, "re-planned while it played")
