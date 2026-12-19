@@ -1,0 +1,127 @@
+"""Resident DJ view: the player carries the view, its scripts are served, and
+the mixing maths and the real engine pass their browser test pages.
+
+The browser pages (tests/js/) need a Chromium binary. The image has none, so
+there they skip; set DJ_TEST_CHROME to a chrome or chrome-headless-shell to
+run them anywhere else (Playwright's download in ~/.cache/ms-playwright is
+found by itself)."""
+import glob
+import importlib.util
+import os
+import shutil
+import subprocess
+
+import pytest
+
+_JS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js")
+
+
+# ── the view in the player ───────────────────────────────────────────────
+def test_player_has_the_dj_view(client):
+    html = client.get("/").get_data(as_text=True)
+    assert 'data-view="dj"' in html and ">Resident DJ<" in html          # sidebar entry
+    assert 'id="dj-view"' in html                                          # the partial is included
+    assert "Describe the evening or event" in html
+    assert "dj:'Resident DJ'" in html                                      # page title, same name as the button
+    for name in ("dj_core.js", "dj_engine.js", "dj_view.js"):
+        assert f"/dj/assets/{name}" in html
+
+
+@pytest.mark.parametrize("name, marker", [
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_view.js", "/api/dj/plan"),
+])
+def test_dj_scripts_are_served(client, name, marker):
+    resp = client.get(f"/dj/assets/{name}")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/javascript"
+    assert resp.headers["Cache-Control"] == "no-cache"
+    assert marker in resp.get_data(as_text=True)
+
+
+def test_minutes_field_allows_what_the_planner_allows(client):
+    import re
+    from dj import planner
+    html = client.get("/").get_data(as_text=True)
+    field = re.search(r'<input id="dj-minutes"[^>]*>', html).group(0)
+    assert f'max="{planner.MAX_MINUTES}"' in field and 'min="10"' in field
+
+
+def _asset(name):
+    return open(os.path.join(os.path.dirname(_JS_DIR), "..", "templates", "dj", name), encoding="utf-8").read()
+
+
+def test_space_and_media_keys_pause_the_set_instead_of_ending_it():
+    view, engine = _asset("dj_view.js"), _asset("dj_engine.js")
+    # a capture-phase key handler on document runs before the player's own space handler
+    assert "engine.togglePause();\n}, true);" in view and "e.stopPropagation()" in view
+    assert "setActionHandler('play', ours ? () => engine.resume()" in view
+    for method in ("pause() {", "resume() {", "togglePause() {"):
+        assert method in engine
+    assert "this.ctx.suspend()" in engine and "this.paused) return;" in engine
+
+
+def test_the_view_shows_what_the_dj_learned(client):
+    assert 'id="dj-learned"' in client.get("/").get_data(as_text=True)
+    assert "fetch('/api/dj/learned')" in _asset("dj_view.js")
+
+
+def test_a_broken_stream_is_an_error_event_not_a_skip():
+    from dj import learning
+    js = open(os.path.join(os.path.dirname(_JS_DIR), "..", "templates", "dj", "dj_engine.js"), encoding="utf-8").read()
+    assert "emit('error', { track_id: bad.track_id, value: 'stream failed' })" in js
+    assert "emit('skip', { track_id: bad.track_id" not in js
+    assert "error" in learning.EVENT_TYPES
+
+
+@pytest.mark.parametrize("name", ["view.html", "crontab", "player.html", "..%2Fplayer.html", "nope.js"])
+def test_only_the_dj_scripts_are_served(client, name):
+    assert client.get(f"/dj/assets/{name}").status_code == 404
+
+
+# ── the browser pages ────────────────────────────────────────────────────
+def _chrome():
+    candidates = [os.environ.get("DJ_TEST_CHROME")]
+    candidates += [shutil.which(n) for n in ("chrome-headless-shell", "chromium", "chromium-browser", "google-chrome", "chrome")]
+    home = os.path.expanduser("~/.cache/ms-playwright")
+    candidates += sorted(glob.glob(f"{home}/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell"))
+    candidates += sorted(glob.glob(f"{home}/chromium-*/chrome-linux*/chrome"))
+    for path in candidates:
+        if not path or not os.path.exists(path):
+            continue
+        try:   # a binary that cannot start (missing system libraries) counts as absent
+            if subprocess.run([path, "--headless", "--no-sandbox", "--version"], capture_output=True, timeout=20).returncode == 0:
+                return path
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+@pytest.fixture(scope="module")
+def chrome():
+    path = _chrome()
+    if not path:
+        pytest.skip("no runnable Chromium for the browser test pages")
+    return path
+
+
+def _run_page(chrome, page, timeout):
+    spec = importlib.util.spec_from_file_location("dj_run_page", os.path.join(_JS_DIR, "run_page.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.run_page(chrome, os.path.join(_JS_DIR, page), timeout)
+
+
+def test_dj_maths_in_a_browser(chrome):
+    """Beat grids, alignment, tempo, phase lock, technique curves, and the
+    curves rendered on an OfflineAudioContext (steps on the downbeat sample)."""
+    result = _run_page(chrome, "dj_core_test.html", 60)
+    assert result.startswith("PASS"), result
+
+
+def test_dj_engine_mixes_in_a_browser(chrome):
+    """The real engine mixing two click tracks in real time: beats of both
+    decks line up in the recorded audio, both run at the transition tempo,
+    a broken stream is dropped, Skip mixes early, and a mix whose grid
+    breaks halfway is rescued without a gap. About two minutes."""
+    result = _run_page(chrome, "dj_engine_test.html", 300)
+    assert result.startswith("PASS"), result

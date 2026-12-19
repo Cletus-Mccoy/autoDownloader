@@ -51,6 +51,34 @@ LOCAL_IMPORT_DIR = os.getenv("LOCAL_IMPORT_DIR", "/app/import")
 
 LOCAL_TRAIN_FOLDERS = os.getenv("LOCAL_TRAIN_FOLDERS", "").strip()
 
+# Resident DJ track analysis (scripts/dj_analyze.py) as a nightly step, after
+# the library rescan so tonight's downloads are included: "off" (default) or
+# "on". DJ_ANALYZE_NIGHTLY_LIMIT caps tracks per night (20-50 s each on a
+# 4-core box with half the cores),
+# so a big library drains over several nights.
+DJ_ANALYZE_NIGHTLY = os.getenv("DJ_ANALYZE_NIGHTLY", "off").strip().lower()
+DJ_ANALYZE_NIGHTLY_LIMIT = os.getenv("DJ_ANALYZE_NIGHTLY_LIMIT", "100")
+
+
+def dj_analyze_argv():
+    """The nightly DJ analysis command, or None when it is off."""
+    if DJ_ANALYZE_NIGHTLY not in ("on", "true", "1", "yes"):
+        return None
+    return [sys.executable, "/app/scripts/dj_analyze.py", "--limit", str(DJ_ANALYZE_NIGHTLY_LIMIT)]
+
+
+# Resident DJ learning (scripts/dj_learn.py) as a nightly step, after the DJ
+# analysis so mixes of freshly analysed tracks get their self-check: "off"
+# (default) or "on". Cheap: it touches nothing but dj.db.
+DJ_LEARN_NIGHTLY = os.getenv("DJ_LEARN_NIGHTLY", "off").strip().lower()
+
+
+def dj_learn_argv():
+    """The nightly DJ learning command, or None when it is off."""
+    if DJ_LEARN_NIGHTLY not in ("on", "true", "1", "yes"):
+        return None
+    return [sys.executable, "/app/scripts/dj_learn.py"]
+
 
 def local_train_argv():
     """The nightly local-folder training command, or None when no folders are configured.
@@ -71,7 +99,7 @@ def local_import_argv():
 # sys.executable, never a bare "python3": cron runs this with PATH=/usr/bin:/bin,
 # where python3 is Debian's 3.13 with no packages. The 2026-09-17 03:00 run
 # died in all three steps with ModuleNotFoundError that way.
-def _step(name, argv, log):
+def _step(name, argv, log, timeout=None):
     """Run one pipeline step. Returns True on success.
 
     Sorter failures are logged and stepped over: a broken model or expired
@@ -80,7 +108,11 @@ def _step(name, argv, log):
     log.write(f"\n{'=' * 60}\n{name}\n{'=' * 60}\n")
     log.flush()
     try:
-        proc = subprocess.run(argv, stdout=log, stderr=log)
+        proc = subprocess.run(argv, stdout=log, stderr=log, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log.write(f"\n{name} stopped after {timeout} s\n")
+        log.flush()
+        return False
     except Exception as e:
         log.write(f"\n{name} could not start: {e}\n")
         log.flush()
@@ -134,6 +166,15 @@ def run_downloader():
         default_library().scan()
     except Exception as e:
         print(f"library rescan failed: {e}")
+    argv = dj_analyze_argv()
+    if argv:
+        with open(log_file, "a") as f:
+            # a hung track or download must not keep the scheduler busy until the next night
+            _step("Analysing tracks for the DJ", argv, f, timeout=int(DJ_ANALYZE_NIGHTLY_LIMIT) * 120 + 900)
+    argv = dj_learn_argv()
+    if argv:
+        with open(log_file, "a") as f:
+            _step("DJ learning from your feedback", argv, f, timeout=3600)
 
 
 if __name__ == "__main__":
