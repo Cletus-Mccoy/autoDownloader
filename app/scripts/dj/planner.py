@@ -57,10 +57,16 @@ _SYNONYMS = {
     "techno": {"techno"}, "house": {"house"}, "disco": {"disco", "funky", "funk"},
     "funk": {"funky", "disco"}, "rock": {"rock", "punk", "metal", "indie", "stoner"},
     "trance": {"trance", "euro"}, "garage": {"garage"}, "jazz": {"jazz", "jazzy"},
-    "chill": {"chillout", "lo", "fi", "downtempo"}, "lofi": {"lo", "fi"},
+    "lofi": {"lo", "fi", "downtempo"}, "downtempo": {"downtempo", "chillout"},
     "hardcore": {"hardcore", "harcore", "gabber"}, "gabber": {"gabber"},
     "latin": {"latino"}, "latino": {"latino"}, "pop": {"pop", "commercieel"},
 }
+
+
+# Words that say nothing about a genre; "chill" is a mood (handled by _CALM), not a playlist.
+_STOP = {"a", "an", "and", "the", "to", "of", "on", "in", "at", "for", "with", "then", "up", "it", "is",
+         "my", "me", "we", "some", "bit", "start", "end", "set", "music", "songs", "tracks", "night",
+         "other", "ish", "s", "chill", "chilled", "minutes", "hours", "hour", "min"}
 
 
 def _tokens(text):
@@ -73,10 +79,11 @@ def match_playlists(words, playlists):
     """Playlists whose name shares a word (or a synonym) with `words`."""
     wanted = set()
     for word in _tokens(" ".join(words) if isinstance(words, (list, tuple, set)) else words):
-        wanted |= _SYNONYMS.get(word, {word})
+        if word not in _STOP and not word.isdigit():
+            wanted |= _SYNONYMS.get(word, {word})
     found = []
     for name in playlists:
-        if _tokens(name) & wanted and name not in found:
+        if (_tokens(name) - _STOP) & wanted and name not in found:
             found.append(name)
     return found
 

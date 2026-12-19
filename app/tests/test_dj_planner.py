@@ -60,6 +60,9 @@ def test_match_playlists_knows_synonyms():
     assert planner.match_playlists("disco and funk", names) == ["Disco_funky_jazzy_groove_house"]
     assert "House" in planner.match_playlists("house", names)
     assert planner.match_playlists("polka", names) == []
+    lofi = names + ["lo-fi hip-hop downtempo and chillout Ish", "Future_deep_and_other_house"]
+    assert planner.match_playlists("chill start and then build up to a peak", lofi) == []   # mood, not genre
+    assert planner.match_playlists("some lofi", lofi) == ["lo-fi hip-hop downtempo and chillout Ish"]
 
 
 def test_normalize_event_clamps_scales_and_drops_unknown_playlists():
