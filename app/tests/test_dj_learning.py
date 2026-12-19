@@ -465,6 +465,26 @@ def test_error_events_are_stored_but_never_scored(tmp_path):
     assert learner.summary(now=NOW)["events"]["by_type_this_week"]["error"] == 2
 
 
+def test_a_rescued_mix_gives_no_evidence(tmp_path):
+    """The engine lost the beat match and finished as an echo out: the grid failed, not the listener's taste.
+    A rescued mix scores exactly like a mix that started and never got its "played out" credit."""
+    def start(a, b, at):
+        return _ev(plan_id="p-1", at=at, type="transition_start", track_id=a, next_track_id=b, technique="blend", bars=16)
+    _, rescued = _setup(tmp_path / "rescued")
+    rescued.add_events([start(2, 3, NOW - 200),
+                        _ev(plan_id="p-1", at=NOW - 199, type="error", track_id=2, next_track_id=3, value="mix rescued",
+                            technique="blend", bars=16),
+                        _ev(plan_id="p-1", at=NOW - 198, type="transition_end", track_id=2, next_track_id=3)])
+    _, started = _setup(tmp_path / "started")
+    started.add_events([start(2, 3, NOW - 200)])
+    _, played = _setup(tmp_path / "played")
+    played.add_events([start(2, 3, NOW - 200),
+                       _ev(plan_id="p-1", at=NOW - 198, type="transition_end", track_id=2, next_track_id=3)])
+    assert rescued.pair_score(2, 3) == started.pair_score(2, 3) < played.pair_score(2, 3)
+    rescued.rebuild(now=NOW)
+    assert Learner(rescued.path).pair_score(2, 3) == started.pair_score(2, 3)
+
+
 def test_old_plans_that_never_played_are_pruned(tmp_path):
     path, learner = _setup(tmp_path)              # plan p-1 has events below
     learner.add_events(_set_events())
