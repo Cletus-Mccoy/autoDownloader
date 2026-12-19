@@ -81,9 +81,15 @@ MAX_GAP = 45.0                  # seconds without agreeing hashes that split one
 MIN_INLIERS = 12
 MIN_SECONDS = 6.0
 MIN_CONFIDENCE = 0.3
+RUNNER_UP_EXCLUDE = 2.0         # seconds: lines this close to the found one are the found one
+TRIM_BIN = 1.0                  # seconds per density bin when trimming the ends of a play
+TRIM_SHARE = 0.08               # ends thinner than this share of the play's typical density are chance
+                                # (in a blend both tracks share the peaks, so real ends thin out too)
 
 BANDS = {"low": (20.0, 200.0), "mid": (200.0, 2000.0), "high": (2000.0, 1e9)}
 PRESENT = 0.06                  # a track is audible when a band's gain is above ~ -24 dB of its own level
+LOW_ON = 0.3                    # the low band counts as playing from ~ -10 dB: kicks and basslines of
+                                # beat-matched tracks look alike, so a faint low is no proof
 BAND_SHARE = 0.05               # bands holding less of a track's energy than this are too thin to judge
 LONG_BLEND_BARS = 16
 LEARNER_TECHNIQUE = {"cut": "cut", "bass_swap": "bass_swap", "short_blend": "blend", "long_blend": "blend"}
@@ -346,7 +352,9 @@ class FingerprintIndex:
 
 # ── finding tracks in a mix ─────────────────────────────────────────────
 def _hough(tm, tt, speeds):
-    """Best (speed, offset, votes) for track_time = speed * mix_time + offset."""
+    """Best (speed, offset, votes, accumulator) for track_time = speed * mix_time + offset.
+    The accumulator (speed x offset bin, neighbouring bins summed) and its first
+    offset are returned too, so the runner-up line can be measured."""
     b = tt[None, :] - speeds[:, None] * tm[None, :]
     lo = math.floor(float(b.min()) / OFFSET_BIN)
     cells = (np.floor(b / OFFSET_BIN) - lo).astype(np.int64)
@@ -355,7 +363,34 @@ def _hough(tm, tt, speeds):
     counts = np.bincount(flat, minlength=len(speeds) * n_bins).reshape(len(speeds), n_bins)
     pair = counts[:, :-1] + counts[:, 1:]              # neighbouring bins: a peak on a bin edge is not split
     si, bi = np.unravel_index(int(np.argmax(pair)), pair.shape)
-    return float(speeds[si]), (lo + bi + 1) * OFFSET_BIN, int(pair[si, bi])
+    return float(speeds[si]), (lo + bi + 1) * OFFSET_BIN, int(pair[si, bi]), (pair, lo)
+
+
+def _runner_up(accumulator, speeds, speed, offset, mid):
+    """Votes of the best line that is not the found one: lines within RUNNER_UP_EXCLUDE
+    seconds of it in the middle of the play are the same line at another speed."""
+    pair, lo = accumulator
+    centres = (lo + np.arange(pair.shape[1]) + 1) * OFFSET_BIN
+    same = offset + (speed - speeds) * mid                     # the found line's offset at each speed
+    near = np.abs(centres[None, :] - same[:, None]) <= RUNNER_UP_EXCLUDE
+    rest = np.where(near, 0, pair)
+    return int(rest.max()) if rest.size else 0
+
+
+def _trim(times, seconds=TRIM_BIN):
+    """Drop thin ends of a run of agreeing hashes: chance matches on the same line
+    trail a real play, but at a small fraction of its density."""
+    if len(times) < 4:
+        return times
+    edges = np.arange(times[0], times[-1] + seconds, seconds)
+    counts = np.histogram(times, bins=np.append(edges, edges[-1] + seconds))[0].astype(float)
+    smooth = np.convolve(counts, np.ones(3) / 3, mode="same")
+    level = TRIM_SHARE * float(np.median(smooth[smooth > 0]))
+    dense = np.nonzero(smooth >= level)[0]
+    if not len(dense):
+        return times
+    first, last = edges[dense[0]], edges[dense[-1]] + seconds
+    return times[(times >= first) & (times <= last)]
 
 
 def _fit_line(tm, tt, speed, offset, tolerances):
@@ -378,7 +413,8 @@ def find_segments(index, hashes, frames, bins, min_inliers=MIN_INLIERS,
     Each: track_id, start/end (mix seconds of the first/last agreeing hash),
     speed (track seconds per mix second: 1.03 = played 3% faster), offset,
     pitch (frequency ratio: equals speed without key lock, 1.0 with it),
-    inliers, noise (agreeing hashes expected by chance) and a rough confidence.
+    inliers, votes (hashes on the found line, 1 s wide), noise (votes of the best
+    other line) and a confidence from their contrast: 2:1 gives 0.33, 4:1 0.6, 10:1 0.82.
     """
     params = index.params
     qi, track, tt_f, kt = index.lookup(hashes)
@@ -398,16 +434,15 @@ def find_segments(index, hashes, frames, bins, min_inliers=MIN_INLIERS,
             continue
         sel = order[s0:s0 + count]
         x, y = tm[sel], tt[sel]
-        speed, offset, _ = _hough(x, y, speeds)
+        speed, offset, votes, accumulator = _hough(x, y, speeds)
         speed, offset, inl = _fit_line(x, y, speed, offset, (OFFSET_BIN, 2 * tol, tol))
         if inl.sum() < min_inliers:
             continue
-        # one play per track: the longest run of agreeing hashes without a long gap
+        # one play per track: the longest run of agreeing hashes without a long gap, thin ends cut off
         times = np.sort(x[inl])
         cuts = np.nonzero(np.diff(times) > MAX_GAP)[0]
-        runs = np.split(times, cuts + 1)
-        run = max(runs, key=len)
-        window = (x >= run[0] - 2.0) & (x <= run[-1] + 2.0)
+        run = _trim(max(np.split(times, cuts + 1), key=len))
+        window = (x >= run[0] - tol) & (x <= run[-1] + tol)
         speed, offset, inl_w = _fit_line(x[window], y[window], speed, offset, (2 * tol, tol))
         n_in = int(inl_w.sum())
         if n_in < min_inliers:
@@ -415,16 +450,19 @@ def find_segments(index, hashes, frames, bins, min_inliers=MIN_INLIERS,
         start, end = float(x[window][inl_w].min()), float(x[window][inl_w].max())
         if end - start < min_seconds:
             continue
-        track_seconds = float(index.tracks.get(int(track_id), {}).get("duration") or 600.0)
-        noise = int(window.sum()) * 2 * tol / (track_seconds + (end - start) + 2 * tol)
-        confidence = max(0.0, (n_in - noise) / (n_in + 2 * noise + 10))
+        # Chance matches are not random in time (music sits on a beat grid), so the
+        # noise level is measured, not assumed: the votes of the best other line.
+        runner = _runner_up(accumulator, speeds, speed, offset, (start + end) / 2)
+        ratio = votes / max(runner, 1)
+        confidence = max(0.0, (ratio - 1) / (ratio + 1))
         if confidence < min_confidence:
             continue
+        noise = runner
         ratio = km[sel][window][inl_w] / np.maximum(kt[sel][window][inl_w], 1e-6)
         pitch = float(np.median(ratio)) if len(ratio) else 1.0
         found.append({"track_id": int(track_id), "start": round(start, 3), "end": round(end, 3),
                       "speed": round(speed, 5), "offset": round(offset, 4), "pitch": round(pitch, 4),
-                      "inliers": n_in, "noise": round(noise, 2), "confidence": round(confidence, 3),
+                      "inliers": n_in, "votes": votes, "noise": noise, "confidence": round(confidence, 3),
                       "track_from": round(speed * start + offset, 3), "track_to": round(speed * end + offset, 3)})
     # The same recording twice in the library (or a radio edit next to the extended
     # mix) matches the same stretch of the mix: keep the stronger, name the other.
@@ -631,7 +669,9 @@ def _measure(mix_spec, a, b, spec_a, spec_b, analysis_a, bar, params):
             s, e = bounds[j], bounds[j + 1]
             if e <= s:
                 continue
-            yy, aa, bb = y[s:e, cols].ravel(), wa[s:e, cols].ravel(), wb[s:e, cols].ravel()
+            # the beat's average spectrum: a few ms of misalignment between the fitted
+            # line and the real audio would otherwise leak one track into the other
+            yy, aa, bb = y[s:e, cols].mean(axis=0), wa[s:e, cols].mean(axis=0), wb[s:e, cols].mean(axis=0)
             alive_a[j], alive_b[j] = aa.any(), bb.any()
             ga[j], gb[j] = two_gains(yy, aa, bb)
         energy_a = float((wa[:, cols] ** 2).sum())
@@ -658,14 +698,14 @@ def _measure(mix_spec, a, b, spec_a, spec_b, analysis_a, bar, params):
             present_b |= (norm[name][1] >= PRESENT) & g["alive_b"]
     if not present_a.any() or not present_b.any():
         return None
-    a_last = _last_steady(present_a)
     b_first = _first_steady(present_b)
+    a_last = _last_run_end(present_a, b_first)
     starts, ends = edges[:-1], edges[1:]
     low = None
     g = gains.get("low")
     if g and g["energy_a"] / total_a >= BAND_SHARE and g["energy_b"] / total_b >= BAND_SHARE:
         la, lb = norm["low"]
-        on_a, on_b = (la >= PRESENT) & g["alive_a"], (lb >= PRESENT) & g["alive_b"]
+        on_a, on_b = (la >= LOW_ON) & g["alive_a"], (lb >= LOW_ON) & g["alive_b"]
         if on_a.any() and on_b.any():
             ja, jb = _last_steady(on_a), _first_steady(on_b)
             full_b = np.nonzero((lb >= 0.5) & (np.arange(n_blocks) >= jb))[0]
@@ -681,6 +721,20 @@ def _first_steady(flags):
     """First block that is on and stays on for the next one too (a lone blip is not an entry)."""
     idx = np.nonzero(flags[:-1] & flags[1:])[0]
     return int(idx[0]) if len(idx) else int(np.nonzero(flags)[0][0])
+
+
+def _last_run_end(flags, before):
+    """Last block of the last audible run that started before block `before`. After a
+    silence the outgoing track has ended: a blip of it at the incoming track's first
+    beat is the fit sharing out the new onset, not the old track coming back."""
+    on = np.asarray(flags, dtype=bool)
+    starts = np.nonzero(on & ~np.concatenate(([False], on[:-1])))[0]
+    starts = starts[starts < before]
+    if not len(starts):
+        return _last_steady(on)
+    first = int(starts[-1])
+    off = np.nonzero(~on[first:])[0]
+    return first + int(off[0]) - 1 if len(off) else len(on) - 1
 
 
 def _last_steady(flags):

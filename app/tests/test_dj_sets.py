@@ -344,3 +344,10 @@ def test_command_indexes_and_scans_with_injected_audio(tmp_path, world):
     assert report["transitions"][0]["technique"] == "bass_swap"
     assert learner.external_sources() == {"mix:synthetic-mix": len(sets.evidence_items(report, {1: "House"}))}
     assert any("bass_swap" in line for line in lines)
+
+
+def test_the_outgoing_track_ends_before_a_silence():
+    on = np.array([1, 1, 1, 0, 0, 1, 1, 0], dtype=bool)
+    assert sets._last_run_end(on, before=5) == 2           # the blip at the new track's entry is not the old one
+    assert sets._last_run_end(on, before=6) == 6           # a run that started earlier may overlap the entry
+    assert sets._last_run_end(np.array([0, 0, 1, 1], dtype=bool), before=1) == 3
