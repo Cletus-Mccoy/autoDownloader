@@ -3,7 +3,7 @@ mixable set out.
 
 1. **Event:** the text becomes phases (minutes, target energy 0..1, BPM range,
    playlists to draw from, what to avoid). An OpenAI-compatible LLM does this
-   when DJ_LLM_BASE_URL and DJ_LLM_MODEL are set; otherwise, or when its answer
+   when one is configured (see llm_config); otherwise, or when its answer
    is unusable, a keyword reader does a simpler job. Either way the result is
    checked and clamped, so a bad answer cannot produce a broken plan.
 2. **Pool:** analysed tracks with their playlist (the player's folder
@@ -212,8 +212,20 @@ def ask_llm(prompt, url, model, key=None, timeout=60):
 
 
 def llm_config():
+    """(url, model, key) or None. DJ_LLM_* when set, else the sorter's own gateway
+    connection (VIBE_LLM_URL / VIBE_LLM_MODEL / VIBE_LLM_KEY_FILE, which the
+    platform role already writes), so no second LLM setup is needed."""
     url, model = os.getenv("DJ_LLM_BASE_URL", "").strip(), os.getenv("DJ_LLM_MODEL", "").strip()
-    return (url, model, os.getenv("DJ_LLM_API_KEY", "").strip() or None) if url and model else None
+    if url and model:
+        return url, model, os.getenv("DJ_LLM_API_KEY", "").strip() or None
+    url, model = os.getenv("VIBE_LLM_URL", "").strip(), os.getenv("VIBE_LLM_MODEL", "").strip()
+    if not (url and model):
+        return None
+    key, key_file = None, os.getenv("VIBE_LLM_KEY_FILE", "").strip()
+    if key_file and os.path.exists(key_file):
+        with open(key_file) as f:
+            key = f.read().strip() or None
+    return url, model, key
 
 
 def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=None, ask=ask_llm):
