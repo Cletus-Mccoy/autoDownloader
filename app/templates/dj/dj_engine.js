@@ -22,6 +22,9 @@ const PREROLL = 4.0;           // seconds before the mix the incoming deck start
 const SETTLE = 0.3;            // seconds after play/seek before a deck's position is trusted
 const SEEK_ERR = 0.03;         // a muted incoming deck further off than this is seeked, not nudged
 const PRELOAD_AHEAD = 90;      // seconds before the mix the next track's analysis and audio load
+const RESCUE_ERR = 0.07;       // a phase error above this for more than a bar (after the first) is a train wreck
+const RESCUE_FADE = 0.3;       // seconds a rescue takes to bring one deck down and the other up
+const RESCUE_LEAD = 1.5;       // at least this many seconds from a rescue to its cut (fade, re-aim, echo)
 
 /** A tick source that keeps running in a background tab (timers there are
  * throttled to once a second; a worker's are not). Falls back to setInterval. */
@@ -142,6 +145,7 @@ class DJEngine {
         this.nxtReady = false; this.preloadToken = null;   // next track loaded; guards a preload a re-plan overtook
         this.lastTransition = null; this.lastStateAt = 0;
         this.phaseLog = [];            // [outgoing bar, phase error in s] during mixes, for the view and tests
+        this.lastRescue = null;        // the last mix the safety net took over: why, when, how
     }
 
     /** Must run inside a click handler: browsers only let audio start from one. */
@@ -337,7 +341,7 @@ class DJEngine {
             this.played.push(nxt.entry.track_id);
             this.emit('track_start', { track_id: nxt.entry.track_id, position: nxt.pos(t) });
         }
-        if (this.inTransition && posA >= tw.endOut - 0.005) this.finishTransition(t);
+        if (this.inTransition && (tw.rescue ? t >= tw.rescue.cutAt + 0.02 : posA >= tw.endOut - 0.005)) this.finishTransition(t);
         this.state();
     }
 
@@ -367,10 +371,14 @@ class DJEngine {
     lock(t, posA) {
         const nxt = this.nxt, tw = this.tw;
         if (t < nxt.settleUntil || nxt.el.paused) return;
+        if (tw.rescue) return this.rescueLock(t);
         const posB = nxt.pos(t);
         const err = posB - tw.targetIn(posA);
         this.lastPhaseError = err;
-        if (this.inTransition) { this.phaseLog.push([tw.barAt(posA), err]); if (this.phaseLog.length > 2000) this.phaseLog.shift(); }
+        if (this.inTransition) {
+            this.phaseLog.push([tw.barAt(posA), err]); if (this.phaseLog.length > 2000) this.phaseLog.shift();
+            if (this.wrecked(t, posA, posB, err)) return this.rescue(t, posA);
+        }
         const silentFor = (tw.startOut - posA) / this.cur.rate + tw.firstAudibleBar * tw.durationWall / tw.bars;
         if (Math.abs(err) > SEEK_ERR && silentFor > 1.0 && nxt.seeks < 3) {
             nxt.seeks++;
@@ -383,6 +391,104 @@ class DJEngine {
             nxt.lastLock = t;
             const beatWall = C.beatLength(nxt.grid.beats, posB) / Math.max(0.5, nxt.rate);
             nxt.setRate(C.lockRate(nxt.rate, tw.baseIn(posA), err, beatWall), t);
+        }
+    }
+
+    /** The safety net's watch over a running mix. A grid the cleaning could
+     * not save shows as a phase error the lock does not bring down, or as a
+     * rate the lock would need beyond the stretch limit. Either way the beat
+     * match is lost: true once the error stayed above RESCUE_ERR for more
+     * than a bar after the first (pull-in) bar, or the needed rate was out
+     * of reach for more than a beat. A cut has nothing to match. */
+    wrecked(t, posA, posB, err) {
+        const tw = this.tw, nxt = this.nxt;
+        if (tw.technique === 'cut') return false;
+        const barWall = tw.durationWall / tw.bars;
+        const beatWall = C.beatLength(nxt.grid.beats, posB) / Math.max(0.5, nxt.rate);
+        const needed = tw.baseIn(posA) - err / (2 * beatWall);
+        const outOfReach = !(Math.abs(needed - 1) <= C.MAX_RATE_DEV);
+        tw.reachLostAt = outOfReach ? (tw.reachLostAt != null ? tw.reachLostAt : t) : null;
+        const lost = tw.barAt(posA) >= 1 && Math.abs(err) > RESCUE_ERR;
+        tw.lostAt = lost ? (tw.lostAt != null ? tw.lostAt : t) : null;
+        if (tw.reachLostAt != null && t - tw.reachLostAt > barWall / C.BEATS_PER_BAR) { tw.rescueWhy = 'rate'; return true; }
+        if (tw.lostAt != null && t - tw.lostAt > barWall) { tw.rescueWhy = 'phase'; return true; }
+        return false;
+    }
+
+    /** Give up the beat match without a gap or a jump in level. The louder
+     * deck stays: while the outgoing one still carries the mix, the incoming
+     * one fades out within RESCUE_FADE, the outgoing deck comes back to full,
+     * echoes out on its next downbeat (at least RESCUE_LEAD away), and on
+     * that same instant the incoming track drops in at full level on one of
+     * its own downbeats (re-aimed while it is silent). When the incoming deck
+     * already carries it, the outgoing one fades out under an echo and the
+     * mix ends there. Either way: an 'error' event "mix rescued" (the learner
+     * stores it, never scores it), and the set goes on. */
+    rescue(t, posA) {
+        const tw = this.tw, cur = this.cur, nxt = this.nxt;
+        const keepOut = cur.params.fader.value >= nxt.params.fader.value;
+        const fadeEnd = t + RESCUE_FADE;
+        const hold = ap => { if (ap.cancelAndHoldAtTime) ap.cancelAndHoldAtTime(t); else { const v = ap.value; ap.cancelScheduledValues(t); ap.setValueAtTime(v, t); } };
+        const glide = (deck, p, v, at) => {
+            const ap = deck.params[p];
+            if (p === 'hp' || p === 'lp') ap.exponentialRampToValueAtTime(Math.max(1, v), at); else ap.linearRampToValueAtTime(v, at);
+        };
+        for (const d of [cur, nxt]) for (const p of C.PARAMS) hold(d.params[p]);
+        tw.scheduled = tw.points.length;               // the planned knob changes are off
+        let cutAt;
+        if (keepOut) {
+            for (const p of C.PARAMS) if (p !== 'echo') glide(cur, p, C.DEFAULTS[p], fadeEnd);
+            glide(nxt, 'fader', 0, fadeEnd);
+            // the outgoing deck's clock says where its next downbeat is
+            const minPos = posA + RESCUE_LEAD * cur.rate;
+            const cutPos = C.posAtPhase(cur.grid.downbeats, Math.ceil(C.beatPhase(cur.grid.downbeats, minPos) - 1e-6));
+            cutAt = t + (cutPos - posA) / cur.rate;
+            glide(cur, 'echo', 0, Math.max(fadeEnd, cutAt - 2 * tw.curves.echoDelay));
+            glide(cur, 'echo', 0.9, cutAt);
+            cur.params.echo.setValueAtTime(0, cutAt);
+            glide(cur, 'fader', 1, cutAt);
+            cur.params.fader.setValueAtTime(0, cutAt);
+            // the incoming deck, silent from fadeEnd: its knobs home, its fader up on the cut
+            for (const p of C.PARAMS) if (p !== 'fader') nxt.params[p].setValueAtTime(C.DEFAULTS[p], fadeEnd + 0.01);
+            nxt.params.fader.setValueAtTime(1, cutAt);
+            // where it must be on the cut: its first own downbeat it can reach in time
+            const rate = tw.rateIn, posB = nxt.pos(t);           // the honest tempo ratio, not what the lock pulled it to
+            const reach = posB + rate * (cutAt - t);
+            const downIn = C.posAtPhase(nxt.grid.downbeats, Math.ceil(C.beatPhase(nxt.grid.downbeats, reach) - 1e-6));
+            tw.rescue = { keepOut, cutAt, fadeEnd, rate, downIn };
+            nxt.seeks = 0; nxt.lastLock = null;
+        } else {
+            for (const p of C.PARAMS) if (p !== 'echo') glide(nxt, p, C.DEFAULTS[p], fadeEnd);
+            glide(cur, 'echo', 0.9, fadeEnd);
+            glide(cur, 'fader', 0, fadeEnd);
+            cur.params.echo.setValueAtTime(0, fadeEnd);
+            cutAt = fadeEnd;
+            tw.rescue = { keepOut, cutAt, fadeEnd, rate: tw.rateIn };
+        }
+        nxt.setRate(tw.rescue.rate, t);
+        this.lastRescue = { why: tw.rescueWhy, at: t, cutAt, keepOut, bar: tw.barAt(posA), error: this.lastPhaseError,
+                            track_id: cur.entry.track_id, next_track_id: nxt.entry.track_id };
+        this.emit('error', { track_id: cur.entry.track_id, next_track_id: nxt.entry.track_id, technique: tw.technique,
+                             bars: tw.bars, value: 'mix rescued', position: posA });
+        this.state(true);
+    }
+
+    /** After a rescue that keeps the outgoing deck: steer the silent incoming
+     * deck so it reaches its chosen downbeat exactly on the cut (seeks while
+     * there is time, then small nudges), at a steady rate. */
+    rescueLock(t) {
+        const nxt = this.nxt, r = this.tw.rescue;
+        if (!r.keepOut || t < r.fadeEnd || t >= r.cutAt) return;
+        const err = nxt.pos(t) - (r.downIn - r.rate * (r.cutAt - t));
+        if (Math.abs(err) > SEEK_ERR && r.cutAt - t > 0.6 && nxt.seeks < 3) {
+            nxt.seeks++;
+            nxt.el.currentTime = r.downIn - r.rate * (r.cutAt - t - 0.05);
+            return;
+        }
+        if (nxt.lastLock == null || t - nxt.lastLock >= C.LOCK_STEP - 1e-3) {
+            nxt.lastLock = t;
+            const beatWall = C.beatLength(nxt.grid.beats, nxt.pos(t)) / Math.max(0.5, nxt.rate);
+            nxt.setRate(C.lockRate(nxt.rate, r.rate, err, beatWall), t);
         }
     }
 
@@ -415,7 +521,7 @@ class DJEngine {
         const posB = inn.pos(t);
         this.emit('transition_end', { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, position: posB });
         this.emit('track_end', { track_id: out.entry.track_id, position: out.pos(t) });
-        this.lastTransition = { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars };
+        this.lastTransition = { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, rescued: !!tw.rescue };
         out.stop();
         // Its echo tail keeps ringing through the delay; let the feedback die out.
         out.feedback.gain.setTargetAtTime(0, t + 4 * tw.curves.echoDelay, 0.5);

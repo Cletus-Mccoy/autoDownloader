@@ -587,7 +587,7 @@ function eventPayload(planId, type, fields, nowMs) {
 }
 
 root.DJCore = {
-    BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
+    BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, MAX_RATE_DEV, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
     beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint,
     clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
     LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
