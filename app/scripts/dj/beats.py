@@ -56,7 +56,10 @@ def ensure_model(directory):
         path = os.path.join(directory, name)
         if not os.path.exists(path):
             tmp = path + ".part"
-            urllib.request.urlretrieve(f"{_REPO}/{name}", tmp)
+            # a stalled download must not hang the nightly run: 60 s without data gives up
+            with urllib.request.urlopen(f"{_REPO}/{name}", timeout=60) as resp, open(tmp, "wb") as out:
+                for block in iter(lambda: resp.read(1 << 20), b""):
+                    out.write(block)
             os.replace(tmp, path)
         if _sha256(path) != expected:
             os.remove(path)

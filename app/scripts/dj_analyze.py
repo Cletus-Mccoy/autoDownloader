@@ -43,6 +43,23 @@ def track_path(track):
     return full if os.path.commonpath([root, full]) == root else None
 
 
+PRUNE_MAX_SHARE = 0.2      # never drop more than this share of analyses in one run
+
+
+def safe_to_prune(tracks, store):
+    """Pruning drops analyses of tracks that left the library. An empty or
+    half-read index (missing library.db, a rescan in progress) would otherwise
+    wipe hours of work in one night, so prune only when it looks like normal churn."""
+    if not tracks:
+        return False
+    analysed = store.stats()["analyzed"]
+    if not analysed:
+        return True
+    present = {t["id"] for t in tracks}
+    gone = sum(1 for s in store.summaries() if s["track_id"] not in present)
+    return gone <= PRUNE_MAX_SHARE * analysed
+
+
 def run(tracks, store, analyze, limit=50, track_ids=None,
         force=False, max_seconds=MAX_SECONDS, out=print):
     """Analyse what needs it. Returns {done, failed, skipped_long, left}."""
@@ -74,7 +91,7 @@ def run(tracks, store, analyze, limit=50, track_ids=None,
             store.fail(track, e)
             failed += 1
             out(f"  {track['id']:>6}  FAILED {type(e).__name__}: {e}  {name}")
-    if not wanted:
+    if not wanted and safe_to_prune(tracks, store):
         store.prune(t["id"] for t in tracks)
     return {"done": done, "failed": failed, "skipped_long": skipped_long, "left": len(todo) - len(batch)}
 

@@ -86,7 +86,7 @@ def local_import_argv():
 # sys.executable, never a bare "python3": cron runs this with PATH=/usr/bin:/bin,
 # where python3 is Debian's 3.13 with no packages. The 2026-09-17 03:00 run
 # died in all three steps with ModuleNotFoundError that way.
-def _step(name, argv, log):
+def _step(name, argv, log, timeout=None):
     """Run one pipeline step. Returns True on success.
 
     Sorter failures are logged and stepped over: a broken model or expired
@@ -95,7 +95,11 @@ def _step(name, argv, log):
     log.write(f"\n{'=' * 60}\n{name}\n{'=' * 60}\n")
     log.flush()
     try:
-        proc = subprocess.run(argv, stdout=log, stderr=log)
+        proc = subprocess.run(argv, stdout=log, stderr=log, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log.write(f"\n{name} stopped after {timeout} s\n")
+        log.flush()
+        return False
     except Exception as e:
         log.write(f"\n{name} could not start: {e}\n")
         log.flush()
@@ -152,7 +156,8 @@ def run_downloader():
     argv = dj_analyze_argv()
     if argv:
         with open(log_file, "a") as f:
-            _step("Analysing tracks for the DJ", argv, f)
+            # a hung track or download must not keep the scheduler busy until the next night
+            _step("Analysing tracks for the DJ", argv, f, timeout=int(DJ_ANALYZE_NIGHTLY_LIMIT) * 120 + 900)
 
 
 if __name__ == "__main__":
