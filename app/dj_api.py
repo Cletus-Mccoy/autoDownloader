@@ -1,8 +1,8 @@
-"""Resident DJ endpoints: what the nightly analysis found, and set plans."""
+"""Resident DJ endpoints: what the nightly analysis found, set plans, and what the DJ learns from your sets."""
 
 from flask import Blueprint, abort, current_app, jsonify, request
 
-from scripts.dj import planner
+from scripts.dj import learning, planner
 
 bp = Blueprint("dj", __name__)
 
@@ -38,18 +38,6 @@ def track(track_id):
     return jsonify(result)
 
 
-def _learner(store_path):
-    """The learner when its module is there (a later step), a neutral one otherwise."""
-    try:
-        from scripts.dj.learning import load_learner
-    except ImportError:
-        return None
-    try:
-        return load_learner(store_path)
-    except Exception:
-        return None
-
-
 @bp.route("/api/dj/plan", methods=["POST"])
 def plan():
     """A set from a description: {text, minutes?, played?, nudge?, plan_id?} -> the plan (see dj/planner.py)."""
@@ -77,8 +65,40 @@ def plan():
     try:
         result = planner.plan(text.strip(), current_app.config["get_library"]().db_path, store.path,
                               minutes=minutes, played=played, nudge=nudge, previous=previous,
-                              learner=_learner(store.path))
+                              learner=learning.load_learner(store.path))
     except LookupError as e:
         return jsonify({"error": str(e)}), 409
     planner.save_plan(store.path, {k: body.get(k) for k in ("text", "minutes", "played", "nudge", "plan_id")}, result)
     return jsonify(result)
+
+
+MAX_EVENTS_BODY = 64 * 1024     # a batch of 200 events is about 40 KB
+
+
+def _events_learner():
+    return learning.Learner(_store().path)
+
+
+@bp.route("/api/dj/events", methods=["POST"])
+def events():
+    """One event or a list of them from the player view. Append-only; junk gets a 400."""
+    if (request.content_length or 0) > MAX_EVENTS_BODY:
+        return jsonify({"error": "too many events in one request"}), 400
+    body = request.get_json(silent=True)
+    batch = body if isinstance(body, list) else [body]
+    if not batch or len(batch) > learning.MAX_BATCH:
+        return jsonify({"error": f"send 1..{learning.MAX_BATCH} events"}), 400
+    clean = []
+    for i, raw in enumerate(batch):
+        event, error = learning.validate_event(raw)
+        if error:
+            return jsonify({"error": f"event {i}: {error}"}), 400
+        clean.append(event)
+    ids = _events_learner().add_events(clean)
+    return jsonify({"stored": len(ids), "ids": ids})
+
+
+@bp.route("/api/dj/learned")
+def learned():
+    """A short summary for the "what I learned" panel, in plain sentences."""
+    return jsonify(_events_learner().summary())
