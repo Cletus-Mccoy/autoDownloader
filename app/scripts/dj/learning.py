@@ -90,8 +90,10 @@ CREATE TABLE IF NOT EXISTS dj_state (
 );
 """
 
+# "error": a track the player could not play (broken stream). Stored for the
+# counts, never scored: it says nothing about the listener's taste.
 EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
-               "feedback", "volume", "replay", "nudge", "replan")
+               "feedback", "volume", "replay", "nudge", "replan", "error")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
 MAX_BATCH = 200                 # events per POST
 MAX_TEXT = 200                  # characters of a nudge / value text

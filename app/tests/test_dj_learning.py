@@ -384,6 +384,17 @@ def test_summary_and_what_changed(tmp_path):
     assert again["changes"] == []                     # nothing new, nothing changed
 
 
+def test_error_events_are_stored_but_never_scored(tmp_path):
+    _, learner = _setup(tmp_path)
+    ids = learner.add_events([_ev(type="error", track_id=5, plan_id="p-1", value="stream failed"),
+                              _ev(type="error", track_id=5, plan_id="p-1", value="stream failed")])
+    assert len(ids) == 2
+    assert learner.track_score(5) == 0.0
+    learner.rebuild(now=NOW)
+    assert Learner(learner.path).track_score(5) == 0.0
+    assert learner.summary(now=NOW)["events"]["by_type_this_week"]["error"] == 2
+
+
 # ── nightly ──────────────────────────────────────────────────────────────
 def test_dj_learn_command(tmp_path, capsys):
     import dj_learn
