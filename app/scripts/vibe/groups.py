@@ -59,6 +59,12 @@ GROUP_PLAYLISTS_FILE = os.path.join(config.DATA_DIR, "group_playlists.json")
 GROUP_PLAYLISTS_VERSION = 1
 # Folder for one .m3u per group, written from group_playlists.json; empty = no export.
 GROUP_PLAYLISTS_M3U_DIR = os.getenv("GROUP_PLAYLISTS_M3U_DIR", "").strip()
+# Where the downloads appear for the .m3u files, when the player sees them at
+# another place than this container does. Example: the downloads are a folder
+# inside the local library on the NAS, but mounted separately here; then
+# <library>/youtube gives .m3u lines like ../youtube/... that the media server
+# can follow. Empty: the downloads dir itself.
+GROUP_PLAYLISTS_M3U_YOUTUBE_DIR = os.getenv("GROUP_PLAYLISTS_M3U_YOUTUBE_DIR", "").strip()
 
 MIN_TRACKS = 30          # a playlist smaller than this is not split
 MIN_GROUP = 10           # every group must have at least this many tracks
@@ -386,9 +392,15 @@ def group_playlists(lib, vectors, confirmed, downloaded, roots, local=None,
             "roots": {k: v for k, v in roots.items() if v}, "groups": out}
 
 
-def export_m3u(doc, out_dir):
-    """One .m3u per group of a group_playlists.json document; returns {name: tracks written}."""
-    roots = doc.get("roots") or {}
+def export_m3u(doc, out_dir, youtube_dir=None):
+    """One .m3u per group of a group_playlists.json document; returns {name: tracks written}.
+
+    youtube_dir replaces roots["youtube"] for the .m3u paths only (see
+    GROUP_PLAYLISTS_M3U_YOUTUBE_DIR); the document keeps the real root.
+    """
+    roots = dict(doc.get("roots") or {})
+    if youtube_dir:
+        roots["youtube"] = youtube_dir
     files, by_group = {}, {}
     for g in doc.get("groups") or []:
         rows = []
