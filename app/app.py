@@ -22,6 +22,9 @@ from scripts.runner import run_scheduler_stream
 from scripts.scheduler import log_run as _cron_log_run
 from scripts.musiclib import default_library
 from musiclib_api import bp as musiclib_bp
+from dj_api import bp as dj_bp
+from dj_view import bp as dj_view_bp
+from scripts.dj.store import Store as DjStore, default_path as dj_db_path
 
 app = Flask(__name__)
 
@@ -80,6 +83,15 @@ def get_library():
 
 app.config["get_library"] = get_library
 app.register_blueprint(musiclib_bp)
+
+
+def get_dj_store():
+    return DjStore(dj_db_path(DATA_DIR))
+
+
+app.config["get_dj_store"] = get_dj_store
+app.register_blueprint(dj_bp)
+app.register_blueprint(dj_view_bp)
 
 
 def _persist_run(status, log_file, trigger="manual"):

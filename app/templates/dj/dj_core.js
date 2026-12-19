@@ -1,0 +1,598 @@
+/* Resident DJ: the maths of mixing.
+ *
+ * No DOM and no audio nodes in here, so every number the engine acts on can be
+ * checked in a test page (app/tests/js/dj_core_test.html). The engine
+ * (dj_engine.js) reads the clocks and moves the knobs; this file decides where
+ * the beats are, how fast each deck runs and what every knob does per bar.
+ *
+ * Units: "pos" is seconds into a track (its own timeline, what
+ * HTMLAudioElement.currentTime reports), "t" is AudioContext time, a "phase"
+ * is a fractional beat index into a track's beat grid, a "bar" counts
+ * downbeats from the start of a transition.
+ */
+(function (root) {
+'use strict';
+
+const BEATS_PER_BAR = 4;
+const KILL_DB = -26;           // a "killed" EQ band: low enough to vanish under the other deck
+const HP_OFF = 10;             // highpass this low lets everything through
+const LP_OFF = 22000;          // lowpass this high lets everything through
+const MAX_RATE_DEV = 0.12;     // never stretch a track more than 12%: it starts to sound wrong
+const DEFAULT_REPLAY_GAIN = -7;
+
+const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+const dbToGain = db => Math.pow(10, db / 20);
+
+// ── beat grids ────────────────────────────────────────────────────────────
+/** Index of the last value <= x, -1 when x is before the first. */
+function floorIndex(arr, x) {
+    let lo = 0, hi = arr.length - 1, ans = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (arr[mid] <= x) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return ans;
+}
+
+const TEMPO_WINDOW = 8;        // beats the local tempo is fitted over (the beat model has 20 ms frames)
+const EDGE_WINDOW = 32;        // beats the tempo past either end of a grid is fitted over (a long lever)
+
+/** Local beat length at beat `i`: the least-squares slope of beat time
+ * against beat index over about TEMPO_WINDOW beats around it. One interval
+ * is only good to a frame (20 ms, ~4% of a beat at 128 bpm); the slope over 8
+ * beats is good to a fraction of a percent. Near the ends the window slides
+ * inwards. `window` beats: TEMPO_WINDOW, or EDGE_WINDOW to carry a grid on
+ * past its ends, where a small tempo error adds up beat after beat. */
+function localBeatLength(beats, i, window = TEMPO_WINDOW) {
+    const n = beats.length;
+    if (n < 2) return NaN;
+    const w = Math.min(n - 1, window);
+    const lo = clamp(Math.round(i) - (w >> 1), 0, n - 1 - w);
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let k = lo; k <= lo + w; k++) { const x = k - lo; sx += x; sy += beats[k]; sxx += x * x; sxy += x * beats[k]; }
+    const m = w + 1;
+    return (m * sxy - sx * sy) / (m * sxx - sx * sx);
+}
+
+/** Fractional beat index at `pos`. Linear between beats; before the first and
+ * after the last beat the local tempo carries on (fitted over the edge beats,
+ * not the single edge interval, which may be a missed beat), so a deck that
+ * started a little early (or runs into a beatless outro) still has a phase. */
+function beatPhase(beats, pos) {
+    const n = beats.length;
+    if (n < 2) return NaN;
+    if (pos < beats[0]) return (pos - beats[0]) / localBeatLength(beats, 0, EDGE_WINDOW);
+    if (pos >= beats[n - 1]) return n - 1 + (pos - beats[n - 1]) / localBeatLength(beats, n - 1, EDGE_WINDOW);
+    const i = clamp(floorIndex(beats, pos), 0, n - 2);
+    return i + (pos - beats[i]) / (beats[i + 1] - beats[i]);
+}
+
+/** Inverse of beatPhase. */
+function posAtPhase(beats, phase) {
+    const n = beats.length;
+    if (n < 2) return NaN;
+    if (phase < 0) return beats[0] + phase * localBeatLength(beats, 0, EDGE_WINDOW);
+    if (phase >= n - 1) return beats[n - 1] + (phase - (n - 1)) * localBeatLength(beats, n - 1, EDGE_WINDOW);
+    const i = clamp(Math.floor(phase), 0, n - 2);
+    return beats[i] + (phase - i) * (beats[i + 1] - beats[i]);
+}
+
+/** Seconds per beat around `pos` (track time): the local tempo, robust to
+ * frame jitter and to the ends of the grid. */
+function beatLength(beats, pos) {
+    const n = beats.length;
+    if (n < 2) return NaN;
+    if (pos < beats[0]) return localBeatLength(beats, 0, EDGE_WINDOW);
+    if (pos >= beats[n - 1]) return localBeatLength(beats, n - 1, EDGE_WINDOW);
+    return localBeatLength(beats, beatPhase(beats, pos));
+}
+
+const median = xs => { const s = xs.slice().sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+const EXTRA_BEAT = 0.6;        // an interval shorter than this many local beats holds a beat the model made up
+const OFF_GRID = 0.15;         // a beat this far off whole beats on both sides is one too (20 ms frames are ~0.04)
+
+/** The usual beat length around each interval: the median over about 16
+ * intervals either side of the ones that look like one beat (within
+ * 0.6-1.5x the median of the whole grid), so a run of made-up beats in an
+ * intro or a stretch of missed ones cannot pull it off. */
+function localPeriods(beats) {
+    const iv = [];
+    for (let i = 1; i < beats.length; i++) iv.push(beats[i] - beats[i - 1]);
+    const all = median(iv);
+    const plain = iv.map(x => (x >= EXTRA_BEAT * all && x <= 1.5 * all ? x : NaN));
+    return iv.map((_, i) => {
+        const near = plain.slice(Math.max(0, i - 16), i + 17).filter(Number.isFinite);
+        return near.length >= 4 ? median(near) : all;
+    });
+}
+
+/** A beat grid without the beats the model made up. Real intros have them
+ * (hi-hats, a vocal chop: 0.08-0.26 s after a real beat), and every one
+ * shifts the phase map a whole beat, so the lock clamps and the mix falls
+ * apart. Beats closer than EXTRA_BEAT of a beat to a neighbour, and beats
+ * well off the beat on both sides (one made up next to a missed one), are
+ * contested; each run of contested beats is resolved between the clean
+ * beats either side: keep the subset whose intervals are closest to whole
+ * beats, every interval at least EXTRA_BEAT long, a missed beat (an interval
+ * of two) costing a little and a dropped beat a little, so a real beat is
+ * only given up for a much better fit. Holes are filled afterwards. */
+function dropExtraBeats(beats) {
+    const n = beats.length;
+    if (n < 4) return beats.slice();
+    const period = localPeriods(beats);                   // period[i]: around the interval beats[i] -> beats[i + 1]
+    const T = i => period[clamp(i, 0, n - 2)];
+    const g = i => (beats[i + 1] - beats[i]) / T(i);     // interval i in local beats
+    const offGrid = i => Math.abs(g(i) - Math.round(g(i))) > OFF_GRID;
+    const contested = beats.map((_, i) => (i > 0 && g(i - 1) < EXTRA_BEAT) || (i < n - 1 && g(i) < EXTRA_BEAT)
+        || (i > 0 && i < n - 1 && offGrid(i - 1) && offGrid(i)));
+    if (!contested.some(Boolean)) return beats.slice();
+    const DROP = 0.3, HOLE = 0.5, FIT = 12;
+    const keep = contested.map(c => !c);
+    for (let i = 0; i < n; i++) {
+        if (!contested[i]) continue;
+        let j = i;
+        while (j + 1 < n && contested[j + 1]) j++;
+        // nodes: the clean beat before the run, the run, the clean beat after it
+        const nodes = [];
+        if (i > 0) nodes.push(i - 1);
+        for (let k = i; k <= j; k++) nodes.push(k);
+        if (j < n - 1) nodes.push(j + 1);
+        const anchoredStart = i > 0, anchoredEnd = j < n - 1;
+        const cost = new Array(nodes.length).fill(Infinity), from = new Array(nodes.length).fill(-1);
+        for (let a = 0; a < nodes.length; a++) {
+            const start = anchoredStart ? (a === 0 ? 0 : Infinity) : a * DROP;   // without a clean beat before: start anywhere
+            if (start < cost[a]) { cost[a] = start; from[a] = -1; }
+            if (!Number.isFinite(cost[a])) continue;
+            for (let b = a + 1; b < nodes.length; b++) {
+                const span = (beats[nodes[b]] - beats[nodes[a]]) / T(nodes[a]);
+                if (span < EXTRA_BEAT) continue;
+                const whole = Math.max(1, Math.round(span));
+                const c = cost[a] + FIT * (span - whole) ** 2 + HOLE * (whole - 1) + DROP * (b - a - 1);
+                if (c < cost[b]) { cost[b] = c; from[b] = a; }
+            }
+        }
+        let best = -1, bestCost = Infinity;
+        for (let b = 0; b < nodes.length; b++) {
+            if (anchoredEnd && b !== nodes.length - 1) continue;
+            const c = cost[b] + (anchoredEnd ? 0 : (nodes.length - 1 - b) * DROP);
+            if (c < bestCost) { bestCost = c; best = b; }
+        }
+        for (let b = best; b >= 0; b = from[b]) keep[nodes[b]] = true;
+        i = j;
+    }
+    return beats.filter((_, i) => keep[i]);
+}
+
+/** A beat grid with its holes filled: an interval longer than 1.5x the local
+ * median beat (a beat the model missed) gets evenly spaced beats put back in,
+ * so the phase map does not slow to half speed over it. */
+function fillBeatGaps(beats) {
+    const n = beats.length;
+    if (n < 3) return beats.slice();
+    const iv = [];
+    for (let i = 1; i < n; i++) iv.push(beats[i] - beats[i - 1]);
+    const out = [beats[0]];
+    for (let i = 0; i < iv.length; i++) {
+        const med = median(iv.slice(Math.max(0, i - 8), i + 9));
+        const parts = iv[i] > 1.5 * med ? Math.max(2, Math.round(iv[i] / med)) : 1;
+        for (let k = 1; k < parts; k++) out.push(beats[i] + iv[i] * k / parts);
+        out.push(beats[i + 1]);
+    }
+    return out;
+}
+
+/** Beat times with the frame jitter taken out: each beat moved onto the
+ * least-squares line through the beats around it (about 8). A steady track
+ * comes out steady, a slow tempo change is still followed, and the phase map
+ * no longer jumps back and forth by a frame every beat. */
+function smoothBeats(beats) {
+    const n = beats.length;
+    if (n <= 3) return beats.slice();
+    const w = Math.min(n - 1, TEMPO_WINDOW);
+    return beats.map((_, i) => {
+        const lo = clamp(i - (w >> 1), 0, n - 1 - w);
+        let sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (let k = lo; k <= lo + w; k++) { sx += k; sy += beats[k]; sxx += k * k; sxy += k * beats[k]; }
+        const m = w + 1, slope = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+        return (sy - slope * sx) / m + slope * i;
+    });
+}
+
+/** Downbeats as beat indices into the (filled) grid, holes filled with the
+ * usual bar length and carried on to the last beat, then read back from the
+ * (smoothed) beats: every downbeat sits exactly on a beat, so bars stay whole. */
+function downbeatIndices(filled, downbeats) {
+    const idx = [];
+    for (const d of downbeats) {
+        const i = clamp(Math.round(beatPhase(filled, d)), 0, filled.length - 1);
+        if (Math.abs(filled[i] - d) < 0.25 * beatLength(filled, d) && (!idx.length || i > idx[idx.length - 1])) idx.push(i);
+    }
+    if (idx.length < 2) return idx;
+    const steps = [];
+    for (let k = 1; k < idx.length; k++) steps.push(idx[k] - idx[k - 1]);
+    const bar = Math.max(1, Math.round(median(steps)));
+    // A downbeat the model put on a made-up beat (or one off by a beat) breaks
+    // the bars on both sides while its neighbours agree: drop it, the bar
+    // filling below puts the right one back.
+    const offBar = (x, y) => (y - x) % bar !== 0;
+    for (let k = 0; k < idx.length && idx.length > 2; k++) {
+        const prev = idx[k - 1], next = idx[k + 1], cur = idx[k];
+        const lone = k === 0 ? offBar(cur, next) && !offBar(next, idx[k + 2])
+            : k === idx.length - 1 ? offBar(prev, cur) && !offBar(idx[k - 2], prev)
+            : offBar(prev, cur) && offBar(cur, next) && !offBar(prev, next);
+        if (lone) idx.splice(k--, 1);
+    }
+    const out = [idx[0]];
+    for (let k = 1; k < idx.length; k++) {
+        while (idx[k] - out[out.length - 1] > 1.5 * bar) out.push(out[out.length - 1] + bar);
+        out.push(idx[k]);
+    }
+    while (out[out.length - 1] + bar < filled.length) out.push(out[out.length - 1] + bar);
+    return out;
+}
+
+/** A grid the engine can always rely on: at least two beats and downbeats.
+ * A track without analysis gets a straight grid from its bpm, starting at
+ * play_from (the planner only picks analysed tracks, so this is the fallback
+ * for a track whose analysis could not be fetched). */
+function normalizeGrid(analysis, track) {
+    const a = analysis || {};
+    const bpm = a.bpm || (track && track.bpm) || 120;
+    let beats = Array.isArray(a.beats) ? a.beats.slice() : [];
+    let downbeats = Array.isArray(a.downbeats) ? a.downbeats.slice() : [];
+    const duration = a.duration || (track && track.duration) || 600;
+    if (beats.length < 2) {
+        const start = (track && track.play_from) || a.mix_in || 0;
+        const step = 60 / bpm;
+        beats = [];
+        for (let p = start % step; p < duration + step; p += step) beats.push(p);
+        downbeats = [];
+    } else {
+        const filled = fillBeatGaps(dropExtraBeats(beats));
+        const idx = downbeatIndices(filled, downbeats);
+        beats = smoothBeats(filled);
+        if (idx.length >= 2) downbeats = idx.map(i => beats[i]);
+    }
+    if (downbeats.length < 2) {
+        const start = (track && track.play_from) || beats[0];
+        const i0 = clamp(Math.round(beatPhase(beats, start)), 0, beats.length - 1) % BEATS_PER_BAR;
+        downbeats = beats.filter((_, i) => i % BEATS_PER_BAR === i0);
+        if (downbeats.length < 2) downbeats = [beats[0], posAtPhase(beats, BEATS_PER_BAR)];
+    }
+    const barSeconds = a.bar_seconds || (BEATS_PER_BAR * 60 / bpm);
+    return {
+        bpm, beats, downbeats, barSeconds, duration,
+        phrases: Array.isArray(a.phrases) && a.phrases.length ? a.phrases : downbeats.filter((_, i) => i % 8 === 0),
+        replayGain: typeof a.replay_gain === 'number' ? a.replay_gain : DEFAULT_REPLAY_GAIN,
+        camelot: a.camelot || (track && track.camelot) || null,
+        key: a.key ? `${a.key}${a.scale === 'minor' ? 'm' : ''}` : null,
+        synthetic: !(analysis && Array.isArray(analysis.beats) && analysis.beats.length >= 2),
+    };
+}
+
+/** The downbeat nearest to `pos`. The planner moves mix_out of long tracks to
+ * play_from + N bars, which is near a downbeat but not on the analysed grid;
+ * snapping puts it back on the grid (and absorbs float noise). */
+function snapToDownbeat(downbeats, pos) {
+    return posAtPhase(downbeats, Math.round(beatPhase(downbeats, pos)));
+}
+
+/** The position `bars` downbeats after (or before, when negative) `pos`. */
+function barsFrom(downbeats, pos, bars) {
+    return posAtPhase(downbeats, beatPhase(downbeats, pos) + bars);
+}
+
+/** Where a skip mixes out: the next phrase start if one comes within
+ * `phraseBars` bars (a skip should not wait long), else the next downbeat,
+ * never sooner than `minPos`. */
+function skipPoint(grid, minPos, phraseBars = 4) {
+    const barPh = Math.ceil(beatPhase(grid.downbeats, minPos) - 1e-6);
+    const nextDown = posAtPhase(grid.downbeats, barPh);
+    const pi = floorIndex(grid.phrases, minPos - 1e-6) + 1;
+    if (pi < grid.phrases.length) {
+        const phrase = grid.phrases[pi];
+        if (phrase >= minPos && beatPhase(grid.downbeats, phrase) - barPh <= phraseBars + 1e-6) return snapToDownbeat(grid.downbeats, phrase);
+    }
+    return nextDown;
+}
+
+// ── tempo ─────────────────────────────────────────────────────────────────
+const clampRate = r => clamp(r, 1 - MAX_RATE_DEV, 1 + MAX_RATE_DEV);
+
+/** The transition the engine actually runs. The planner's when it fits both
+ * tracks; after a dropped track it may not, then pick a tempo both reach
+ * within 8%, else cut (one bar; the outgoing deck goes silent at once, so its
+ * stretch does not matter). */
+function repairTransition(planned, aBpm, bBpm) {
+    const p = Object.assign({ bars: 16, technique: 'blend', tempo: aBpm }, planned || {});
+    const fits = tempo => Math.abs(tempo / aBpm - 1) <= 0.08 && Math.abs(tempo / bBpm - 1) <= 0.08;
+    if (p.technique === 'cut') return Object.assign({}, p, { tempo: fits(p.tempo) ? p.tempo : bBpm });
+    for (const tempo of [p.tempo, aBpm, bBpm, (aBpm + bBpm) / 2]) {
+        if (tempo && fits(tempo)) return Object.assign({}, p, { tempo });
+    }
+    return Object.assign({}, p, { technique: 'cut', bars: 1, tempo: bBpm });
+}
+
+/** A short version of the planned transition for the Skip button: 4-8 bars, a cut stays a cut. */
+function skipTransition(planned) {
+    const p = Object.assign({ bars: 8, technique: 'blend' }, planned || {});
+    return Object.assign({}, p, { bars: p.technique === 'cut' ? 1 : clamp(Math.round(p.bars), 4, 8) });
+}
+
+/** Rate of the outgoing deck before its mix: its own tempo (1.0, or still
+ * drifting back from the last transition), then a straight glide over the
+ * last bars before mix_out so it arrives at the transition tempo. */
+function outgoingRate(pos, base, glideStart, mixOut, rateOut) {
+    if (glideStart == null || pos <= glideStart) return base;
+    if (pos >= mixOut) return rateOut;
+    return base + (rateOut - base) * (pos - glideStart) / (mixOut - glideStart);
+}
+
+/** After a transition the new track drifts from the transition rate back to
+ * its own tempo, in a straight line over `driftBars` bars. */
+function driftRate(fromRate, barsSince, driftBars) {
+    if (barsSince <= 0) return fromRate;
+    if (barsSince >= driftBars) return 1;
+    return fromRate + (1 - fromRate) * barsSince / driftBars;
+}
+
+/** 8 bars for a change you barely hear, 16 when the tempo moved more than 2%. */
+const driftBarsFor = rate => (Math.abs(rate - 1) < 0.02 ? 8 : 16);
+
+/** Phase lock: the rate that removes `errSec` (track seconds the incoming
+ * deck is ahead, negative = behind) over `horizon` wall seconds, within a few
+ * percent of the base rate so you never hear it. A dead band keeps it still
+ * when the decks are already together. */
+function nudgeRate(base, errSec, opts) {
+    const o = Object.assign({ horizon: 1.0, max: 0.03, deadband: 0.003 }, opts || {});
+    if (Math.abs(errSec) <= o.deadband) return base;
+    return clamp(base - errSec / o.horizon, base * (1 - o.max), base * (1 + o.max));
+}
+
+const LOCK_STEP = 0.1;         // seconds between rate decisions of the phase lock
+const LOCK_SLEW = 0.004;       // the most the incoming rate moves per decision (4% a second)
+
+/** One decision of the phase lock, made every LOCK_STEP seconds whatever the
+ * beat grid does (a hole in the grid must not freeze the rate): the nudged
+ * rate, moved at most LOCK_SLEW from the rate the deck runs at now, so a
+ * correction is a smooth glide and never a jump. */
+function lockRate(current, base, errSec, beatWall) {
+    const target = nudgeRate(base, errSec, { horizon: 2 * beatWall });
+    return clampRate(clamp(target, current - LOCK_SLEW, current + LOCK_SLEW));
+}
+
+/** Smoothed track position from noisy currentTime readings.
+ * currentTime is read on our tick, which jitters; a deck's real position moves
+ * in a straight line at its rate, so predict that line and pull it a little
+ * towards each reading. A reading far off (seek, stall) starts a new line. */
+class PosTracker {
+    constructor(alpha = 0.15, maxJump = 0.25) { this.alpha = alpha; this.maxJump = maxJump; this.t0 = null; this.rate = 1; }
+    reset(t, pos, rate) { this.t0 = t; this.p0 = pos; if (rate != null) this.rate = rate; }
+    setRate(t, rate) { if (this.t0 != null) this.p0 = this.at(t); this.t0 = t; this.rate = rate; }
+    at(t) { return this.t0 == null ? NaN : this.p0 + this.rate * (t - this.t0); }
+    sample(t, pos) {
+        if (this.t0 == null) return this.reset(t, pos);
+        const resid = pos - this.at(t);
+        if (Math.abs(resid) > this.maxJump) return this.reset(t, pos);
+        this.p0 = this.at(t) + this.alpha * resid;
+        this.t0 = t;
+    }
+}
+
+// ── the transition window ────────────────────────────────────────────────
+/** Everything about one transition in track positions: where the outgoing
+ * deck mixes out and ends, where the incoming one starts, both rates, the
+ * beat-by-beat grid the knobs move on, and the phase map that says where the
+ * incoming deck must be for any position of the outgoing one.
+ * `opts.startOut` overrides the planned mix_out (Skip, late preload),
+ * `opts.transition` the planned transition. */
+function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
+    const o = opts || {};
+    const tr = repairTransition(o.transition || outTrack.transition, outGrid.bpm, inGrid.bpm);
+    const bars = Math.max(1, Math.round(tr.bars));
+    const rateOut = clampRate(tr.tempo / outGrid.bpm);
+    const rateIn = clampRate(tr.tempo / inGrid.bpm);
+    const startOut = snapToDownbeat(outGrid.downbeats, o.startOut != null ? o.startOut : outTrack.mix_out);
+    const endOut = barsFrom(outGrid.downbeats, startOut, bars);
+    const startIn = snapToDownbeat(inGrid.downbeats, inTrack.play_from || 0);
+    const outPh0 = Math.round(beatPhase(outGrid.beats, startOut));
+    const outPh1 = Math.round(beatPhase(outGrid.beats, endOut));
+    const inPh0 = Math.round(beatPhase(inGrid.beats, startIn));
+    const bar0 = beatPhase(outGrid.downbeats, startOut);
+    const points = [];
+    for (let j = outPh0; j <= outPh1; j++) {
+        const pos = posAtPhase(outGrid.beats, j);
+        const bar = Math.round((beatPhase(outGrid.downbeats, pos) - bar0) * 1000) / 1000;
+        points.push({ pos, bar });
+    }
+    const curves = techniqueCurves(tr.technique, bars, tr.tempo);
+    const mapIn = outPos => posAtPhase(inGrid.beats, inPh0 + (beatPhase(outGrid.beats, outPos) - outPh0));
+    return {
+        technique: tr.technique, bars, tempo: tr.tempo, rateOut, rateIn, transition: tr,
+        startOut, endOut, startIn, glideStart: barsFrom(outGrid.downbeats, startOut, -4),
+        endIn: posAtPhase(inGrid.beats, inPh0 + (outPh1 - outPh0)),
+        points, curves, firstAudibleBar: firstAudible(curves.in.fader),
+        durationWall: (endOut - startOut) / rateOut,
+        /** Where the incoming deck must be when the outgoing one is at `outPos`:
+         * the same number of beats past the two aligned downbeats. */
+        targetIn: mapIn,
+        /** The incoming deck's base rate at `outPos`: outgoing rate times the
+         * ratio of their local tempos, each fitted over ~8 beats (follows grids
+         * that wander, ignores single-beat jitter, holes and grid ends). */
+        baseIn: outPos => rateOut * beatLength(inGrid.beats, mapIn(outPos)) / beatLength(outGrid.beats, outPos),
+        barAt: outPos => beatPhase(outGrid.downbeats, outPos) - bar0,
+    };
+}
+
+// ── techniques: what every knob does per bar ─────────────────────────────
+// A curve is a list of [bar, value, kind]. Before the first point the value
+// is the default when that point is a 'step', else the first point's value
+// (so a 'hold' point means "stay here until"). Between points the later
+// point's kind says how to get there: 'step' (jump on that downbeat), 'hold'
+// (stay, then jump), 'lin', 'exp' (frequencies) or 'eqp' (equal power, so a
+// crossfade has no dip in the middle).
+const DEFAULTS = { fader: 1, low: 0, mid: 0, high: 0, hp: HP_OFF, lp: LP_OFF, echo: 0 };
+const PARAMS = Object.keys(DEFAULTS);
+
+/** Knob curves for both decks over a transition of `bars` bars. Every
+ * keyframe sits on a whole bar, so changes land on downbeats. */
+function techniqueCurves(technique, bars, tempo) {
+    const B = Math.max(1, Math.round(bars));
+    const mid = Math.max(1, Math.floor(B / 2));           // the swap downbeat
+    const q = Math.max(1, Math.round(B / 4));
+    const out = {}, inn = {};
+    switch (technique) {
+    case 'cut':
+        // Both switch on the first downbeat: the incoming track sounds from
+        // exactly the play_from that was aligned to it.
+        out.fader = [[0, 0, 'step']];
+        inn.fader = [[0, 1, 'step']];
+        break;
+    case 'bass_swap':
+        // Mids and highs blend over the first half, the lows swap hard on the
+        // middle downbeat (two kick drums at once is what sounds muddy), then
+        // the outgoing deck fades away over the second half.
+        inn.fader = [[0, 0, 'step'], [mid, 1, 'eqp']];
+        inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
+        out.low = [[mid, KILL_DB, 'step']];
+        out.fader = [[mid, 1, 'hold'], [B, 0, 'eqp']];
+        out.high = [[mid, 0, 'hold'], [B, -6, 'lin']];
+        break;
+    case 'filter':
+        // The outgoing track thins out under a rising highpass while the
+        // incoming one opens up from behind a lowpass.
+        out.hp = [[0, HP_OFF, 'step'], [B, 1200, 'exp']];
+        out.fader = [[Math.max(0, B - q), 1, 'hold'], [B, 0, 'lin']];
+        inn.lp = [[0, 250, 'step'], [B, LP_OFF, 'exp']];
+        inn.fader = [[0, 0, 'step'], [q, 1, 'lin']];
+        inn.low = [[0, -10, 'step'], [mid, 0, 'lin']];
+        break;
+    case 'echo_out': {
+        // The outgoing deck feeds a delay over its last bar(s), then dry and
+        // send cut on the last downbeat: the echoes ring out on tempo (both
+        // decks run at the transition tempo) while the new track drops in.
+        const tail = Math.min(2, B);
+        out.echo = [[B - tail, 0, 'hold'], [B, 0.9, 'lin'], [B, 0, 'step']];
+        out.fader = [[B, 0, 'step']];
+        inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
+        break;
+    }
+    case 'blend':
+    default:
+        // A long equal-power crossfade, the bass handed over gradually.
+        inn.fader = [[0, 0, 'step'], [Math.max(1, Math.round(B * 3 / 4)), 1, 'eqp']];
+        out.fader = [[Math.min(B - 1, q), 1, 'hold'], [B, 0, 'eqp']];
+        inn.low = [[0, KILL_DB, 'step'], [B, 0, 'lin']];
+        out.low = [[0, 0, 'hold'], [B, KILL_DB, 'lin']];
+        break;
+    }
+    const fill = c => { for (const p of PARAMS) if (!c[p]) c[p] = []; return c; };
+    return { out: fill(out), in: fill(inn), echoDelay: 60 / (tempo || 120), echoFeedback: 0.55 };
+}
+
+function interp(v0, v1, f, kind) {
+    f = clamp(f, 0, 1);
+    switch (kind) {
+    case 'step': case 'hold': return v0;
+    case 'exp': return v0 > 0 && v1 > 0 ? v0 * Math.pow(v1 / v0, f) : v0 + (v1 - v0) * f;
+    case 'eqp': return v1 >= v0 ? v0 + (v1 - v0) * Math.sin(f * Math.PI / 2) : v1 + (v0 - v1) * Math.cos(f * Math.PI / 2);
+    default: return v0 + (v1 - v0) * f;
+    }
+}
+
+/** Value of a curve at `bar`, after any step on that bar. */
+function valueAt(points, bar, def) {
+    if (!points.length) return def;
+    let pb = points[0][0], pv = points[0][2] === 'step' ? def : points[0][1];
+    if (bar < pb) return pv;
+    for (const [b, v, kind] of points) {
+        if (bar < b) return interp(pv, v, (bar - pb) / (b - pb), kind);
+        pb = b; pv = v;
+    }
+    return pv;
+}
+
+/** Value just before `bar`: what a step on that bar jumps away from. */
+function valueBefore(points, bar, def) {
+    return valueAt(points, bar - 1e-9, def);
+}
+
+/** True when the curve jumps on `bar` (a step or hold point, or two points on one bar). */
+const hasStepAt = (points, bar, def) => Math.abs(valueAt(points, bar, def) - valueBefore(points, bar, def)) > 1e-6;
+
+/** First bar where a fader curve is above zero (the incoming deck becomes audible). */
+function firstAudible(fader) {
+    for (let bar = 0; bar <= 512; bar += 0.25) if (valueAt(fader, bar, 0) > 1e-4) return bar;
+    return 0;
+}
+
+/** AudioParam events for one grid point: for every knob on both decks either
+ * a ramp to the point's value, or (on a step) a ramp to the value just before
+ * and a jump at the same instant. The engine turns the point into a time with
+ * the outgoing deck's clock. Frequencies ramp exponentially. */
+function automationEvents(curves, point, index) {
+    const evs = [];
+    for (const deck of ['out', 'in']) {
+        for (const param of PARAMS) {
+            const pts = curves[deck][param], def = DEFAULTS[param];
+            const v = valueAt(pts, point.bar, def);
+            const ramp = (param === 'hp' || param === 'lp') ? 'exp' : 'lin';
+            if (index === 0) { evs.push({ deck, param, type: 'set', value: v }); continue; }
+            if (hasStepAt(pts, point.bar, def)) {
+                evs.push({ deck, param, type: ramp, value: valueBefore(pts, point.bar, def) });
+                evs.push({ deck, param, type: 'set', value: v });
+            } else evs.push({ deck, param, type: ramp, value: v });
+        }
+    }
+    return evs;
+}
+
+/** Knob values for a deck before its transition starts (the incoming deck is silent). */
+function initialValues(curves, deck) {
+    const o = {};
+    for (const p of PARAMS) o[p] = valueBefore(curves[deck][p], 0, DEFAULTS[p]);
+    if (deck === 'in') o.fader = 0;
+    return o;
+}
+
+// ── loudness and display ─────────────────────────────────────────────────
+/** Deck trim from replay gain, so a loud master and a quiet one meet at the
+ * same level. Clamped: a bad analysis must not blast or bury a track. */
+const trimGain = rg => dbToGain(clamp(typeof rg === 'number' ? rg : DEFAULT_REPLAY_GAIN, -15, 6));
+
+/** SVG polyline points for the energy curve of a set (x = set time, y = energy 0..1). */
+function energyPoints(tracks, width, height) {
+    if (!tracks || !tracks.length) return '';
+    const end = setLength(tracks);
+    return tracks.map(t => {
+        const x = ((t.set_time || 0) / end) * width;
+        const y = height - clamp(t.energy == null ? 0.5 : t.energy, 0, 1) * height;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+}
+const setLength = tracks => Math.max(1, ...tracks.map(t => (t.set_time || 0) + Math.max(30, (t.mix_out || 0) - (t.play_from || 0))));
+
+const TECHNIQUE_NAMES = { blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut' };
+const describeTransition = tr => tr ? `${tr.bars} bar${tr.bars === 1 ? '' : 's'} · ${TECHNIQUE_NAMES[tr.technique] || tr.technique}${tr.tempo ? ' · ' + Math.round(tr.tempo) + ' bpm' : ''}` : '';
+
+/** One event for POST /api/dj/events (only the fields the contract names). */
+function eventPayload(planId, type, fields, nowMs) {
+    const e = { plan_id: planId, type, at: (nowMs == null ? Date.now() : nowMs) / 1000 };
+    for (const k of ['track_id', 'next_track_id', 'position', 'value', 'technique', 'bars']) {
+        if (fields && fields[k] !== undefined && fields[k] !== null) e[k] = fields[k];
+    }
+    if (typeof e.position === 'number') e.position = Math.round(e.position * 10) / 10;
+    return e;
+}
+
+root.DJCore = {
+    BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, MAX_RATE_DEV, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
+    beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint,
+    clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
+    LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
+    PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
+    firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
+    describeTransition, eventPayload,
+};
+})(typeof window !== 'undefined' ? window : globalThis);
