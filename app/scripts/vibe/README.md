@@ -208,4 +208,8 @@ local model's file key as id. Shape (version 1):
 
 Readers only read that file. `GROUP_PLAYLISTS_M3U_DIR` (empty = off) makes the
 same step write one `.m3u` per group there, removing only `.m3u` files it wrote
-itself. `vibe_groups.py playlists --out DIR` still writes them by hand.
+itself. When the media server sees the downloads somewhere else than this
+container does (say they are a folder inside the local library on the NAS but
+mounted apart here), `GROUP_PLAYLISTS_M3U_YOUTUBE_DIR` names where they appear
+(`/app/local-library/youtube`), so the `.m3u` lines read `../youtube/...`.
+`vibe_groups.py playlists --out DIR` still writes them by hand.

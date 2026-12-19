@@ -87,6 +87,9 @@ def main():
     n.add_argument("--downloads", help="downloads base dir (default: the downloader's)")
     n.add_argument("--m3u-dir", default=groups.GROUP_PLAYLISTS_M3U_DIR,
                    help="also write one .m3u per group here (default GROUP_PLAYLISTS_M3U_DIR, empty = off)")
+    n.add_argument("--m3u-youtube-dir", default=groups.GROUP_PLAYLISTS_M3U_YOUTUBE_DIR,
+                   help="the downloads as the player sees them, for the .m3u paths "
+                        "(default GROUP_PLAYLISTS_M3U_YOUTUBE_DIR, empty = the downloads dir)")
     args = ap.parse_args()
 
     proposals = groups.load(groups.GROUPS_FILE, {})
@@ -187,7 +190,7 @@ def nightly(confirmed, args):
         print(f"{g['playlist']} / {g['name']}: {len(g['tracks'])} tracks ({local_n} local)")
     print(f"{len(doc['groups'])} groups -> {groups.GROUP_PLAYLISTS_FILE}")
     if args.m3u_dir:
-        written = groups.export_m3u(doc, args.m3u_dir)
+        written = groups.export_m3u(doc, args.m3u_dir, getattr(args, "m3u_youtube_dir", None))
         print(f".m3u export: {len(written)} files in {args.m3u_dir}")
 
 

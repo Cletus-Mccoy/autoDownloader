@@ -144,6 +144,21 @@ def test_m3u_export_reads_the_document(tmp_path):
     assert os.path.relpath(str(dl / "H" / "A - B.mp3"), str(out)) in lines
 
 
+def test_m3u_export_can_see_the_downloads_through_the_library(tmp_path):
+    # On the NAS the downloads are library/youtube, but the container mounts them
+    # apart at /app/downloads: the .m3u must point at ../youtube/..., which the
+    # media server (seeing only the library) can follow.
+    library = tmp_path / "library"
+    (library / "youtube" / "H").mkdir(parents=True)
+    doc = {"version": 1, "roots": {"youtube": "/app/downloads", "local": str(library)}, "groups": [
+        {"name": "UK rap", "playlist": "H", "tracks": [
+            {"id": "v1", "source": "youtube", "artist": "A", "title": "B", "path": "H/A - B.mp3"}]}]}
+    out = library / "_groups"
+    groups.export_m3u(doc, str(out), youtube_dir=str(library / "youtube"))
+    assert os.path.join("..", "youtube", "H", "A - B.mp3") in (out / "UK rap.m3u").read_text().splitlines()
+    assert doc["roots"]["youtube"] == "/app/downloads"              # the document keeps the real root
+
+
 def test_scheduler_runs_the_step_after_downloads_and_records_a_failure(monkeypatch, tmp_path):
     import scheduler
     scheduler = importlib.reload(scheduler)
