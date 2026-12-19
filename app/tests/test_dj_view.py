@@ -38,6 +38,14 @@ def test_dj_scripts_are_served(client, name, marker):
     assert marker in resp.get_data(as_text=True)
 
 
+def test_a_broken_stream_is_an_error_event_not_a_skip():
+    from dj import learning
+    js = open(os.path.join(os.path.dirname(_JS_DIR), "..", "templates", "dj", "dj_engine.js"), encoding="utf-8").read()
+    assert "emit('error', { track_id: bad.track_id, value: 'stream failed' })" in js
+    assert "emit('skip', { track_id: bad.track_id" not in js
+    assert "error" in learning.EVENT_TYPES
+
+
 @pytest.mark.parametrize("name", ["view.html", "crontab", "player.html", "..%2Fplayer.html", "nope.js"])
 def test_only_the_dj_scripts_are_served(client, name):
     assert client.get(f"/dj/assets/{name}").status_code == 404
