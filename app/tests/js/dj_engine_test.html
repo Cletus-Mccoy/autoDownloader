@@ -8,7 +8,8 @@
      fader, so the silent incoming deck is heard too, and the click onsets of
      both decks are compared during the mix: that is the beat alignment as it
      comes out of the audio graph, not the engine's own estimate.
-     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream: about a minute. Run with run_page.py (test_dj_view.py does). -->
+     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream,
+     then two mixes whose grid breaks halfway (the safety net takes over): about two minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
@@ -27,13 +28,15 @@ const log = s => logs.push(s);
 /** A WAV with a kick on every beat (louder on downbeats). Kicks, not clicks:
  * pitch-preserving time stretch (WSOLA, 20 ms windows) can drop or double a
  * click of a few ms, which says nothing about the alignment. */
-function clickTrack(bpm, firstBeat, seconds, sr = 22050) {
+function clickTrack(bpm, firstBeat, seconds, sr = 22050, pad = 0, padHz = 330) {
     const n = Math.floor(seconds * sr), data = new Int16Array(n);
     const beats = [];
+    // `pad`: a quiet steady tone under the kicks, so a gap in the sound shows as a gap in the level.
+    for (let k = 0; pad && k < n; k++) data[k] = Math.round(pad * Math.sin(k / sr * 2 * Math.PI * padHz));
     for (let b = firstBeat, i = 0; b < seconds - 0.1; b += 60 / bpm, i++) {
         beats.push(b);
         const s0 = Math.round(b * sr), amp = i % 4 === 0 ? 30000 : 18000;
-        for (let k = 0; k < sr * 0.08; k++) data[s0 + k] = Math.round(amp * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02)));
+        for (let k = 0; k < sr * 0.08; k++) data[s0 + k] += Math.round(amp * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02)));
     }
     const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
     const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -107,6 +110,7 @@ async function mix(keyLock, holes = false) {
     ok(/track_start:1 .*transition_start:1 track_start:2 transition_end:1 track_end:1/.test(types), 'event order');
     if (!(ts && te)) return;
     ok(ts.technique === 'bass_swap' && ts.bars === 4 && ts.next_track_id === 2, 'transition event fields');
+    ok(!events.some(e => e.type === 'error') && !engine.lastRescue, `${tag}: a good mix is not rescued`);
     const wall = te.t - ts.t;
     log(`mix took ${wall.toFixed(3)} s (4 bars at 122 bpm = ${(4 * 240 / 122).toFixed(3)} s)`);
     ok(Math.abs(wall - 4 * 240 / 122) < 0.15, `mix length is 4 bars at 122 bpm (${wall.toFixed(3)} s)`);
@@ -238,6 +242,100 @@ async function pauseHoldsTheSet() {
     await engine.ctx.close();
 }
 
+/** The safety net: a grid that breaks in the middle of a mix (the beat model
+ *  jumps to 150 bpm while the audio goes on at 120), early in the mix (the
+ *  outgoing deck still carries it) and late (the incoming one does). The beat match is given up: one deck fades within
+ *  0.3 s, the mix ends as an echo out / early finish, no moment of silence,
+ *  no jump in level, never both decks audible out of step afterwards, and the
+ *  set goes on with the incoming track. */
+async function rescueMix(kind) {
+    const A = clickTrack(124, 0.3, 50, 22050, 2500, 330), B = clickTrack(120, 0.5, 50, 22050, 2500, 523);
+    const plain = (t, bpm) => ({ bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 50, replay_gain: -3 });
+    const gA = plain(A, 124), fullB = plain(B, 120);
+    // the mix runs over B's beats 8-40; from beat 13 (early) or 30 (late) on the grid claims 150 bpm
+    const brk = kind === 'early' ? 13 : 30;
+    const bad = B.beats.map((b, i) => (i <= brk ? b : B.beats[brk] + (i - brk) * 0.4));
+    const gB = { bpm: 120, beats: bad, downbeats: bad.filter((_, i) => i % 4 === 0), bar_seconds: 2, duration: 50, replay_gain: -3 };
+    const plan = { plan_id: 'test5', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[5], transition: { bars: 8, technique: 'blend', tempo: 122 } },
+        { track_id: 2, bpm: 120, play_from: fullB.downbeats[2], mix_out: fullB.downbeats[20], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx;
+    // record each deck after its fader, and the master
+    const merger = ctx.createChannelMerger(3), proc = ctx.createScriptProcessor(1024, 3, 3), sink = ctx.createGain();
+    sink.gain.value = 0;
+    engine.decks[0].fader.connect(merger, 0, 0); engine.decks[1].fader.connect(merger, 0, 1); engine.volume.connect(merger, 0, 2);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const rec = [[], [], []], recT = [];
+    proc.onaudioprocess = e => {
+        const ch = [0, 1, 2].map(c => e.inputBuffer.getChannelData(c));
+        for (let i = 0; i < ch[0].length; i++) { for (let c = 0; c < 3; c++) rec[c].push(ch[c][i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+    await engine.start(plan);
+    const t0 = performance.now();
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 40000) await new Promise(r => setTimeout(r, 50));
+    const pB0 = engine.cur.el.currentTime;
+    await new Promise(r => setTimeout(r, 1500));
+    const tag = `rescue (${kind} break)`;
+    const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '') + (e.value ? '=' + e.value : '')).join(' ');
+    log(`${tag}: events: ${types}`);
+    const R = engine.lastRescue, ev = events.find(e => e.type === 'error');
+    ok(R && ev && ev.value === 'mix rescued' && ev.track_id === 1 && ev.next_track_id === 2 && ev.technique === 'blend',
+       `${tag}: the broken mix is rescued, reported as error "mix rescued" (${types})`);
+    if (!R) { engine.stop(); await ctx.close(); return; }
+    const pl = engine.phaseLog.map(p => p[1]);
+    const before = engine.phaseLog.filter(p => p[0] < R.bar).map(p => Math.abs(p[1]));
+    log(`${tag}: rescued at bar ${R.bar.toFixed(2)} (${R.why}, keeps the ${R.keepOut ? 'outgoing' : 'incoming'} deck), engine phase error then ${(R.error * 1000).toFixed(0)} ms, worst before ${(Math.max(...before) * 1000).toFixed(0)} ms; cut ${(R.cutAt - R.at).toFixed(2)} s later`);
+    ok(R.keepOut === (kind === 'early'), `${tag}: keeps the deck that carries the mix (${R.keepOut ? 'outgoing' : 'incoming'})`);
+    ok(engine.phaseLog.every(p => p[0] <= R.bar + 1e-9), `${tag}: no beat matching after the rescue (${pl.length} ticks)`);
+    // never both decks audible out of step after the rescue
+    const at = x => { let lo = 0, hi = recT.length; while (lo < hi) { const m = (lo + hi) >> 1; if (recT[m] < x) lo = m + 1; else hi = m; } return lo; };
+    const peak = (c, from, to) => { let m = 0; for (let i = at(from), j = at(to); i < j; i++) m = Math.max(m, Math.abs(rec[c][i])); return m; };
+    // the recorder's clock runs a buffer or two off the audio (ScriptProcessor): keep 0.1 s clear of each edge
+    const fadeEnd = R.at + 0.3, end = recT[recT.length - 1], M = 0.1;
+    if (R.keepOut) {
+        const inBefore = peak(1, fadeEnd + M, R.cutAt - M), outAfter = peak(0, R.cutAt + M, end);
+        log(`${tag}: incoming deck between fade and cut: peak ${inBefore.toFixed(4)}; outgoing dry after the cut: ${outAfter.toFixed(4)}; incoming after the cut ${peak(1, R.cutAt + M, end).toFixed(3)}`);
+        ok(inBefore < 0.005, `${tag}: the incoming deck is silent from the fade to the cut (${inBefore.toFixed(4)})`);
+        ok(outAfter < 0.005, `${tag}: the outgoing deck is silent after the cut, only its echo rings (${outAfter.toFixed(4)})`);
+        ok(peak(1, R.cutAt + M, end) > 0.2, `${tag}: the incoming track drops in at full level on the cut`);
+    } else {
+        const outAfter = peak(0, fadeEnd + M, end);
+        log(`${tag}: outgoing dry after the fade: peak ${outAfter.toFixed(4)}`);
+        ok(outAfter < 0.005, `${tag}: the outgoing deck is gone after the fade (${outAfter.toFixed(4)})`);
+    }
+    // no silence, no jump: master level per beat (kick + pad) from a bar before the rescue to the end
+    const beat = 60 / 122, lv = [];
+    for (let a = R.at - 2; a + beat <= end; a += beat) {
+        let s2 = 0, k = 0;
+        for (let i = at(a), j = at(a + beat); i < j; i++) { s2 += rec[2][i] * rec[2][i]; k++; }
+        lv.push(Math.sqrt(s2 / Math.max(1, k)));
+    }
+    const sorted = lv.slice().sort((x, y) => x - y), med = sorted[sorted.length >> 1];
+    let jump = 1;
+    for (let i = 1; i < lv.length; i++) jump = Math.max(jump, lv[i] / lv[i - 1], lv[i - 1] / lv[i]);
+    let quiet = Infinity;                                 // the quietest 50 ms of the master (the pad alone must stay)
+    for (let a = R.at - 2; a + 0.05 <= end; a += 0.05) quiet = Math.min(quiet, peak(2, a, a + 0.05));
+    log(`${tag}: master level per beat ${lv.map(x => x.toFixed(3)).join(',')}; largest step ${(20 * Math.log10(jump)).toFixed(1)} dB; quietest 50 ms peak ${quiet.toFixed(3)}`);
+    ok(sorted[0] > 0.5 * med, `${tag}: no beat much quieter than the rest (${sorted[0].toFixed(3)} vs median ${med.toFixed(3)})`);
+    ok(jump < 2, `${tag}: no jump in level from beat to beat (${(20 * Math.log10(jump)).toFixed(1)} dB)`);
+    ok(quiet > 0.02, `${tag}: never silent (quietest 50 ms peak ${quiet.toFixed(3)})`);
+    // the set goes on
+    ok(events.some(e => e.type === 'transition_end' && e.next_track_id === 2), `${tag}: the transition ends`);
+    ok(engine.mode === 'playing' && engine.cur.entry.track_id === 2 && !engine.cur.el.paused && engine.cur.el.currentTime > pB0 + 1, `${tag}: the set goes on with the incoming track`);
+    ok(Math.abs(engine.cur.params.fader.value - 1) < 1e-3, `${tag}: incoming deck at full level`);
+    engine.stop();
+    await ctx.close();
+}
+
 async function main() {
     await mix(false);
     await mix(true);
@@ -245,6 +343,8 @@ async function main() {
     await skipAndBroken();
     await replanDropsScheduledKnobs();
     await pauseHoldsTheSet();
+    await rescueMix('early');
+    await rescueMix('late');
 }
 
 main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {

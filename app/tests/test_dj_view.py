@@ -121,6 +121,7 @@ def test_dj_maths_in_a_browser(chrome):
 def test_dj_engine_mixes_in_a_browser(chrome):
     """The real engine mixing two click tracks in real time: beats of both
     decks line up in the recorded audio, both run at the transition tempo,
-    a broken stream is dropped and Skip mixes early. About a minute."""
-    result = _run_page(chrome, "dj_engine_test.html", 200)
+    a broken stream is dropped, Skip mixes early, and a mix whose grid
+    breaks halfway is rescued without a gap. About two minutes."""
+    result = _run_page(chrome, "dj_engine_test.html", 300)
     assert result.startswith("PASS"), result
