@@ -174,6 +174,104 @@ function grid(bpm, start, n, phase = 0, extra = {}) {
     ok(Math.max(...late) <= 0.0035, `locked within 3.5 ms for the rest of the mix (${(Math.max(...late) * 1000).toFixed(2)} ms)`);
 })();
 
+// ── real grids: holes, ends, frame jitter ────────────────────────────────
+// The beat model works in 20 ms frames, misses a beat now and then and stops
+// before the track does. Measured on the real library: single intervals
+// differ ~4% (the incoming rate jumped 0.93-1.05 every beat), and a grid
+// ending inside a mix with a missed last beat froze the incoming deck at
+// 0.88 while the phase error grew past a second.
+const trueBeats = (bpm, first, n) => Array.from({ length: n }, (_, i) => first + i * 60 / bpm);
+const frames = b => b.map(x => Math.round(x / 0.02) * 0.02);
+/** An analysed grid from frame-rounded beats with some missing: `missing` are true beat indices the model did not find. */
+function analysed(trueB, bpm, { missing = [], upTo = trueB.length } = {}) {
+    const keep = frames(trueB).map((b, i) => [b, i]).filter(([, i]) => i < upTo && !missing.includes(i));
+    return C.normalizeGrid({ bpm, beats: keep.map(([b]) => b), downbeats: keep.filter(([, i]) => i % 4 === 0).map(([b]) => b), bar_seconds: 240 / bpm, duration: 400 }, null);
+}
+
+/** The engine's lock loop on a simulated clock: the outgoing deck runs at the
+ * transition rate, the incoming one at whatever lockRate says, every LOCK_STEP.
+ * Measures, over the mix, the incoming rate against the true ratio, the
+ * engine's own phase error and the drift between the true beats (what you hear). */
+function simulateLock(aTrue, aOpts, bpmA, bTrue, bOpts, bpmB) {
+    const A = analysed(aTrue, bpmA, aOpts), B = analysed(bTrue, bpmB, bOpts);
+    const tw = C.transitionWindow({ mix_out: aTrue[400], transition: { bars: 16, technique: 'blend', tempo: bpmA } }, A, { play_from: bTrue[32] }, B);
+    const ratio = tw.rateOut * bpmA / bpmB;
+    let posA = tw.startOut - 4 * tw.rateOut, posB = tw.targetIn(posA), rateB = C.clampRate(tw.baseIn(posA)), lastLock = -1;
+    const r = { minRate: Infinity, maxRate: -Infinity, maxStep: 0, maxErr: 0, maxHeard: 0 };
+    let heard0 = null;
+    const dt = 0.025;
+    for (let t = 0; posA < tw.endOut; t += dt) {
+        const err = posB - tw.targetIn(posA);
+        if (t - lastLock >= C.LOCK_STEP - 1e-3) {
+            lastLock = t;
+            const next = C.lockRate(rateB, tw.baseIn(posA), err, C.beatLength(B.beats, posB) / rateB);
+            r.maxStep = Math.max(r.maxStep, Math.abs(next - rateB));
+            rateB = next;
+        }
+        if (posA >= tw.startOut) {
+            r.minRate = Math.min(r.minRate, rateB / ratio); r.maxRate = Math.max(r.maxRate, rateB / ratio);
+            r.maxErr = Math.max(r.maxErr, Math.abs(err));
+            const heard = (C.beatPhase(bTrue, posB) - C.beatPhase(aTrue, posA)) * 60 / tw.tempo;
+            if (heard0 == null) heard0 = heard;
+            r.maxHeard = Math.max(r.maxHeard, Math.abs(heard - heard0));
+        }
+        posA += tw.rateOut * dt; posB += rateB * dt;
+    }
+    r.text = `rate ${((r.minRate - 1) * 100).toFixed(2)}%..${((r.maxRate - 1) * 100).toFixed(2)}% of the true ratio, phase error ≤ ${(r.maxErr * 1000).toFixed(1)} ms, true beats drift ≤ ${(r.maxHeard * 1000).toFixed(1)} ms`;
+    return r;
+}
+function lockChecks(name, r) {
+    log(`${name}: ${r.text}`);
+    ok(r.minRate > 0.99 && r.maxRate < 1.01, `${name}: incoming rate within 1% of the true ratio (${r.text})`);
+    ok(r.maxErr < 0.01, `${name}: phase error under 10 ms (${r.text})`);
+    ok(r.maxHeard < 0.015, `${name}: true beats stay within 15 ms (${r.text})`);
+    ok(r.maxStep <= C.LOCK_SLEW + 1e-12, `${name}: rate moves at most ${C.LOCK_SLEW * 100}% per step (${(r.maxStep * 100).toFixed(2)}%)`);
+}
+
+(() => {
+    // A missed beat is put back, the rest stays where it was.
+    const filled = C.fillBeatGaps([0, 0.5, 1, 2, 2.5, 3, 3.5, 5, 5.5]);
+    ok(filled.length === 12, `two holes filled (${filled.length} beats)`);
+    near(filled[3], 1.5, 1e-9, 'missed beat put back halfway');
+    near(filled[9] - filled[8], 0.5, 1e-9, 'two missed beats put back evenly');
+
+    // Frame jitter: the local tempo is good to well under 1%, a single interval is not.
+    const aT = trueBeats(127, 0.337, 700), A = analysed(aT, 127);
+    let worstLen = 0, worstPos = 0;
+    for (let p = 20; p < 320; p += 0.37) {
+        worstLen = Math.max(worstLen, Math.abs(C.beatLength(A.beats, p) / (60 / 127) - 1));
+        worstPos = Math.max(worstPos, Math.abs(C.beatPhase(A.beats, p) - C.beatPhase(aT, p)));
+    }
+    ok(worstLen < 0.005, `jittered grid: local beat length within 0.5% (${(worstLen * 100).toFixed(2)}%)`);
+    ok(worstPos * 60 / 127 < 0.008, `jittered grid: smoothed beats within 8 ms of the true ones (${(worstPos * 60 / 127 * 1000).toFixed(1)} ms)`);
+    ok(A.downbeats.every(d => Math.abs(C.beatPhase(A.beats, d) - Math.round(C.beatPhase(A.beats, d))) < 1e-6), 'jittered grid: downbeats sit on beats');
+
+    // A hole: filled, so phase and tempo carry straight through it.
+    const H = analysed(aT, 127, { missing: [300, 301] });
+    ok(H.beats.length === 700, `hole: beats put back (${H.beats.length})`);
+    near(C.beatLength(H.beats, aT[300]), 60 / 127, 0.005 * 60 / 127, 'hole: beat length across the hole');
+    near(C.beatPhase(H.beats, aT[305]), 305, 0.02, 'hole: beat count after the hole unchanged');
+    ok(H.downbeats.some(d => Math.abs(d - aT[300]) < 0.01), 'hole: the missing downbeat is back');
+    const hd = H.downbeats.slice(1).map((d, i) => d - H.downbeats[i]);
+    ok(Math.max(...hd) < 1.1 * 240 / 127, 'hole: no bar of the downbeat grid is too long');
+
+    // The grid ends with a missed beat before the mix does: the tempo past
+    // the end is the track's, not the doubled last interval.
+    const e = { upTo: 412, missing: [409] }, E = analysed(aT, 127, e);
+    near(C.beatLength(E.beats, aT[440]), 60 / 127, 0.003 * 60 / 127, 'grid end: beat length past the last beat');
+    near(C.beatPhase(E.beats, aT[460]), 460, 0.05, 'grid end: beat count 50 beats past the last beat');
+    ok(E.downbeats[E.downbeats.length - 1] > aT[405], 'grid end: downbeats reach the last beat');
+
+    // The lock loop on all three: no freeze, no wobble, beats together.
+    const bT = trueBeats(127.3, 0.411, 700);
+    lockChecks('grid ends in the mix after a missed beat', simulateLock(aT, e, 127, bT, {}, 127.3));
+    const b2 = trueBeats(126.8, 0.411, 700);
+    lockChecks('jittered grids', simulateLock(aT, {}, 127, b2, {}, 126.8));
+    lockChecks('holes in both grids mid-mix', simulateLock(aT, { missing: [430] }, 127, bT, { missing: [60, 61, 62] }, 127.3));
+    // A deck the incoming grid ends under: the rate keeps being decided.
+    lockChecks('incoming grid ends in the mix', simulateLock(aT, {}, 127, bT, { upTo: 50 }, 127.3));
+})();
+
 // ── technique curves ──────────────────────────────────────────────────────
 (() => {
     const K = C.KILL_DB;
