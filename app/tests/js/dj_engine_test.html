@@ -202,11 +202,33 @@ async function replanDropsScheduledKnobs() {
     await engine.ctx.close();
 }
 
+/** Pause holds both decks and the clock; resume goes on from the same spot. */
+async function pauseHoldsTheSet() {
+    const A = clickTrack(124, 0.3, 30), gA = { bpm: 124, beats: A.beats, downbeats: A.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / 124, duration: 30, replay_gain: -3 };
+    const engine = new window.DJEngine({ emit: () => {}, onState: () => {}, keyLock: false,
+        loadGrid: () => Promise.resolve(gA), streamUrl: () => A.url });
+    engine.unlock();
+    await engine.start({ plan_id: 'test4', tracks: [{ track_id: 1, bpm: 124, play_from: 0.3, mix_out: 28, transition: null }] });
+    await new Promise(r => setTimeout(r, 1000));
+    ok(engine.pause(), 'pause accepted');
+    await new Promise(r => setTimeout(r, 300));
+    const el0 = engine.cur.el.currentTime, t0 = engine.ctx.currentTime;
+    await new Promise(r => setTimeout(r, 1000));
+    ok(engine.cur.el.paused && Math.abs(engine.cur.el.currentTime - el0) < 0.01, 'the deck holds while paused');
+    ok(engine.ctx.state === 'suspended' && Math.abs(engine.ctx.currentTime - t0) < 0.05, 'the clock holds while paused');
+    ok(engine.resume(), 'resume accepted');
+    await new Promise(r => setTimeout(r, 1000));
+    ok(!engine.cur.el.paused && engine.cur.el.currentTime > el0 + 0.5, 'the deck goes on from the same spot');
+    engine.stop();
+    await engine.ctx.close();
+}
+
 async function main() {
     await mix(false);
     await mix(true);
     await skipAndBroken();
     await replanDropsScheduledKnobs();
+    await pauseHoldsTheSet();
 }
 
 main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
