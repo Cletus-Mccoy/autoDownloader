@@ -4,17 +4,21 @@ mixable set out.
 1. **Event:** the text becomes phases (minutes, target energy 0..1, BPM range,
    playlists to draw from, what to avoid). An OpenAI-compatible LLM does this
    when one is configured (see llm_config); otherwise, or when its answer
-   is unusable, a keyword reader does a simpler job. Either way the result is
-   checked and clamped, so a bad answer cannot produce a broken plan.
+   is unusable, a keyword reader does a simpler job (an energy shape from the
+   words, 'X then Y' as phases in that order). Either way the result is
+   checked and clamped, so a bad answer cannot produce a broken plan, and a
+   phase without a BPM range gets one from what its playlists play.
 2. **Pool:** analysed tracks with their playlist (the player's folder
    playlists), an energy score 0..1 ranked across the library, mix points.
 3. **Order:** a small beam search over the phases: each step scores the
    candidates on phase fit (playlist, energy, BPM), how well they mix with the
    previous track (tempo gap, Camelot key), what the learner knows (pair and
-   track scores), and variety (no artist twice in a row of six).
+   track scores), and variety (no artist twice in a row of six). The peak's
+   hottest tracks are kept for the peak; liked pairs are put back in order.
 4. **Transitions:** length and technique per pair from tempo gap, key, grid
-   confidence and the room the outro/intro leave; the learner can tip the
-   choice, and now and then explores a different technique on purpose.
+   confidence and the room the outro/intro leave (to the last beat; a long
+   blend may start on an earlier phrase); the learner can tip the choice, and
+   now and then explores a different technique on purpose.
 
 The output format is the contract the DJ view plays (see /api/dj/plan).
 """
@@ -38,9 +42,12 @@ EXPAND = 10
 MAX_TRACK_SECONDS = 6 * 60         # a long track is mixed out at a phrase near this point
 MIN_MIX_SECONDS = 60             # shorter than this between mix-in and mix-out: left out of sets
 ARTIST_GAP = 6
+CONFIDENT = 0.7                    # downbeat confidence for the long (32/64-bar) blends
+SOME_CONFIDENCE = 0.5              # below this the grid is not trusted for any beat-matched mix
+EARLY_BARS = 32                    # a mix may start up to this many bars before mix_out, on a phrase
 PREF_WEIGHT = 0.6                  # at most this much fit score from what earlier, similar evenings liked
 LEARNED_LENGTHS = (8, 16, 32, 64)  # bar sizes a learned overlap length snaps to
-VOCALS = ("any", "less", "more")
+VOCALS = ("any", "less", "more")      # read and kept, not acted on: no vocal analysis yet (event "unsupported")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
 
 PLANS_SCHEMA = """
@@ -60,10 +67,24 @@ _SYNONYMS = {
     "techno": {"techno"}, "house": {"house"}, "disco": {"disco", "funky", "funk"},
     "funk": {"funky", "disco"}, "rock": {"rock", "punk", "metal", "indie", "stoner"},
     "trance": {"trance", "euro"}, "garage": {"garage"}, "jazz": {"jazz", "jazzy"},
-    "lofi": {"lo", "fi", "downtempo"}, "downtempo": {"downtempo", "chillout"},
+    "lofi": {"lofi", "downtempo"}, "downtempo": {"downtempo", "chillout"},
     "hardcore": {"hardcore", "harcore", "gabber"}, "gabber": {"gabber"},
     "latin": {"latino"}, "latino": {"latino"}, "pop": {"pop", "commercieel"},
 }
+
+# The genre a word names, to tell a playlist's own genre from a word it only shares:
+# in "Zware Techno House" the genre is techno, house only describes it.
+GENRE_OF = {
+    "techno": "techno", "house": "house", "trance": "trance", "euro": "trance", "dnb": "dnb", "jungle": "dnb",
+    "hiphop": "hiphop", "rap": "hiphop", "rnb": "hiphop", "disco": "disco", "funk": "disco", "funky": "disco",
+    "rock": "rock", "punk": "rock", "metal": "rock", "indie": "rock", "stoner": "rock", "pop": "pop",
+    "commercieel": "pop", "gabber": "hardcore", "hardcore": "hardcore", "harcore": "hardcore",
+    "garage": "garage", "jazz": "jazz", "jazzy": "jazz", "lofi": "lofi", "downtempo": "downtempo",
+    "chillout": "downtempo", "latin": "latin", "latino": "latin",
+}
+# Genres close enough that a playlist of one belongs at a night of the other (disco house at a house party).
+RELATED = {"house": {"disco", "garage"}, "disco": {"house", "jazz"}, "jazz": {"disco", "lofi"},
+           "lofi": {"downtempo", "jazz"}, "downtempo": {"lofi"}, "garage": {"house"}}
 
 
 # Words that say nothing about a genre; "chill" is a mood (handled by _CALM), not a playlist.
@@ -72,23 +93,58 @@ _STOP = {"a", "an", "and", "the", "to", "of", "on", "in", "at", "for", "with", "
          "other", "ish", "s", "chill", "chilled", "minutes", "hours", "hour", "min"}
 
 
+def _normalise(text):
+    return (str(text).lower().replace("hip-hop", "hiphop").replace("hip hop", "hiphop")
+            .replace("drum and bass", "dnb").replace("drum & bass", "dnb").replace("d&b", "dnb")
+            .replace("lo-fi", "lofi").replace("lo fi", "lofi"))
+
+
+def _words(text):
+    """The words of `text` in order (genre spellings joined: hip-hop -> hiphop, lo-fi -> lofi)."""
+    return re.findall(r"[a-z0-9]+", _normalise(text))
+
+
 def _tokens(text):
-    return set(re.findall(r"[a-z0-9]+", str(text).lower().replace("hip-hop", "hiphop")
-                          .replace("hip hop", "hiphop").replace("drum and bass", "dnb")
-                          .replace("drum & bass", "dnb").replace("d&b", "dnb")))
+    return set(_words(text))
+
+
+def playlist_genre(name):
+    """The genre a playlist name starts with (its first genre word), or None."""
+    for word in _words(name):
+        if word in GENRE_OF:
+            return GENRE_OF[word]
+    return None
+
+
+def match_playlists_tiered(words, playlists):
+    """(primary, secondary): playlists whose name shares a whole word (or a synonym)
+    with `words`. Primary when the playlist's own genre is one that was asked for
+    (or close to it); secondary when the shared word only describes another genre,
+    e.g. "house" in "Zware Techno House" when house was asked."""
+    text = " ".join(words) if isinstance(words, (list, tuple, set)) else words
+    wanted, asked = set(), set()
+    for word in _tokens(text):
+        if word not in _STOP and not word.isdigit():
+            wanted |= _SYNONYMS.get(word, {word})
+            if word in GENRE_OF:
+                asked.add(GENRE_OF[word])
+    near = set(asked)
+    for genre in asked:
+        near |= RELATED.get(genre, set())
+    primary, secondary = [], []
+    for name in playlists:
+        if not (_tokens(name) - _STOP) & wanted or name in primary or name in secondary:
+            continue
+        own = playlist_genre(name)
+        (primary if not asked or own is None or own in near else secondary).append(name)
+    return primary, secondary
 
 
 def match_playlists(words, playlists):
-    """Playlists whose name shares a word (or a synonym) with `words`."""
-    wanted = set()
-    for word in _tokens(" ".join(words) if isinstance(words, (list, tuple, set)) else words):
-        if word not in _STOP and not word.isdigit():
-            wanted |= _SYNONYMS.get(word, {word})
-    found = []
-    for name in playlists:
-        if (_tokens(name) - _STOP) & wanted and name not in found:
-            found.append(name)
-    return found
+    """Playlists whose name shares a word (or a synonym) with `words`: the ones of
+    the asked genre first, then those where the word only describes another genre."""
+    primary, secondary = match_playlists_tiered(words, playlists)
+    return primary + secondary
 
 
 # ── event: LLM or keywords, always normalised ───────────────────────────
@@ -104,12 +160,19 @@ def _clamp(value, lo, hi, default):
 
 def normalize_event(raw, playlists, minutes=None):
     """A checked event: phases that add up to `minutes`, energy 0..1, sane BPM
-    ranges, only playlists that exist. Raises ValueError when nothing usable is left."""
+    ranges, only playlists that exist. Raises ValueError when nothing usable is left.
+
+    A phase's `bpm` of [60, 200] means "not said": plan() narrows it to what the
+    phase's playlists play (bpm_bands). `also`: playlists welcome but not the first
+    choice. `vocals` is read and kept, but nothing analyses vocals yet, so the
+    planner does not act on it; the event lists it under `unsupported`."""
     if not isinstance(raw, dict):
         raise ValueError("event is not an object")
     names = {p.lower(): p for p in playlists}
 
-    def known(items):
+    def known(items, wish=True):
+        """Playlists for the names given; a loose word ("house") is matched, and
+        for a wish only on the asked genre's own playlists when there are any."""
         if isinstance(items, str):      # "House" instead of ["House"]: one playlist, not five letters
             items = [items]
         out = []
@@ -117,7 +180,8 @@ def normalize_event(raw, playlists, minutes=None):
             if not isinstance(item, str):
                 continue
             hit = names.get(item.strip().lower())
-            for name in ([hit] if hit else match_playlists([item], playlists)):
+            primary, secondary = match_playlists_tiered([item], playlists) if not hit else ([hit], [])
+            for name in (primary or secondary if wish else primary + secondary):
                 if name not in out:
                     out.append(name)
         return out
@@ -129,12 +193,14 @@ def normalize_event(raw, playlists, minutes=None):
             continue
         bpm = p.get("bpm") if isinstance(p.get("bpm"), (list, tuple)) and len(p.get("bpm")) == 2 else [0, 300]
         lo, hi = sorted((_clamp(bpm[0], 50, 220, 60), _clamp(bpm[1], 50, 220, 200)))
+        genres = known(p.get("genres"))
         phases.append({
             "name": str(p.get("name") or f"part {len(phases) + 1}")[:40],
             "minutes": _clamp(p.get("minutes"), 1, MAX_MINUTES, 15),
             "energy": round(_clamp(p.get("energy"), 0, 1, 0.5), 2),
             "bpm": [round(lo), round(max(hi, lo + 8))],
-            "genres": known(p.get("genres")),
+            "genres": genres,
+            "also": [g for g in known(p.get("also")) if g not in genres],
             "vocals": p.get("vocals") if p.get("vocals") in VOCALS else "any",
         })
     if not phases:
@@ -142,8 +208,16 @@ def normalize_event(raw, playlists, minutes=None):
     scale = total / sum(p["minutes"] for p in phases)
     for p in phases:
         p["minutes"] = round(p["minutes"] * scale, 1)
-    return {"title": str(raw.get("title") or "Tonight")[:80], "minutes": total, "phases": phases,
-            "avoid": known(raw.get("avoid")), "source": raw.get("source", "llm")}
+    event = {"title": str(raw.get("title") or "Tonight")[:80], "minutes": total, "phases": phases,
+             "avoid": known(raw.get("avoid"), wish=False), "source": raw.get("source", "llm")}
+    return _mark_unsupported(event)
+
+
+def _mark_unsupported(event):
+    """List the wishes the planner reads but cannot act on yet (vocals: no vocal analysis)."""
+    asked = any(p.get("vocals", "any") != "any" for p in event["phases"])
+    event["unsupported"] = ["vocals"] if asked else []
+    return event
 
 
 def _minutes_from_text(text):
@@ -158,15 +232,135 @@ _CALM = {"chill", "dinner", "bbq", "barbecue", "relax", "relaxed", "lounge", "ba
          "brunch", "cosy", "cozy", "quiet", "study", "work", "focus", "rustig"}
 _HOT = {"party", "club", "rave", "peak", "banging", "hard", "dance", "dancing", "wild", "festival", "feest"}
 
+# Energy shapes: (phase name, share of the time, energy). The keyword reader picks one from the words.
+SHAPES = {
+    "arc": [("warm-up", 0.25, 0.35), ("build", 0.25, 0.55), ("peak", 0.35, 0.82), ("cool-down", 0.15, 0.5)],
+    "flat-low": [("easy", 0.3, 0.25), ("main", 0.5, 0.32), ("close", 0.2, 0.25)],
+    "warm-up": [("warm-up", 0.5, 0.3), ("build", 0.5, 0.5)],          # opening for someone else: no peak
+    "rising": [("warm-up", 0.3, 0.35), ("build", 0.35, 0.6), ("peak", 0.35, 0.82)],
+    "rising-hard": [("warm-up", 0.25, 0.5), ("build", 0.3, 0.72), ("peak", 0.45, 0.95)],
+}
+_LOW = r"\b(?:keep it (?:low|down|easy|mellow)|low[- ]?key|low energy|background|laid[- ]back|mellow)\b"
+_WARM = r"\b(?:warm[- ]?up|warming up|opening|opener)\b"
+_BUILD = r"\b(?:build(?:s|ing)?(?: it)? up|build[- ]up|building)\b"
+_HARD = r"\b(?:hard|harder|banging|hardcore|intense|peak[- ]time)\b"
+_THEN = r"\b(?:and then|then|followed by|after that)\b"
+TEMPO_STEP = 0.05                    # "slower" / "faster": the BPM band moves this much
 
-def keyword_event(text, playlists, minutes=None):
-    """The no-LLM reader: length, overall heat, playlists named in the text,
-    and an 'end on X' / 'finish with X' wish for the last phase."""
+
+def pick_shape(text):
+    """The energy shape a description asks for (see SHAPES)."""
+    low = text.lower()
+    words = _tokens(low)
+    calm, hot = bool(words & _CALM), bool(words & _HOT)
+    if re.search(_BUILD, low):
+        return "rising-hard" if re.search(_HARD, low) else "rising"
+    if re.search(_WARM, low) and not hot and "peak" not in words:
+        return "warm-up"
+    if re.search(_LOW, low) or (calm and not hot):
+        return "flat-low"
+    return "arc"
+
+
+def _tempo_wish(text):
+    """-1 for slower, +1 for faster, 0 otherwise."""
+    low = text.lower()
+    if re.search(r"\b(?:slower|slow(?:er)? (?:it )?down|lower tempo|less bpm)\b", low):
+        return -1
+    if re.search(r"\b(?:faster|speed (?:it )?up|higher tempo|more bpm)\b", low):
+        return 1
+    return 0
+
+
+def library_bpms(pool):
+    """{playlist: [bpm, ...]} for bpm_bands."""
+    out = {}
+    for t in pool:
+        if t.get("playlist") and t.get("bpm"):
+            out.setdefault(t["playlist"], []).append(float(t["bpm"]))
+    return out
+
+
+def _quantile(values, q):
+    values = sorted(values)
+    if not values:
+        return None
+    pos = max(0.0, min(1.0, q)) * (len(values) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(values) - 1)
+    return values[lo] + (values[hi] - values[lo]) * (pos - lo)
+
+
+def bpm_band(bpms, genres, energy, scale=1.0):
+    """A BPM band for a phase from what its playlists actually play: per playlist,
+    around the tempo at the phase's energy (a warm-up sits low in the playlist's
+    range, a peak high), +-5%, widened up to +-12% until it holds half the
+    playlist; the phase band spans the playlists' bands. None when there is too
+    little to go on (the phase keeps [60, 200])."""
+    lows, highs = [], []
+    for name in genres or []:
+        values = sorted(bpms.get(name) or [])
+        if len(values) < 3:
+            continue
+        centre = _quantile(values, 0.25 + 0.5 * energy) * scale
+        half = 0.05
+        while half < 0.12 and sum(centre * (1 - half) <= v * scale <= centre * (1 + half) for v in values) < len(values) / 2:
+            half += 0.01
+        lows.append(centre * (1 - half))
+        highs.append(centre * (1 + half))
+    if not lows:
+        return None
+    return [max(50, round(min(lows))), min(220, round(max(highs)))]
+
+
+def bpm_bands(event, bpms, scale=1.0):
+    """Narrow every phase whose BPM range was not said ([60, 200]) to bpm_band."""
+    for p in event["phases"]:
+        if list(p.get("bpm") or []) == [60, 200]:
+            band = bpm_band(bpms, p["genres"], p["energy"], scale)
+            if band and band[1] >= band[0] + 4:
+                p["bpm"] = band
+    return event
+
+
+def _split_phases(shape, segments, total):
+    """Shape phases cut where the description's 'X then Y' segments change.
+    segments: [(minutes or None, genres, also)]. A piece keeps its phase's name
+    (numbered when one phase is cut in two)."""
+    known = [m for m, _, _ in segments if m]
+    if len(known) == len(segments) and sum(known) > 0:
+        shares = [m / sum(known) for m, _, _ in segments]
+    else:
+        shares = [1 / len(segments)] * len(segments)
+    bounds, acc = [], 0.0
+    for share in shares[:-1]:
+        acc += share * total
+        bounds.append(acc)
+    phases, start = [], 0.0
+    for name, share, energy in shape:
+        end = start + share * total
+        cuts = [start] + [b for b in bounds if start + 1.0 < b < end - 1.0] + [end]
+        for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+            mid = (a + b) / 2
+            seg = segments[sum(mid > x for x in bounds)]
+            label = name if len(cuts) == 2 else f"{name} {i + 1}"
+            phases.append({"name": label, "minutes": b - a, "energy": energy, "bpm": [60, 200],
+                           "genres": list(seg[1]), "also": list(seg[2]), "vocals": "any"})
+        start = end
+    return phases
+
+
+def keyword_event(text, playlists, minutes=None, bpms=None):
+    """The no-LLM reader: length, an energy shape from the words (SHAPES),
+    playlists named in the text (sequential for 'X then Y'), an 'end on X' /
+    'finish with X' wish for the last phase, what to avoid, slower/faster.
+    With `bpms` ({playlist: [bpm]}, library_bpms) every phase gets a BPM band."""
     text = str(text or "")
     words = _tokens(text)
-    total = minutes or _minutes_from_text(text.lower()) or DEFAULT_MINUTES
+    shape_name = pick_shape(text)
     calm, hot = bool(words & _CALM), bool(words & _HOT)
-    shift = -0.2 if calm and not hot else 0.1 if hot and not calm else 0.0
+    tempo = _tempo_wish(text)
+    shift = (0.1 if hot and not calm and shape_name in ("arc", "rising") else 0.0) + 0.1 * tempo
     end = re.search(r"(?:end|finish|close)\s+(?:on|with)\s+([^.,;!]+)", text, re.I)
     main_text = text[:end.start()] if end else text
     negative = r"\b(?:no|without|avoid|not)\s+([a-z0-9& -]+)"
@@ -174,19 +368,37 @@ def keyword_event(text, playlists, minutes=None):
     for phrase in re.findall(negative, text.lower()):
         avoid += [p for p in match_playlists(phrase, playlists) if p not in avoid]
     main_text = re.sub(negative, " ", main_text, flags=re.I)
-    genres = [p for p in match_playlists(main_text, playlists) if p not in avoid]
-    end_genres = match_playlists(end.group(1), playlists) if end else []
 
-    shape = [("warm-up", 0.25, 0.35), ("build", 0.25, 0.55), ("peak", 0.35, 0.82), ("cool-down", 0.15, 0.5)]
-    phases = []
-    for name, share, energy in shape:
-        phases.append({"name": name, "minutes": total * share, "energy": max(0.1, min(0.95, energy + shift)),
-                       "bpm": [60, 200], "genres": list(genres), "vocals": "any"})
-    if end_genres:
-        phases[-1]["genres"] = end_genres
+    def tiers(part):
+        primary, secondary = match_playlists_tiered(part, playlists)
+        primary = [p for p in primary if p not in avoid]
+        secondary = [p for p in secondary if p not in avoid]
+        return (primary, secondary) if primary else (secondary, [])     # only "also" ones: they are what was asked
+
+    parts = [p for p in re.split(_THEN, main_text, flags=re.I) if p.strip()] or [main_text]
+    segments = [(_minutes_from_text(p.lower()),) + tiers(p) for p in parts]
+    named = [s for s in segments if s[1]]
+    everything = tiers(main_text)
+    if len(named) >= 2:
+        # empty segments ("chill start then techno"): the genres named anywhere
+        segments = [s if s[1] else (s[0],) + everything for s in segments]
+        total = minutes or (sum(s[0] for s in segments) if all(s[0] for s in segments) else None)
+    else:
+        segments = [(None,) + everything]
+        total = minutes
+    total = total or _minutes_from_text(text.lower()) or DEFAULT_MINUTES
+    shape = [(name, share, max(0.1, min(0.95, energy + shift))) for name, share, energy in SHAPES[shape_name]]
+    phases = _split_phases(shape, segments, total)
+    if end:
+        end_primary, end_secondary = match_playlists_tiered(end.group(1), playlists)
+        if end_primary or end_secondary:
+            phases[-1]["genres"], phases[-1]["also"] = (end_primary, end_secondary) if end_primary else (end_secondary, [])
     title = re.split(r"[.,;!]", text.strip())[0][:60] or "Tonight"
     raw = {"title": title, "minutes": total, "phases": phases, "avoid": avoid, "source": "keywords"}
-    return normalize_event(raw, playlists, minutes=total)
+    event = normalize_event(raw, playlists, minutes=total)
+    if bpms:
+        bpm_bands(event, bpms, 1.0 + TEMPO_STEP * tempo)
+    return event
 
 
 def event_prompt(text, playlists, minutes=None, previous=None, nudge=None):
@@ -243,9 +455,10 @@ def llm_config():
     return url, model, _key_from_file("DJ_LLM_KEY_FILE")
 
 
-def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=None, ask=ask_llm):
+def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=None, ask=ask_llm, bpms=None):
     """Event from the LLM when configured and sensible, from keywords otherwise.
-    A re-plan without a nudge keeps the previous event as it is."""
+    A re-plan without a nudge keeps the previous event as it is. `bpms`
+    ({playlist: [bpm]}) narrows phases without a BPM range to what their playlists play."""
     if previous and not nudge:
         return previous
     config = llm if llm is not None else llm_config()
@@ -255,42 +468,62 @@ def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=No
             match = re.search(r"\{.*\}", reply or "", re.S)
             raw = json.loads(match.group(0)) if match else None
             event = normalize_event({**(raw or {}), "source": "llm"}, playlists, minutes)
-            return event
+            return bpm_bands(event, bpms) if bpms else event
         except Exception as e:
             # fall through: a dead or confused LLM must not stop the music. Only the
             # error's type is logged: a message can carry the URL, headers or the key.
             print(f"DJ planner: LLM answer unusable ({type(e).__name__}), using keywords", file=sys.stderr)
     if previous:
-        return apply_nudge(previous, nudge, playlists)
-    return keyword_event(text, playlists, minutes)
+        return apply_nudge(previous, nudge, playlists, bpms)
+    return keyword_event(text, playlists, minutes, bpms)
 
 
-def apply_nudge(event, nudge, playlists):
-    """Keyword version of a mid-set instruction: energy up/down, more/less of a playlist."""
+_NEGATE = r"\b(?:no more|no|less|fewer|without|stop(?: the)?|skip(?: the)?|enough)\s+"
+
+
+def apply_nudge(event, nudge, playlists, bpms=None):
+    """Keyword version of a mid-set instruction: energy up/down, slower/faster
+    (moves the BPM bands too), more/less of a playlist. Negations are read first,
+    so "no more vocals" is less vocals, and "no more house" never adds house."""
     event = json.loads(json.dumps(event))
     text = str(nudge).lower()
+    negated = re.findall(_NEGATE + r"([a-z0-9& -]+)", text)
+    positive = re.sub(_NEGATE + r"[a-z0-9& -]+", " ", text)
+    tempo = _tempo_wish(text)
     # whole words only: "up" must not fire on "supper", "down" not on "downtempo"
-    delta = 0.15 if re.search(r"\b(?:more energy|harder|faster|up|peak|bangers?)\b", text) else \
+    delta = 0.15 if re.search(r"\b(?:more energy|harder|faster|up|peak|bangers?)\b", positive) else \
         -0.15 if re.search(r"\b(?:less energy|calm|chill|slower|down|softer|rustig)\b", text) else 0.0
-    more = re.search(r"\bmore\s+([a-z0-9& -]+)", text)
-    less = re.search(r"\b(?:less|no|stop)\s+([a-z0-9& -]+)", text)
+    more = re.search(r"\bmore\s+([a-z0-9& -]+)", positive)
+    vocals = None
+    if re.search(_NEGATE + r"vocals?\b|\binstrumentals?\b", text):
+        vocals = "less"
+    elif re.search(r"\b(?:more|with|some)\s+vocals?\b|\bvocals? please\b", positive):
+        vocals = "more"
     for p in event["phases"]:
         p["energy"] = round(max(0.05, min(1.0, p["energy"] + delta)), 2)
+        if tempo and list(p.get("bpm") or []) != [60, 200]:
+            factor = 1.0 + TEMPO_STEP * tempo
+            p["bpm"] = [max(50, round(p["bpm"][0] * factor)), min(220, round(p["bpm"][1] * factor))]
         if more:
             for name in match_playlists(more.group(1), playlists):
                 if name not in p["genres"]:
                     p["genres"].insert(0, name)
-        if "vocal" in text:
-            p["vocals"] = "less" if re.search(r"no vocal|less vocal|without vocal|instrumental", text) else "more"
-    if less:
-        for name in match_playlists(less.group(1), playlists):
+                if name in p.get("also", []):
+                    p["also"].remove(name)
+        if vocals:
+            p["vocals"] = vocals
+    for phrase in negated:
+        for name in match_playlists(phrase, playlists):
             if name not in event["avoid"]:
                 event["avoid"].append(name)
             for p in event["phases"]:
-                if name in p["genres"]:
-                    p["genres"].remove(name)
+                for key in ("genres", "also"):
+                    if name in p.get(key, []):
+                        p[key].remove(name)
+    if bpms:
+        bpm_bands(event, bpms, 1.0 + TEMPO_STEP * tempo)
     event["source"] = event.get("source", "keywords")
-    return event
+    return _mark_unsupported(event)
 
 
 # ── the pool ─────────────────────────────────────────────────────────────
@@ -314,7 +547,9 @@ def load_pool(library_db, store_path):
             "json_extract(data, '$.mix_in') AS mix_in, json_extract(data, '$.mix_out') AS mix_out, "
             "json_extract(data, '$.intro_end') AS intro_end, json_extract(data, '$.outro_start') AS outro_start, "
             "json_extract(data, '$.bar_seconds') AS bar_seconds, json_extract(data, '$.phrases') AS phrases, "
-            "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence FROM analysis").fetchall()
+            "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence, "
+            "json_extract(data, '$.beats[#-1]') AS last_beat, "
+            "json_extract(data, '$.downbeats[#-1]') AS last_downbeat FROM analysis").fetchall()
     finally:
         dj.close()
     pool = []
@@ -379,6 +614,18 @@ def playable_seconds(track):
     """How long the track sounds in a set; the beam search and the set clock both use this."""
     play_from, mix_out = mix_points(track)
     return max(1.0, mix_out - play_from)
+
+
+def grid_end(track):
+    """Where the beat grid stops: the last tracked beat (else the last downbeat
+    plus a bar, else the duration). A mix must be over by then: past it there
+    is no beat to match, often just a fade or silence."""
+    duration = float(track.get("duration") or 0.0)
+    end = track.get("last_beat")
+    if not end and track.get("last_downbeat"):
+        end = float(track["last_downbeat"]) + float(track.get("bar_seconds") or 0.0)
+    end = float(end) if end else duration
+    return min(end, duration) if duration else end
 
 
 def energy_bucket(energy):
@@ -448,13 +695,22 @@ def pref_score(track, prefs):
     return PREF_WEIGHT * (0.6 * clamp(playlist) + 0.4 * clamp(energy))
 
 
+def energy_weight(target):
+    """How much missing the phase's energy costs: 2 per unit in the middle, up to
+    twice that at the ends, so a peak (or a very calm stretch) gets what it asks for."""
+    return 2.0 * (1.0 + abs(target - 0.5) / 0.5)
+
+
 def fit_score(track, phase, prefs=None):
-    """How well a track suits a phase on its own: playlist, energy, BPM range,
-    plus a bounded nudge from earlier evenings like this one (pref_score)."""
+    """How well a track suits a phase on its own: playlist (`also` playlists count
+    a little), energy, BPM range, plus a bounded nudge from earlier evenings like
+    this one (pref_score)."""
     score = pref_score(track, prefs)
     if phase["genres"]:
-        score += 1.0 if track["playlist"] in phase["genres"] else -1.0
-    score -= 2.0 * abs(track["energy01"] - phase["energy"])
+        score += 1.0 if track["playlist"] in phase["genres"] else \
+            0.3 if track["playlist"] in (phase.get("also") or ()) else -1.5
+    weight = phase.get("energy_weight") or energy_weight(phase["energy"])
+    score -= weight * abs(track["energy01"] - phase["energy"])
     lo, hi = phase["bpm"]
     bpm = track["bpm"]
     if not (lo <= bpm <= hi or lo <= bpm * 2 <= hi or lo <= bpm / 2 <= hi):
@@ -462,16 +718,70 @@ def fit_score(track, phase, prefs=None):
     return score
 
 
-def mix_score(prev, track, learner):
-    """How well `track` follows `prev`: tempo, key, what the learner has seen."""
+PAIR_BONUS = 2.0      # a clearly liked a -> b (learner pair score ~0.5) is worth about +1 when b follows a
+
+
+def mix_score(prev, track, learner, switching=False):
+    """How well `track` follows `prev`: tempo, key, grid confidence, what the learner
+    has seen of exactly this order (prev -> track; the reverse is another pair).
+    Big tempo jumps cost more the bigger they are, so a closer track wins; except
+    where the set changes genre on purpose (`switching`: 'hiphop then disco'),
+    where the jump is the change and a detour through a third genre is worse."""
     gap = tempo_gap(prev["bpm"], track["bpm"])
-    score = 0.6 if gap <= 3 else 0.2 if gap <= 6 else -0.4 if gap <= 10 else -1.0
+    if gap <= 3:
+        score = 0.6
+    elif gap <= 6:
+        score = 0.2
+    elif gap <= 10:
+        score = -0.4
+    elif switching:
+        score = -1.0
+    else:
+        score = -1.0 - 0.06 * (gap - 10) - (4.0 if gap > 25 else 0.0)
     if prev.get("camelot") and track.get("camelot"):
         score += 0.4 if camelot_compatible(prev["camelot"], track["camelot"]) else -0.2
-    score += 0.8 * _call(learner, "pair_score", prev["track_id"], track["track_id"])
+    pair = _call(learner, "pair_score", prev["track_id"], track["track_id"])
+    score += PAIR_BONUS * pair if pair > 0 else pair
+    conf = min(prev.get("downbeat_confidence") or 0, track.get("downbeat_confidence") or 0)
+    score += 0.1 if conf >= CONFIDENT else 0.05 if conf >= SOME_CONFIDENCE else 0.0   # long blends need a grid
     if prev["playlist"] == track["playlist"]:
         score += 0.1
     return score
+
+
+def _phase_pool(phase, candidates):
+    names = set(phase["genres"]) | set(phase.get("also") or ())
+    inside = [t for t in candidates if t["playlist"] in names]
+    return inside if len(inside) >= 5 else candidates
+
+
+def _reachable(phase, candidates):
+    """The phase with its energy target moved inside what its playlists offer
+    (10th..90th percentile), so a peak above the pool picks the pool's hottest
+    tracks instead of drifting to the middle. The weight stays that of the asked
+    target (energy_weight)."""
+    energies = [t["energy01"] for t in _phase_pool(phase, candidates)]
+    if not energies:
+        return phase
+    lo, hi = _quantile(energies, 0.1), _quantile(energies, 0.9)
+    return {**phase, "energy": min(max(phase["energy"], lo), hi), "energy_weight": energy_weight(phase["energy"])}
+
+
+RESERVE = 0.6         # what an earlier, calmer phase pays for taking one of the peak's hottest tracks
+
+
+def _reserved_for_peak(event, candidates):
+    """(peak phase index, track ids): the hottest tracks the peak needs, so the
+    warm-up and build leave them for it. Nothing when no phase asks for much energy."""
+    phases = event["phases"]
+    peak = max(range(len(phases)), key=lambda i: phases[i]["energy"])
+    if phases[peak]["energy"] < 0.65 or peak == 0:
+        return peak, set()
+    pool = _phase_pool(phases[peak], candidates)
+    lengths = sorted(playable_seconds(t) for t in pool) or [240.0]
+    need = int(math.ceil(phases[peak]["minutes"] * 60 / lengths[len(lengths) // 2]))
+    hottest = sorted(pool, key=lambda t: t["energy01"], reverse=True)[:need]
+    return peak, {t["track_id"] for t in hottest}
 
 
 def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=0.0, exclude=(), prefs=None):
@@ -489,6 +799,17 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     target = event["minutes"] * 60
     noise = {t["track_id"]: rng.uniform(-0.15, 0.15) for t in candidates}   # sets differ night to night
     learned = {t["track_id"]: _call(learner, "track_score", t["track_id"]) for t in candidates}
+    base = {}           # phase index -> {track_id: what the track scores there on its own}
+    peak, reserved = _reserved_for_peak(event, candidates)
+
+    def own_scores(index):
+        if index not in base:
+            phase = _reachable(event["phases"][index], candidates)
+            saving = index < peak and phase["energy"] < event["phases"][peak]["energy"] - 0.1
+            base[index] = {t["track_id"]: fit_score(t, phase, prefs) + 0.5 * learned[t["track_id"]]
+                           + noise[t["track_id"]] - (RESERVE if saving and t["track_id"] in reserved else 0.0)
+                           for t in candidates}
+        return base[index]
 
     first = [start] if start else []
     beams = [(0.0, first, start_seconds + (playable_seconds(start) if start else 0.0))]
@@ -499,16 +820,19 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             if elapsed >= target or len(seq) > 200:
                 finished.append((score, seq, elapsed))
                 continue
-            phase = phase_at(event, elapsed)
+            index = _phase_index(event, elapsed)
+            own = own_scores(index)
+            wanted = set(event["phases"][index]["genres"]) | set(event["phases"][index].get("also") or ())
+            switching = bool(seq and wanted and seq[-1]["playlist"] not in wanted)
             used = {t["track_id"] for t in seq}
             recent = {t["artist"] for t in seq[-ARTIST_GAP:]}
             options = []
             for t in candidates:
                 if t["track_id"] in used or (t["artist"] and t["artist"] in recent):
                     continue
-                s = fit_score(t, phase, prefs) + 0.5 * learned[t["track_id"]] + noise[t["track_id"]]
+                s = own[t["track_id"]]
                 if seq:
-                    s += mix_score(seq[-1], t, learner)
+                    s += mix_score(seq[-1], t, learner, switching)
                 options.append((s, t))
             if not options:
                 finished.append((score, seq, elapsed))
@@ -522,11 +846,77 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     if not finished:
         return first
     finished.sort(key=lambda b: (b[2] >= target, b[0] / max(1, len(b[1]))), reverse=True)
-    return finished[0][1]
+    return rechain(finished[0][1], learner, keep_first=bool(start))
 
 
-def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None):
-    """Length (bars) and technique for going from `out` into `inc`.
+LIKED_PAIR = 0.3      # a learner pair score from here on counts as "play these two in this order again"
+
+
+def rechain(seq, learner, keep_first=False):
+    """Put b straight after a for every clearly liked pair a -> b that the search
+    placed apart (b earlier, or a few tracks later), when the tempo still flows at
+    every seam the move touches and no artist comes back too soon. Directional:
+    a liked a -> b never pulls a behind b."""
+    seq = list(seq)
+    liked = []
+    for a in seq:
+        for b in seq:
+            if a is not b:
+                score = _call(learner, "pair_score", a["track_id"], b["track_id"])
+                if score >= LIKED_PAIR:
+                    liked.append((score, a["track_id"], b["track_id"]))
+    flows = lambda x, y: tempo_gap(x["bpm"], y["bpm"])
+    for _, a_id, b_id in sorted(liked, reverse=True):
+        ids = [t["track_id"] for t in seq]
+        ia, ib = ids.index(a_id), ids.index(b_id)
+        if ib == ia + 1 or (keep_first and ib == 0):
+            continue
+        a, b = seq[ia], seq[ib]
+        old = [flows(seq[i], seq[i + 1]) for i in {ib - 1, ib, ia} if 0 <= i < len(seq) - 1]
+        moved = seq[:ib] + seq[ib + 1:]
+        at = moved.index(a) + 1
+        moved.insert(at, b)
+        seams = [i for i in {at - 1, at, moved.index(seq[ib - 1]) if 0 < ib else -1} if 0 <= i < len(moved) - 1]
+        if any(flows(moved[i], moved[i + 1]) > max([6.0] + old) for i in seams):
+            continue
+        window = [t["artist"] for t in moved[max(0, at - ARTIST_GAP):at] + moved[at + 1:at + 1 + ARTIST_GAP]]
+        if b["artist"] and b["artist"] in window:
+            continue
+        seq = moved
+    return seq
+
+
+def _phase_index(event, seconds):
+    elapsed = 0.0
+    for i, phase in enumerate(event["phases"]):
+        elapsed += phase["minutes"] * 60
+        if seconds < elapsed:
+            return i
+    return len(event["phases"]) - 1
+
+
+def mix_starts(track, mix_out, bar):
+    """Where a mix out of `track` may start, latest first: mix_out itself, then the
+    phrase starts up to EARLY_BARS before it (never in the first MIN_MIX_SECONDS).
+    Starting on an earlier phrase lets the outgoing track's last phrases run under
+    the incoming intro when the grid ends soon after mix_out."""
+    play_from = float(track.get("mix_in") or 0.0)
+    lowest = max(play_from + MIN_MIX_SECONDS, mix_out - EARLY_BARS * bar - 1e-6)
+    phrases = track.get("phrases") or []
+    if phrases:
+        earlier = [float(p) for p in phrases if lowest <= float(p) < mix_out - 1e-6]
+    else:           # no phrases analysed: every 8 bars back from mix_out
+        earlier = [mix_out - k * 8 * bar for k in range(1, EARLY_BARS // 8 + 1) if mix_out - k * 8 * bar >= lowest]
+    return [mix_out] + sorted(earlier, reverse=True)
+
+
+def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None):
+    """Length (bars), technique and start for going from `out` into `inc`.
+
+    `mix_out`: where the planner mixes `out` out (mix_points; long tracks earlier
+    than the analysed point). The result's `start` is where the mix begins: that
+    mix_out, or an earlier phrase start when the grid after mix_out is too short
+    for the chosen length.
 
     Rules first (what is safe), learner second (what has worked for this
     listener), exploration last (a small share of on-purpose experiments).
@@ -536,29 +926,36 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     gap = tempo_gap(out["bpm"], inc["bpm"])
     direct = abs(inc["bpm"] - out["bpm"]) / out["bpm"] * 100 if out["bpm"] else 100.0
     key_ok = camelot_compatible(out.get("camelot"), inc.get("camelot"))
-    confident = min(out.get("downbeat_confidence") or 0, inc.get("downbeat_confidence") or 0) >= 0.7
+    conf = min(out.get("downbeat_confidence") or 0, inc.get("downbeat_confidence") or 0)
     bar = out["bar_seconds"] or 2.0
-    out_room = max(0.0, ((out.get("duration") or 0) - (out.get("mix_out") or 0)) / bar)
+    if mix_out is None:
+        mix_out = out.get("mix_out") or out.get("duration") or 0.0
+    mix_out = float(mix_out)
+    end = grid_end(out)
+    starts = mix_starts(out, mix_out, bar)
+    out_room = max(0.0, (end - starts[-1]) / bar)       # the most an earlier start can give
     in_room = max(0.0, ((inc.get("intro_end") or 0) - (inc.get("mix_in") or 0)) / (inc["bar_seconds"] or bar))
     # no intro to blend over means the incoming starts at full energy: keep it short
     room = min(out_room, in_room) if in_room else min(out_room, 16)
 
     # half/double time mixes well in the set (tempo_gap) but cannot be beat-matched
     # bar for bar, so it gets a transition that needs no shared grid
-    if gap > 6 or direct > 6 or not confident:
+    if gap > 6 or direct > 6 or conf < SOME_CONFIDENCE:
         allowed = [("echo_out", 4), ("cut", 1)]
     elif not key_ok:
         allowed = [("filter", 16), ("echo_out", 4), ("cut", 1)]
     elif gap <= 3:
         allowed = [("bass_swap", 32), ("blend", 32), ("filter", 16), ("bass_swap", 16)]
-        if room >= 64:
+        if room >= 64 and conf >= CONFIDENT:
             allowed.insert(0, ("blend", 64))
     else:
         allowed = [("bass_swap", 16), ("filter", 16), ("echo_out", 4)]
+    # a grid that is only fairly regular gets medium-length blends, never the long ones
+    cap = 64 if conf >= CONFIDENT else 16
 
     # never longer than the outro/intro leaves room for (cut and echo need almost none)
     def fit(bars):
-        return max([b for b in (8, 16, 32, 64) if b <= max(room, 8) and b <= bars] or [8])
+        return max([b for b in (8, 16, 32, 64) if b <= max(room, 8) and b <= min(bars, cap)] or [8])
     # how long DJs overlap in this playlist and tempo band (scanned mixes), once there
     # is enough of it: it replaces the rule's length for the beat-matched blends
     learned = _call(learner, "transition_lengths", out.get("playlist"), out.get("bpm"), default=None)
@@ -577,16 +974,18 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     if explore_allowed and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
         technique, bars = rng.choice(ranked[1:])
         explore = True
+    # the latest start that leaves the grid room for the whole mix (else the roomiest)
+    start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
     # beat-matched techniques run both decks at the outgoing tempo; echo and cut need
     # no shared grid, so the incoming plays at its own tempo
     tempo = out["bpm"] if technique in ("blend", "bass_swap", "filter") else inc["bpm"]
     return {"bars": int(bars), "technique": technique, "tempo": round(float(tempo), 2),
-            "key_ok": bool(key_ok), "explore": explore}
+            "key_ok": bool(key_ok), "explore": explore, "start": round(float(start), 3)}
 
 
 def _reasons(prev, track, phase, transition_in):
     why = []
-    if phase["genres"] and track["playlist"] in phase["genres"]:
+    if phase["genres"] and track["playlist"] in phase["genres"] + list(phase.get("also") or []):
         why.append(f"fits the {phase['name']} ({track['playlist'].replace('_', ' ')})")
     else:
         why.append(f"energy fits the {phase['name']}")
@@ -600,7 +999,9 @@ def _reasons(prev, track, phase, transition_in):
 
 
 def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
-    """The contract's response: set times, mix points and a transition per track."""
+    """The contract's response: set times, mix points and a transition per track.
+    A track's mix_out is where its transition starts (choose_transition may move
+    it to an earlier phrase); the next track's set_time follows from it."""
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
     tracks, clock, last_explored = [], start_seconds, False
@@ -611,7 +1012,8 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
         transition = None
         if nxt:
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
-                                           phase=phase["name"])
+                                           phase=phase["name"], mix_out=mix_out)
+            mix_out = transition.pop("start")
             last_explored = transition["explore"]
         prev_transition = tracks[-1]["transition"] if tracks else None
         tracks.append({
@@ -621,7 +1023,7 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
             "transition": transition,
             "reasons": _reasons(sequence[i - 1] if i else None, t, phase, prev_transition),
         })
-        clock += playable_seconds(t)
+        clock += max(1.0, mix_out - play_from)
     return tracks
 
 
@@ -633,7 +1035,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         raise LookupError("no analysed tracks yet: run scripts/dj_analyze.py first")
     playlists = sorted({t["playlist"] for t in pool if t["playlist"]})
     rng = random.Random(seed)
-    event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask)
+    event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))
 
     by_id = {t["track_id"]: t for t in pool}
     played = list(played or [])
@@ -641,10 +1043,27 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     before = played[:-1] if start else played
     elapsed = sum(playable_seconds(by_id[i]) if i in by_id else 240.0 for i in before)
     prefs = _call(learner, "event_preferences", text, default=None) if learner else None
+    prefs = prefs if isinstance(prefs, dict) else None
     sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played,
-                            prefs=prefs if isinstance(prefs, dict) else None)
+                            prefs=prefs)
+    tracks = build_plan(event, sequence, learner, rng, elapsed)
+    # mixes that start on an earlier phrase make the set a little shorter than the
+    # search planned: top it up from the last track (a few rounds at most)
+    for _ in range(3):
+        if not tracks:
+            break
+        last = tracks[-1]
+        end = last["set_time"] + last["mix_out"] - last["play_from"]
+        if end >= event["minutes"] * 60 - 1:
+            break
+        more = order_tracks(event, pool, learner, rng, start=sequence[-1], start_seconds=last["set_time"],
+                            exclude=played + [t["track_id"] for t in sequence], prefs=prefs)
+        if len(more) <= 1:
+            break
+        sequence = sequence + more[1:]
+        tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
-    return {"plan_id": plan_id, "event": event, "tracks": build_plan(event, sequence, learner, rng, elapsed)}
+    return {"plan_id": plan_id, "event": event, "tracks": tracks}
 
 
 def save_plan(store_path, request, result):
