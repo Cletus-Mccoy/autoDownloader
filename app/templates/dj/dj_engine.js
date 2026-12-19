@@ -28,9 +28,12 @@ const PRELOAD_AHEAD = 90;      // seconds before the mix the next track's analys
 function makeTicker(fn) {
     try {
         const src = `setInterval(() => postMessage(0), ${TICK_MS});`;
-        const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
-        w.onmessage = fn;
-        return { stop: () => w.terminate() };
+        let url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        const revoke = () => { if (url) { URL.revokeObjectURL(url); url = null; } };
+        let w;
+        try { w = new Worker(url); } catch (e) { revoke(); throw e; }
+        w.onmessage = e => { revoke(); fn(e); };      // first tick: the worker has loaded, the blob URL can go
+        return { stop: () => { revoke(); w.terminate(); } };
     } catch (e) {
         const id = setInterval(fn, TICK_MS);
         return { stop: () => clearInterval(id) };
