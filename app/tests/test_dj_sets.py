@@ -329,6 +329,12 @@ def test_command_indexes_and_scans_with_injected_audio(tmp_path, world):
     result = dj_sets.index_library(tracks, index, load, limit=0, out=lambda *_: None)
     assert result == {"done": 5, "failed": 0, "left": 0}
     assert dj_sets.index_library(tracks, index, load, out=lambda *_: None)["done"] == 0     # nothing changed
+    # an empty or shrunken library (library.db missing, rescan running) never wipes the index
+    dj_sets.index_library([], index, load, out=lambda *_: None)
+    assert set(index.tracks) == set(LIBRARY)
+    dj_sets.index_library(tracks[:2], index, load, out=lambda *_: None)
+    assert set(index.tracks) == set(LIBRARY)
+    assert not dj_sets.safe_to_prune(tracks[:2], index) and dj_sets.safe_to_prune(tracks, index)
 
     db = str(tmp_path / "dj" / "dj.db")
     store = Store(db)
