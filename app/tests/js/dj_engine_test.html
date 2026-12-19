@@ -150,8 +150,9 @@ async function skipAndBroken() {
     engine.unlock();
     await engine.start(plan);
     const t0 = performance.now();
-    while (!(events.some(e => e.type === 'skip' && e.track_id === 99) && engine.nxt.entry && engine.nxt.entry.track_id === 2) && performance.now() - t0 < 8000) await new Promise(r => setTimeout(r, 100));
-    ok(events.some(e => e.type === 'skip' && e.track_id === 99 && e.value === 'stream failed'), 'broken stream reported');
+    while (!(events.some(e => e.type === 'error' && e.track_id === 99) && engine.nxt.entry && engine.nxt.entry.track_id === 2) && performance.now() - t0 < 8000) await new Promise(r => setTimeout(r, 100));
+    ok(events.some(e => e.type === 'error' && e.track_id === 99 && e.value === 'stream failed'), 'broken stream reported as an error');
+    ok(!events.some(e => e.type === 'skip' && e.track_id === 99), 'and not as a listener skip');
     ok(engine.queue.every(t => t.track_id !== 99), 'broken track dropped from the queue');
     ok(engine.nxt.entry && engine.nxt.entry.track_id === 2, 'the track after it is lined up');
     await new Promise(r => setTimeout(r, 1000));

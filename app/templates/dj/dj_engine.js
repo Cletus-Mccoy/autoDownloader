@@ -445,7 +445,7 @@ class DJEngine {
             const bad = d.entry;
             d.stop(); d.clear(); this.tw = null; this.nxtReady = false; this.preloadToken = null;
             this.queue.splice(this.idx + 1, 1);
-            this.emit('skip', { track_id: bad.track_id, value: 'stream failed' });
+            this.emit('error', { track_id: bad.track_id, value: 'stream failed' });   // not the listener skipping
             this.preloadNext();
         } else if (d === this.cur) {
             this.dropCurrent(entry);
@@ -455,7 +455,7 @@ class DJEngine {
     /** The current track will not play: move straight on to the next one. */
     async dropCurrent(bad) {
         if (!bad || this.cur.entry !== bad) return;
-        this.emit('skip', { track_id: bad.track_id, value: 'stream failed' });
+        this.emit('error', { track_id: bad.track_id, value: 'stream failed' });
         this.cur.stop(); this.cur.clear();
         this.queue.splice(this.idx, 1);
         const entry = this.queue[this.idx];
