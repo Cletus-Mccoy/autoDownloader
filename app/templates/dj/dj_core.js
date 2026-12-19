@@ -89,6 +89,81 @@ function beatLength(beats, pos) {
 
 const median = xs => { const s = xs.slice().sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 
+const EXTRA_BEAT = 0.6;        // an interval shorter than this many local beats holds a beat the model made up
+const OFF_GRID = 0.15;         // a beat this far off whole beats on both sides is one too (20 ms frames are ~0.04)
+
+/** The usual beat length around each interval: the median over about 16
+ * intervals either side of the ones that look like one beat (within
+ * 0.6-1.5x the median of the whole grid), so a run of made-up beats in an
+ * intro or a stretch of missed ones cannot pull it off. */
+function localPeriods(beats) {
+    const iv = [];
+    for (let i = 1; i < beats.length; i++) iv.push(beats[i] - beats[i - 1]);
+    const all = median(iv);
+    const plain = iv.map(x => (x >= EXTRA_BEAT * all && x <= 1.5 * all ? x : NaN));
+    return iv.map((_, i) => {
+        const near = plain.slice(Math.max(0, i - 16), i + 17).filter(Number.isFinite);
+        return near.length >= 4 ? median(near) : all;
+    });
+}
+
+/** A beat grid without the beats the model made up. Real intros have them
+ * (hi-hats, a vocal chop: 0.08-0.26 s after a real beat), and every one
+ * shifts the phase map a whole beat, so the lock clamps and the mix falls
+ * apart. Beats closer than EXTRA_BEAT of a beat to a neighbour, and beats
+ * well off the beat on both sides (one made up next to a missed one), are
+ * contested; each run of contested beats is resolved between the clean
+ * beats either side: keep the subset whose intervals are closest to whole
+ * beats, every interval at least EXTRA_BEAT long, a missed beat (an interval
+ * of two) costing a little and a dropped beat a little, so a real beat is
+ * only given up for a much better fit. Holes are filled afterwards. */
+function dropExtraBeats(beats) {
+    const n = beats.length;
+    if (n < 4) return beats.slice();
+    const period = localPeriods(beats);                   // period[i]: around the interval beats[i] -> beats[i + 1]
+    const T = i => period[clamp(i, 0, n - 2)];
+    const g = i => (beats[i + 1] - beats[i]) / T(i);     // interval i in local beats
+    const offGrid = i => Math.abs(g(i) - Math.round(g(i))) > OFF_GRID;
+    const contested = beats.map((_, i) => (i > 0 && g(i - 1) < EXTRA_BEAT) || (i < n - 1 && g(i) < EXTRA_BEAT)
+        || (i > 0 && i < n - 1 && offGrid(i - 1) && offGrid(i)));
+    if (!contested.some(Boolean)) return beats.slice();
+    const DROP = 0.3, HOLE = 0.5, FIT = 12;
+    const keep = contested.map(c => !c);
+    for (let i = 0; i < n; i++) {
+        if (!contested[i]) continue;
+        let j = i;
+        while (j + 1 < n && contested[j + 1]) j++;
+        // nodes: the clean beat before the run, the run, the clean beat after it
+        const nodes = [];
+        if (i > 0) nodes.push(i - 1);
+        for (let k = i; k <= j; k++) nodes.push(k);
+        if (j < n - 1) nodes.push(j + 1);
+        const anchoredStart = i > 0, anchoredEnd = j < n - 1;
+        const cost = new Array(nodes.length).fill(Infinity), from = new Array(nodes.length).fill(-1);
+        for (let a = 0; a < nodes.length; a++) {
+            const start = anchoredStart ? (a === 0 ? 0 : Infinity) : a * DROP;   // without a clean beat before: start anywhere
+            if (start < cost[a]) { cost[a] = start; from[a] = -1; }
+            if (!Number.isFinite(cost[a])) continue;
+            for (let b = a + 1; b < nodes.length; b++) {
+                const span = (beats[nodes[b]] - beats[nodes[a]]) / T(nodes[a]);
+                if (span < EXTRA_BEAT) continue;
+                const whole = Math.max(1, Math.round(span));
+                const c = cost[a] + FIT * (span - whole) ** 2 + HOLE * (whole - 1) + DROP * (b - a - 1);
+                if (c < cost[b]) { cost[b] = c; from[b] = a; }
+            }
+        }
+        let best = -1, bestCost = Infinity;
+        for (let b = 0; b < nodes.length; b++) {
+            if (anchoredEnd && b !== nodes.length - 1) continue;
+            const c = cost[b] + (anchoredEnd ? 0 : (nodes.length - 1 - b) * DROP);
+            if (c < bestCost) { bestCost = c; best = b; }
+        }
+        for (let b = best; b >= 0; b = from[b]) keep[nodes[b]] = true;
+        i = j;
+    }
+    return beats.filter((_, i) => keep[i]);
+}
+
 /** A beat grid with its holes filled: an interval longer than 1.5x the local
  * median beat (a beat the model missed) gets evenly spaced beats put back in,
  * so the phase map does not slow to half speed over it. */
@@ -137,6 +212,17 @@ function downbeatIndices(filled, downbeats) {
     const steps = [];
     for (let k = 1; k < idx.length; k++) steps.push(idx[k] - idx[k - 1]);
     const bar = Math.max(1, Math.round(median(steps)));
+    // A downbeat the model put on a made-up beat (or one off by a beat) breaks
+    // the bars on both sides while its neighbours agree: drop it, the bar
+    // filling below puts the right one back.
+    const offBar = (x, y) => (y - x) % bar !== 0;
+    for (let k = 0; k < idx.length && idx.length > 2; k++) {
+        const prev = idx[k - 1], next = idx[k + 1], cur = idx[k];
+        const lone = k === 0 ? offBar(cur, next) && !offBar(next, idx[k + 2])
+            : k === idx.length - 1 ? offBar(prev, cur) && !offBar(idx[k - 2], prev)
+            : offBar(prev, cur) && offBar(cur, next) && !offBar(prev, next);
+        if (lone) idx.splice(k--, 1);
+    }
     const out = [idx[0]];
     for (let k = 1; k < idx.length; k++) {
         while (idx[k] - out[out.length - 1] > 1.5 * bar) out.push(out[out.length - 1] + bar);
@@ -163,7 +249,7 @@ function normalizeGrid(analysis, track) {
         for (let p = start % step; p < duration + step; p += step) beats.push(p);
         downbeats = [];
     } else {
-        const filled = fillBeatGaps(beats);
+        const filled = fillBeatGaps(dropExtraBeats(beats));
         const idx = downbeatIndices(filled, downbeats);
         beats = smoothBeats(filled);
         if (idx.length >= 2) downbeats = idx.map(i => beats[i]);
@@ -504,7 +590,7 @@ root.DJCore = {
     BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
     beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint,
     clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
-    LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, fillBeatGaps, smoothBeats,
+    LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
     describeTransition, eventPayload,

@@ -182,10 +182,15 @@ function grid(bpm, start, n, phase = 0, extra = {}) {
 // 0.88 while the phase error grew past a second.
 const trueBeats = (bpm, first, n) => Array.from({ length: n }, (_, i) => first + i * 60 / bpm);
 const frames = b => b.map(x => Math.round(x / 0.02) * 0.02);
-/** An analysed grid from frame-rounded beats with some missing: `missing` are true beat indices the model did not find. */
-function analysed(trueB, bpm, { missing = [], upTo = trueB.length } = {}) {
+/** An analysed grid from frame-rounded beats with some missing: `missing` are true beat indices the model did not find,
+ * `extras` times of beats it made up, `extraDownbeats` those of them it also called a downbeat (instead of the true one next to it). */
+function analysed(trueB, bpm, { missing = [], upTo = trueB.length, extras = [], extraDownbeats = [] } = {}) {
     const keep = frames(trueB).map((b, i) => [b, i]).filter(([, i]) => i < upTo && !missing.includes(i));
-    return C.normalizeGrid({ bpm, beats: keep.map(([b]) => b), downbeats: keep.filter(([, i]) => i % 4 === 0).map(([b]) => b), bar_seconds: 240 / bpm, duration: 400 }, null);
+    const made = frames(extras).map(b => [b, -1]);
+    const all = keep.concat(made).sort((x, y) => x[0] - y[0]);
+    const moved = frames(extraDownbeats);
+    const downbeats = all.filter(([b, i]) => (i >= 0 && i % 4 === 0 && !moved.some(m => Math.abs(m - b) < 0.3)) || moved.includes(b)).map(([b]) => b);
+    return C.normalizeGrid({ bpm, beats: all.map(([b]) => b), downbeats, bar_seconds: 240 / bpm, duration: 400 }, null);
 }
 
 /** The engine's lock loop on a simulated clock: the outgoing deck runs at the
@@ -270,6 +275,51 @@ function lockChecks(name, r) {
     lockChecks('holes in both grids mid-mix', simulateLock(aT, { missing: [430] }, 127, bT, { missing: [60, 61, 62] }, 127.3));
     // A deck the incoming grid ends under: the rate keeps being decided.
     lockChecks('incoming grid ends in the mix', simulateLock(aT, {}, 127, bT, { upTo: 50 }, 127.3));
+})();
+
+// ── real grids: beats the model made up ──────────────────────────────────
+// Measured on the real library: 40 of 150 tracks have extra beats in a mix
+// window, mostly in intros (intervals of 0.08-0.26 s against a 0.48 s beat;
+// one track has two at 6.2 and 7.7 s). Each one shifted the phase map a whole
+// beat: the lock clamped at -12% and the error grew to 3.7-5 s.
+(() => {
+    const bT = trueBeats(127.3, 0.411, 700), aT = trueBeats(127, 0.337, 700);
+    let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const runs = [];                                     // runs of two extras after every third beat of the intro (beats 30-70)
+    for (let i = 30; i < 70; i += 3) runs.push(bT[i] + 0.08 + rnd() * 0.04, bT[i] + 0.2 + rnd() * 0.06);
+    const isolated = [bT[40] + 0.21, bT[47] + 0.13, bT[55] + 0.09, bT[61] + 0.25];
+    const nextToHoles = { missing: [44, 52], extras: [bT[44] + 0.12, bT[52] - 0.1, bT[53] + 0.2] };
+
+    // The cleaner on its own: every made-up beat goes, every real one stays.
+    const raw = frames(bT.slice(0, 120)).concat(frames(runs)).sort((x, y) => x - y);
+    const clean = C.dropExtraBeats(raw);
+    ok(clean.length === 120, `runs of extras: ${raw.length - clean.length} of ${runs.length} dropped (${clean.length} beats left)`);
+    ok(clean.every((b, i) => Math.abs(b - frames(bT)[i]) < 1e-9), 'runs of extras: the real beats are the ones kept');
+    const four = frames(bT.slice(0, 40)).concat(frames([1, 2, 3, 4].map(k => bT[20] + 0.05 * k))).sort((x, y) => x - y);
+    ok(C.dropExtraBeats(four).length === 40, 'four extras inside one beat: all dropped');
+    const start = frames([bT[0] - 0.2, bT[0] - 0.1]).concat(frames(bT.slice(0, 40)));
+    ok(C.dropExtraBeats(start).length === 40 && Math.abs(C.dropExtraBeats(start)[0] - frames(bT)[0]) < 1e-9, 'extras before the first real beat: dropped');
+    const holes = analysed(bT, 127.3, nextToHoles);
+    ok(holes.beats.length === 700 && holes.beats.every((b, i) => Math.abs(b - bT[i]) < 0.012), 'extras next to holes: the holes filled, the extras gone, beats within 12 ms');
+    // A live drummer (±30 ms, tempo creeping 120 -> 128) keeps every beat.
+    let t = 0.3; const live = [];
+    for (let i = 0; i < 400; i++) { live.push(t + (rnd() - 0.5) * 0.06); t += 60 / (120 + 8 * i / 400); }
+    ok(C.dropExtraBeats(live).length === 400, `a loose live grid keeps every beat (${C.dropExtraBeats(live).length}/400)`);
+    // A downbeat the model put on a made-up beat: dropped, the true one put back.
+    const D = analysed(bT, 127.3, { extras: [bT[36] - 0.17, bT[48] + 0.15], extraDownbeats: [bT[36] - 0.17, bT[48] + 0.15] });
+    ok(D.downbeats.every(d => Math.round(C.beatPhase(D.beats, d)) % 4 === 0), 'downbeats on made-up beats: every downbeat on a 4th beat');
+    ok([36, 48].every(k => D.downbeats.some(d => Math.abs(d - bT[k]) < 0.012)), 'downbeats on made-up beats: the true downbeats are back');
+    // A downbeat one beat late: dropped and refilled, so bars stay whole.
+    const late = frames(bT.slice(0, 200)), lateDown = late.filter((_, i) => i % 4 === 0 && i !== 40).concat([late[41]]).sort((x, y) => x - y);
+    const L = C.normalizeGrid({ bpm: 127.3, beats: late, downbeats: lateDown, bar_seconds: 240 / 127.3, duration: 120 }, null);
+    ok(L.downbeats.every(d => Math.round(C.beatPhase(L.beats, d)) % 4 === 0), 'a downbeat one beat late: dropped, bars stay whole');
+
+    // The lock loop through messy intros: rate within 1%, phase error and true beats as tight as on clean grids.
+    lockChecks('runs of extras in the intro', simulateLock(aT, {}, 127, bT, { extras: runs }, 127.3));
+    lockChecks('isolated extras in the intro', simulateLock(aT, {}, 127, bT, { extras: isolated }, 127.3));
+    lockChecks('extras next to holes', simulateLock(aT, {}, 127, bT, nextToHoles, 127.3));
+    lockChecks('extras in both decks', simulateLock(aT, { extras: [aT[405] + 0.1, aT[406] + 0.22, aT[420] + 0.15, aT[433] + 0.08, aT[433] + 0.17] }, 127, bT, { extras: runs }, 127.3));
+    lockChecks('two extras at 6.2 and 7.7 s', simulateLock(aT, {}, 127, bT, { extras: [bT[12] + 0.22, bT[15] + 0.12].concat(isolated) }, 127.3));
 })();
 
 // ── technique curves ──────────────────────────────────────────────────────
