@@ -72,7 +72,9 @@ def test_piece_vectors_are_averaged_to_one_unit_vector():
     assert np.allclose(v["b"], [0.6, 0.8])
 
 
-def test_confirmed_group_keeps_its_members_and_a_track_can_join_two_groups():
+def test_confirmed_group_keeps_its_members_and_a_track_can_join_two_groups(monkeypatch):
+    """The old rule (VIBE_GROUP_MARGIN_PERCENTILE=0): a track between two sounds joins both."""
+    monkeypatch.setattr(groups, "MARGIN_PERCENTILE", 0)
     lib, vectors = _library(np.random.default_rng(1))
     proposals = groups.discover(lib, vectors)
     confirmed = groups.confirm(proposals, {}, "H", {1: "UK rap", 3: "Boom bap"})
@@ -96,6 +98,49 @@ def test_confirmed_group_keeps_its_members_and_a_track_can_join_two_groups():
     assert all(i.startswith(("j", "x")) for i in bb)
 
 
+def _border_case():
+    lib, vectors = _library(np.random.default_rng(1))
+    proposals = groups.discover(lib, vectors)
+    confirmed = groups.confirm(proposals, {}, "H", {1: "UK rap", 3: "Boom bap"})
+    border = {"videoId": "x0", "title": "x0", "artist": "x"}
+    lib["playlists"][0]["tracks"].append(border)
+    c1, c3 = (np.asarray(g["centroid"]) for g in confirmed["H"])
+    v = c1 / np.linalg.norm(c1) + c3 / np.linalg.norm(c3)
+    vectors["x0"] = v / np.linalg.norm(v)
+    for g in confirmed["H"]:
+        g["cutoff"] = 0.6
+    return lib, vectors, confirmed
+
+
+def test_margin_rule_keeps_a_track_between_two_sounds_out_of_both():
+    lib, vectors, confirmed = _border_case()
+    assert all(g["margin"] is not None and g["margin"] > 0 for g in confirmed["H"])
+    found = groups.memberships(lib, vectors, confirmed)
+    uk = {t["videoId"] for t in found["UK rap"]}
+    bb = {t["videoId"] for t in found["Boom bap"]}
+    assert "x0" not in uk and "x0" not in bb
+    assert not uk & bb                                   # at most one group per track
+    assert all(i.startswith("u") for i in uk) and all(i.startswith("j") for i in bb)
+    assert len(uk) >= 10 and len(bb) >= 10               # clear members still join
+
+
+def test_groups_confirmed_before_the_margin_rule_keep_the_old_rule():
+    lib, vectors, confirmed = _border_case()
+    for g in confirmed["H"]:
+        g.pop("margin")                                  # as stored before the rule
+    found = groups.memberships(lib, vectors, confirmed)
+    assert "x0" in {t["videoId"] for t in found["UK rap"]}
+    assert "x0" in {t["videoId"] for t in found["Boom bap"]}
+
+
+def test_one_kept_group_is_decided_by_its_cutoff_alone():
+    lib, vectors = _library(np.random.default_rng(1))
+    proposals = groups.discover(lib, vectors)
+    confirmed = groups.confirm(proposals, {}, "H", {1: "UK rap"})
+    found = groups.memberships(lib, vectors, confirmed)
+    assert len(found["UK rap"]) >= 10
+
+
 def test_a_loose_group_does_not_swallow_a_tight_neighbour():
     """A low cutoff alone would let group 1 take every track; nearest-first stops it."""
     lib, vectors = _library(np.random.default_rng(3))
@@ -104,7 +149,9 @@ def test_a_loose_group_does_not_swallow_a_tight_neighbour():
     confirmed["H"][0]["cutoff"] = -1.0       # loose: everything clears its bar
     found = groups.memberships(lib, vectors, confirmed)
     assert not any(t["videoId"] in {x["videoId"] for x in found["Loose"]} for t in found["Tight"])
-    assert len(found["Tight"]) >= 15
+    # Tight has 20 tracks; the margin rule leaves out its least clear ~30%.
+    assert len(found["Tight"]) >= 12
+    assert all(t["videoId"].startswith("g") for t in found["Tight"])
 
 
 def test_confirm_refuses_unknown_groups_and_duplicate_names():
