@@ -107,6 +107,7 @@ PRIOR_TRACK = 3.0               # weight of the neutral prior: a lone skip (-1, 
 PRIOR_PAIR = 3.0
 PRIOR_TECHNIQUE = 5.0           # techniques back off to the coarser context, so a few points move less
 PRIOR_PREF = 4.0
+PREF_TRACK_CAP = 1.0            # most weight one track brings to its playlist's / energy band's preference
 EXPLORE_SHARE = 0.10
 PLAN_KEEP_DAYS = 30             # planned but never played: the nightly job deletes the plan after this
 EXPLORE_BONUS = 1.5             # good evidence on an explored transition weighs more: it gets promoted
@@ -414,32 +415,65 @@ class Learner(NeutralLearner):
         return round(self._shrunk("pair", f"{a}>{b}", PRIOR_PAIR), 3)
 
     def technique_score(self, technique, context=None):
-        """Backs off from the finest context to the technique alone: each level's
-        mean is the prior of the next finer level."""
+        """Backs off from the technique alone to the finest context: each level's
+        mean is the prior of the next finer level.
+
+        Every event lands on all levels of its context, so each level only counts
+        the evidence its finer level (along this context) does not have: one event
+        is counted once, not once per level. Otherwise one "bad" would sink through
+        five priors in a row and land near -1."""
         table = self._load()["technique"]
+        rows = [table.get(key) for key in context_keys(technique, context)]
         mean = 0.0
-        for key in context_keys(technique, context):
-            row = table.get(key)
-            if row:
-                mean = shrink(row[0], row[1], PRIOR_TECHNIQUE, mean)
+        for i, row in enumerate(rows):
+            if not row:
+                continue
+            total, weight = row[0], row[1]
+            finer = rows[i + 1] if i + 1 < len(rows) else None
+            if finer:
+                total, weight = total - finer[0], max(0.0, weight - finer[1])
+            mean = shrink(total, weight, PRIOR_TECHNIQUE, mean)
         return round(mean, 3)
 
     def event_preferences(self, kind):
         """{'playlists': {name: score}, 'energy': {'low'|'mid'|'high': score}, 'observations': n}
-        from how tracks did in earlier sets whose description shared a word with `kind`."""
+        from how tracks did in earlier sets whose description shared a word with `kind`.
+
+        Per shared word, every track brings at most PREF_TRACK_CAP weight to its
+        playlist's and energy band's score, which is then shrunk toward 0 with
+        PRIOR_PREF; the scores are averaged over the shared words. So a few skips of
+        one song mostly lower that song (its track score), a playlist needs several
+        of its tracks to agree, and more shared words do not strengthen the evidence.
+        'observations' is the event count of the best-covered shared word (playlists or energy)."""
         table = self._load()["pref"]
-        sums = {"playlist": defaultdict(lambda: [0.0, 0.0]), "energy": defaultdict(lambda: [0.0, 0.0])}
-        seen = 0
-        for word in words(kind):
-            for key, (total, weight, count, _) in table.items():
-                w, what, name = key.split("|", 2)
-                if w == word:
-                    sums[what][name][0] += total
-                    sums[what][name][1] += weight
-                    seen += count
-        return {"playlists": {n: round(shrink(t, w, PRIOR_PREF), 3) for n, (t, w) in sums["playlist"].items()},
-                "energy": {n: round(shrink(t, w, PRIOR_PREF), 3) for n, (t, w) in sums["energy"].items()},
-                "observations": seen}
+        wanted = set(words(kind))
+        # word -> what -> name -> [capped total, capped weight]; (word, what) -> events seen
+        per_word = defaultdict(lambda: {"playlist": defaultdict(lambda: [0.0, 0.0]),
+                                        "energy": defaultdict(lambda: [0.0, 0.0])})
+        seen = Counter()
+        for key, (total, weight, count, _) in table.items():
+            word, what, rest = key.split("|", 2)
+            if word not in wanted or what not in ("playlist", "energy"):
+                continue
+            track, sep, name = rest.partition("|")
+            if not (sep and track.startswith("t")):
+                name = rest                 # a row from before the per-track keys: one "track"
+            if weight <= 0:
+                continue
+            capped = min(weight, PREF_TRACK_CAP)
+            acc = per_word[word][what][name]
+            acc[0] += total / weight * capped
+            acc[1] += capped
+            seen[(word, what)] += count
+        out = {"playlist": defaultdict(list), "energy": defaultdict(list)}
+        for by_what in per_word.values():
+            for what, names in by_what.items():
+                for name, (total, weight) in names.items():
+                    out[what][name].append(shrink(total, weight, PRIOR_PREF))
+        mean = lambda xs: round(sum(xs) / len(xs), 3)
+        return {"playlists": {n: mean(xs) for n, xs in out["playlist"].items()},
+                "energy": {n: mean(xs) for n, xs in out["energy"].items()},
+                "observations": max(seen.values(), default=0)}
 
     # rebuild
     def rebuild(self, now=None, snapshot=False, recheck=False):
@@ -788,11 +822,11 @@ class _Builder:
         bucket = None
         if isinstance(energy, (int, float)):
             bucket = energy_bucket(energy)
-        for w in self.plan_words(plan):
+        for w in self.plan_words(plan):        # per track, so event_preferences can cap one track's share
             if t.get("playlist"):
-                keys.append(f"{w}|playlist|{t['playlist']}")
+                keys.append(f"{w}|playlist|t{track_id}|{t['playlist']}")
             if bucket:
-                keys.append(f"{w}|energy|{bucket}")
+                keys.append(f"{w}|energy|t{track_id}|{bucket}")
         if keys:
             self.add("pref", keys, value, weight, at, reason)
 

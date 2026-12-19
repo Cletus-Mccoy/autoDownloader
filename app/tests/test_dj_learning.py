@@ -347,6 +347,74 @@ def test_event_preferences_by_word(tmp_path):
     assert learner.event_preferences("wedding") == {"playlists": {}, "energy": {}, "observations": 0}
 
 
+
+def _house_evening(tmp_path, text, name="dj"):
+    """An evening described by `text`: five tracks of the playlist House, no analyses."""
+    path = str(tmp_path / name / "dj.db")
+    learner = Learner(path)
+    _plan_table(path, "p-h", {"event": {"title": text},
+                              "tracks": [{"track_id": i, "playlist": "House", "energy": 0.6} for i in range(1, 6)]},
+                text)
+    return learner
+
+
+@pytest.mark.parametrize("text", ["house", "house garage", "house garage disco funk soul"])
+def test_three_skips_of_one_song_barely_move_its_playlist(tmp_path, text):
+    learner = _house_evening(tmp_path, text)
+    learner.add_events([_ev(plan_id="p-h", type="skip", track_id=1, position=5.0, at=NOW - 100 + i) for i in range(3)])
+    prefs = learner.event_preferences(text)
+    # the same small effect however many words the evenings share (was -0.43, -0.60, -0.79)
+    assert prefs["playlists"]["House"] == pytest.approx(-0.2, abs=0.01)
+    assert prefs["energy"]["mid"] == pytest.approx(-0.2, abs=0.01)
+    assert learner.track_score(1) == pytest.approx(-0.5, abs=0.01)    # the song itself does go down
+    assert prefs["observations"] == 3
+
+
+def test_skips_spread_over_a_playlist_lower_it_clearly(tmp_path):
+    learner = _house_evening(tmp_path, "house garage")
+    learner.add_events([_ev(plan_id="p-h", type="skip", track_id=i, position=5.0) for i in range(1, 5)])
+    spread = learner.event_preferences("house garage")["playlists"]["House"]
+    assert spread < -0.4
+    one = _house_evening(tmp_path, "house garage", name="one")
+    one.add_events([_ev(plan_id="p-h", type="skip", track_id=1, position=5.0, at=NOW - 100 + i) for i in range(4)])
+    assert spread < 2 * one.event_preferences("house garage")["playlists"]["House"]
+
+
+def test_error_events_never_reach_the_event_preferences(tmp_path):
+    learner = _house_evening(tmp_path, "house")
+    learner.add_events([_ev(plan_id="p-h", type="error", track_id=i, value="stream failed") for i in range(1, 5)])
+    assert learner.event_preferences("house") == {"playlists": {}, "energy": {}, "observations": 0}
+    learner.rebuild(now=NOW)
+    assert Learner(learner.path).event_preferences("house") == {"playlists": {}, "energy": {}, "observations": 0}
+
+
+def test_one_bad_mix_counts_once_across_the_context_levels(tmp_path):
+    """Every event lands on all five context levels; it must not be counted five times."""
+    _, learner = _setup(tmp_path)
+    learner.add_events([_ev(type="feedback", track_id=4, next_track_id=5, value="bad")])
+    alone = -learning.W_SAID / (learning.W_SAID + learning.PRIOR_TECHNIQUE)
+    assert learner.technique_score("blend") == pytest.approx(alone, abs=0.001)      # was -0.905
+    assert learner.technique_score("blend", {"bpm_gap_pct": 0.0, "key_ok": True}) == pytest.approx(alone, abs=0.001)
+
+
+def test_technique_evidence_from_other_contexts_still_backs_off(tmp_path):
+    path, learner = _setup(tmp_path)
+    store = Store(path)
+    for track_id, bpm in ((6, 124.0), (7, 124.5), (8, 124.0), (9, 140.0)):
+        _save(store, track_id, _analysis(bpm=bpm))
+    learner.add_events([_ev(type="feedback", track_id=8, next_track_id=9, value="bad", at=NOW - 100 + i)
+                        for i in range(3)] +
+                       [_ev(type="feedback", track_id=6, next_track_id=7, value="good", at=NOW - 50 + i)
+                        for i in range(3)])
+    near = {"bpm_gap_pct": 0.4, "key_ok": True, "energy_step": None, "phase": None}
+    far = {"bpm_gap_pct": 12.9, "key_ok": True, "energy_step": None, "phase": None}
+    alone = learning.W_SAID * 3 / (learning.W_SAID * 3 + learning.PRIOR_TECHNIQUE)
+    # each context learns its own sign, pulled toward what blends did elsewhere
+    assert -alone < learner.technique_score("blend", far) < -0.2
+    assert 0.2 < learner.technique_score("blend", near) < alone
+    assert learner.technique_score("blend", {"bpm_gap_pct": 6.0}) == pytest.approx(0.0, abs=0.001)   # even overall
+
+
 def test_the_learner_and_its_fallback_explore_a_small_share(tmp_path):
     from dj import planner
     assert learning.NeutralLearner is planner.NeutralLearner and learning.tempo_gap is planner.tempo_gap
