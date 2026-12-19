@@ -863,6 +863,7 @@ class _Builder:
         mixed_in = {}                   # b -> (a, transition end time)
         level = None
         last_nudge = None
+        rescued = set()                 # (a, b) mixes the engine rescued: the grid failed, not the listener's taste
         for e in events:
             kind, t, at = e["type"], e["track_id"], e["at"]
             duration = (self.analyses.get(t) or {}).get("duration")
@@ -895,10 +896,16 @@ class _Builder:
                 score = self.self_check(plan, e)
                 if score is not None:
                     self.transition_evidence(plan, t, e["next_track_id"], score, W_SELF_CHECK, at, "self-check", e)
+            elif kind == "error" and e.get("value") == "mix rescued" and e.get("next_track_id") is not None:
+                # The engine lost the beat match and finished the mix as an echo out. That says the beat grid
+                # failed, not what the listener likes: no evidence either way for this pair or technique.
+                rescued.add((t, e["next_track_id"]))
+                open_mix.pop((t, e["next_track_id"]), None)
             elif kind == "transition_end":
                 b = e["next_track_id"]
                 start = open_mix.pop((t, b), None)
-                self.transition_evidence(plan, t, b, 0.3, 1.0, at, "mix played out", start or e)
+                if (t, b) not in rescued:
+                    self.transition_evidence(plan, t, b, 0.3, 1.0, at, "mix played out", start or e)
                 mixed_in[b] = (t, at)
                 current = b
             elif kind == "feedback":
