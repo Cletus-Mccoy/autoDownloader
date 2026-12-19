@@ -185,5 +185,31 @@ The owner works with them on the **Sorter page, Groups tab**:
 
 The endpoints are `/api/sort/groups` (GET) and `/api/sort/groups/confirm`,
 `rename`, `remove`, `discover` (POST) plus `/api/sort/groups/members`. Nothing
-there touches YouTube, files or the sorter model. Writing the group playlists
-is still the command `vibe_groups.py playlists --out DIR`.
+there touches YouTube, files or the sorter model.
+
+**Nightly, after the downloads**, `vibe_groups.py nightly` computes the members
+of every kept group and writes `data/vibe/group_playlists.json` in one piece
+(on failure the previous file stays; the run log and the run's `failed_steps`
+in `/api/runs` show it). It never splits again: new tracks join a kept group by
+its centre and cutoff. Local files take part when `LOCAL_IMPORT_LIBRARY_DIR`
+and `LOCAL_IMPORT_FOLDER_MAP` are set and the local-folder model has their
+vectors: a file joins the groups of the playlist its folder maps to, with the
+local model's file key as id. Shape (version 1):
+
+```json
+{"version": 1, "computed_at": "2026-12-19T03:41:07Z",
+ "roots": {"youtube": "/app/downloads", "local": "/app/local-library"},
+ "groups": [{"name": "...", "playlist": "...", "confirmed_at": "2026-12-17",
+             "tracks": [{"id": "videoId or lf-...", "source": "youtube|local",
+                         "artist": "...", "title": "...",
+                         "path": "relative to roots[source], or null",
+                         "similarity": 0.83}]}]}
+```
+
+Readers only read that file. `GROUP_PLAYLISTS_M3U_DIR` (empty = off) makes the
+same step write one `.m3u` per group there, removing only `.m3u` files it wrote
+itself. When the media server sees the downloads somewhere else than this
+container does (say they are a folder inside the local library on the NAS but
+mounted apart here), `GROUP_PLAYLISTS_M3U_YOUTUBE_DIR` names where they appear
+(`/app/local-library/youtube`), so the `.m3u` lines read `../youtube/...`.
+`vibe_groups.py playlists --out DIR` still writes them by hand.

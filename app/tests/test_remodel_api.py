@@ -211,4 +211,6 @@ def test_scheduler_runs_remodel_plan(monkeypatch, tmp_path):
     scheduler.run_downloader()
     scripts = [argv[1] for argv in seen]
     assert scripts.index("/app/scripts/vibe_remodel.py") > scripts.index("/app/scripts/vibe_route.py")
-    assert scripts[-1] == "/app/scripts/download.py"
+    # Downloads are the last real step; only the group membership follows, so
+    # tonight's new files get their path in group_playlists.json.
+    assert scripts[-2:] == ["/app/scripts/download.py", "/app/scripts/vibe_groups.py"]
