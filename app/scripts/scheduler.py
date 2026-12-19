@@ -174,7 +174,7 @@ def run_downloader():
     argv = dj_learn_argv()
     if argv:
         with open(log_file, "a") as f:
-            _step("Learning from DJ sets", argv, f, timeout=3600)
+            _step("DJ learning from your feedback", argv, f, timeout=3600)
 
 
 if __name__ == "__main__":

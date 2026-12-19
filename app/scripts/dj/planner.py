@@ -1227,7 +1227,8 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
             placed.setdefault((tech, bars), (start, entries[0]))
     allowed = list(placed)
-    context = {"bpm_gap_pct": round(gap, 1), "key_ok": key_ok, "phase": phase or "?",
+    context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
+               "key_ok": key_ok, "phase": phase or "?",
                "energy_step": round(inc.get("energy01", 0.5) - out.get("energy01", 0.5), 2)}
     ranked = sorted(allowed, key=lambda tb: (1.0 - allowed.index(tb) * 0.15)
                     + _call(learner, "technique_score", tb[0], context), reverse=True)
