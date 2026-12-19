@@ -1,0 +1,69 @@
+<!-- Resident DJ view, included by player.html. It stays in the page while other
+     views show (only hidden), so the set keeps playing when you browse the library. -->
+<section id="dj-view" class="hidden flex-1 overflow-y-auto p-4" aria-label="Resident DJ">
+  <div class="max-w-4xl mx-auto flex flex-col gap-4">
+    <form id="dj-form" class="flex flex-col gap-2 bg-gray-900 border border-gray-800 rounded-xl p-4">
+      <label for="dj-text" class="text-sm font-semibold text-gray-200">Describe the evening or event</label>
+      <textarea id="dj-text" rows="2" maxlength="1000" required
+                placeholder="BBQ with friends, chill start, peak around 23:00, end on 90s hip-hop"
+                class="w-full bg-gray-950 border border-gray-700 rounded-lg px-3 py-2 text-sm placeholder-gray-500 focus:outline-none focus:border-indigo-500"></textarea>
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="text-xs text-gray-400 flex items-center gap-2">Minutes
+          <input id="dj-minutes" type="number" min="10" max="600" step="5" placeholder="auto"
+                 class="w-20 bg-gray-950 border border-gray-700 rounded-lg px-2 py-1 text-sm focus:outline-none focus:border-indigo-500">
+        </label>
+        <button id="dj-start" type="submit" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-semibold">Start</button>
+        <button id="dj-stop" type="button" class="hidden px-4 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm font-semibold">Stop</button>
+        <span id="dj-msg" class="text-xs text-gray-400" role="status"></span>
+      </div>
+    </form>
+
+    <div id="dj-live" class="hidden flex flex-col gap-4">
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4 flex gap-4 items-center">
+        <div class="w-24 h-24 rounded-lg bg-gray-800 flex-shrink-0 overflow-hidden"><img id="dj-art" alt="" class="w-full h-full object-cover hidden"></div>
+        <div class="min-w-0 flex-1 flex flex-col gap-1">
+          <div class="text-[10px] uppercase tracking-wider text-indigo-300">Now playing · <span id="dj-event"></span></div>
+          <div id="dj-title" class="text-lg font-bold truncate"></div>
+          <div id="dj-artist" class="text-sm text-gray-400 truncate"></div>
+          <div id="dj-meta" class="text-xs text-gray-500"></div>
+          <div class="h-1.5 bg-gray-800 rounded-full overflow-hidden mt-1"><div id="dj-prog" class="h-full bg-indigo-500" style="width:0%"></div></div>
+          <div id="dj-status" class="text-xs text-gray-400"></div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <button id="dj-good" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-700 text-sm">Good transition</button>
+        <button id="dj-bad" type="button" class="px-3 py-1.5 rounded-lg bg-rose-900 hover:bg-rose-800 text-sm">Not this one</button>
+        <button id="dj-skip" type="button" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm">Skip ⏭</button>
+        <label class="ml-auto text-xs text-gray-400 flex items-center gap-1" title="Keep each track's pitch when its tempo changes. Off: tighter beats, pitch moves a little with the tempo, like vinyl.">
+          <input id="dj-keylock" type="checkbox" checked> Key lock
+        </label>
+        <label class="text-xs text-gray-400 flex items-center gap-2">Volume
+          <input id="dj-volume" type="range" min="0" max="100" value="90" class="w-28">
+        </label>
+      </div>
+
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <div class="text-xs text-gray-400 mb-2">Energy of the set</div>
+        <svg id="dj-curve" viewBox="0 0 600 80" preserveAspectRatio="none" class="w-full h-20" role="img" aria-label="Energy curve of the set">
+          <polyline id="dj-curve-line" fill="none" stroke="#818cf8" stroke-width="2" points=""></polyline>
+          <line id="dj-curve-now" x1="0" x2="0" y1="0" y2="80" stroke="#f472b6" stroke-width="1.5"></line>
+        </svg>
+      </div>
+
+      <form id="dj-nudge-form" class="flex gap-2">
+        <input id="dj-nudge" type="text" maxlength="300" placeholder="Nudge the DJ: more energy, no vocals for a bit…"
+               class="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-sm placeholder-gray-500 focus:outline-none focus:border-indigo-500">
+        <button type="submit" class="px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-600 text-sm font-semibold">Send</button>
+      </form>
+
+      <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
+        <div class="text-xs text-gray-400 mb-2">Coming up</div>
+        <ol id="dj-next" class="flex flex-col gap-2 text-sm"></ol>
+      </div>
+    </div>
+  </div>
+</section>
+<script src="/dj/assets/dj_core.js" defer></script>
+<script src="/dj/assets/dj_engine.js" defer></script>
+<script src="/dj/assets/dj_view.js" defer></script>

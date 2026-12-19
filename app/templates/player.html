@@ -83,6 +83,7 @@
         <div class="flex flex-col gap-1">
             <button class="nav-btn" data-view="home">Home</button>
             <button class="nav-btn" data-view="library">Library</button>
+            <button class="nav-btn" data-view="dj">Resident DJ</button>
         </div>
         <nav class="flex flex-col gap-1">
             <p class="px-3 text-[10px] uppercase tracking-wider text-gray-600 mb-1">Sort</p>
@@ -121,6 +122,7 @@
                    class="ml-auto w-full max-w-sm bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-sm placeholder-gray-500 focus:outline-none focus:border-indigo-500">
         </header>
         <div id="content" class="flex-1 overflow-y-auto p-4"></div>
+        {% include "dj/view.html" %}
     </main>
 </div>
 
@@ -229,7 +231,8 @@ function setView(v, f = {}) {
     view = v; filter = f;
     if (wasSort && v !== 'sort') refreshSortCounts();
     clearInterval(dlTimer);
-    $('search').classList.toggle('hidden', ['downloads', 'media', 'sort'].includes(v));
+    $('search').classList.toggle('hidden', ['downloads', 'media', 'sort', 'dj'].includes(v));
+    $('content').classList.toggle('hidden', v === 'dj'); $('dj-view').classList.toggle('hidden', v !== 'dj');   // the DJ view is only hidden, so a set plays on
     document.querySelectorAll('.sort-item').forEach(b => b.classList.toggle('active', v === 'sort' && f.path === b.dataset.path));
     document.querySelectorAll('.nav-btn[data-view]').forEach(b => b.classList.toggle('active', b.dataset.view === (['songs', 'tracks', 'artists', 'albums', 'playlists', 'playlist', 'needs-tags'].includes(v) ? 'library' : v)));
     const drilled = v !== 'sort' && Object.keys(f).length > 0;
@@ -239,7 +242,8 @@ function setView(v, f = {}) {
     $('view-title').classList.toggle('hidden', libView);
     document.querySelectorAll('.lib-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === (v === 'playlist' ? 'playlists' : v)));
     $('back-btn').classList.toggle('hidden', !drilled);
-    $('view-title').textContent = v === 'sort' ? f.title : drilled ? (f.name || f.album || f.credit) : ({songs:'Songs',artists:'Artists',albums:'Albums',home:'Home',sort:'Sort',media:'Media',playlists:'Playlists','needs-tags':'Needs tags',downloads:'Downloads'}[v] || 'Songs');
+    $('view-title').textContent = v === 'sort' ? f.title : drilled ? (f.name || f.album || f.credit) : ({songs:'Songs',artists:'Artists',albums:'Albums',home:'Home',sort:'Sort',media:'Media',playlists:'Playlists','needs-tags':'Needs tags',downloads:'Downloads',dj:'Your Resident AI DJ'}[v] || 'Songs');
+    if (v === 'dj') return;
     if (v === 'downloads') return renderDownloads();
     if (v === 'home') return renderHome();
     if (v === 'sort') return renderSort();

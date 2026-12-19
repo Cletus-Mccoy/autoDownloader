@@ -1,0 +1,91 @@
+"""Resident DJ view: the player carries the view, its scripts are served, and
+the mixing maths and the real engine pass their browser test pages.
+
+The browser pages (tests/js/) need a Chromium binary. The image has none, so
+there they skip; set DJ_TEST_CHROME to a chrome or chrome-headless-shell to
+run them anywhere else (Playwright's download in ~/.cache/ms-playwright is
+found by itself)."""
+import glob
+import importlib.util
+import os
+import shutil
+import subprocess
+
+import pytest
+
+_JS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "js")
+
+
+# ── the view in the player ───────────────────────────────────────────────
+def test_player_has_the_dj_view(client):
+    html = client.get("/").get_data(as_text=True)
+    assert 'data-view="dj"' in html and ">Resident DJ<" in html          # sidebar entry
+    assert 'id="dj-view"' in html                                          # the partial is included
+    assert "Describe the evening or event" in html
+    assert "Your Resident AI DJ" in html                                   # page title
+    for name in ("dj_core.js", "dj_engine.js", "dj_view.js"):
+        assert f"/dj/assets/{name}" in html
+
+
+@pytest.mark.parametrize("name, marker", [
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_view.js", "/api/dj/plan"),
+])
+def test_dj_scripts_are_served(client, name, marker):
+    resp = client.get(f"/dj/assets/{name}")
+    assert resp.status_code == 200
+    assert resp.mimetype == "text/javascript"
+    assert resp.headers["Cache-Control"] == "no-cache"
+    assert marker in resp.get_data(as_text=True)
+
+
+@pytest.mark.parametrize("name", ["view.html", "crontab", "player.html", "..%2Fplayer.html", "nope.js"])
+def test_only_the_dj_scripts_are_served(client, name):
+    assert client.get(f"/dj/assets/{name}").status_code == 404
+
+
+# ── the browser pages ────────────────────────────────────────────────────
+def _chrome():
+    candidates = [os.environ.get("DJ_TEST_CHROME")]
+    candidates += [shutil.which(n) for n in ("chrome-headless-shell", "chromium", "chromium-browser", "google-chrome", "chrome")]
+    home = os.path.expanduser("~/.cache/ms-playwright")
+    candidates += sorted(glob.glob(f"{home}/chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell"))
+    candidates += sorted(glob.glob(f"{home}/chromium-*/chrome-linux*/chrome"))
+    for path in candidates:
+        if not path or not os.path.exists(path):
+            continue
+        try:   # a binary that cannot start (missing system libraries) counts as absent
+            if subprocess.run([path, "--headless", "--no-sandbox", "--version"], capture_output=True, timeout=20).returncode == 0:
+                return path
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+@pytest.fixture(scope="module")
+def chrome():
+    path = _chrome()
+    if not path:
+        pytest.skip("no runnable Chromium for the browser test pages")
+    return path
+
+
+def _run_page(chrome, page, timeout):
+    spec = importlib.util.spec_from_file_location("dj_run_page", os.path.join(_JS_DIR, "run_page.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.run_page(chrome, os.path.join(_JS_DIR, page), timeout)
+
+
+def test_dj_maths_in_a_browser(chrome):
+    """Beat grids, alignment, tempo, phase lock, technique curves, and the
+    curves rendered on an OfflineAudioContext (steps on the downbeat sample)."""
+    result = _run_page(chrome, "dj_core_test.html", 60)
+    assert result.startswith("PASS"), result
+
+
+def test_dj_engine_mixes_in_a_browser(chrome):
+    """The real engine mixing two click tracks in real time: beats of both
+    decks line up in the recorded audio, both run at the transition tempo,
+    a broken stream is dropped and Skip mixes early. About a minute."""
+    result = _run_page(chrome, "dj_engine_test.html", 150)
+    assert result.startswith("PASS"), result

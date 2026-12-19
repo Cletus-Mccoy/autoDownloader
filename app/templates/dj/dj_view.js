@@ -1,0 +1,169 @@
+/* Resident DJ view: the form, now playing, energy curve, coming up, feedback.
+ * Talks to /api/dj/plan (the set), /api/dj/tracks/<id> (beat grids) and
+ * /api/dj/events (what happened, for the learner: fire and forget). */
+(function () {
+'use strict';
+const C = window.DJCore;
+const el = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const mmss = s => { s = Math.max(0, Math.round(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+
+let planText = '', planMinutes = null, planId = null, lastState = null, lastArt = null;
+const grids = new Map();
+
+function sendEvent(type, fields) {
+    if (!planId) return;
+    const body = JSON.stringify(C.eventPayload(planId, type, fields));
+    try {
+        fetch('/api/dj/events', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, body })
+            .catch(() => {});
+    } catch (e) { /* the learner is optional */ }
+}
+
+async function loadGrid(entry) {
+    if (grids.has(entry.track_id)) return grids.get(entry.track_id);
+    const r = await fetch(`/api/dj/tracks/${entry.track_id}`);
+    const a = r.ok ? await r.json() : null;
+    grids.set(entry.track_id, a);
+    return a;
+}
+
+const engine = new window.DJEngine({ emit: sendEvent, onState: render, loadGrid });
+
+async function requestPlan(body) {
+    const r = await fetch('/api/dj/plan', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `The planner answered ${r.status}`);
+    if (!j.tracks || !j.tracks.length) throw new Error('The planner found no tracks for that. Are the tracks analysed yet?');
+    return j;
+}
+
+function msg(text) { el('dj-msg').textContent = text || ''; }
+
+el('dj-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    engine.unlock();                       // inside the click: browsers only start audio from one
+    const main = document.getElementById('audio');
+    if (main && !main.paused) main.pause(); // one sound at a time
+    planText = el('dj-text').value.trim();
+    planMinutes = parseInt(el('dj-minutes').value, 10) || null;
+    if (!planText) return;
+    el('dj-start').disabled = true; msg('Planning the set…');
+    try {
+        const body = { text: planText };
+        if (planMinutes) body.minutes = planMinutes;
+        const plan = await requestPlan(body);
+        planId = plan.plan_id;
+        msg(`${plan.tracks.length} tracks planned${plan.event && plan.event.source ? ' (' + plan.event.source + ')' : ''}. Loading…`);
+        await engine.start(plan);
+        msg('');
+    } catch (err) {
+        msg(err.message || String(err));
+    } finally {
+        el('dj-start').disabled = false;
+    }
+});
+
+el('dj-stop').addEventListener('click', () => { engine.stop(); msg('Stopped.'); });
+el('dj-skip').addEventListener('click', () => { if (!engine.skip()) msg('Already mixing, or nothing to skip to yet.'); });
+
+function feedback(verdict) {
+    const s = lastState;
+    // During a mix the verdict is about this mix, otherwise about the last one.
+    const tr = s && (s.inTransition && s.window
+        ? { track_id: s.queue[s.idx].track_id, next_track_id: (s.queue[s.idx + 1] || {}).track_id, technique: s.window.technique, bars: s.window.bars }
+        : s.lastTransition);
+    if (!tr) { msg('No transition yet to rate.'); return; }
+    sendEvent('feedback', { track_id: tr.track_id, next_track_id: tr.next_track_id, value: verdict, technique: tr.technique, bars: tr.bars });
+    msg(verdict === 'good' ? 'Noted: good transition.' : 'Noted: not this one.');
+}
+el('dj-good').addEventListener('click', () => feedback('good'));
+el('dj-bad').addEventListener('click', () => feedback('bad'));
+
+el('dj-keylock').addEventListener('change', () => engine.setKeyLock(el('dj-keylock').checked));
+
+let volTimer = null;
+el('dj-volume').addEventListener('input', () => {
+    const v = el('dj-volume').value / 100;
+    engine.setVolume(v);
+    clearTimeout(volTimer);
+    volTimer = setTimeout(() => sendEvent('volume', { track_id: lastState && lastState.current && lastState.current.track_id, value: v }), 1500);
+});
+
+el('dj-nudge-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    const nudge = el('dj-nudge').value.trim();
+    if (!nudge || engine.mode !== 'playing') return;
+    sendEvent('nudge', { track_id: lastState && lastState.current && lastState.current.track_id, value: nudge });
+    msg('Re-planning…');
+    try {
+        const body = { text: planText, plan_id: planId, played: engine.played.slice(), nudge };
+        if (planMinutes) body.minutes = planMinutes;
+        const plan = await requestPlan(body);
+        planId = plan.plan_id || planId;
+        engine.applyPlan(plan);
+        sendEvent('replan', { value: nudge });
+        el('dj-nudge').value = '';
+        msg(`Got it: ${nudge}`);
+    } catch (err) {
+        msg(err.message || String(err));
+    }
+});
+
+// The main player bar starting a song ends the set: one sound at a time.
+document.addEventListener('DOMContentLoaded', () => {
+    const main = document.getElementById('audio');
+    if (main) main.addEventListener('play', () => { if (engine.mode === 'playing') { engine.stop(); msg('Stopped: the player started a song.'); } });
+});
+
+// ── render ────────────────────────────────────────────────────────────────
+function render(s) {
+    lastState = s;
+    const live = s.mode !== 'idle' || (s.queue && s.queue.length);
+    el('dj-live').classList.toggle('hidden', !live);
+    el('dj-stop').classList.toggle('hidden', s.mode !== 'playing');
+    if (s.plan && s.plan.event) el('dj-event').textContent = s.plan.event.title || '';
+    const t = s.current;
+    if (t) {
+        el('dj-title').textContent = t.title || `Track ${t.track_id}`;
+        el('dj-artist').textContent = t.artist || '';
+        const g = s.grid || {};
+        const bpm = (g.bpm || t.bpm || 0) * (s.rate || 1);
+        el('dj-meta').textContent = [bpm ? `${bpm.toFixed(1)} bpm` : '', g.key || '', g.camelot || t.camelot || '', t.playlist || ''].filter(Boolean).join(' · ');
+        if (lastArt !== t.track_id) {
+            lastArt = t.track_id;
+            const img = el('dj-art');
+            img.classList.add('hidden');
+            img.onload = () => img.classList.remove('hidden');
+            img.onerror = () => img.classList.add('hidden');
+            img.src = `/api/art/${t.track_id}`;
+        }
+        const end = (s.window && s.window.startOut) || t.mix_out || (g.duration || 1);
+        const from = t.play_from || 0;
+        el('dj-prog').style.width = `${C.clamp((s.position - from) / Math.max(1, end - from), 0, 1) * 100}%`;
+    }
+    let status = '';
+    if (s.mode === 'done') status = 'Set finished.';
+    else if (s.inTransition && s.window) status = `Mixing: ${C.describeTransition(s.window)}${s.phaseError != null ? ` · phase ${(s.phaseError * 1000).toFixed(0)} ms` : ''}`;
+    else if (s.window) status = `Next mix in ${mmss(s.window.toMix)} · ${C.describeTransition(s.window)}`;
+    else if (s.mode === 'playing' && !(s.queue || [])[s.idx + 1]) status = 'Last track of the set.';
+    el('dj-status').textContent = status;
+
+    const tracks = s.queue || [];
+    el('dj-curve-line').setAttribute('points', C.energyPoints(tracks, 600, 80));
+    if (t && tracks.length) {
+        const x = ((t.set_time || 0) + Math.max(0, s.position - (t.play_from || 0))) / C.setLength(tracks) * 600;
+        el('dj-curve-now').setAttribute('x1', x.toFixed(1)); el('dj-curve-now').setAttribute('x2', x.toFixed(1));
+    }
+    const next = tracks.slice(s.idx + 1, s.idx + 9);
+    const into = i => (i === 0 ? tracks[s.idx] : next[i - 1]);
+    el('dj-next').innerHTML = next.length ? next.map((n, i) => {
+        const prev = into(i);
+        return `<li class="flex flex-col"><div class="flex gap-2 items-baseline"><span class="font-semibold truncate">${esc(n.title || 'Track ' + n.track_id)}</span>
+            <span class="text-gray-400 truncate">${esc(n.artist || '')}</span>
+            <span class="ml-auto text-xs text-gray-500 flex-shrink-0">${n.bpm ? Math.round(n.bpm) + ' bpm' : ''} ${esc(n.camelot || '')}</span></div>
+            <div class="text-xs text-indigo-300">↳ ${esc(C.describeTransition(prev && prev.transition))}${prev && prev.transition && prev.transition.explore ? ' · trying something new' : ''}</div>
+            ${n.reasons && n.reasons.length ? `<div class="text-[11px] text-gray-500 truncate">${esc(n.reasons.join(' · '))}</div>` : ''}</li>`;
+    }).join('') : '<li class="text-gray-500">Nothing after this one.</li>';
+}
+})();
