@@ -53,7 +53,9 @@ def _learner(store_path):
 @bp.route("/api/dj/plan", methods=["POST"])
 def plan():
     """A set from a description: {text, minutes?, played?, nudge?, plan_id?} -> the plan (see dj/planner.py)."""
-    body = request.get_json(silent=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):     # a list, a string or a number is not a request
+        body = {}
     text = body.get("text")
     if not isinstance(text, str) or not text.strip() or len(text) > 2000:
         return jsonify({"error": "text: describe the evening (up to 2000 characters)"}), 400

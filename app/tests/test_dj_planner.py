@@ -323,6 +323,8 @@ def test_plan_api(client, monkeypatch, tmp_path):
                         lambda: type("L", (), {"db_path": lib})())
 
     assert client.post("/api/dj/plan", json={}).status_code == 400
+    for junk in ([1, 2], "text", 7, None):          # not an object: a 400, never a 500
+        assert client.post("/api/dj/plan", json=junk).status_code == 400
     assert client.post("/api/dj/plan", json={"text": "x", "minutes": 3}).status_code == 400
     assert client.post("/api/dj/plan", json={"text": "x", "played": ["a"]}).status_code == 400
     assert client.post("/api/dj/plan", json={"text": "x", "nudge": "y" * 400}).status_code == 400
