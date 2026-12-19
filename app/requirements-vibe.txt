@@ -11,6 +11,10 @@ joblib
 # the bulk of the image size.
 essentia-tensorflow
 
+# Resident DJ beat and downbeat tracking (scripts/dj/beats.py): runs the
+# Beat This! network as ONNX. ~15 MB, against ~1 GB for torch.
+onnxruntime
+
 # Only needed for the `mfcc` fallback backend, which exists for testing the
 # pipeline without the heavy dependency. Skipped in the image on purpose.
 # librosa

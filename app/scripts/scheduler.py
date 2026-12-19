@@ -51,6 +51,21 @@ LOCAL_IMPORT_DIR = os.getenv("LOCAL_IMPORT_DIR", "/app/import")
 
 LOCAL_TRAIN_FOLDERS = os.getenv("LOCAL_TRAIN_FOLDERS", "").strip()
 
+# Resident DJ track analysis (scripts/dj_analyze.py) as a nightly step, after
+# the library rescan so tonight's downloads are included: "off" (default) or
+# "on". DJ_ANALYZE_NIGHTLY_LIMIT caps tracks per night (20-50 s each on a
+# 4-core box with half the cores),
+# so a big library drains over several nights.
+DJ_ANALYZE_NIGHTLY = os.getenv("DJ_ANALYZE_NIGHTLY", "off").strip().lower()
+DJ_ANALYZE_NIGHTLY_LIMIT = os.getenv("DJ_ANALYZE_NIGHTLY_LIMIT", "100")
+
+
+def dj_analyze_argv():
+    """The nightly DJ analysis command, or None when it is off."""
+    if DJ_ANALYZE_NIGHTLY not in ("on", "true", "1", "yes"):
+        return None
+    return [sys.executable, "/app/scripts/dj_analyze.py", "--limit", str(DJ_ANALYZE_NIGHTLY_LIMIT)]
+
 
 def local_train_argv():
     """The nightly local-folder training command, or None when no folders are configured.
@@ -134,6 +149,10 @@ def run_downloader():
         default_library().scan()
     except Exception as e:
         print(f"library rescan failed: {e}")
+    argv = dj_analyze_argv()
+    if argv:
+        with open(log_file, "a") as f:
+            _step("Analysing tracks for the DJ", argv, f)
 
 
 if __name__ == "__main__":
