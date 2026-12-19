@@ -235,11 +235,7 @@ def llm_config():
     url, model = os.getenv("DJ_LLM_BASE_URL", "").strip(), os.getenv("DJ_LLM_MODEL", "").strip()
     if not (url and model):
         return None
-    key, key_file = None, os.getenv("DJ_LLM_KEY_FILE", "").strip()
-    if key_file and os.path.exists(key_file):
-        with open(key_file) as f:
-            key = f.read().strip() or None
-    return url, model, key
+    return url, model, _key_from_file("DJ_LLM_KEY_FILE")
 
 
 def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=None, ask=ask_llm):
