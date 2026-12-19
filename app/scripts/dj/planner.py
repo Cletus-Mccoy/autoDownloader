@@ -9,20 +9,28 @@ mixable set out.
    checked and clamped, so a bad answer cannot produce a broken plan, and a
    phase without a BPM range gets one from what its playlists play.
 2. **Pool:** analysed tracks with their playlist (the player's folder
-   playlists), an energy score 0..1 ranked across the library, mix points.
+   playlists), an energy score 0..1 ranked across the library, mix points, a
+   working tempo (an octave error of the analysis read at its playlist's
+   tempo) and, judged lazily where a mix would run, how regular the beats are.
 3. **Order:** a small beam search over the phases: each step scores the
    candidates on phase fit (playlist, energy, BPM), how well they mix with the
    previous track (tempo gap, Camelot key), what the learner knows (pair and
-   track scores), and variety (no artist twice in a row of six). The peak's
-   hottest tracks are kept for the peak; liked pairs are put back in order.
+   track scores; skips weigh more than plays, and a skipped track does not
+   open the set), and variety (no artist twice in a row of six). A phase stays
+   in its playlists while any are left. The peak's hottest tracks are kept for
+   the peak; liked pairs are put back in order.
 4. **Transitions:** length and technique per pair from tempo gap, key, grid
    confidence and the room the outro/intro leave (to the last beat; a long
-   blend may start on an earlier phrase); the learner can tip the choice, and
-   now and then explores a different technique on purpose.
+   blend may start on an earlier phrase). A beat-matched mix also needs regular
+   beats over the whole mix in both tracks (no extra beats, at most one hole):
+   else the incoming starts on a clean later phrase of its intro, or the mix is
+   an echo out or a cut. The learner can tip the choice, and now and then
+   explores a different technique on purpose.
 
 The output format is the contract the DJ view plays (see /api/dj/plan).
 """
 
+import bisect
 import json
 import math
 import os
@@ -228,14 +236,17 @@ def _minutes_from_text(text):
     return float(m.group(1)) if m else None
 
 
-_CALM = {"chill", "dinner", "bbq", "barbecue", "relax", "relaxed", "lounge", "background", "sunday",
+_CALM = {"chill", "dinner", "relax", "relaxed", "lounge", "background", "sunday",
          "brunch", "cosy", "cozy", "quiet", "study", "work", "focus", "rustig"}
+# Relaxed but not flat: people talk, eat and now and then dance (a mild arc).
+_MILD = {"bbq", "barbecue", "barbeque", "garden", "picnic", "afternoon", "borrel", "drinks", "birthday"}
 _HOT = {"party", "club", "rave", "peak", "banging", "hard", "dance", "dancing", "wild", "festival", "feest"}
 
 # Energy shapes: (phase name, share of the time, energy). The keyword reader picks one from the words.
 SHAPES = {
     "arc": [("warm-up", 0.25, 0.35), ("build", 0.25, 0.55), ("peak", 0.35, 0.82), ("cool-down", 0.15, 0.5)],
     "flat-low": [("easy", 0.3, 0.25), ("main", 0.5, 0.32), ("close", 0.2, 0.25)],
+    "mild": [("easy", 0.3, 0.3), ("main", 0.5, 0.45), ("close", 0.2, 0.35)],
     "warm-up": [("warm-up", 0.5, 0.3), ("build", 0.5, 0.5)],          # opening for someone else: no peak
     "rising": [("warm-up", 0.3, 0.35), ("build", 0.35, 0.6), ("peak", 0.35, 0.82)],
     "rising-hard": [("warm-up", 0.25, 0.5), ("build", 0.3, 0.72), ("peak", 0.45, 0.95)],
@@ -246,6 +257,7 @@ _BUILD = r"\b(?:build(?:s|ing)?(?: it)? up|build[- ]up|building)\b"
 _HARD = r"\b(?:hard|harder|banging|hardcore|intense|peak[- ]time)\b"
 _THEN = r"\b(?:and then|then|followed by|after that)\b"
 TEMPO_STEP = 0.05                    # "slower" / "faster": the BPM band moves this much
+TEMPO_ENERGY = 0.05                  # ... and the energy targets only this much (slower is not calmer)
 
 
 def pick_shape(text):
@@ -259,15 +271,21 @@ def pick_shape(text):
         return "warm-up"
     if re.search(_LOW, low) or (calm and not hot):
         return "flat-low"
+    if words & _MILD and not hot:
+        return "mild"
     return "arc"
+
+
+_SLOWER = r"\b(?:slower|slow(?:er)? (?:it )?down|lower tempo|less bpm)\b"
+_FASTER = r"\b(?:faster|speed (?:it )?up|higher tempo|more bpm)\b"
 
 
 def _tempo_wish(text):
     """-1 for slower, +1 for faster, 0 otherwise."""
     low = text.lower()
-    if re.search(r"\b(?:slower|slow(?:er)? (?:it )?down|lower tempo|less bpm)\b", low):
+    if re.search(_SLOWER, low):
         return -1
-    if re.search(r"\b(?:faster|speed (?:it )?up|higher tempo|more bpm)\b", low):
+    if re.search(_FASTER, low):
         return 1
     return 0
 
@@ -277,7 +295,7 @@ def library_bpms(pool):
     out = {}
     for t in pool:
         if t.get("playlist") and t.get("bpm"):
-            out.setdefault(t["playlist"], []).append(float(t["bpm"]))
+            out.setdefault(t["playlist"], []).append(float(work_bpm(t)))
     return out
 
 
@@ -360,7 +378,7 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
     shape_name = pick_shape(text)
     calm, hot = bool(words & _CALM), bool(words & _HOT)
     tempo = _tempo_wish(text)
-    shift = (0.1 if hot and not calm and shape_name in ("arc", "rising") else 0.0) + 0.1 * tempo
+    shift = (0.1 if hot and not calm and shape_name in ("arc", "rising") else 0.0) + TEMPO_ENERGY * tempo
     end = re.search(r"(?:end|finish|close)\s+(?:on|with)\s+([^.,;!]+)", text, re.I)
     main_text = text[:end.start()] if end else text
     negative = r"\b(?:no|without|avoid|not)\s+([a-z0-9& -]+)"
@@ -483,27 +501,32 @@ _NEGATE = r"\b(?:no more|no|less|fewer|without|stop(?: the)?|skip(?: the)?|enoug
 
 def apply_nudge(event, nudge, playlists, bpms=None):
     """Keyword version of a mid-set instruction: energy up/down, slower/faster
-    (moves the BPM bands too), more/less of a playlist. Negations are read first,
-    so "no more vocals" is less vocals, and "no more house" never adds house."""
+    (moves the BPM bands by TEMPO_STEP and the energy only by TEMPO_ENERGY),
+    more/less of a playlist. Negations are read first, so "no more vocals" is
+    less vocals, and "no more house" never adds house. A phase whose playlists
+    change gets its BPM band again from the new playlists ("more techno" in a
+    house set must not keep the house band)."""
     event = json.loads(json.dumps(event))
     text = str(nudge).lower()
     negated = re.findall(_NEGATE + r"([a-z0-9& -]+)", text)
     positive = re.sub(_NEGATE + r"[a-z0-9& -]+", " ", text)
     tempo = _tempo_wish(text)
+    # the tempo words ("slow it down", "speed it up") are not energy words
+    plain = re.sub(_SLOWER + "|" + _FASTER, " ", text)
+    positive = re.sub(_SLOWER + "|" + _FASTER, " ", positive)
     # whole words only: "up" must not fire on "supper", "down" not on "downtempo"
-    delta = 0.15 if re.search(r"\b(?:more energy|harder|faster|up|peak|bangers?)\b", positive) else \
-        -0.15 if re.search(r"\b(?:less energy|calm|chill|slower|down|softer|rustig)\b", text) else 0.0
+    delta = 0.15 if re.search(r"\b(?:more energy|harder|up|peak|bangers?)\b", positive) else \
+        -0.15 if re.search(r"\b(?:less energy|calm|chill|down|softer|rustig)\b", plain) else \
+        TEMPO_ENERGY * tempo
     more = re.search(r"\bmore\s+([a-z0-9& -]+)", positive)
     vocals = None
     if re.search(_NEGATE + r"vocals?\b|\binstrumentals?\b", text):
         vocals = "less"
     elif re.search(r"\b(?:more|with|some)\s+vocals?\b|\bvocals? please\b", positive):
         vocals = "more"
+    before = {id(p): (list(p["genres"]), list(p.get("also") or [])) for p in event["phases"]}
     for p in event["phases"]:
         p["energy"] = round(max(0.05, min(1.0, p["energy"] + delta)), 2)
-        if tempo and list(p.get("bpm") or []) != [60, 200]:
-            factor = 1.0 + TEMPO_STEP * tempo
-            p["bpm"] = [max(50, round(p["bpm"][0] * factor)), min(220, round(p["bpm"][1] * factor))]
         if more:
             for name in match_playlists(more.group(1), playlists):
                 if name not in p["genres"]:
@@ -520,6 +543,12 @@ def apply_nudge(event, nudge, playlists, bpms=None):
                 for key in ("genres", "also"):
                     if name in p.get(key, []):
                         p[key].remove(name)
+    for p in event["phases"]:
+        if bpms and (list(p["genres"]), list(p.get("also") or [])) != before[id(p)]:
+            p["bpm"] = [60, 200]        # new playlists: bpm_bands below reads their band
+        elif tempo and list(p.get("bpm") or []) != [60, 200]:
+            factor = 1.0 + TEMPO_STEP * tempo
+            p["bpm"] = [max(50, round(p["bpm"][0] * factor)), min(220, round(p["bpm"][1] * factor))]
     if bpms:
         bpm_bands(event, bpms, 1.0 + TEMPO_STEP * tempo)
     event["source"] = event.get("source", "keywords")
@@ -548,7 +577,7 @@ def load_pool(library_db, store_path):
             "json_extract(data, '$.intro_end') AS intro_end, json_extract(data, '$.outro_start') AS outro_start, "
             "json_extract(data, '$.bar_seconds') AS bar_seconds, json_extract(data, '$.phrases') AS phrases, "
             "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence, "
-            "json_extract(data, '$.beats[#-1]') AS last_beat, "
+            "json_extract(data, '$.beats[#-1]') AS last_beat, json_extract(data, '$.beats') AS beats_json, "
             "json_extract(data, '$.downbeats[#-1]') AS last_downbeat FROM analysis").fetchall()
     finally:
         dj.close()
@@ -575,14 +604,44 @@ def _ranks(values):
     return ranks
 
 
+OCTAVE_ERROR = 0.7     # octaves from its playlist's median tempo past which a tempo is read as half/double
+
+
+def add_work_bpm(pool):
+    """bpm_work: the tempo the planner reasons with. The analysis sometimes hears
+    a rock or pop track at half or double its tempo (57 or 207 BPM in a playlist
+    around 120); such a tempo is moved by an octave towards its playlist's median.
+    The stored analysis, the plan's bpm and the transition tempo stay as analysed
+    (the player's grid is the analysed one)."""
+    by_playlist = {}
+    for t in pool:
+        if t.get("bpm"):
+            by_playlist.setdefault(t.get("playlist"), []).append(float(t["bpm"]))
+    medians = {name: _quantile(values, 0.5) for name, values in by_playlist.items() if len(values) >= 4}
+    for t in pool:
+        bpm, median = t.get("bpm"), medians.get(t.get("playlist"))
+        work = bpm
+        if bpm and median and abs(math.log2(bpm / median)) > OCTAVE_ERROR:
+            work = min((bpm * k for k in (0.5, 2.0)), key=lambda b: abs(math.log2(b / median)))
+        t["bpm_work"] = round(float(work), 2) if work else work
+    return pool
+
+
+def work_bpm(track):
+    """The planner's tempo for a track (add_work_bpm), the analysed one when unset."""
+    return track.get("bpm_work") or track["bpm"]
+
+
 def add_energy_scores(pool):
     """energy01: loudness, danceability and tempo ranked across the library and
-    blended, so 0.3 means 'quieter than most of your music' whatever the genre."""
+    blended, so 0.3 means 'quieter than most of your music' whatever the genre.
+    Tempo counts as bpm_work (octave errors moved, add_work_bpm)."""
     if not pool:
         return pool
+    add_work_bpm(pool)
     loud = _ranks([t["energy"] or -60 for t in pool])
     dance = _ranks([t["danceability"] or 0 for t in pool])
-    tempo = _ranks([min(t["bpm"], 175) for t in pool])
+    tempo = _ranks([min(work_bpm(t), 175) for t in pool])
     for t, a, b, c in zip(pool, loud, dance, tempo):
         t["energy01"] = round(0.45 * a + 0.3 * b + 0.25 * c, 3)
     return pool
@@ -626,6 +685,70 @@ def grid_end(track):
         end = float(track["last_downbeat"]) + float(track.get("bar_seconds") or 0.0)
     end = float(end) if end else duration
     return min(end, duration) if duration else end
+
+
+# A beat grid is only good for a beat-matched mix where its beats are regular: a
+# hi-hat intro tracked as extra beats, or a break with missing ones, makes the
+# decks drift although the track-wide downbeat confidence looks fine (real
+# library: 40 of 150 tracks with confidence >= 0.5 had extra beats in a window
+# a mix would use).
+EXTRA_BEAT = 0.6        # an interval under this share of the local beat is an extra beat
+MISSED_BEAT = 1.5       # over this share: a missed beat (a hole)
+STEADY = 0.15           # a beat within this share of the local beat counts as steady
+STEADY_SHARE = 0.9      # a mix window needs at least this share of steady beats
+LEAD_BARS = 8           # bars before the mix (outgoing) or after it (incoming) that must be regular too
+
+
+def beat_grid(track):
+    """(median beat, extra-beat times, hole times, unsteady times) from the
+    track's beats, worked out once per track and cached on it; None without a
+    grid (nothing to judge: the downbeat confidence decides alone). Each
+    interval is judged against the median of the sane intervals of its 8 bars,
+    so a slow tempo drift is not an irregularity."""
+    if "_grid" in track:
+        return track["_grid"]
+    beats = track.get("beats")
+    if beats is None and track.get("beats_json"):
+        try:
+            beats = json.loads(track["beats_json"])
+        except (TypeError, ValueError):
+            beats = None
+    grid = None
+    if beats and len(beats) >= 16:
+        intervals = [b - a for a, b in zip(beats, beats[1:])]
+        median = sorted(intervals)[len(intervals) // 2]
+        extras, holes, unsteady = [], [], []
+        if median > 0:
+            for first in range(0, len(intervals), 32):
+                chunk = intervals[first:first + 32]
+                sane = sorted(v for v in chunk if EXTRA_BEAT * median <= v <= MISSED_BEAT * median)
+                local = sane[len(sane) // 2] if len(sane) >= len(chunk) / 2 else median
+                for j, v in enumerate(chunk):
+                    at = beats[first + j]
+                    if v < EXTRA_BEAT * local:
+                        extras.append(at)
+                    elif v > MISSED_BEAT * local:
+                        holes.append(at)
+                    elif abs(v - local) > STEADY * local:
+                        unsteady.append(at)
+            grid = (median, extras, holes, unsteady)
+    track["_grid"] = grid
+    return grid
+
+
+def grid_regular(track, start, end):
+    """True when the beats between `start` and `end` (seconds) are regular enough
+    to beat-match on: no extra beat, at most one hole, STEADY_SHARE steady.
+    A track without an analysed grid counts as regular."""
+    grid = beat_grid(track)
+    if not grid:
+        return True
+    median, extras, holes, unsteady = grid
+    lo = start - median           # the interval that starts just before the window ends inside it
+    count = lambda times: bisect.bisect_right(times, end) - bisect.bisect_left(times, lo)
+    n_extra, n_hole, n_unsteady = count(extras), count(holes), count(unsteady)
+    beats = max(1.0, (end - start) / median)
+    return n_extra == 0 and n_hole < 2 and (n_extra + n_hole + n_unsteady) / beats <= 1 - STEADY_SHARE
 
 
 def energy_bucket(energy):
@@ -697,8 +820,10 @@ def pref_score(track, prefs):
 
 def energy_weight(target):
     """How much missing the phase's energy costs: 2 per unit in the middle, up to
-    twice that at the ends, so a peak (or a very calm stretch) gets what it asks for."""
-    return 2.0 * (1.0 + abs(target - 0.5) / 0.5)
+    three times that at the ends, so a peak (or a very calm stretch) gets what it
+    asks for even where a cooler track would mix a little more smoothly (real
+    evenings: peaks 0.06-0.09 below what the pool could give at twice)."""
+    return 2.0 * (1.0 + 2.0 * abs(target - 0.5) / 0.5)
 
 
 def fit_score(track, phase, prefs=None):
@@ -710,9 +835,14 @@ def fit_score(track, phase, prefs=None):
         score += 1.0 if track["playlist"] in phase["genres"] else \
             0.3 if track["playlist"] in (phase.get("also") or ()) else -1.5
     weight = phase.get("energy_weight") or energy_weight(phase["energy"])
-    score -= weight * abs(track["energy01"] - phase["energy"])
+    miss = track["energy01"] - phase["energy"]
+    # a target past the edge of the pool (_reachable): anything further out is what was asked
+    side = phase.get("energy_side", 0)
+    if side * miss > 0:
+        miss = 0.0
+    score -= weight * abs(miss)
     lo, hi = phase["bpm"]
-    bpm = track["bpm"]
+    bpm = work_bpm(track)
     if not (lo <= bpm <= hi or lo <= bpm * 2 <= hi or lo <= bpm / 2 <= hi):
         score -= 0.8
     return score
@@ -727,7 +857,7 @@ def mix_score(prev, track, learner, switching=False):
     Big tempo jumps cost more the bigger they are, so a closer track wins; except
     where the set changes genre on purpose (`switching`: 'hiphop then disco'),
     where the jump is the change and a detour through a third genre is worse."""
-    gap = tempo_gap(prev["bpm"], track["bpm"])
+    gap = tempo_gap(work_bpm(prev), work_bpm(track))
     if gap <= 3:
         score = 0.6
     elif gap <= 6:
@@ -755,19 +885,35 @@ def _phase_pool(phase, candidates):
     return inside if len(inside) >= 5 else candidates
 
 
+REACH_LOW, REACH_HIGH = 0.03, 0.95     # the share of the phase's pool a target is clamped between
+
+
 def _reachable(phase, candidates):
     """The phase with its energy target moved inside what its playlists offer
-    (10th..90th percentile), so a peak above the pool picks the pool's hottest
-    tracks instead of drifting to the middle. The weight stays that of the asked
-    target (energy_weight)."""
+    (3rd..95th percentile), so a peak above the pool picks the pool's hottest
+    tracks and a dinner below it the calmest, instead of drifting to the middle.
+    A clamped target is one-sided (energy_side): past it nothing is penalised,
+    so the very calmest (or hottest) tracks win. The weight stays that of the
+    asked target (energy_weight)."""
     energies = [t["energy01"] for t in _phase_pool(phase, candidates)]
     if not energies:
         return phase
-    lo, hi = _quantile(energies, 0.1), _quantile(energies, 0.9)
-    return {**phase, "energy": min(max(phase["energy"], lo), hi), "energy_weight": energy_weight(phase["energy"])}
+    lo, hi = _quantile(energies, REACH_LOW), _quantile(energies, REACH_HIGH)
+    asked = phase["energy"]
+    side = -1 if asked < lo else 1 if asked > hi else 0
+    return {**phase, "energy": min(max(asked, lo), hi), "energy_side": side, "energy_weight": energy_weight(asked)}
 
 
 RESERVE = 0.6         # what an earlier, calmer phase pays for taking one of the peak's hottest tracks
+LIKED_WEIGHT = 0.5    # a learned track score counts this much when positive ...
+DISLIKED_WEIGHT = 1.25  # ... and this much when negative: three early skips must move a track
+DISLIKED = -0.5       # a track scored this low (or lower) does not open the set ...
+OPENING_SLOTS = 3     # ... in its first this many places, unless too few others are left
+
+
+def learned_weight(score):
+    """What a learner track score adds to a track's fit (skips weigh more than plays)."""
+    return (LIKED_WEIGHT if score >= 0 else DISLIKED_WEIGHT) * score
 
 
 def _reserved_for_peak(event, candidates):
@@ -780,7 +926,12 @@ def _reserved_for_peak(event, candidates):
     pool = _phase_pool(phases[peak], candidates)
     lengths = sorted(playable_seconds(t) for t in pool) or [240.0]
     need = int(math.ceil(phases[peak]["minutes"] * 60 / lengths[len(lengths) // 2]))
-    hottest = sorted(pool, key=lambda t: t["energy01"], reverse=True)[:need]
+    # the hottest of what the peak will really pick: its own playlists in its BPM band
+    # (an `also` playlist or an off-band tempo scores too low there to be played)
+    lo, hi = phases[peak]["bpm"]
+    own = [t for t in pool if (not phases[peak]["genres"] or t["playlist"] in phases[peak]["genres"])
+           and any(lo <= work_bpm(t) * k <= hi for k in (0.5, 1.0, 2.0))]
+    hottest = sorted(own if len(own) >= need else pool, key=lambda t: t["energy01"], reverse=True)[:need]
     return peak, {t["track_id"] for t in hottest}
 
 
@@ -806,7 +957,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
         if index not in base:
             phase = _reachable(event["phases"][index], candidates)
             saving = index < peak and phase["energy"] < event["phases"][peak]["energy"] - 0.1
-            base[index] = {t["track_id"]: fit_score(t, phase, prefs) + 0.5 * learned[t["track_id"]]
+            base[index] = {t["track_id"]: fit_score(t, phase, prefs) + learned_weight(learned[t["track_id"]])
                            + noise[t["track_id"]] - (RESERVE if saving and t["track_id"] in reserved else 0.0)
                            for t in candidates}
         return base[index]
@@ -826,10 +977,20 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             switching = bool(seq and wanted and seq[-1]["playlist"] not in wanted)
             used = {t["track_id"] for t in seq}
             recent = {t["artist"] for t in seq[-ARTIST_GAP:]}
+            free = [t for t in candidates
+                    if t["track_id"] not in used and not (t["artist"] and t["artist"] in recent)]
+            # the phase's own playlists while any are left: a big tempo jump inside the
+            # genre (echo or cut) beats a track from a genre nobody asked for
+            inside = [t for t in free if t["playlist"] in wanted]
+            if inside:
+                free = inside
+            # a track the listener keeps skipping does not open the set
+            if not start and len(seq) < OPENING_SLOTS:
+                liked = [t for t in free if learned[t["track_id"]] > DISLIKED]
+                if len(liked) >= OPENING_SLOTS:
+                    free = liked
             options = []
-            for t in candidates:
-                if t["track_id"] in used or (t["artist"] and t["artist"] in recent):
-                    continue
+            for t in free:
                 s = own[t["track_id"]]
                 if seq:
                     s += mix_score(seq[-1], t, learner, switching)
@@ -865,7 +1026,7 @@ def rechain(seq, learner, keep_first=False):
                 score = _call(learner, "pair_score", a["track_id"], b["track_id"])
                 if score >= LIKED_PAIR:
                     liked.append((score, a["track_id"], b["track_id"]))
-    flows = lambda x, y: tempo_gap(x["bpm"], y["bpm"])
+    flows = lambda x, y: tempo_gap(work_bpm(x), work_bpm(y))
     for _, a_id, b_id in sorted(liked, reverse=True):
         ids = [t["track_id"] for t in seq]
         ia, ib = ids.index(a_id), ids.index(b_id)
@@ -895,12 +1056,13 @@ def _phase_index(event, seconds):
     return len(event["phases"]) - 1
 
 
-def mix_starts(track, mix_out, bar):
+def mix_starts(track, mix_out, bar, play_from=None):
     """Where a mix out of `track` may start, latest first: mix_out itself, then the
-    phrase starts up to EARLY_BARS before it (never in the first MIN_MIX_SECONDS).
+    phrase starts up to EARLY_BARS before it (never in the first MIN_MIX_SECONDS
+    after `play_from`, the analysed mix-in by default).
     Starting on an earlier phrase lets the outgoing track's last phrases run under
     the incoming intro when the grid ends soon after mix_out."""
-    play_from = float(track.get("mix_in") or 0.0)
+    play_from = float(track.get("mix_in") or 0.0) if play_from is None else float(play_from)
     lowest = max(play_from + MIN_MIX_SECONDS, mix_out - EARLY_BARS * bar - 1e-6)
     phrases = track.get("phrases") or []
     if phrases:
@@ -910,33 +1072,62 @@ def mix_starts(track, mix_out, bar):
     return [mix_out] + sorted(earlier, reverse=True)
 
 
-def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None):
-    """Length (bars), technique and start for going from `out` into `inc`.
+LATE_ENTRY_BARS = 32     # the incoming may start up to this many bars after its mix-in, on a phrase
+
+
+def entry_points(track):
+    """Where the incoming track may start, earliest first: its mix-in, then the
+    phrase starts in its intro (or its first 16 bars when it has no intro), at
+    most LATE_ENTRY_BARS in, and always leaving two minimum mixes of track.
+    A later entry is used only when the earlier ones have an irregular grid."""
+    play_from, mix_out = mix_points(track)
+    bar = float(track.get("bar_seconds") or 2.0)
+    limit = min(max(float(track.get("intro_end") or 0.0), play_from + 16 * bar),
+                play_from + LATE_ENTRY_BARS * bar, mix_out - 2 * MIN_MIX_SECONDS)
+    later = sorted(float(p) for p in track.get("phrases") or [] if play_from + 1e-6 < float(p) <= limit + 1e-6)
+    return [play_from] + later
+
+
+BEAT_MATCHED = ("blend", "bass_swap", "filter")
+
+
+def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
+                      play_from=None):
+    """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
 
     `mix_out`: where the planner mixes `out` out (mix_points; long tracks earlier
-    than the analysed point). The result's `start` is where the mix begins: that
-    mix_out, or an earlier phrase start when the grid after mix_out is too short
-    for the chosen length.
+    than the analysed point); `play_from`: where `out` itself started. The
+    result's `start` is where the mix begins: that mix_out, or an earlier phrase
+    start when the grid after mix_out is too short for the chosen length.
+    `play_from` in the result is where `inc` starts: its mix-in, or a later
+    phrase of its intro when the beats before it are irregular.
 
     Rules first (what is safe), learner second (what has worked for this
     listener), exploration last (a small share of on-purpose experiments).
+    A beat-matched technique is only offered where both grids are regular over
+    the whole mix plus LEAD_BARS (grid_regular); otherwise echo out or cut.
     """
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
-    gap = tempo_gap(out["bpm"], inc["bpm"])
+    gap = tempo_gap(work_bpm(out), work_bpm(inc))
+    # beat matching runs on the analysed grids, so their own tempos must be close
     direct = abs(inc["bpm"] - out["bpm"]) / out["bpm"] * 100 if out["bpm"] else 100.0
     key_ok = camelot_compatible(out.get("camelot"), inc.get("camelot"))
     conf = min(out.get("downbeat_confidence") or 0, inc.get("downbeat_confidence") or 0)
     bar = out["bar_seconds"] or 2.0
+    in_bar = inc.get("bar_seconds") or bar
     if mix_out is None:
         mix_out = out.get("mix_out") or out.get("duration") or 0.0
     mix_out = float(mix_out)
     end = grid_end(out)
-    starts = mix_starts(out, mix_out, bar)
+    starts = mix_starts(out, mix_out, bar, play_from)
     out_room = max(0.0, (end - starts[-1]) / bar)       # the most an earlier start can give
-    in_room = max(0.0, ((inc.get("intro_end") or 0) - (inc.get("mix_in") or 0)) / (inc["bar_seconds"] or bar))
-    # no intro to blend over means the incoming starts at full energy: keep it short
-    room = min(out_room, in_room) if in_room else min(out_room, 16)
+    intro_end = float(inc.get("intro_end") or 0)
+
+    def room_from(entry):
+        in_room = max(0.0, (intro_end - entry) / in_bar)
+        # no intro to blend over means the incoming starts at full energy: keep it short
+        return min(out_room, in_room) if in_room else min(out_room, 16)
 
     # half/double time mixes well in the set (tempo_gap) but cannot be beat-matched
     # bar for bar, so it gets a transition that needs no shared grid
@@ -946,7 +1137,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         allowed = [("filter", 16), ("echo_out", 4), ("cut", 1)]
     elif gap <= 3:
         allowed = [("bass_swap", 32), ("blend", 32), ("filter", 16), ("bass_swap", 16)]
-        if room >= 64 and conf >= CONFIDENT:
+        if room_from(entry_points(inc)[0]) >= 64 and conf >= CONFIDENT:
             allowed.insert(0, ("blend", 64))
     else:
         allowed = [("bass_swap", 16), ("filter", 16), ("echo_out", 4)]
@@ -954,7 +1145,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     cap = 64 if conf >= CONFIDENT else 16
 
     # never longer than the outro/intro leaves room for (cut and echo need almost none)
-    def fit(bars):
+    def fit(bars, room):
         return max([b for b in (8, 16, 32, 64) if b <= max(room, 8) and b <= min(bars, cap)] or [8])
     # how long DJs overlap in this playlist and tempo band (scanned mixes), once there
     # is enough of it: it replaces the rule's length for the beat-matched blends
@@ -963,8 +1154,29 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     if isinstance(median, (int, float)) and median > 0 and key_ok and gap <= 6:
         size = min(LEARNED_LENGTHS, key=lambda b: abs(math.log2(b) - math.log2(max(median, 1))))
         allowed = [(tech, size if tech in ("blend", "bass_swap") else bars) for tech, bars in allowed]
-    allowed = [(tech, bars if tech in ("cut", "echo_out") else fit(bars)) for tech, bars in allowed]
-    allowed = list(dict.fromkeys(allowed))      # (bass_swap, 32) and (bass_swap, 16) can land on one size
+
+    # where each option can run: the latest start that leaves the grid room for the
+    # whole mix, the earliest entry; a beat-matched one only on regular beats
+    entries = entry_points(inc)
+    placed = {}
+    for tech, bars in allowed:
+        if tech not in BEAT_MATCHED:
+            start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
+            placed.setdefault((tech, bars), (start, entries[0]))
+            continue
+        for entry in entries:
+            size = fit(bars, room_from(entry))
+            fitting = [s for s in starts if (end - s) / bar >= size - 0.01] or starts[-1:]
+            start = next((s for s in fitting if grid_regular(out, s - LEAD_BARS * bar, s + size * bar)), None)
+            if start is not None and grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
+                placed.setdefault((tech, size), (start, entry))
+                break
+    if not any(tech in BEAT_MATCHED for tech, _ in placed):
+        # irregular beats in one of the windows: a mix that needs no shared grid
+        for tech, bars in (("echo_out", 4), ("cut", 1)):
+            start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
+            placed.setdefault((tech, bars), (start, entries[0]))
+    allowed = list(placed)
     context = {"bpm_gap_pct": round(gap, 1), "key_ok": key_ok, "phase": phase or "?",
                "energy_step": round(inc.get("energy01", 0.5) - out.get("energy01", 0.5), 2)}
     ranked = sorted(allowed, key=lambda tb: (1.0 - allowed.index(tb) * 0.15)
@@ -974,13 +1186,13 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     if explore_allowed and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
         technique, bars = rng.choice(ranked[1:])
         explore = True
-    # the latest start that leaves the grid room for the whole mix (else the roomiest)
-    start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
+    start, entry = placed[(technique, bars)]
     # beat-matched techniques run both decks at the outgoing tempo; echo and cut need
     # no shared grid, so the incoming plays at its own tempo
-    tempo = out["bpm"] if technique in ("blend", "bass_swap", "filter") else inc["bpm"]
+    tempo = out["bpm"] if technique in BEAT_MATCHED else inc["bpm"]
     return {"bars": int(bars), "technique": technique, "tempo": round(float(tempo), 2),
-            "key_ok": bool(key_ok), "explore": explore, "start": round(float(start), 3)}
+            "key_ok": bool(key_ok), "explore": explore, "start": round(float(start), 3),
+            "play_from": round(float(entry), 3)}
 
 
 def _reasons(prev, track, phase, transition_in):
@@ -991,7 +1203,7 @@ def _reasons(prev, track, phase, transition_in):
         why.append(f"energy fits the {phase['name']}")
     if prev:
         why.append(f"{prev.get('camelot') or '?'} -> {track.get('camelot') or '?'}")
-        diff = track["bpm"] - prev["bpm"]
+        diff = work_bpm(track) - work_bpm(prev)
         why.append(f"{diff:+.0f} bpm")
     if transition_in and transition_in.get("explore"):
         why.append("trying a different transition on purpose")
@@ -1001,19 +1213,24 @@ def _reasons(prev, track, phase, transition_in):
 def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
     """The contract's response: set times, mix points and a transition per track.
     A track's mix_out is where its transition starts (choose_transition may move
-    it to an earlier phrase); the next track's set_time follows from it."""
+    it to an earlier phrase); the next track's set_time follows from it. A track's
+    play_from is its mix-in, or the later intro phrase its transition in chose
+    because the beats before it are irregular."""
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
-    tracks, clock, last_explored = [], start_seconds, False
+    tracks, clock, last_explored, entry = [], start_seconds, False, None
     for i, t in enumerate(sequence):
         nxt = sequence[i + 1] if i + 1 < len(sequence) else None
         play_from, mix_out = mix_points(t)
+        if entry is not None:
+            play_from = entry
         phase = phase_at(event, clock)
-        transition = None
+        transition, entry = None, None
         if nxt:
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
-                                           phase=phase["name"], mix_out=mix_out)
+                                           phase=phase["name"], mix_out=mix_out, play_from=play_from)
             mix_out = transition.pop("start")
+            entry = transition.pop("play_from")
             last_explored = transition["explore"]
         prev_transition = tracks[-1]["transition"] if tracks else None
         tracks.append({

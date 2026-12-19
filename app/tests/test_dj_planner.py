@@ -742,3 +742,208 @@ def test_irregular_pool_takes_the_closest_tempo_and_safe_transitions():
     a = _t(1, bpm=100.0)
     scores = [planner.mix_score(a, _t(2, bpm=100.0 * (1 + g / 100)), planner.NeutralLearner()) for g in (12, 20, 30)]
     assert scores == sorted(scores, reverse=True) and scores[1] - scores[2] > 1
+
+
+# ── second round on the real library (150 tracks) ───────────────────────
+def _beats(bpm, end, start=0.5, extras=(), holes=()):
+    """A steady beat grid from `start` to `end`; `extras`: times where a spurious
+    beat sits between two real ones (a hi-hat intro), `holes`: beats left out."""
+    beat = 60.0 / bpm
+    beats = [start + k * beat for k in range(int((end - start) / beat) + 1)]
+    beats = [b for b in beats if not any(abs(b - h) < beat / 2 for h in holes)]
+    for at in extras:
+        i = max(i for i, b in enumerate(beats) if b <= at)
+        beats.insert(i + 1, beats[i] + beat * 0.3)
+    return [round(b, 3) for b in beats]
+
+
+def _with_grid(track, **beat_args):
+    bar = track["bar_seconds"]
+    track = {k: v for k, v in track.items() if k != "_grid"}        # beat_grid caches on the dict
+    return {**track, "beats": _beats(track["bpm"], track["duration"], **beat_args),
+            "phrases": track.get("phrases") or [0.5 + k * 8 * bar for k in range(int(track["duration"] / (8 * bar)))]}
+
+
+# 1: the grid must be regular where the mix runs, not only on average
+def test_grid_regular_finds_extra_beats_and_holes():
+    steady = {"beats": _beats(124, 300)}
+    assert planner.grid_regular(steady, 10, 100)
+    extra = {"beats": _beats(124, 300, extras=[50.0])}
+    assert not planner.grid_regular(extra, 10, 100) and planner.grid_regular(extra, 60, 150)
+    one_hole = {"beats": _beats(124, 300, holes=[40.0])}
+    assert planner.grid_regular(one_hole, 10, 100)                     # the player fills a single gap
+    two_holes = {"beats": _beats(124, 300, holes=[40.0, 70.0])}
+    assert not planner.grid_regular(two_holes, 10, 100)
+    drift = {"beats": [0.5 + k * 0.48 * (1 + k / 6000) for k in range(600)]}   # a slow tempo drift is fine
+    assert planner.grid_regular(drift, 0, 280)
+    assert planner.grid_regular({}, 0, 100) and planner.grid_regular({"beats": []}, 0, 100)   # no grid: not judged
+
+
+def test_an_irregular_intro_gets_no_beat_matched_mix():
+    """Track 2662 (downbeat confidence 0.551) got a beat-matched filter/16 into an
+    intro full of extra beats (intervals 0.08-0.26 s against 0.48 s)."""
+    out = _with_grid(_t(1, duration=400.0, mix_out=300.0, last_beat=399.0))
+    bar = 240 / 124.5
+    messy = [0.5 + k * bar * 0.7 for k in range(40)]                  # extra beats all through the intro
+    inc = _with_grid(_t(2, bpm=124.5, camelot="9A", conf=0.551, intro_end=0.5 + 20 * bar), extras=messy)
+    assert planner.choose_transition(out, {**inc, "beats": None}, explore_allowed=False)["technique"] in planner.BEAT_MATCHED
+    t = planner.choose_transition(out, inc, explore_allowed=False)
+    assert t["technique"] in ("echo_out", "cut")
+    assert t["play_from"] == round(inc["mix_in"], 3)
+    shaky_out = _with_grid(out, extras=[230.0 + k * 4 for k in range(40)])   # extra beats all through the outro
+    clean_in = _with_grid(_t(2, bpm=124.5, camelot="9A", intro_end=0.5 + 20 * bar))
+    assert planner.choose_transition(shaky_out, clean_in, explore_allowed=False)["technique"] in ("echo_out", "cut")
+
+
+def test_a_messy_first_phrase_is_skipped_for_a_clean_one():
+    out = _with_grid(_t(1, duration=400.0, mix_out=300.0, last_beat=399.0))
+    bar = 240 / 124.5
+    inc = _with_grid(_t(2, bpm=124.5, camelot="9A", intro_end=0.5 + 32 * bar), extras=[2.0, 4.0, 9.0, 12.0])
+    t = planner.choose_transition(out, inc, explore_allowed=False)
+    assert t["technique"] in planner.BEAT_MATCHED
+    assert t["play_from"] == round(inc["phrases"][1], 3)              # 8 bars in: the first clean phrase
+    assert planner.grid_regular(inc, t["play_from"], t["play_from"] + (t["bars"] + planner.LEAD_BARS) * bar)
+    tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]}, [out, inc])
+    assert tracks[1]["play_from"] == t["play_from"]
+    assert set(tracks[0]["transition"]) == {"bars", "technique", "tempo", "key_ok", "explore"}
+    assert tracks[1]["mix_out"] - tracks[1]["play_from"] >= 2 * planner.MIN_MIX_SECONDS
+
+
+def test_the_pool_judges_the_stored_beats(tmp_path):
+    lib, store_path = _make_library(tmp_path)
+    beats = _beats(125, 300, extras=[5.0, 7.0, 11.0])
+    Store(store_path).save({"id": 1, "root": "/r", "relpath": "House/0.mp3", "size": 10, "mtime": 1.0}, {
+        "version": 1, "duration": 300.0, "bpm": 125.0, "camelot": "8A", "energy": -10.0, "danceability": 1.0,
+        "mix_in": 0.5, "mix_out": 260.0, "intro_end": 31.0, "bar_seconds": 1.92, "downbeat_confidence": 0.9,
+        "phrases": [], "beats": beats, "downbeats": beats[::4]})
+    track = {t["track_id"]: t for t in planner.load_pool(lib, store_path)}[1]
+    assert not planner.grid_regular(track, 0.5, 40) and planner.grid_regular(track, 100, 200)
+
+
+def test_real_shaped_evenings_never_beat_match_on_irregular_beats():
+    rng = random.Random(5)
+    pool = []
+    for t in _real_pool():
+        messy = rng.random() < 0.27                                    # 40 of 150 real tracks
+        where = rng.choice(("intro", "outro"))
+        bar = t["bar_seconds"]
+        extras = [t["mix_in"] + k * bar * 0.9 for k in range(12)] if messy and where == "intro" else \
+            [t["mix_out"] - k * bar * 0.9 for k in range(12)] if messy else []
+        pool.append({**t, "beats": _beats(t["bpm"], t["last_beat"], extras=[e for e in extras if e > 1])})
+    by_id = {t["track_id"]: t for t in pool}
+    techniques = []
+    for text in ("2 hours house party, start chill, peak at midnight", "90 min techno, build up hard"):
+        _, tracks = _evening(pool, text)
+        for a, b in zip(tracks, tracks[1:]):
+            tr, out, inc = a["transition"], by_id[a["track_id"]], by_id[b["track_id"]]
+            techniques.append(tr["technique"])
+            if tr["technique"] in planner.BEAT_MATCHED:
+                assert planner.grid_regular(out, a["mix_out"] - 8 * out["bar_seconds"],
+                                            a["mix_out"] + tr["bars"] * out["bar_seconds"])
+                assert planner.grid_regular(inc, b["play_from"], b["play_from"] + (tr["bars"] + 8) * inc["bar_seconds"])
+    assert sum(t in planner.BEAT_MATCHED for t in techniques) / len(techniques) > 0.4   # safe, not all echo
+
+
+# 2: "more techno" brings the techno tempo
+def test_more_techno_gets_the_techno_bpm_band():
+    pool = _real_pool()
+    bpms = planner.library_bpms(pool)
+    house = planner.keyword_event("2 hours house party", list(REAL), bpms=bpms)
+    assert all(p["bpm"][1] <= 142 for p in house["phases"])
+    techno = planner.apply_nudge(house, "more techno", list(REAL), bpms)
+    for p in techno["phases"]:
+        assert "Techno" in p["genres"] and p["bpm"][1] >= 150             # techno plays 137-158
+    hotter = planner.apply_nudge(house, "more energy", list(REAL), bpms)  # no new playlists: the band stays
+    assert [p["bpm"] for p in hotter["phases"]] == [p["bpm"] for p in house["phases"]]
+    llm = planner.normalize_event({"phases": [{"name": "a", "minutes": 30, "bpm": [120, 128], "genres": ["House"]}]},
+                                  list(REAL))
+    assert planner.apply_nudge(llm, "more energy", list(REAL), bpms)["phases"][0]["bpm"] == [120, 128]
+
+
+# 3: skipped tracks
+class Skips(planner.NeutralLearner):
+    def __init__(self, skipped):
+        super().__init__()
+        self.skipped = set(skipped)
+
+    def track_score(self, track_id):
+        return -0.5 if track_id in self.skipped else 0.0
+
+
+def test_a_skipped_track_weighs_more_and_does_not_open_the_set():
+    assert planner.learned_weight(-0.5) == pytest.approx(-0.625)
+    assert planner.learned_weight(0.5) == pytest.approx(0.25)
+    pool = _real_pool()
+    openers = []
+    for seed in range(3):
+        _, tracks = _evening(pool, "2 hours house party, start chill, peak at midnight", seed=seed)
+        openers.append(tracks[0]["track_id"])
+    learner = Skips(openers)
+    for seed in range(3):
+        _, tracks = _evening(pool, "2 hours house party, start chill, peak at midnight", seed=seed, learner=learner)
+        assert not {t["track_id"] for t in tracks[:planner.OPENING_SLOTS]} & set(openers), seed
+    tiny = [t for t in pool if t["playlist"] == "House"]                  # 2 tracks: nothing else to open with
+    event = planner.normalize_event({"phases": [{"name": "a", "minutes": 8, "genres": ["House"]}]}, list(REAL))
+    seq = planner.order_tracks(event, tiny, Skips([t["track_id"] for t in tiny]), random.Random(1))
+    assert len(seq) == 2
+
+
+# 4: energy
+def test_a_calm_evening_takes_the_calmest_tracks():
+    pool = _real_pool()
+    event, tracks = _evening(pool, "1 hour deep house dinner, keep it low")
+    names = set(p for ph in event["phases"] for p in ph["genres"])
+    calm = sorted(t["energy01"] for t in pool if t["playlist"] in names)
+    n = len(tracks)
+    got = sum(t["energy"] for t in tracks) / n
+    assert got <= sum(calm[:n]) / n + 0.08                                # was 0.15+ above the asked 0.25-0.32
+    phase = {"genres": [], "energy": 0.25, "bpm": [60, 200]}
+    reach = planner._reachable(phase, [{**_t(i), "energy01": e} for i, e in enumerate([0.3, 0.35, 0.4, 0.5, 0.6, 0.7] * 5)])
+    assert reach["energy_side"] == -1 and reach["energy"] == pytest.approx(0.3)
+    calmer, warmer = _t(1, energy01=0.3), _t(2, energy01=0.32)
+    assert planner.fit_score(calmer, reach) == planner.fit_score(_t(1, energy01=0.3), reach) > planner.fit_score(warmer, reach)
+
+
+def test_slower_moves_the_tempo_more_than_the_energy():
+    pool = _real_pool()
+    bpms = planner.library_bpms(pool)
+    base = planner.keyword_event("2 hours house party", list(REAL), bpms=bpms)
+    for nudge in ("slower", "slow it down", "a bit slower please"):
+        slow = planner.apply_nudge(base, nudge, list(REAL), bpms)
+        for s, b in zip(slow["phases"], base["phases"]):
+            assert s["energy"] == pytest.approx(b["energy"] - planner.TEMPO_ENERGY, abs=0.011), nudge
+            assert s["bpm"][0] < b["bpm"][0]
+    fast = planner.apply_nudge(base, "speed it up", list(REAL), bpms)
+    assert all(f["energy"] == pytest.approx(b["energy"] + planner.TEMPO_ENERGY, abs=0.011)
+               for f, b in zip(fast["phases"], base["phases"]))
+    calmer = planner.apply_nudge(base, "calm it down", list(REAL), bpms)
+    assert all(c["energy"] <= b["energy"] - 0.14 for c, b in zip(calmer["phases"], base["phases"]))
+
+
+# 5: rock and pop
+def test_octave_errors_are_read_at_the_playlists_tempo():
+    rock = [{"track_id": i, "playlist": "Rock", "bpm": b, "energy": -10, "danceability": 1.0}
+            for i, b in enumerate([57.1, 80.0, 103.0, 110.0, 120.0, 132.0, 136.0, 160.0, 164.0, 206.9])]
+    planner.add_energy_scores(rock)
+    work = {t["bpm"]: t["bpm_work"] for t in rock}
+    assert work[57.1] == pytest.approx(114.2) and work[206.9] == pytest.approx(103.45)
+    assert work[160.0] == 160.0 and work[80.0] == 80.0                    # fast punk and a slow ballad stay
+    a, b = _t(1, bpm=206.9, bpm_work=103.45), _t(2, bpm=104.0)
+    t = planner.choose_transition(a, b, explore_allowed=False)
+    assert t["technique"] in ("echo_out", "cut")                          # the grids are an octave apart
+    tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]}, [a, b])
+    assert tracks[0]["bpm"] == 206.9                                      # the plan keeps the analysed tempo
+
+
+def test_a_bbq_is_a_mild_arc_and_stays_in_its_genres():
+    names = list(REAL)
+    bbq = [p["energy"] for p in planner.keyword_event("rock and pop for a BBQ", names)["phases"]]
+    low = [p["energy"] for p in planner.keyword_event("1 hour deep house dinner, keep it low", names)["phases"]]
+    party = [p["energy"] for p in planner.keyword_event("house party", names)["phases"]]
+    assert max(low) < max(bbq) < max(party) and bbq[1] > bbq[0] and bbq[1] > bbq[-1]
+    assert planner.pick_shape("BBQ with friends, chill") == "flat-low"   # said chill: chill
+    for seed in range(4):
+        pool = _real_pool(seed)
+        event, tracks = _evening(pool, "rock and pop for a BBQ", seed=seed)
+        allowed = {n for p in event["phases"] for n in p["genres"] + p["also"]}
+        assert allowed and all(t["playlist"] in allowed for t in tracks), (seed, [t["playlist"] for t in tracks])
