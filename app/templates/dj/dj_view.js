@@ -114,11 +114,45 @@ el('dj-nudge-form').addEventListener('submit', async e => {
 document.addEventListener('DOMContentLoaded', () => {
     const main = document.getElementById('audio');
     if (main) main.addEventListener('play', () => { if (engine.mode === 'playing') { engine.stop(); msg('Stopped: the player started a song.'); } });
+    showLearned();
 });
+
+// While a set plays, the space bar and the media keys pause and resume the set
+// instead of starting the player's own song (which would end the set).
+document.addEventListener('keydown', e => {
+    if (e.key !== ' ' || engine.mode !== 'playing' || e.ctrlKey || e.metaKey || e.altKey) return;
+    const a = document.activeElement;
+    if (a && ['INPUT', 'SELECT', 'TEXTAREA'].includes(a.tagName) && a.type !== 'range') return;
+    e.preventDefault(); e.stopPropagation();       // capture phase: the player's handler never sees it
+    engine.togglePause();
+}, true);
+let mediaKeysOurs = false;
+function routeMediaKeys(ours) {
+    if (!('mediaSession' in navigator) || ours === mediaKeysOurs) return;
+    mediaKeysOurs = ours;
+    const ms = navigator.mediaSession, main = document.getElementById('audio');
+    try {
+        ms.setActionHandler('play', ours ? () => engine.resume() : () => main && main.play());
+        ms.setActionHandler('pause', ours ? () => engine.pause() : () => main && main.pause());
+    } catch (e) { /* not supported */ }
+}
+
+// "What I learned": a few plain sentences from the learner, read only.
+async function showLearned() {
+    try {
+        const r = await fetch('/api/dj/learned');
+        const j = r.ok ? await r.json() : null;
+        const lines = (j && j.sentences) || [];
+        el('dj-learned').textContent = lines.length ? 'What I learned: ' + lines.slice(0, 3).join(' ') : '';
+        el('dj-learned').classList.toggle('hidden', !lines.length);
+    } catch (e) { /* optional */ }
+}
 
 // ── render ────────────────────────────────────────────────────────────────
 function render(s) {
+    if (lastState && lastState.mode === 'playing' && s.mode !== 'playing') showLearned();
     lastState = s;
+    routeMediaKeys(s.mode === 'playing');
     const live = s.mode !== 'idle' || (s.queue && s.queue.length);
     el('dj-live').classList.toggle('hidden', !live);
     el('dj-stop').classList.toggle('hidden', s.mode !== 'playing');
@@ -144,6 +178,7 @@ function render(s) {
     }
     let status = '';
     if (s.mode === 'done') status = 'Set finished.';
+    else if (s.paused) status = 'Paused (space bar to go on).';
     else if (s.inTransition && s.window) status = `Mixing: ${C.describeTransition(s.window)}${s.phaseError != null ? ` · phase ${(s.phaseError * 1000).toFixed(0)} ms` : ''}`;
     else if (s.window) status = `Next mix in ${mmss(s.window.toMix)} · ${C.describeTransition(s.window)}`;
     else if (s.mode === 'playing' && !(s.queue || [])[s.idx + 1]) status = 'Last track of the set.';

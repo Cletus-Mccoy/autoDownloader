@@ -136,6 +136,7 @@ class DJEngine {
         this.hooks = hooks;
         this.ctx = null;
         this.mode = 'idle';            // idle | playing | done
+        this.paused = false;           // a playing set on hold (space bar, media keys)
         this.queue = []; this.idx = 0; this.played = [];
         this.tw = null; this.inTransition = false; this.pendingQueue = null;
         this.nxtReady = false; this.preloadToken = null;   // next track loaded; guards a preload a re-plan overtook
@@ -188,9 +189,33 @@ class DJEngine {
         if (this.mode === 'playing' && !quiet && this.cur.entry) this.emit('track_end', { track_id: this.cur.entry.track_id, position: this.cur.el.currentTime });
         if (this.decks) for (const d of this.decks) { d.stop(); d.clear(); }
         this.tw = null; this.inTransition = false; this.pendingQueue = null; this.nxtReady = false; this.preloadToken = null;
-        this.mode = 'idle';
+        this.mode = 'idle'; this.paused = false;
         this.state(true);
     }
+
+    /** Hold the set: both decks and the AudioContext clock stop together, so
+     *  positions, the mix point and scheduled knob changes all wait. */
+    pause() {
+        if (this.mode !== 'playing' || this.paused) return false;
+        this.paused = true;
+        for (const d of this.decks) if (d.started) d.el.pause();
+        this.ctx.suspend();
+        this.state(true);
+        return true;
+    }
+
+    resume() {
+        if (this.mode !== 'playing' || !this.paused) return false;
+        this.paused = false;
+        this.ctx.resume().then(() => {
+            if (this.mode !== 'playing' || this.paused) return;
+            for (const d of this.decks) if (d.started) { const entry = d.entry; d.el.play().catch(() => this.onDeckError(d, entry)); }
+        });
+        this.state(true);
+        return true;
+    }
+
+    togglePause() { return this.paused ? this.resume() : this.pause(); }
 
     emit(type, fields) { try { this.hooks.emit(type, fields || {}); } catch (e) { /* learning is best effort */ } }
 
@@ -265,7 +290,7 @@ class DJEngine {
 
     // ── the tick ──────────────────────────────────────────────────────────
     tick() {
-        if (this.mode !== 'playing' || !this.ctx) return;
+        if (this.mode !== 'playing' || !this.ctx || this.paused) return;
         const t = this.ctx.currentTime, cur = this.cur, nxt = this.nxt, tw = this.tw;
         cur.sample(t); nxt.sample(t);
         const posA = cur.pos(t);
@@ -506,7 +531,7 @@ class DJEngine {
         const t = this.ctx.currentTime, cur = this.cur, tw = this.tw;
         const posA = cur && cur.entry ? cur.pos(t) : 0;
         this.hooks.onState({
-            mode: this.mode, planId: this.planId, plan: this.plan, queue: this.queue, idx: this.idx,
+            mode: this.mode, paused: this.paused, planId: this.planId, plan: this.plan, queue: this.queue, idx: this.idx,
             current: cur && cur.entry, grid: cur && cur.grid, position: posA, rate: cur ? cur.rate : 1,
             inTransition: this.inTransition, window: tw ? { technique: tw.technique, bars: tw.bars, tempo: tw.tempo,
                 startOut: tw.startOut, toMix: (tw.startOut - posA) / (cur.rate || 1) } : null,

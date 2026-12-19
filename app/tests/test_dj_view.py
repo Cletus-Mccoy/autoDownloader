@@ -46,6 +46,25 @@ def test_minutes_field_allows_what_the_planner_allows(client):
     assert f'max="{planner.MAX_MINUTES}"' in field and 'min="10"' in field
 
 
+def _asset(name):
+    return open(os.path.join(os.path.dirname(_JS_DIR), "..", "templates", "dj", name), encoding="utf-8").read()
+
+
+def test_space_and_media_keys_pause_the_set_instead_of_ending_it():
+    view, engine = _asset("dj_view.js"), _asset("dj_engine.js")
+    # a capture-phase key handler on document runs before the player's own space handler
+    assert "engine.togglePause();\n}, true);" in view and "e.stopPropagation()" in view
+    assert "setActionHandler('play', ours ? () => engine.resume()" in view
+    for method in ("pause() {", "resume() {", "togglePause() {"):
+        assert method in engine
+    assert "this.ctx.suspend()" in engine and "this.paused) return;" in engine
+
+
+def test_the_view_shows_what_the_dj_learned(client):
+    assert 'id="dj-learned"' in client.get("/").get_data(as_text=True)
+    assert "fetch('/api/dj/learned')" in _asset("dj_view.js")
+
+
 def test_a_broken_stream_is_an_error_event_not_a_skip():
     from dj import learning
     js = open(os.path.join(os.path.dirname(_JS_DIR), "..", "templates", "dj", "dj_engine.js"), encoding="utf-8").read()
