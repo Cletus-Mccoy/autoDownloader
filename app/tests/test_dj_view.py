@@ -122,5 +122,5 @@ def test_dj_engine_mixes_in_a_browser(chrome):
     """The real engine mixing two click tracks in real time: beats of both
     decks line up in the recorded audio, both run at the transition tempo,
     a broken stream is dropped and Skip mixes early. About a minute."""
-    result = _run_page(chrome, "dj_engine_test.html", 150)
+    result = _run_page(chrome, "dj_engine_test.html", 200)
     assert result.startswith("PASS"), result

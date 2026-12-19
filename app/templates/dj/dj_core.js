@@ -34,12 +34,35 @@ function floorIndex(arr, x) {
     return ans;
 }
 
+const TEMPO_WINDOW = 8;        // beats the local tempo is fitted over (the beat model has 20 ms frames)
+const EDGE_WINDOW = 32;        // beats the tempo past either end of a grid is fitted over (a long lever)
+
+/** Local beat length at beat `i`: the least-squares slope of beat time
+ * against beat index over about TEMPO_WINDOW beats around it. One interval
+ * is only good to a frame (20 ms, ~4% of a beat at 128 bpm); the slope over 8
+ * beats is good to a fraction of a percent. Near the ends the window slides
+ * inwards. `window` beats: TEMPO_WINDOW, or EDGE_WINDOW to carry a grid on
+ * past its ends, where a small tempo error adds up beat after beat. */
+function localBeatLength(beats, i, window = TEMPO_WINDOW) {
+    const n = beats.length;
+    if (n < 2) return NaN;
+    const w = Math.min(n - 1, window);
+    const lo = clamp(Math.round(i) - (w >> 1), 0, n - 1 - w);
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let k = lo; k <= lo + w; k++) { const x = k - lo; sx += x; sy += beats[k]; sxx += x * x; sxy += x * beats[k]; }
+    const m = w + 1;
+    return (m * sxy - sx * sy) / (m * sxx - sx * sx);
+}
+
 /** Fractional beat index at `pos`. Linear between beats; before the first and
- * after the last beat the edge interval carries on, so a deck that started a
- * little early (or runs into a beatless outro) still has a phase. */
+ * after the last beat the local tempo carries on (fitted over the edge beats,
+ * not the single edge interval, which may be a missed beat), so a deck that
+ * started a little early (or runs into a beatless outro) still has a phase. */
 function beatPhase(beats, pos) {
     const n = beats.length;
     if (n < 2) return NaN;
+    if (pos < beats[0]) return (pos - beats[0]) / localBeatLength(beats, 0, EDGE_WINDOW);
+    if (pos >= beats[n - 1]) return n - 1 + (pos - beats[n - 1]) / localBeatLength(beats, n - 1, EDGE_WINDOW);
     const i = clamp(floorIndex(beats, pos), 0, n - 2);
     return i + (pos - beats[i]) / (beats[i + 1] - beats[i]);
 }
@@ -48,16 +71,79 @@ function beatPhase(beats, pos) {
 function posAtPhase(beats, phase) {
     const n = beats.length;
     if (n < 2) return NaN;
+    if (phase < 0) return beats[0] + phase * localBeatLength(beats, 0, EDGE_WINDOW);
+    if (phase >= n - 1) return beats[n - 1] + (phase - (n - 1)) * localBeatLength(beats, n - 1, EDGE_WINDOW);
     const i = clamp(Math.floor(phase), 0, n - 2);
     return beats[i] + (phase - i) * (beats[i + 1] - beats[i]);
 }
 
-/** Seconds between beats around `pos` (track time). */
+/** Seconds per beat around `pos` (track time): the local tempo, robust to
+ * frame jitter and to the ends of the grid. */
 function beatLength(beats, pos) {
     const n = beats.length;
     if (n < 2) return NaN;
-    const i = clamp(floorIndex(beats, pos), 0, n - 2);
-    return beats[i + 1] - beats[i];
+    if (pos < beats[0]) return localBeatLength(beats, 0, EDGE_WINDOW);
+    if (pos >= beats[n - 1]) return localBeatLength(beats, n - 1, EDGE_WINDOW);
+    return localBeatLength(beats, beatPhase(beats, pos));
+}
+
+const median = xs => { const s = xs.slice().sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+/** A beat grid with its holes filled: an interval longer than 1.5x the local
+ * median beat (a beat the model missed) gets evenly spaced beats put back in,
+ * so the phase map does not slow to half speed over it. */
+function fillBeatGaps(beats) {
+    const n = beats.length;
+    if (n < 3) return beats.slice();
+    const iv = [];
+    for (let i = 1; i < n; i++) iv.push(beats[i] - beats[i - 1]);
+    const out = [beats[0]];
+    for (let i = 0; i < iv.length; i++) {
+        const med = median(iv.slice(Math.max(0, i - 8), i + 9));
+        const parts = iv[i] > 1.5 * med ? Math.max(2, Math.round(iv[i] / med)) : 1;
+        for (let k = 1; k < parts; k++) out.push(beats[i] + iv[i] * k / parts);
+        out.push(beats[i + 1]);
+    }
+    return out;
+}
+
+/** Beat times with the frame jitter taken out: each beat moved onto the
+ * least-squares line through the beats around it (about 8). A steady track
+ * comes out steady, a slow tempo change is still followed, and the phase map
+ * no longer jumps back and forth by a frame every beat. */
+function smoothBeats(beats) {
+    const n = beats.length;
+    if (n <= 3) return beats.slice();
+    const w = Math.min(n - 1, TEMPO_WINDOW);
+    return beats.map((_, i) => {
+        const lo = clamp(i - (w >> 1), 0, n - 1 - w);
+        let sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (let k = lo; k <= lo + w; k++) { sx += k; sy += beats[k]; sxx += k * k; sxy += k * beats[k]; }
+        const m = w + 1, slope = (m * sxy - sx * sy) / (m * sxx - sx * sx);
+        return (sy - slope * sx) / m + slope * i;
+    });
+}
+
+/** Downbeats as beat indices into the (filled) grid, holes filled with the
+ * usual bar length and carried on to the last beat, then read back from the
+ * (smoothed) beats: every downbeat sits exactly on a beat, so bars stay whole. */
+function downbeatIndices(filled, downbeats) {
+    const idx = [];
+    for (const d of downbeats) {
+        const i = clamp(Math.round(beatPhase(filled, d)), 0, filled.length - 1);
+        if (Math.abs(filled[i] - d) < 0.25 * beatLength(filled, d) && (!idx.length || i > idx[idx.length - 1])) idx.push(i);
+    }
+    if (idx.length < 2) return idx;
+    const steps = [];
+    for (let k = 1; k < idx.length; k++) steps.push(idx[k] - idx[k - 1]);
+    const bar = Math.max(1, Math.round(median(steps)));
+    const out = [idx[0]];
+    for (let k = 1; k < idx.length; k++) {
+        while (idx[k] - out[out.length - 1] > 1.5 * bar) out.push(out[out.length - 1] + bar);
+        out.push(idx[k]);
+    }
+    while (out[out.length - 1] + bar < filled.length) out.push(out[out.length - 1] + bar);
+    return out;
 }
 
 /** A grid the engine can always rely on: at least two beats and downbeats.
@@ -76,6 +162,11 @@ function normalizeGrid(analysis, track) {
         beats = [];
         for (let p = start % step; p < duration + step; p += step) beats.push(p);
         downbeats = [];
+    } else {
+        const filled = fillBeatGaps(beats);
+        const idx = downbeatIndices(filled, downbeats);
+        beats = smoothBeats(filled);
+        if (idx.length >= 2) downbeats = idx.map(i => beats[i]);
     }
     if (downbeats.length < 2) {
         const start = (track && track.play_from) || beats[0];
@@ -173,6 +264,18 @@ function nudgeRate(base, errSec, opts) {
     return clamp(base - errSec / o.horizon, base * (1 - o.max), base * (1 + o.max));
 }
 
+const LOCK_STEP = 0.1;         // seconds between rate decisions of the phase lock
+const LOCK_SLEW = 0.004;       // the most the incoming rate moves per decision (4% a second)
+
+/** One decision of the phase lock, made every LOCK_STEP seconds whatever the
+ * beat grid does (a hole in the grid must not freeze the rate): the nudged
+ * rate, moved at most LOCK_SLEW from the rate the deck runs at now, so a
+ * correction is a smooth glide and never a jump. */
+function lockRate(current, base, errSec, beatWall) {
+    const target = nudgeRate(base, errSec, { horizon: 2 * beatWall });
+    return clampRate(clamp(target, current - LOCK_SLEW, current + LOCK_SLEW));
+}
+
 /** Smoothed track position from noisy currentTime readings.
  * currentTime is read on our tick, which jitters; a deck's real position moves
  * in a straight line at its rate, so predict that line and pull it a little
@@ -229,7 +332,8 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
          * the same number of beats past the two aligned downbeats. */
         targetIn: mapIn,
         /** The incoming deck's base rate at `outPos`: outgoing rate times the
-         * ratio of their local beat lengths (follows grids that wander). */
+         * ratio of their local tempos, each fitted over ~8 beats (follows grids
+         * that wander, ignores single-beat jitter, holes and grid ends). */
         baseIn: outPos => rateOut * beatLength(inGrid.beats, mapIn(outPos)) / beatLength(outGrid.beats, outPos),
         barAt: outPos => beatPhase(outGrid.downbeats, outPos) - bar0,
     };
@@ -400,6 +504,7 @@ root.DJCore = {
     BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
     beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint,
     clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
+    LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, fillBeatGaps, smoothBeats,
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
     describeTransition, eventPayload,

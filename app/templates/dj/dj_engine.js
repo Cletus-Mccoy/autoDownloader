@@ -77,7 +77,7 @@ class Deck {
     clear() {
         if (this.offReady) { this.offReady(); this.offReady = null; }   // the last track's load must not report into the next one
         this.entry = null; this.grid = null; this.started = false; this.ready = null; this.failed = false;
-        this.seeks = 0; this.lastBeat = null; this.settleUntil = Infinity; this.rate = 1; this.drift = null;
+        this.seeks = 0; this.lastBeat = null; this.lastLock = null; this.settleUntil = Infinity; this.rate = 1; this.drift = null;
     }
 
     /** Load a plan entry (track + its grid) without playing it. */
@@ -355,7 +355,7 @@ class DJEngine {
         this.cur.feedback.gain.setValueAtTime(tw.curves.echoFeedback, t);
         nxt.feedback.gain.setValueAtTime(0, t);
         nxt.el.currentTime = target;
-        nxt.started = true; nxt.seeks = 0; nxt.lastBeat = null;
+        nxt.started = true; nxt.seeks = 0; nxt.lastBeat = null; nxt.lastLock = null;
         const entry = nxt.entry;
         nxt.el.play().catch(() => this.onDeckError(nxt, entry));
     }
@@ -363,7 +363,7 @@ class DJEngine {
     /** Keep the incoming deck on the outgoing deck's beats. Error = how far it
      * is from where the phase map says it should be. While it is still silent
      * a big error is fixed by a seek; once it can be heard, only by a rate
-     * nudge of at most 3%, decided once per beat. */
+     * nudge of at most 3%, re-decided every LOCK_STEP and moved smoothly. */
     lock(t, posA) {
         const nxt = this.nxt, tw = this.tw;
         if (t < nxt.settleUntil || nxt.el.paused) return;
@@ -377,11 +377,12 @@ class DJEngine {
             nxt.el.currentTime = tw.targetIn(posA + 0.05 * this.cur.rate);
             return;
         }
-        const beat = Math.floor(C.beatPhase(nxt.grid.beats, posB));
-        if (beat !== nxt.lastBeat) {
-            nxt.lastBeat = beat;
+        // Decided on a time step, not per beat of the incoming grid: a hole in
+        // that grid would otherwise freeze the rate until the next beat.
+        if (nxt.lastLock == null || t - nxt.lastLock >= C.LOCK_STEP - 1e-3) {
+            nxt.lastLock = t;
             const beatWall = C.beatLength(nxt.grid.beats, posB) / Math.max(0.5, nxt.rate);
-            nxt.setRate(C.nudgeRate(tw.baseIn(posA), err, { horizon: 2 * beatWall }), t);
+            nxt.setRate(C.lockRate(nxt.rate, tw.baseIn(posA), err, beatWall), t);
         }
     }
 
