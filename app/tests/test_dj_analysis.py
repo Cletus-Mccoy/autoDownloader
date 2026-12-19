@@ -326,6 +326,29 @@ def test_run_analyses_what_needs_it_and_survives_a_bad_file(tmp_path):
     assert forced["done"] == 1
 
 
+def test_prune_refuses_an_empty_or_shrunken_library(tmp_path):
+    import dj_analyze
+
+    store = Store(str(tmp_path / "dj.db"))
+    for i in range(1, 11):
+        store.save(_row(i), RESULT)
+    assert not dj_analyze.safe_to_prune([], store)
+    assert not dj_analyze.safe_to_prune([_row(i) for i in range(1, 6)], store)    # half gone: suspicious
+    assert dj_analyze.safe_to_prune([_row(i) for i in range(1, 10)], store)       # one gone: normal
+    root = tmp_path / "m"
+    root.mkdir()
+    dj_analyze.run([], store, analyze=lambda p: RESULT, out=lambda *_: None)
+    assert store.stats()["analyzed"] == 10
+
+
+def test_scheduler_step_gives_up_after_its_timeout(tmp_path, monkeypatch):
+    sched = _scheduler(monkeypatch)
+    log = open(tmp_path / "log.txt", "w+")
+    assert sched._step("slow", [sys.executable, "-c", "import time; time.sleep(5)"], log, timeout=1) is False
+    log.seek(0)
+    assert "stopped after 1 s" in log.read()
+
+
 def test_run_respects_the_limit(tmp_path):
     import dj_analyze
 
