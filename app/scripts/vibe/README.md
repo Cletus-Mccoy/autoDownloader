@@ -181,6 +181,13 @@ kept again. Measured by pooling two real playlists and splitting them again
 instead of 93.5% (91% instead of 86% among the house and techno playlists),
 with 60% of the tracks in a group instead of 75%.
 
+When the local library and folder map are set (`LOCAL_IMPORT_LIBRARY_DIR`,
+`LOCAL_IMPORT_FOLDER_MAP`), a playlist's own files in its mapped folder are
+clustered with its YouTube tracks (those that have a vector from the
+local-folder model): one library, one set of groups, and local files pass the
+same cutoff and margin rule. On one library this took the playlists with
+stable groups from 1 to 8.
+
 The owner works with them on the **Sorter page, Groups tab**:
 
 - **Look for groups** runs `vibe_groups.py discover` in the background at idle

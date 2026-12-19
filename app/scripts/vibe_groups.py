@@ -43,6 +43,16 @@ def _inputs(backend):
     return lib, groups.track_vectors(raw)
 
 
+def _local_inputs():
+    """(local_tracks, local vectors) when the local library and folder map are set, else ({}, {})."""
+    from vibe import local_import, local_train
+    folder_map = local_import.load_folder_map(local_import.FOLDER_MAP)
+    if not (local_import.LIBRARY_DIR and folder_map):
+        return {}, {}
+    local_vectors = groups.track_vectors(local_train.load_cache()[0])
+    return groups.local_tracks(local_import.LIBRARY_DIR, folder_map, local_vectors), local_vectors
+
+
 def _print(proposals, confirmed):
     for title, p in proposals.get("playlists", {}).items():
         sil = f", silhouette {p['silhouette']}" if p.get("silhouette") is not None else ""
@@ -98,8 +108,10 @@ def main():
     if args.cmd == "discover":
         backend = _backend(args.backend)
         lib, vectors = _inputs(backend)
+        local, local_vectors = _local_inputs()
         skip = () if args.redo else tuple(confirmed)
-        found = groups.discover(lib, vectors, exclude=args.exclude, skip=skip)
+        found = groups.discover(lib, vectors, exclude=args.exclude, skip=skip,
+                                local=local, local_vectors=local_vectors)
         proposals = {"backend": backend, "at": datetime.datetime.now().isoformat(timespec="seconds"),
                      "playlists": found}
         groups.save(groups.GROUPS_FILE, proposals)
@@ -169,16 +181,12 @@ def nightly(confirmed, args):
     one piece, so a failure anywhere leaves the previous file as it was.
     """
     import download
-    from vibe import local_import, local_train, pieces
+    from vibe import local_import, pieces
     downloads = args.downloads or download.BASE_DIR
     roots = {"youtube": downloads, "local": local_import.LIBRARY_DIR or None}
     if confirmed:
         lib, vectors = _inputs(_backend(args.backend))
-        local, local_vectors = {}, {}
-        folder_map = local_import.load_folder_map(local_import.FOLDER_MAP)
-        if local_import.LIBRARY_DIR and folder_map:
-            local_vectors = groups.track_vectors(local_train.load_cache()[0])
-            local = groups.local_tracks(local_import.LIBRARY_DIR, folder_map, local_vectors)
+        local, local_vectors = _local_inputs()
         doc = groups.group_playlists(lib, vectors, confirmed, pieces.downloaded_files(downloads),
                                      roots, local=local, local_vectors=local_vectors,
                                      exclude=args.exclude)

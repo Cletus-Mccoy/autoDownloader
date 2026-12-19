@@ -209,7 +209,8 @@ def _describe(rows, M, labels, centres, examples=EXAMPLES):
             "centroid": [round(float(x), 6) for x in centres[c]],
             "examples": [{"videoId": rows[i]["videoId"],
                           "artist": rows[i].get("artist"),
-                          "title": rows[i].get("title")} for i in ranked[:examples]],
+                          "title": rows[i].get("title"),
+                          "source": rows[i].get("_source", "youtube")} for i in ranked[:examples]],
             "proposed_name": None,
         })
     # Biggest first, so group 1 is the playlist's main sound.
@@ -219,10 +220,34 @@ def _describe(rows, M, labels, centres, examples=EXAMPLES):
     return groups
 
 
-def discover(lib, vectors, exclude=(), skip=(), **kw):
-    """{title: proposal} for every playlist big enough to split."""
+def _with_local(lib, vectors, exclude=(), local=None, local_vectors=None, min_tracks=MIN_TRACKS):
+    """playlist_tracks plus the local files of each playlist (local_tracks), counted together."""
+    tracks = playlist_tracks(lib, vectors, exclude, min_tracks=1)
+    local, local_vectors = local or {}, local_vectors or {}
     out = {}
-    for title, (rows, M) in playlist_tracks(lib, vectors, exclude).items():
+    for title in sorted(set(tracks) | set(local)):
+        if title in config.EXCLUDED_TITLES or title in exclude:
+            continue
+        rows = list(tracks.get(title, ([], None))[0])
+        mats = [vectors[r["videoId"]] for r in rows]
+        for r in local.get(title, []):
+            rows.append(r)
+            mats.append(local_vectors[r["videoId"]])
+        if len(rows) >= min_tracks:
+            out[title] = (rows, np.vstack(mats))
+    return out
+
+
+def discover(lib, vectors, exclude=(), skip=(), local=None, local_vectors=None, **kw):
+    """{title: proposal} for every playlist big enough to split.
+
+    With local (local_tracks) a playlist's local files are clustered with its
+    YouTube tracks: one library, so the groups and their centres describe both.
+    A playlist with few YouTube tracks but many local files in its folder can
+    split only this way.
+    """
+    out = {}
+    for title, (rows, M) in _with_local(lib, vectors, exclude, local, local_vectors).items():
         if title in skip:
             continue
         found = split(M, **kw)
@@ -354,23 +379,16 @@ def group_playlists(lib, vectors, confirmed, downloaded, roots, local=None,
     here: a confirmed group keeps its centroid, cutoff (and margin), nothing
     is clustered again.
     """
-    tracks = playlist_tracks(lib, vectors, exclude, min_tracks=1)
-    local = local or {}
-    local_vectors = local_vectors or {}
+    tracks = _with_local(lib, vectors, exclude, local, local_vectors, min_tracks=1)
     out = []
     for title in sorted(confirmed):
         gs = confirmed[title]
         if not gs:
             continue
-        rows = list(tracks.get(title, ([], None))[0])
-        mats = [vectors[r["videoId"]] for r in rows]
-        for r in local.get(title, []):
-            rows.append(r)
-            mats.append(local_vectors[r["videoId"]])
+        rows, M = tracks.get(title, ([], None))
         found = {g["name"]: [] for g in gs}
         sims = {}
         if rows:
-            M = np.vstack(mats)
             found = members(rows, M, gs)
             S = M @ _centres(gs).T
             for j, g in enumerate(gs):
