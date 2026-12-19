@@ -111,6 +111,22 @@ def test_parse_event_uses_the_llm_and_falls_back_on_nonsense():
     assert planner.parse_event("x", list(PLAYLISTS), llm=("http://x", "m", None), ask=boom)["source"] == "keywords"
 
 
+def test_a_failing_llm_logs_only_the_error_type(capsys):
+    def leaky(*a):
+        raise OSError("401 for Bearer sk-secret at http://gw/v1")
+    planner.parse_event("x", list(PLAYLISTS), llm=("http://gw/v1", "m", "sk-secret"), ask=leaky)
+    err = capsys.readouterr().err
+    assert "OSError" in err
+    assert "sk-secret" not in err and "Bearer" not in err and "http://gw" not in err
+
+
+def test_genres_given_as_one_string_are_one_playlist():
+    event = planner.normalize_event({"phases": [{"name": "a", "minutes": 30, "genres": "House"}],
+                                     "avoid": "Techno"}, list(PLAYLISTS))
+    assert event["phases"][0]["genres"] == ["House"]
+    assert event["avoid"] == ["Techno"]
+
+
 def test_llm_config_reads_the_key_from_a_file_only(monkeypatch, tmp_path):
     for k in ("DJ_LLM_BASE_URL", "DJ_LLM_MODEL", "DJ_LLM_KEY_FILE", "DJ_LLM_API_KEY", "VIBE_LLM_URL", "VIBE_LLM_MODEL"):
         monkeypatch.delenv(k, raising=False)
@@ -139,6 +155,16 @@ def test_replan_keeps_the_event_and_nudges_change_it():
     assert "House" in no_house["avoid"]
     vocals = planner.apply_nudge(event, "no vocals for a bit", list(PLAYLISTS))
     assert vocals["phases"][0]["vocals"] == "less"
+
+
+def test_nudge_words_match_whole_words_only():
+    event = planner.keyword_event("house night", list(PLAYLISTS))
+    supper = planner.apply_nudge(event, "keep it nice for supper", list(PLAYLISTS))      # "up" inside a word
+    assert [p["energy"] for p in supper["phases"]] == [p["energy"] for p in event["phases"]]
+    assert planner.apply_nudge(event, "turn it up", list(PLAYLISTS))["phases"][0]["energy"] > event["phases"][0]["energy"] \
+        or event["phases"][0]["energy"] == 1.0
+    casino = planner.apply_nudge(event, "casino house vibes", list(PLAYLISTS))            # "no house" inside "casino house"
+    assert "House" not in casino["avoid"]
 
 
 # ── mixing rules ─────────────────────────────────────────────────────────

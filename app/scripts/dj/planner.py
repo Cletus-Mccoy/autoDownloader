@@ -25,6 +25,7 @@ import os
 import random
 import re
 import sqlite3
+import sys
 import time
 import uuid
 
@@ -107,6 +108,8 @@ def normalize_event(raw, playlists, minutes=None):
     names = {p.lower(): p for p in playlists}
 
     def known(items):
+        if isinstance(items, str):      # "House" instead of ["House"]: one playlist, not five letters
+            items = [items]
         out = []
         for item in items or []:
             if not isinstance(item, str):
@@ -251,8 +254,10 @@ def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=No
             raw = json.loads(match.group(0)) if match else None
             event = normalize_event({**(raw or {}), "source": "llm"}, playlists, minutes)
             return event
-        except Exception:
-            pass        # fall through: a dead or confused LLM must not stop the music
+        except Exception as e:
+            # fall through: a dead or confused LLM must not stop the music. Only the
+            # error's type is logged: a message can carry the URL, headers or the key.
+            print(f"DJ planner: LLM answer unusable ({type(e).__name__}), using keywords", file=sys.stderr)
     if previous:
         return apply_nudge(previous, nudge, playlists)
     return keyword_event(text, playlists, minutes)
@@ -262,10 +267,11 @@ def apply_nudge(event, nudge, playlists):
     """Keyword version of a mid-set instruction: energy up/down, more/less of a playlist."""
     event = json.loads(json.dumps(event))
     text = str(nudge).lower()
-    delta = 0.15 if re.search(r"more energy|harder|faster|up|peak|banger", text) else \
-        -0.15 if re.search(r"less energy|calm|chill|slower|down|softer|rustig", text) else 0.0
-    more = re.search(r"more\s+([a-z0-9& -]+)", text)
-    less = re.search(r"(?:less|no|stop)\s+([a-z0-9& -]+)", text)
+    # whole words only: "up" must not fire on "supper", "down" not on "downtempo"
+    delta = 0.15 if re.search(r"\b(?:more energy|harder|faster|up|peak|bangers?)\b", text) else \
+        -0.15 if re.search(r"\b(?:less energy|calm|chill|slower|down|softer|rustig)\b", text) else 0.0
+    more = re.search(r"\bmore\s+([a-z0-9& -]+)", text)
+    less = re.search(r"\b(?:less|no|stop)\s+([a-z0-9& -]+)", text)
     for p in event["phases"]:
         p["energy"] = round(max(0.05, min(1.0, p["energy"] + delta)), 2)
         if more:
