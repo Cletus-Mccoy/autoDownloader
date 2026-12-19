@@ -242,7 +242,7 @@ function setView(v, f = {}) {
     $('view-title').classList.toggle('hidden', libView);
     document.querySelectorAll('.lib-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === (v === 'playlist' ? 'playlists' : v)));
     $('back-btn').classList.toggle('hidden', !drilled);
-    $('view-title').textContent = v === 'sort' ? f.title : drilled ? (f.name || f.album || f.credit) : ({songs:'Songs',artists:'Artists',albums:'Albums',home:'Home',sort:'Sort',media:'Media',playlists:'Playlists','needs-tags':'Needs tags',downloads:'Downloads',dj:'Your Resident AI DJ'}[v] || 'Songs');
+    $('view-title').textContent = v === 'sort' ? f.title : drilled ? (f.name || f.album || f.credit) : ({songs:'Songs',artists:'Artists',albums:'Albums',home:'Home',sort:'Sort',media:'Media',playlists:'Playlists','needs-tags':'Needs tags',downloads:'Downloads',dj:'Resident DJ'}[v] || 'Songs');
     if (v === 'dj') return;
     if (v === 'downloads') return renderDownloads();
     if (v === 'home') return renderHome();

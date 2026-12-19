@@ -22,7 +22,7 @@ def test_player_has_the_dj_view(client):
     assert 'data-view="dj"' in html and ">Resident DJ<" in html          # sidebar entry
     assert 'id="dj-view"' in html                                          # the partial is included
     assert "Describe the evening or event" in html
-    assert "Your Resident AI DJ" in html                                   # page title
+    assert "dj:'Resident DJ'" in html                                      # page title, same name as the button
     for name in ("dj_core.js", "dj_engine.js", "dj_view.js"):
         assert f"/dj/assets/{name}" in html
 
@@ -36,6 +36,14 @@ def test_dj_scripts_are_served(client, name, marker):
     assert resp.mimetype == "text/javascript"
     assert resp.headers["Cache-Control"] == "no-cache"
     assert marker in resp.get_data(as_text=True)
+
+
+def test_minutes_field_allows_what_the_planner_allows(client):
+    import re
+    from dj import planner
+    html = client.get("/").get_data(as_text=True)
+    field = re.search(r'<input id="dj-minutes"[^>]*>', html).group(0)
+    assert f'max="{planner.MAX_MINUTES}"' in field and 'min="10"' in field
 
 
 def test_a_broken_stream_is_an_error_event_not_a_skip():
