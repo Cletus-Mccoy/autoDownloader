@@ -399,7 +399,8 @@ class DJEngine {
      * rate the lock would need beyond the stretch limit. Either way the beat
      * match is lost: true once the error stayed above RESCUE_ERR for more
      * than a bar after the first (pull-in) bar, or the needed rate was out
-     * of reach for more than a beat. A cut has nothing to match. */
+     * of reach for more than a beat (a whole bar while still in the pull-in
+     * bar). A cut has nothing to match. */
     wrecked(t, posA, posB, err) {
         const tw = this.tw, nxt = this.nxt;
         if (tw.technique === 'cut') return false;
@@ -410,7 +411,10 @@ class DJEngine {
         tw.reachLostAt = outOfReach ? (tw.reachLostAt != null ? tw.reachLostAt : t) : null;
         const lost = tw.barAt(posA) >= 1 && Math.abs(err) > RESCUE_ERR;
         tw.lostAt = lost ? (tw.lostAt != null ? tw.lostAt : t) : null;
-        if (tw.reachLostAt != null && t - tw.reachLostAt > barWall / C.BEATS_PER_BAR) { tw.rescueWhy = 'rate'; return true; }
+        // during the first (pull-in) bar the lock is still closing the entry error, which can briefly ask for a
+        // rate out of reach: there it has to last a whole bar, afterwards one beat is enough
+        const reachWindow = tw.barAt(posA) >= 1 ? barWall / C.BEATS_PER_BAR : barWall;
+        if (tw.reachLostAt != null && t - tw.reachLostAt > reachWindow) { tw.rescueWhy = 'rate'; return true; }
         if (tw.lostAt != null && t - tw.lostAt > barWall) { tw.rescueWhy = 'phase'; return true; }
         return false;
     }
