@@ -99,3 +99,33 @@ def test_empty_input_returns_empty():
 
 def test_whitespace_only_input_returns_empty():
     assert normalize("   \n  \n  ") == ""
+
+
+def test_several_cookie_lines_are_joined_into_one():
+    # Firefox over HTTP/2 lists one Cookie entry per cookie header. ytmusicapi
+    # keeps only the last line of a name, which dropped the sign-in cookies.
+    raw = ("Accept\n\t*/*\nCookie\n\tSID=s1; HSID=h1\nCookie\n\tSAPISID=a1\n"
+           "X-Goog-AuthUser\n\t0\nCookie\n\tPREF=x=1\n")
+    lines = normalize(raw).split("\n")
+    assert [l for l in lines if l.lower().startswith("cookie")] == ["Cookie: SID=s1; HSID=h1; SAPISID=a1; PREF=x=1"]
+    assert lines.index("Cookie: SID=s1; HSID=h1; SAPISID=a1; PREF=x=1") == 1     # place of the first
+    assert "X-Goog-AuthUser: 0" in lines and "Accept: */*" in lines
+
+
+def test_several_cookie_lines_in_the_raw_format_are_joined():
+    raw = "GET /youtubei/v1/browse HTTP/2\r\ncookie: a=1; b=2;\r\nAccept: */*\r\ncookie: c=3\r\n"
+    lines = normalize(raw).split("\n")
+    assert "cookie: a=1; b=2; c=3" in lines
+    assert sum(l.lower().startswith("cookie") for l in lines) == 1
+    assert lines[0] == "GET /youtubei/v1/browse HTTP/2"
+
+
+def test_joined_cookies_survive_ytmusicapi_setup(tmp_path):
+    import json
+    from ytmusicapi import setup
+    raw = ("Cookie\n\tSID=s1\nCookie\n\tSAPISID=a1; __Secure-3PAPISID=a1\n"
+           "X-Goog-AuthUser\n\t0\nUser-Agent\n\tMozilla/5.0\n")
+    path = tmp_path / "headers_auth.json"
+    setup(filepath=str(path), headers_raw=normalize(raw))
+    cookie = json.loads(path.read_text())["cookie"]
+    assert "SID=s1" in cookie and "SAPISID=a1" in cookie

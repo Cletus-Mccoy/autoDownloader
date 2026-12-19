@@ -167,8 +167,19 @@ The container needs the import and review dirs mounted for this to be useful.
 `groups.py` finds the separate sounds inside a broad playlist (k-means on the
 effnet vectors, only when every group has 10+ tracks, beats one cloud of the
 same spread and comes back on random samples) and keeps the ones the owner
-confirms as groups. A confirmed group stores its centroid and cutoff, so it
-stays the same group as the library grows.
+confirms as groups. A confirmed group stores its centroid, cutoff and margin,
+so it stays the same group as the library grows.
+
+A track joins a group only when it is near enough (cutoff) and clearly nearer
+that group than any other kept group of its playlist (margin: the lead of the
+group's own 30th-percentile member). Tracks between two sounds join no group
+and stay only in their playlist. `VIBE_GROUP_MARGIN_PERCENTILE` sets the
+percentile; `0` brings back the old rule, where such a track joins both groups.
+Groups confirmed before the margin existed keep the old rule until they are
+kept again. Measured by pooling two real playlists and splitting them again
+(45 pairs, one owner's library): 96% of group members in the right group
+instead of 93.5% (91% instead of 86% among the house and techno playlists),
+with 60% of the tracks in a group instead of 75%.
 
 The owner works with them on the **Sorter page, Groups tab**:
 
