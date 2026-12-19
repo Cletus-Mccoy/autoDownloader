@@ -172,10 +172,41 @@ async function skipAndBroken() {
     await engine.ctx.close();
 }
 
+/** A new window (here: the mix moved later) must drop the knob changes the old
+ *  one already put on the clock: a cut 1.5 s ahead must not fire anyway. */
+async function replanDropsScheduledKnobs() {
+    const A = clickTrack(124, 0.3, 60), B = clickTrack(124, 0.3, 40);
+    const grid = t => ({ bpm: 124, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / 124, duration: 60, replay_gain: -3 });
+    const gA = grid(A), gB = grid(B);
+    const plan = { plan_id: 'test3', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[6], transition: { bars: 1, technique: 'cut', tempo: 124 } },
+        { track_id: 2, bpm: 124, play_from: gB.downbeats[1], mix_out: gB.downbeats[14], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type }, f)), onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    await engine.start(plan);
+    const t0 = performance.now();
+    while (!(engine.tw && engine.tw.scheduled > 0) && performance.now() - t0 < 20000) await new Promise(r => setTimeout(r, 20));
+    ok(engine.tw && engine.tw.scheduled > 0 && !engine.inTransition, 'the cut is on the clock before the mix');
+    engine.planWindow({ startOut: gA.downbeats[20] });
+    await new Promise(r => setTimeout(r, 2500));                // past the old cut
+    ok(!events.some(e => e.type === 'transition_start'), 'no transition at the old mix point');
+    ok(Math.abs(engine.cur.params.fader.value - 1) < 1e-3, `outgoing fader still up (${engine.cur.params.fader.value.toFixed(3)})`);
+    ok(engine.nxt.params.fader.value < 1e-3, `incoming deck still silent (${engine.nxt.params.fader.value.toFixed(3)})`);
+    engine.stop();
+    await engine.ctx.close();
+}
+
 async function main() {
     await mix(false);
     await mix(true);
     await skipAndBroken();
+    await replanDropsScheduledKnobs();
 }
 
 main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {

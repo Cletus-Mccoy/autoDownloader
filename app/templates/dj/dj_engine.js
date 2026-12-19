@@ -245,6 +245,14 @@ class DJEngine {
         let tw = C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, o);
         if (tw.startOut < minPos) tw = C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, Object.assign(o, { startOut: C.skipPoint(cur.grid, minPos) }));
         tw.glideStart = Math.max(tw.glideStart, posA);
+        const old = this.tw;
+        if (old && old.scheduled > 0 && !this.inTransition) {
+            // The old window already put knob changes on the clock: drop them, or
+            // they still play out at the old mix point.
+            const now = this.ctx.currentTime;
+            cur.setKnobs(C.initialValues(tw.curves, 'out'), now);
+            nxt.setKnobs(C.initialValues(tw.curves, 'in'), now);
+        }
         tw.scheduled = 0;            // grid points whose knob changes are on the clock
         tw.startedEvent = false;
         this.tw = tw;
@@ -425,6 +433,8 @@ class DJEngine {
             this.nxt.entry = next;
             this.planWindow();
         } else {
+            // the current deck may hold knob changes of the dropped window
+            if (this.tw && this.tw.scheduled > 0) this.cur.setKnobs(C.initialValues(this.tw.curves, 'out'), this.ctx.currentTime);
             this.nxt.stop(); this.nxt.clear(); this.nxtReady = false; this.tw = null; this.preloadToken = null;
             this.preloadNext();
         }
