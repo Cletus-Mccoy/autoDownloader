@@ -64,13 +64,14 @@ def run(tracks, store, analyze, limit=50, track_ids=None,
         force=False, max_seconds=MAX_SECONDS, out=print):
     """Analyse what needs it. Returns {done, failed, skipped_long, left}."""
     wanted = set(track_ids or ())
+    needs = store.checker()
     todo = []
     for track in tracks:
         if wanted and track["id"] not in wanted:
             continue
         if not wanted and track.get("duration") and track["duration"] > max_seconds:
             continue
-        if force or store.needs(track):
+        if force or needs(track):
             todo.append(track)
     skipped_long = sum(1 for t in tracks if not wanted and (t.get("duration") or 0) > max_seconds)
     batch = todo[:limit] if limit else todo

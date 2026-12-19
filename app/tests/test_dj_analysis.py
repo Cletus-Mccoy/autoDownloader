@@ -285,6 +285,45 @@ def test_store_remembers_failures_and_clears_them_on_success(tmp_path):
     assert store.stats() == {"analyzed": 1, "current": 1, "failed": 0, "version": analysis.ANALYSIS_VERSION}
 
 
+def test_store_retries_a_failure_once_after_some_days(tmp_path):
+    from dj import store as store_mod
+    store = Store(str(tmp_path / "dj.db"))
+    day = 86400
+    store.fail(_row(), "mount was gone", now=1000.0)
+    assert not store.needs(_row(), now=1000.0 + day)
+    later = 1000.0 + store_mod.RETRY_AFTER_DAYS * day + 1
+    assert store.needs(_row(), now=later)                          # one more try
+    store.fail(_row(), "still broken", now=later)
+    assert not store.needs(_row(), now=later + 100 * day)          # then left alone
+    assert store.needs(_row(size=101), now=later + 1)              # until the file changes
+    store.fail(_row(size=101), "new file, new count", now=later + 1)
+    assert store.needs(_row(size=101), now=later + 1 + store_mod.RETRY_AFTER_DAYS * day + 1)
+
+
+def test_store_adds_the_attempts_column_to_an_older_db(tmp_path):
+    import sqlite3
+    path = str(tmp_path / "dj.db")
+    with sqlite3.connect(path) as c:
+        c.execute("CREATE TABLE failures (track_id INTEGER PRIMARY KEY, size INTEGER NOT NULL, "
+                  "mtime REAL NOT NULL, version INTEGER NOT NULL, error TEXT NOT NULL, at REAL NOT NULL)")
+        c.execute("INSERT INTO failures VALUES (1, 100, 1.0, ?, 'old', 5.0)", (analysis.ANALYSIS_VERSION,))
+    store = Store(path)
+    assert not store.needs(_row(), now=10.0)
+    assert store.needs(_row(), now=5.0 + 8 * 86400)
+
+
+def test_checker_reads_the_tables_once_for_a_whole_run(tmp_path, monkeypatch):
+    store = Store(str(tmp_path / "dj.db"))
+    store.save(_row(1), RESULT)
+    store.fail(_row(2), "x")
+    opened = []
+    real = store._conn
+    monkeypatch.setattr(store, "_conn", lambda: opened.append(1) or real())
+    needs = store.checker()
+    assert [needs(_row(i)) for i in (1, 2, 3)] == [False, False, True]
+    assert len(opened) == 1
+
+
 def test_store_prune_drops_tracks_that_left(tmp_path):
     store = Store(str(tmp_path / "dj.db"))
     store.save(_row(1), RESULT)

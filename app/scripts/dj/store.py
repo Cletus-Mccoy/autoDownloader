@@ -42,9 +42,15 @@ CREATE TABLE IF NOT EXISTS failures (
     mtime    REAL NOT NULL,
     version  INTEGER NOT NULL,
     error    TEXT NOT NULL,
-    at       REAL NOT NULL
+    at       REAL NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1
 );
 """
+
+# A failed track is tried once more after this many days (a flaky mount, a
+# file still being written), then left alone until it changes.
+RETRY_AFTER_DAYS = 7
+MAX_ATTEMPTS = 2
 
 COLUMNS = ("duration", "bpm", "camelot", "key", "scale", "key_strength",
            "danceability", "replay_gain", "energy")
@@ -60,6 +66,9 @@ class Store:
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with self._conn() as c:
             c.executescript(SCHEMA)
+            cols = {r[1] for r in c.execute("PRAGMA table_info(failures)")}
+            if "attempts" not in cols:     # dj.db from before the retry
+                c.execute("ALTER TABLE failures ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1")
 
     @contextmanager
     def _conn(self):
@@ -75,16 +84,30 @@ class Store:
         finally:
             conn.close()
 
-    def needs(self, track, version=ANALYSIS_VERSION):
+    def needs(self, track, version=ANALYSIS_VERSION, now=None):
         """True when this library row has no current analysis and no current failure."""
-        key = (track["id"],)
+        return self.checker(version, now)(track)
+
+    def checker(self, version=ANALYSIS_VERSION, now=None):
+        """needs() for a whole run: reads both tables once, then answers per track."""
+        now = time.time() if now is None else now
         with self._conn() as c:
-            for table in ("analysis", "failures"):
-                row = c.execute(f"SELECT size, mtime, version FROM {table} WHERE track_id=?", key).fetchone()
-                if row and row["size"] == track["size"] and row["mtime"] == track["mtime"] \
-                        and row["version"] >= version:
-                    return False
-        return True
+            done = {r["track_id"]: (r["size"], r["mtime"], r["version"])
+                    for r in c.execute("SELECT track_id, size, mtime, version FROM analysis")}
+            failed = {r["track_id"]: (r["size"], r["mtime"], r["version"], r["at"], r["attempts"])
+                      for r in c.execute("SELECT track_id, size, mtime, version, at, attempts FROM failures")}
+        retry_before = now - RETRY_AFTER_DAYS * 86400
+
+        def needs(track):
+            same = lambda row: row[0] == track["size"] and row[1] == track["mtime"] and row[2] >= version
+            row = done.get(track["id"])
+            if row and same(row):
+                return False
+            row = failed.get(track["id"])
+            if row and same(row):
+                return row[4] < MAX_ATTEMPTS and row[3] < retry_before
+            return True
+        return needs
 
     def save(self, track, result):
         values = [result.get(col) for col in COLUMNS]
@@ -96,10 +119,18 @@ class Store:
                 [track["id"], track["root"], track["relpath"], track["size"], track["mtime"],
                  result.get("version", ANALYSIS_VERSION), time.time(), *values, json.dumps(result)])
 
-    def fail(self, track, error, version=ANALYSIS_VERSION):
+    def fail(self, track, error, version=ANALYSIS_VERSION, now=None):
+        """Record a failure. The same file failing again counts as a second attempt."""
+        now = time.time() if now is None else now
         with self._conn() as c:
-            c.execute("INSERT OR REPLACE INTO failures VALUES (?, ?, ?, ?, ?, ?)",
-                      (track["id"], track["size"], track["mtime"], version, str(error)[:500], time.time()))
+            row = c.execute("SELECT size, mtime, version, attempts FROM failures WHERE track_id=?",
+                            (track["id"],)).fetchone()
+            same = row and row["size"] == track["size"] and row["mtime"] == track["mtime"] \
+                and row["version"] == version
+            attempts = row["attempts"] + 1 if same else 1
+            c.execute("INSERT OR REPLACE INTO failures (track_id, size, mtime, version, error, at, attempts) "
+                      "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                      (track["id"], track["size"], track["mtime"], version, str(error)[:500], now, attempts))
 
     def get(self, track_id):
         """The full analysis (beat grid included) or None."""
