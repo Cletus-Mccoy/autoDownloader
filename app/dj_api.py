@@ -1,5 +1,7 @@
 """Resident DJ endpoints: what the nightly analysis found, set plans, and what the DJ learns from your sets."""
 
+import json
+
 from flask import Blueprint, abort, current_app, jsonify, request
 
 from scripts.dj import learning, planner
@@ -79,12 +81,35 @@ def _events_learner():
     return learning.Learner(_store().path)
 
 
+def _read_body(limit):
+    """At most limit + 1 bytes of the body. Content-Length can be missing (chunked) or
+    wrong, so the real length is what counts, and a huge body is never read whole."""
+    stream = request.stream
+    data = b""
+    while len(data) <= limit:
+        chunk = stream.read(limit + 1 - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
 @bp.route("/api/dj/events", methods=["POST"])
 def events():
-    """One event or a list of them from the player view. Append-only; junk gets a 400."""
+    """One event or a list of them from the player view. Append-only; junk gets a 400,
+    a body over MAX_EVENTS_BODY a 413."""
+    too_big = jsonify({"error": "too many events in one request"}), 413
     if (request.content_length or 0) > MAX_EVENTS_BODY:
-        return jsonify({"error": "too many events in one request"}), 400
-    body = request.get_json(silent=True)
+        return too_big
+    if not request.is_json:
+        return jsonify({"error": "send JSON"}), 400
+    data = _read_body(MAX_EVENTS_BODY)
+    if len(data) > MAX_EVENTS_BODY:
+        return too_big
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        body = None
     batch = body if isinstance(body, list) else [body]
     if not batch or len(batch) > learning.MAX_BATCH:
         return jsonify({"error": f"send 1..{learning.MAX_BATCH} events"}), 400
@@ -100,5 +125,6 @@ def events():
 
 @bp.route("/api/dj/learned")
 def learned():
-    """A short summary for the "what I learned" panel, in plain sentences."""
+    """A short summary for the "what I learned" panel, in plain sentences. Reads only:
+    rebuilding is the nightly job's (dj_learn.py)."""
     return jsonify(_events_learner().summary())
