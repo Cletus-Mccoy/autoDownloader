@@ -40,6 +40,7 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 
 from .analysis import FULL_ENERGY, camelot_compatible
+from .planner import NeutralLearner, energy_bucket, tempo_gap   # one definition for both sides
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dj_events (
@@ -190,14 +191,6 @@ def validate_event(raw, now=None):
 
 
 # ── scoring helpers (shared with the planner) ───────────────────────────
-def tempo_gap(a, b):
-    """Smallest relative BPM gap allowing half/double time, in percent: 87 -> 174 is 0.
-    The same definition as planner.tempo_gap, so a context means the same on both sides."""
-    if not a or not b:
-        return 100.0
-    return min(abs(b * k - a) / a * 100 for k in (0.5, 1.0, 2.0))
-
-
 def gap_bucket(pct):
     if pct is None:
         return "?"
@@ -333,36 +326,12 @@ def check_transition(a, b, technique=None, bars=None, mix_out=None, play_from=No
 
 
 # ── the learner ─────────────────────────────────────────────────────────
-class NeutralLearner:
-    """What the planner gets when there is nothing learned yet: every score 0."""
-
-    def __init__(self):
-        self._last_explored = False
-
-    def track_score(self, track_id):
-        return 0.0
-
-    def pair_score(self, a, b):
-        return 0.0
-
-    def technique_score(self, technique, context=None):
-        return 0.0
-
-    def event_preferences(self, kind):
-        return {"playlists": {}, "energy": {}, "observations": 0}
-
-    def should_explore(self, rng):
-        """About EXPLORE_SHARE of the transitions, never two in a row (per learner, so make one per plan)."""
-        if self._last_explored:
-            self._last_explored = False
-            return False
-        self._last_explored = rng.random() < EXPLORE_SHARE
-        return self._last_explored
-
-
+# NeutralLearner (from the planner) is the interface with no opinions. The learner
+# explores EXPLORE_SHARE of the transitions, also before it has data (its fallback
+# in load_learner does too); build_plan keeps two experiments apart.
 class Learner(NeutralLearner):
     def __init__(self, path):
-        super().__init__()
+        super().__init__(explore_share=EXPLORE_SHARE)
         self.path = path
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with self._conn() as c:
@@ -603,12 +572,12 @@ def load_learner(store_path):
     """The planner's entry point. Never raises: a missing or broken db gives a neutral learner."""
     try:
         if not store_path or not os.path.exists(store_path):
-            return NeutralLearner()
+            return NeutralLearner(explore_share=EXPLORE_SHARE)
         learner = Learner(store_path)
         learner._load()
         return learner
     except Exception:
-        return NeutralLearner()
+        return NeutralLearner(explore_share=EXPLORE_SHARE)
 
 
 # ── reading the rest of dj.db ───────────────────────────────────────────
@@ -789,7 +758,7 @@ class _Builder:
         energy = t.get("energy")
         bucket = None
         if isinstance(energy, (int, float)):
-            bucket = "low" if energy < 0.4 else "mid" if energy < 0.7 else "high"
+            bucket = energy_bucket(energy)
         for w in self.plan_words(plan):
             if t.get("playlist"):
                 keys.append(f"{w}|playlist|{t['playlist']}")

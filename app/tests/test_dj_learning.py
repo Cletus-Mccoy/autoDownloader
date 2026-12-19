@@ -347,12 +347,14 @@ def test_event_preferences_by_word(tmp_path):
     assert learner.event_preferences("wedding") == {"playlists": {}, "energy": {}, "observations": 0}
 
 
-def test_should_explore_small_share_never_twice_in_a_row():
-    learner = NeutralLearner()
-    rng = random.Random(1)
-    picks = [learner.should_explore(rng) for _ in range(5000)]
-    assert 0.05 < sum(picks) / len(picks) < 0.12
-    assert not any(a and b for a, b in zip(picks, picks[1:]))
+def test_the_learner_and_its_fallback_explore_a_small_share(tmp_path):
+    from dj import planner
+    assert learning.NeutralLearner is planner.NeutralLearner and learning.tempo_gap is planner.tempo_gap
+    for learner in (load_learner(str(tmp_path / "missing.db")), Learner(str(tmp_path / "dj.db"))):
+        rng = random.Random(1)
+        picks = [learner.should_explore(rng) for _ in range(5000)]
+        assert 0.07 < sum(picks) / len(picks) < 0.13
+    assert not any(planner.NeutralLearner().should_explore(random.Random(2)) for _ in range(100))
 
 
 def test_load_learner_is_neutral_without_data(tmp_path):
