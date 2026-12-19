@@ -1,6 +1,8 @@
-"""Resident DJ endpoints. Read-only for now: what the nightly analysis found."""
+"""Resident DJ endpoints: what the nightly analysis found, and set plans."""
 
 from flask import Blueprint, abort, current_app, jsonify, request
+
+from scripts.dj import planner
 
 bp = Blueprint("dj", __name__)
 
@@ -33,4 +35,48 @@ def track(track_id):
     result = _store().get(track_id)
     if result is None:
         abort(404)
+    return jsonify(result)
+
+
+def _learner(store_path):
+    """The learner when its module is there (a later step), a neutral one otherwise."""
+    try:
+        from scripts.dj.learning import load_learner
+    except ImportError:
+        return None
+    try:
+        return load_learner(store_path)
+    except Exception:
+        return None
+
+
+@bp.route("/api/dj/plan", methods=["POST"])
+def plan():
+    """A set from a description: {text, minutes?, played?, nudge?, plan_id?} -> the plan (see dj/planner.py)."""
+    body = request.get_json(silent=True) or {}
+    text = body.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+        return jsonify({"error": "text: describe the evening (up to 2000 characters)"}), 400
+    minutes = body.get("minutes")
+    if minutes is not None and (not isinstance(minutes, (int, float)) or not 10 <= minutes <= planner.MAX_MINUTES):
+        return jsonify({"error": f"minutes: 10 to {planner.MAX_MINUTES}"}), 400
+    played = body.get("played") or []
+    if not isinstance(played, list) or len(played) > 500 or not all(isinstance(i, int) for i in played):
+        return jsonify({"error": "played: a list of track ids"}), 400
+    nudge = body.get("nudge")
+    if nudge is not None and (not isinstance(nudge, str) or len(nudge) > 300):
+        return jsonify({"error": "nudge: up to 300 characters"}), 400
+
+    store = _store()
+    previous = None
+    if body.get("plan_id"):
+        old = planner.load_plan(store.path, str(body["plan_id"])[:64])
+        previous = old["event"] if old else None
+    try:
+        result = planner.plan(text.strip(), current_app.config["get_library"]().db_path, store.path,
+                              minutes=minutes, played=played, nudge=nudge, previous=previous,
+                              learner=_learner(store.path))
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 409
+    planner.save_plan(store.path, {k: body.get(k) for k in ("text", "minutes", "played", "nudge", "plan_id")}, result)
     return jsonify(result)

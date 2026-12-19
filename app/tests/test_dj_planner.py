@@ -1,0 +1,280 @@
+"""Resident DJ set planner: reading the event (LLM and keywords), ordering, transitions, the API."""
+import json
+import random
+import sqlite3
+
+import pytest
+
+from dj import planner
+from dj.store import Store
+
+PLAYLISTS = {
+    "House": (122, 128), "Techno": (134, 145), "Hiphop_RnB_Rap": (84, 96),
+    "Gabber": (175, 190), "Disco_funky_jazzy_groove_house": (114, 121),
+}
+KEYS = ["8A", "9A", "8B", "7A", "10A", "3B", "11A", "5A"]
+
+
+def _make_library(tmp_path, per_playlist=30, analysed=True):
+    """library.db with folder playlists, and dj.db with an analysis per track."""
+    rng = random.Random(4)
+    lib = tmp_path / "library.db"
+    conn = sqlite3.connect(lib)
+    conn.executescript("""
+        CREATE TABLE tracks (id INTEGER PRIMARY KEY, root TEXT, relpath TEXT, title TEXT, artist TEXT,
+                             duration INTEGER, size INTEGER, mtime REAL);
+        CREATE TABLE playlists (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, folder TEXT);
+        CREATE TABLE playlist_tracks (playlist_id INTEGER, track_id INTEGER, position INTEGER);
+    """)
+    store = Store(str(tmp_path / "dj" / "dj.db"))
+    tid = 0
+    for pid, (name, (lo, hi)) in enumerate(PLAYLISTS.items(), 1):
+        conn.execute("INSERT INTO playlists VALUES (?, ?, 'folder', ?)", (pid, name, name))
+        for i in range(per_playlist):
+            tid += 1
+            artist = f"{name[:3]} artist {i % 12}"
+            conn.execute("INSERT INTO tracks VALUES (?, '/r', ?, ?, ?, 300, 10, 1.0)",
+                         (tid, f"{name}/{i}.mp3", f"{name} song {i}", artist))
+            conn.execute("INSERT INTO playlist_tracks VALUES (?, ?, ?)", (pid, tid, i))
+            if not analysed:
+                continue
+            bpm = rng.uniform(lo, hi)
+            loud = {"Hiphop_RnB_Rap": -14, "Disco_funky_jazzy_groove_house": -12, "House": -10,
+                    "Techno": -8, "Gabber": -6}[name] + rng.uniform(-3, 3)
+            store.save({"id": tid, "root": "/r", "relpath": f"{name}/{i}.mp3", "size": 10, "mtime": 1.0}, {
+                "version": 1, "duration": 300.0, "bpm": round(bpm, 2), "camelot": rng.choice(KEYS),
+                "key": "A", "scale": "minor", "energy": round(loud, 2),
+                "danceability": rng.uniform(0.8, 1.8) + (0.4 if name in ("Techno", "Gabber") else 0),
+                "replay_gain": -6.0, "mix_in": 0.5, "mix_out": 260.0, "intro_end": 31.0,
+                "outro_start": 260.0, "bar_seconds": round(240.0 / bpm, 3), "downbeat_confidence": 0.9,
+                "beats": [], "downbeats": []})
+    conn.commit()
+    conn.close()
+    return str(lib), store.path
+
+
+# ── reading the event ────────────────────────────────────────────────────
+def test_match_playlists_knows_synonyms():
+    names = list(PLAYLISTS)
+    assert planner.match_playlists("some hip-hop", names) == ["Hiphop_RnB_Rap"]
+    assert planner.match_playlists("disco and funk", names) == ["Disco_funky_jazzy_groove_house"]
+    assert "House" in planner.match_playlists("house", names)
+    assert planner.match_playlists("polka", names) == []
+
+
+def test_normalize_event_clamps_scales_and_drops_unknown_playlists():
+    raw = {"title": "x", "phases": [
+        {"name": "a", "minutes": 10, "energy": 7, "bpm": [200, 90], "genres": ["House", "Polka"]},
+        {"name": "b", "minutes": 30, "energy": "loud", "genres": ["techno"], "vocals": "loads"},
+        "junk"], "avoid": ["gabber", 3]}
+    event = planner.normalize_event(raw, list(PLAYLISTS), minutes=80)
+    a, b = event["phases"]
+    assert event["minutes"] == 80 and a["minutes"] + b["minutes"] == pytest.approx(80, abs=0.2)
+    assert a["energy"] == 1.0 and a["bpm"] == [90, 200] and a["genres"] == ["House"]
+    assert b["energy"] == 0.5 and b["genres"] == ["Techno"] and b["vocals"] == "any"
+    assert event["avoid"] == ["Gabber"]
+    with pytest.raises(ValueError):
+        planner.normalize_event({"phases": []}, list(PLAYLISTS))
+
+
+def test_keyword_event_reads_length_mood_end_and_avoid():
+    event = planner.keyword_event("BBQ with friends, chill, 2 hours, no gabber, end on hip-hop", list(PLAYLISTS))
+    assert event["minutes"] == 120 and event["source"] == "keywords"
+    assert event["phases"][-1]["genres"] == ["Hiphop_RnB_Rap"]
+    assert event["avoid"] == ["Gabber"]
+    party = planner.keyword_event("techno party", list(PLAYLISTS))
+    assert max(p["energy"] for p in party["phases"]) > max(p["energy"] for p in event["phases"])
+    assert party["phases"][0]["genres"] == ["Techno"]
+
+
+def test_parse_event_uses_the_llm_and_falls_back_on_nonsense():
+    reply = json.dumps({"title": "Garden", "minutes": 90, "phases": [
+        {"name": "warm", "minutes": 30, "energy": 0.3, "bpm": [100, 120], "genres": ["Disco_funky_jazzy_groove_house"]},
+        {"name": "peak", "minutes": 60, "energy": 0.8, "bpm": [120, 130], "genres": ["House"]}]})
+    seen = {}
+
+    def ask(prompt, url, model, key):
+        seen["prompt"] = prompt
+        return "Sure! " + reply
+    event = planner.parse_event("garden party", list(PLAYLISTS), llm=("http://x", "m", None), ask=ask)
+    assert event["source"] == "llm" and event["minutes"] == 90
+    assert "Hiphop_RnB_Rap" in seen["prompt"]                 # the LLM is told the real playlist names
+    broken = planner.parse_event("garden party", list(PLAYLISTS), llm=("http://x", "m", None),
+                                 ask=lambda *a: "no idea")
+    assert broken["source"] == "keywords"
+
+    def boom(*a):
+        raise OSError("down")
+    assert planner.parse_event("x", list(PLAYLISTS), llm=("http://x", "m", None), ask=boom)["source"] == "keywords"
+
+
+def test_replan_keeps_the_event_and_nudges_change_it():
+    event = planner.keyword_event("house night", list(PLAYLISTS))
+    assert planner.parse_event("house night", list(PLAYLISTS), previous=event, llm=False) is event
+    hotter = planner.parse_event("house night", list(PLAYLISTS), previous=event, nudge="more energy", llm=False)
+    assert all(h["energy"] > e["energy"] or h["energy"] == 1.0 for h, e in zip(hotter["phases"], event["phases"]))
+    techno = planner.apply_nudge(event, "more techno please", list(PLAYLISTS))
+    assert all(p["genres"][0] == "Techno" for p in techno["phases"])
+    no_house = planner.apply_nudge(event, "no more house", list(PLAYLISTS))
+    assert "House" in no_house["avoid"]
+    vocals = planner.apply_nudge(event, "no vocals for a bit", list(PLAYLISTS))
+    assert vocals["phases"][0]["vocals"] == "less"
+
+
+# ── mixing rules ─────────────────────────────────────────────────────────
+def _t(track_id=1, bpm=124.0, camelot="8A", conf=0.9, **extra):
+    base = {"track_id": track_id, "bpm": bpm, "camelot": camelot, "downbeat_confidence": conf,
+            "bar_seconds": 240 / bpm, "duration": 400.0, "mix_in": 0.5, "mix_out": 300.0,
+            "intro_end": 60.0, "energy01": 0.5, "playlist": "House", "artist": f"a{track_id}", "title": "t"}
+    return {**base, **extra}
+
+
+def test_tempo_gap_allows_half_and_double_time():
+    assert planner.tempo_gap(174, 87) == pytest.approx(0)
+    assert planner.tempo_gap(124, 128) == pytest.approx(3.23, abs=0.01)
+    assert planner.tempo_gap(124, 0) == 100.0
+
+
+def test_transition_rules():
+    long = planner.choose_transition(_t(1), _t(2, bpm=125, camelot="9A", intro_end=80.0))
+    assert long["technique"] in ("bass_swap", "blend") and long["bars"] >= 32 and long["key_ok"]
+    short_intro = planner.choose_transition(_t(1), _t(2, bpm=125, camelot="9A", intro_end=60.0))
+    assert short_intro["bars"] == 16                           # 31 bars of intro: the 16-bar phrase that fits
+    assert long["tempo"] == 124.0
+    far = planner.choose_transition(_t(1), _t(2, bpm=140))
+    assert far["technique"] in ("echo_out", "cut")
+    clash = planner.choose_transition(_t(1), _t(2, bpm=125, camelot="2B"))
+    assert clash["technique"] == "filter" and not clash["key_ok"]
+    shaky = planner.choose_transition(_t(1, conf=0.3), _t(2))
+    assert shaky["technique"] in ("echo_out", "cut")
+    cut = planner.choose_transition(_t(1), _t(2, bpm=90))
+    if cut["technique"] == "cut":
+        assert cut["tempo"] == 90.0 and cut["bars"] == 1
+
+
+def test_transition_never_longer_than_the_room():
+    tight = planner.choose_transition(_t(1, duration=320.0), _t(2, bpm=125, intro_end=8.0))
+    assert tight["bars"] <= 16 and tight["bars"] in (1, 4, 8, 16)
+
+
+class Fancy(planner.NeutralLearner):
+    """A learner that loves filters and always wants to explore."""
+
+    def technique_score(self, technique, context):
+        return 1.0 if technique == "filter" else -1.0
+
+    def should_explore(self, rng):
+        return True
+
+
+def test_learner_tips_the_choice_and_exploration_is_never_twice_in_a_row():
+    picked = planner.choose_transition(_t(1), _t(2, bpm=125), Fancy(), explore_allowed=False)
+    assert picked["technique"] == "filter"
+    seq = [_t(i, bpm=124 + i * 0.2) for i in range(1, 9)]
+    tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]},
+                                seq, Fancy(), random.Random(1))
+    flags = [t["transition"]["explore"] for t in tracks[:-1]]
+    assert any(flags)
+    assert not any(a and b for a, b in zip(flags, flags[1:]))
+    assert tracks[-1]["transition"] is None
+
+
+def test_long_tracks_are_mixed_out_near_six_minutes_on_a_phrase():
+    seq = [_t(1, duration=900.0, mix_out=880.0), _t(2)]
+    tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]}, seq)
+    first = tracks[0]
+    assert first["mix_out"] - first["play_from"] <= planner.MAX_TRACK_SECONDS
+    bars = (first["mix_out"] - first["play_from"]) / (240 / 124.0)
+    assert round(bars) % 8 == 0
+    assert tracks[1]["set_time"] == pytest.approx(first["mix_out"] - first["play_from"], abs=0.2)
+
+
+# ── ordering ─────────────────────────────────────────────────────────────
+def test_order_fills_the_time_follows_the_phases_and_varies_artists(tmp_path):
+    lib, store = _make_library(tmp_path)
+    pool = planner.load_pool(lib, store)
+    assert len(pool) == 150 and all(0 <= t["energy01"] <= 1 for t in pool)
+    event = planner.normalize_event({"phases": [
+        {"name": "warm-up", "minutes": 20, "energy": 0.25, "genres": ["Disco_funky_jazzy_groove_house"]},
+        {"name": "peak", "minutes": 30, "energy": 0.85, "genres": ["Techno"]}],
+        "avoid": ["Gabber"]}, list(PLAYLISTS), minutes=50)
+    seq = planner.order_tracks(event, pool, rng=random.Random(2))
+    total = sum(planner.playable_seconds(t) for t in seq)
+    assert total >= 50 * 60
+    assert all(t["playlist"] != "Gabber" for t in seq)
+    assert seq[0]["playlist"] == "Disco_funky_jazzy_groove_house"
+    assert seq[-1]["playlist"] == "Techno"
+    for i in range(len(seq)):
+        window = [t["artist"] for t in seq[max(0, i - planner.ARTIST_GAP):i]]
+        assert seq[i]["artist"] not in window
+    gaps = [planner.tempo_gap(a["bpm"], b["bpm"]) for a, b in zip(seq, seq[1:])
+            if a["playlist"] == b["playlist"]]
+    assert sum(g <= 6 for g in gaps) / len(gaps) > 0.8         # within a genre the tempo flows
+
+
+def test_plan_end_to_end_and_replan_from_the_playing_track(tmp_path, monkeypatch):
+    monkeypatch.delenv("DJ_LLM_BASE_URL", raising=False)
+    lib, store = _make_library(tmp_path)
+    first = planner.plan("chill disco start then a techno peak, 1 hour, no gabber", lib, store, seed=3)
+    assert first["event"]["source"] == "keywords" and first["event"]["minutes"] == 60
+    tracks = first["tracks"]
+    assert tracks and tracks[0]["set_time"] == 0
+    assert all(t["playlist"] != "Gabber" for t in tracks)
+    assert all(tracks[i]["set_time"] < tracks[i + 1]["set_time"] for i in range(len(tracks) - 1))
+    for t in tracks[:-1]:
+        assert t["transition"]["technique"] in planner.TECHNIQUES
+        assert t["mix_out"] > t["play_from"]
+    played = [t["track_id"] for t in tracks[:3]]
+    again = planner.plan("chill disco start then a techno peak, 1 hour, no gabber", lib, store,
+                         played=played, previous=first["event"], seed=4)
+    assert again["tracks"][0]["track_id"] == played[-1]        # continues from what is playing
+    assert not {t["track_id"] for t in again["tracks"][1:]} & set(played)
+    assert again["tracks"][0]["set_time"] > 0
+
+
+def test_plan_without_analysis_says_so(tmp_path):
+    lib, store = _make_library(tmp_path, analysed=False)
+    with pytest.raises(LookupError):
+        planner.plan("anything", lib, store)
+
+
+def test_plans_are_saved_and_found_again(tmp_path):
+    path = str(tmp_path / "dj.db")
+    planner.save_plan(path, {"text": "x"}, {"plan_id": "p-1", "event": {"minutes": 60}, "tracks": []})
+    assert planner.load_plan(path, "p-1")["event"]["minutes"] == 60
+    assert planner.load_plan(path, "p-2") is None
+    assert planner.load_plan(str(tmp_path / "missing.db"), "p-1") is None
+
+
+# ── API ──────────────────────────────────────────────────────────────────
+def test_plan_api(client, monkeypatch, tmp_path):
+    import app as flask_module
+    monkeypatch.delenv("DJ_LLM_BASE_URL", raising=False)
+    monkeypatch.setattr(flask_module, "DATA_DIR", str(tmp_path))
+    lib, _ = _make_library(tmp_path)
+    monkeypatch.setitem(flask_module.app.config, "get_library",
+                        lambda: type("L", (), {"db_path": lib})())
+
+    assert client.post("/api/dj/plan", json={}).status_code == 400
+    assert client.post("/api/dj/plan", json={"text": "x", "minutes": 3}).status_code == 400
+    assert client.post("/api/dj/plan", json={"text": "x", "played": ["a"]}).status_code == 400
+    assert client.post("/api/dj/plan", json={"text": "x", "nudge": "y" * 400}).status_code == 400
+
+    res = client.post("/api/dj/plan", json={"text": "house night, 45 minutes"})
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["plan_id"].startswith("p-") and body["event"]["minutes"] == 45 and body["tracks"]
+    played = [t["track_id"] for t in body["tracks"][:2]]
+    nudged = client.post("/api/dj/plan", json={"text": "house night, 45 minutes", "plan_id": body["plan_id"],
+                                               "played": played, "nudge": "more energy"}).get_json()
+    assert nudged["tracks"][0]["track_id"] == played[-1]
+    assert nudged["event"]["phases"][0]["energy"] > body["event"]["phases"][0]["energy"]
+
+
+def test_plan_api_without_analysis_is_409(client, monkeypatch, tmp_path):
+    import app as flask_module
+    monkeypatch.setattr(flask_module, "DATA_DIR", str(tmp_path))
+    lib, _ = _make_library(tmp_path, analysed=False)
+    monkeypatch.setitem(flask_module.app.config, "get_library",
+                        lambda: type("L", (), {"db_path": lib})())
+    assert client.post("/api/dj/plan", json={"text": "x"}).status_code == 409
