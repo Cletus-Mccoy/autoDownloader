@@ -79,17 +79,25 @@ function instrumentDeck(d) {
                        ns: el.networkState, buf: ranges(el.buffered), src: (el.currentSrc || '').split('/').pop(),
                        fader: d.params ? d.params.fader.value : null, paused: el.paused });
     });
-    // every seek the engine makes, with how loud the deck was at that moment
-    const proto = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
-    Object.defineProperty(el, 'currentTime', {
-        configurable: true,
-        get() { return proto.get.call(el); },
-        set(v) {
-            S.seeks.push({ deck: d.name, t: now(), wall: performance.now(), from: proto.get.call(el), to: v,
-                           fader: d.params ? d.params.fader.value : null, rs: el.readyState, buffered: ranges(el.buffered) });
-            proto.set.call(el, v);
-        },
-    });
+    // every seek the engine makes, with how loud the deck was at that moment. The deck may be a media
+    // element or the engine's own exact player (StretchPlayer / BufferPlayer): take currentTime from
+    // wherever its prototype chain defines it, and log seekAt too.
+    let proto = null;
+    for (let o = Object.getPrototypeOf(el); o && !proto; o = Object.getPrototypeOf(o)) proto = Object.getOwnPropertyDescriptor(o, 'currentTime') || null;
+    const logSeek = (from, to, extra) => S.seeks.push(Object.assign({ deck: d.name, t: now(), wall: performance.now(), from, to,
+        fader: d.params ? d.params.fader.value : null, rs: el.readyState, buffered: el.buffered ? ranges(el.buffered) : [] }, extra || {}));
+    if (proto && proto.get && proto.set) {
+        Object.defineProperty(el, 'currentTime', {
+            configurable: true,
+            get() { return proto.get.call(el); },
+            set(v) { try { logSeek(proto.get.call(el), v); } catch (e) { /* logging only */ } proto.set.call(el, v); },
+        });
+    }
+    if (typeof el.seekAt === 'function') {
+        const orig = el.seekAt.bind(el);
+        el.seekAt = (when, pos) => { try { logSeek(el.currentTime, pos, { when }); } catch (e) { /* logging only */ } return orig(when, pos); };
+    }
+    S.deckKind = el instanceof HTMLMediaElement ? 'media' : (el.constructor && el.constructor.name) || 'other';
 }
 
 function startTaps(engine) {
@@ -147,7 +155,7 @@ function wrapTick(engine) {
         }
         const row = [t, w0, performance.now() - w0];
         for (const d of e.decks) {
-            row.push(d.started ? d.pos(t) : null, d.el.currentTime, d.rate, d.params.fader.value, d.lag, d.lagN, d.el.readyState, d.el.paused ? 1 : 0, d.params.low.value);
+            row.push(d.started ? d.pos(t) : null, d.el.currentTime, d.rate, d.params.fader.value, d.lag, d.lagN, d.el.readyState == null ? null : d.el.readyState, d.el.paused ? 1 : 0, d.params.low.value);
         }
         row.push(e.cur.name, e.inTransition ? 1 : 0, e.inTransition || (e.nxt && e.nxt.started) ? (e.lastPhaseError == null ? null : e.lastPhaseError) : null,
                  e.audioOffset, tw ? (tw.audioCorr || 0) : null, tw && tw.rescue ? 1 : 0);
@@ -162,10 +170,10 @@ const iv = setInterval(() => {
     const e = S.engine;
     if (!e || !e.ctx || !e.decks || S.tapped) return;
     S.tapped = true; S.ctx = e.ctx;
-    for (const d of e.decks) instrumentDeck(d);
-    wrapTick(e);
+    for (const d of e.decks) { try { instrumentDeck(d); } catch (err) { S.notes.push('instrument failed: ' + err); } }
+    try { wrapTick(e); } catch (err) { S.notes.push('tick wrap failed: ' + err); }
     try { startTaps(e).catch(err => S.notes.push('taps failed: ' + err)); } catch (err) { S.notes.push('taps failed: ' + err); }
-    S.notes.push('secure context ' + window.isSecureContext + ', audioWorklet ' + !!e.ctx.audioWorklet);
+    S.notes.push('secure context ' + window.isSecureContext + ', audioWorklet ' + !!e.ctx.audioWorklet + ', decks ' + S.deckKind);
     clearInterval(iv);
 }, 50);
 

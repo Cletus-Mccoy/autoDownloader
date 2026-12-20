@@ -78,6 +78,14 @@ async def forward_local(base):
     return f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
 
 
+async def ev(page, js, arg=None, timeout=30):
+    """page.evaluate with a timeout: a stuck page must fail loudly, not hang the run."""
+    try:
+        return await asyncio.wait_for(page.evaluate(js, arg) if arg is not None else page.evaluate(js), timeout)
+    except asyncio.TimeoutError:
+        raise RuntimeError(f"page did not answer in {timeout} s: {js[:60]}")
+
+
 async def play(a):
     from playwright.async_api import async_playwright
     probe = open(os.path.join(HERE, "probe.js")).read()
@@ -159,8 +167,8 @@ async def play(a):
         replay = load_replay(a) if a.replay else None
         if replay:
             # the view's own engine, unlocked as a click would; each pair = one tiny plan (A just before its mix, then B)
-            await page.wait_for_function("window.__lagscope && window.__lagscope.engine")
-            await page.evaluate("window.__lagscope.engine.unlock()")
+            await page.wait_for_function("window.__lagscope && window.__lagscope.engine", timeout=30000)
+            await ev(page, "window.__lagscope.engine.unlock()")
         else:
             await page.fill("#dj-text", a.plan)
             if a.minutes:
@@ -180,12 +188,18 @@ async def play(a):
         state = {}
         if replay:
             for k, pl in enumerate(replay):
-                await page.evaluate("p => { const e = window.__lagscope.engine; e.stop(true); e.start(p); }", pl)
+                print(f"  pair {k + 1}/{len(replay)} {pl['tracks'][0]['track_id']}->{pl['tracks'][1]['track_id']} starting", flush=True)
+                await ev(page, "p => { const e = window.__lagscope.engine; e.stop(true); e.start(p).catch(err => window.__lagscope.notes.push('start failed: ' + err)); }", pl)
                 acc["replay_pairs"] = acc.get("replay_pairs", []) + [[pl["tracks"][0]["track_id"], pl["tracks"][1]["track_id"]]]
                 t_pair, done_at = time.time(), None
                 while time.time() - t_pair < 150:
                     await asyncio.sleep(1.0)
-                    merge(await page.evaluate("window.__lagscope.drain()"))
+                    d = await ev(page, "window.__lagscope.drain()")
+                    merge(d)
+                    for n in d.get("notes") or []:
+                        print("  note:", n, flush=True)
+                    if time.time() - t_pair > 45 and not any(e["type"] == "transition_start" for e in acc["events"][-50:]) and not acc["ticks"]:
+                        acc["notes"].append(f"pair {k + 1}: no ticks and no transition after 45 s")
                     n_end = sum(1 for e in acc["events"] if e["type"] == "transition_end")
                     if n_end > k and done_at is None:
                         done_at = time.time()
@@ -197,8 +211,10 @@ async def play(a):
             a.transitions = 0
         while not replay:
             await asyncio.sleep(1.0)
-            d = await page.evaluate("window.__lagscope.drain()")
+            d = await ev(page, "window.__lagscope.drain()")
             merge(d)
+            for n in d.get("notes") or []:
+                print("  note:", n, flush=True)
             state = d.get("ctx") or state
             new_ends = sum(1 for e in acc["events"] if e["type"] == "transition_end")
             if new_ends != ends:
@@ -218,8 +234,8 @@ async def play(a):
                 last_skip = time.time()
                 acc["skips"].append({"wall": last_skip, "t": state.get("t")})
         await asyncio.sleep(0.5)
-        merge(await page.evaluate("window.__lagscope.drain()"))
-        await page.evaluate("window.__lagscope.engine && window.__lagscope.engine.stop(true)")
+        merge(await ev(page, "window.__lagscope.drain()"))
+        await ev(page, "window.__lagscope.engine && window.__lagscope.engine.stop(true)")
         await browser.close()
     acc["play_seconds"] = round(time.time() - t_start, 1)
     acc["args"] = vars(a)
