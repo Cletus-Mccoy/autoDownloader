@@ -12,6 +12,7 @@
      then two mixes whose grid breaks halfway (the safety net takes over): about two minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
 </head>
 <body>
@@ -49,9 +50,12 @@ function clickTrack(bpm, firstBeat, seconds, sr = 22050, pad = 0, padHz = 330) {
 
 /** Onset times (context seconds) in one recorded channel. */
 function onsets(samples, times, thr = 0.15, gap = 0.08) {
-    const out = []; let last = -1;
+    const out = []; let last = -1, hole = -1;
     for (let i = 0; i < samples.length; i++) {
-        if (Math.abs(samples[i]) > thr && times[i] - last > gap) { out.push(times[i]); last = times[i]; }
+        // the recorder (a ScriptProcessor) loses blocks when the page is busy: a click that
+        // was already sounding when its block came back is no onset (it began in the hole)
+        if (i && times[i] - times[i - 1] > 2.5 / 44100) hole = times[i];
+        if (Math.abs(samples[i]) > thr && times[i] - last > gap && times[i] - hole > 0.0005) { out.push(times[i]); last = times[i]; }
         if (Math.abs(samples[i]) > thr) last = times[i];
     }
     return out;
@@ -124,16 +128,21 @@ async function mix(keyLock, holes = false, keyLockFrom = 0) {
         .filter(e => Math.abs(e) < 0.2);                 // a kick at the window edge has no partner
     const abs = errs.map(Math.abs).sort((x, y) => x - y);
     const median = abs[Math.floor(abs.length / 2)], p80 = abs[Math.floor(abs.length * 0.8)];
-    { const gaps = []; for (let i = 1; i < recT.length; i++) if (recT[i] - recT[i - 1] > 2.5 / ctx.sampleRate && recT[i] > ts.t && recT[i - 1] < te.t) gaps.push(`${(recT[i - 1] - ts.t).toFixed(3)}+${((recT[i] - recT[i - 1]) * 1000).toFixed(0)}ms`);
-      log(`${tag}: recorder gaps in the mix: ${gaps.length ? gaps.join(' ') : 'none'}; kicks out at ${oa.map(t => (t - ts.t).toFixed(2)).join(',')}`); }
+    // the test's ScriptProcessor recorder drops blocks when the page's main thread is busy:
+    // a kick that fell into such a gap was played, just not recorded here
+    const gaps = []; for (let i = 1; i < recT.length; i++) if (recT[i] - recT[i - 1] > 2.5 / ctx.sampleRate && recT[i] > ts.t && recT[i - 1] < te.t) gaps.push([recT[i - 1], recT[i]]);
+    const P = 60 / 122;
+    const lost = o => { if (!o.length) return 0; let n = 0; for (let x = o[0] - P * Math.floor((o[0] - ts.t) / P); x <= te.t - 0.05; x += P) if (x >= ts.t + 0.05 && !o.some(t => Math.abs(t - x) < 0.1) && gaps.some(([a, b]) => x > a - 0.01 && x < b + 0.01)) n++; return n; };
+    const lostA = lost(oa), lostB = lost(ob);
+    log(`${tag}: recorder gaps in the mix: ${gaps.length ? gaps.map(([a, b]) => `${(a - ts.t).toFixed(3)}+${((b - a) * 1000).toFixed(0)}ms`).join(' ') : 'none'}; kicks lost in them: out ${lostA}, in ${lostB}`);
     log(`${tag}: kicks in the mix: out ${oa.length}, in ${ob.length}; offset median ${(median * 1000).toFixed(1)} ms, 80% under ${(p80 * 1000).toFixed(1)} ms, all ${errs.map(e => Math.round(e * 1000)).join(',')}`);
-    ok(ob.length >= 12 && oa.length >= 12, `both decks play through the mix (${oa.length}/${ob.length})`);
+    ok(ob.length + lostB >= 12 && oa.length + lostA >= 12, `both decks play through the mix (${oa.length}+${lostA}/${ob.length}+${lostB})`);
     const mean = errs.reduce((a, b) => a + b, 0) / errs.length;
     if (auto) {
         // 122/120 is a 1.7% stretch: under the 2% the engine keeps key lock for, both decks play vinyl style
-        const pp = engine.decks.map(d => d.el.preservesPitch);
-        log(`${tag}: preservesPitch per deck ${pp.join(',')}`);
-        ok(pp.every(x => x === false), `${tag}: a stretch under 2% plays without key lock (${pp.join(',')})`);
+        const pp = engine.decks.map(d => d.el.preservesPitch), stretch = engine.decks[0].el.constructor.name === 'StretchPlayer';
+        log(`${tag}: preservesPitch per deck ${pp.join(',')}${stretch ? ' (stretch decks: key lock at every tempo)' : ''}`);
+        ok(stretch ? pp.every(x => x === true) : pp.every(x => x === false), `${tag}: ${stretch ? 'the stretch deck keeps the pitch' : 'a stretch under 2% plays without key lock'} (${pp.join(',')})`);
     }
     if (keyLock && !auto) {
         // Chrome's pitch-keeping stretch moves single hits around; on average they must sit together.
@@ -145,7 +154,9 @@ async function mix(keyLock, holes = false, keyLockFrom = 0) {
         ok(abs[abs.length - 1] < 0.006, `${tag}: worst beat ${(abs[abs.length - 1] * 1000).toFixed(1)} ms`);
     }
     // Both decks ran at the transition tempo (mean beat, single beats jitter with the stretch).
-    const tempo = o => 60 * (o.length - 1) / (o[o.length - 1] - o[0]);
+    // a least-squares line through the kicks by beat number: a kick the recorder missed leaves a hole, not a slower tempo
+    const tempo = o => { const k = o.map(t => Math.round((t - o[0]) / P)), n = o.length, mk = k.reduce((a, b) => a + b, 0) / n, mt = o.reduce((a, b) => a + b, 0) / n;
+        let sxy = 0, sxx = 0; for (let i = 0; i < n; i++) { sxy += (k[i] - mk) * (o[i] - mt); sxx += (k[i] - mk) ** 2; } return 60 * sxx / sxy; };
     log(`${tag}: tempo during the mix: out ${tempo(oa).toFixed(2)}, in ${tempo(ob).toFixed(2)} bpm (planned 122)`);
     ok(Math.abs(tempo(oa) - 122) < 1, `outgoing deck at 122 bpm (${tempo(oa).toFixed(2)})`);
     ok(Math.abs(tempo(ob) - 122) < 1, `incoming deck at 122 bpm (${tempo(ob).toFixed(2)})`);
@@ -439,7 +450,8 @@ async function coldStart(technique, bars) {
     ok(D && Math.abs(D.from - 122 / 120) < 5e-4, `${tag}: the drift back starts from the mix tempo (${D ? D.from.toFixed(5) : 'n/a'})`);
     const H = engine.handedOver;
     log(`${tag}: head used ${headSeen}; handed over ${H ? (H.at - ts.t).toFixed(2) + ' s after the mix start' + (H.solo ? ' (after the mix, head played on)' : '') + ', last head offset ' + (H.offset == null ? 'n/a' : (H.offset * 1000).toFixed(1) + ' ms') : 'never'}`);
-    ok(headSeen && H, `${tag}: the entry played from the head and handed over to the track`);
+    if (engine.cur.el.exact) ok(!headSeen, `${tag}: the exact deck starts on the beat itself, no head (${headSeen})`);
+    else ok(headSeen && H, `${tag}: the entry played from the head and handed over to the track`);
     const I = engine.headInfo;
     if (I) log(`${tag}: head start: grid offset ${(I.gridOffset * 1000).toFixed(1)} ms, target ${I.target.toFixed(4)} s, starts in ${(I.when * 1000).toFixed(1)} ms at ${I.offset.toFixed(4)} s, rate ${I.rate.toFixed(4)}, outgoing lag ${(I.lag * 1000).toFixed(1)} ms (${I.lagN}); lock errors ${I.errs.map(e => (e * 1000).toFixed(1)).join(',')} ms`);
     // B's kicks against A's, from the mix start: the first bar separately

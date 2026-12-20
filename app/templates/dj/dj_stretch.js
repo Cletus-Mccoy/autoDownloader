@@ -158,6 +158,9 @@ function djStretchProcessor() {
             } else if (d.type === 'stop') {
                 this.stopAt = Math.max(d.at, this.qNext);
                 reply();
+            } else if (d.type === 'read') {        // a copy of part of the track (tricks: scratches, chops)
+                const a = Math.max(0, Math.floor(d.from)), b = Math.min(this.L, a + Math.max(0, Math.floor(d.n)));
+                reply({ channels: this.src && b > a ? this.src.map(c => c.slice(a, b)) : [], from: a });
             } else if (d.type === 'stats') {
                 reply({ stats: this.stats, trace: this.trace });
             } else if (d.type === 'unload') {
@@ -504,6 +507,9 @@ class StretchDeck {
         return n < this.stopAt ? n / this.sampleRate : NaN;
     }
 
+    // A copy of the track from file second `from`, `seconds` long: Promise of [Float32Array per channel]
+    // (the deck holds the only copy of the track; this is how tricks get at its audio).
+    read(from, seconds) { return this._post({ type: 'read', from: from * this.sampleRate, n: seconds * this.sampleRate }).then(d => d.channels || []); }
     stats() { return this._post({ type: 'stats' }).then(d => d.stats); }
     trace() { return this._post({ type: 'stats' }).then(d => d.trace); }
     connect(...args) { return this.node.connect(...args); }
