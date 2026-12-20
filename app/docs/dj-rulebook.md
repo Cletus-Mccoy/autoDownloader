@@ -114,7 +114,7 @@ that fits the tracks (grid, room, loop region).
 | techno | 64-bar blend, bass swap 32, loop bass 16, loop blend 32, bass swap 16, filter 16, blend 32, bass swap 8, chop 8 | echo throw, reverb wash, cut | none |
 | hard techno | chop 8, bass swap 8, cut on the phrase, chop 16 | cut, echo throw, reverb wash | none |
 | trance | 64-bar blend (also at the peak), blend 32, bass swap 32, bass swap 16, filter 16, loop blend 32, bass swap 8 | reverb wash, echo throw, cut | none |
-| hiphop | bass swap 8, blend 8, loop bass 8, filter 8, cut on the one | scratch-in, echo throw, spinback (first on a lift), brake (on a drop), cut; half the time one of the next two leads instead | scratch-in (25%), spinback on a lift (20%), echo throw (10%) |
+| hiphop | blend 4, bass swap 4, cut on the one, bass swap 8, filter 8, loop bass 8 (a track plays 0.6 of the phase's play target: its best verse and hook) | scratch-in, echo throw, spinback (first on a lift), brake (on a drop), cut; half the time one of the next two leads instead | scratch-in (25%), spinback on a lift (20%), echo throw (10%) |
 | dnb | bass swap 16, bass swap 32, filter 16, blend 16, loop bass 16, bass swap 8 | echo throw, spinback (first on a lift), cut | spinback (rewind) on a lift (15%) |
 | pop | bass swap 8, blend 16, filter 8, cut | echo throw, brake (on a drop), cut, echo-out (calm) | echo throw (10%) |
 | downtempo | blend 32, blend 16, filter 16, bass swap 16, bass swap 8 | reverb wash, echo-out, cut | none |
@@ -205,6 +205,85 @@ hop, a classic DJ move: the jazz track finishes, the beat comes in after it.
   every time (the bass loop also leads a quarter of the time where it fits).
 - Calm phases get longer blends (and the long echo or reverb fades); the peak gets
   shorter swaps and no 64-bar blends (except trance).
+
+## 8b. The transition critic: listening to the placed mix
+
+The rules above say which moves fit a pair; `app/scripts/dj/critic.py` then listens to each
+placed move the way a DJ would, from the two tracks' bar energy, and gives it a score that
+joins the rulebook's order (one place in the order is worth 0.15). Among the placements of
+one move (earlier or later start, another entry) the one that sounds right wins. It hears:
+
+- **Where the outgoing is left.** At the end of a section, never a few bars after its drop
+  or after it came back from a breakdown (-0.6 under 4 bars, -0.3 under 8). The mix-out point
+  itself (`mix_points`) also avoids those phrases. The outgoing must not drop back in from a
+  breakdown inside the mix, nor fall into one while the incoming is still quiet.
+- **Drop on the one.** The incoming's drop lands on bar 0, 8, 16 ... of the mix, best on the
+  swap point or the mix end (+0.15); half a phrase costs 0.15, off the phrase 0.4. The
+  planner also tries entries that put the drop on the mix end.
+- **Phrasing of both decks.** Section boundaries and fills (one or two quiet bars at a
+  phrase end) near the mix must fall on the mix's 8-bar grid. A loud snare-roll bar before a
+  drop moves the drop onto the track's own 8-bar count.
+- **The level you hear.** No hole (both decks quiet), not two full tracks without EQ for 8
+  bars or more, and the incoming has its groove when the outgoing is gone.
+- **An invisible blend.** A blend-type mix should not be heard: the outgoing leaves where it
+  thins out (outro, end of a section). Taking it away mid-groove at full energy costs 0.35
+  (0.1 on the end of a section). A cut or chop must land on the incoming's groove or drop.
+  (A 4-bar hip hop blend is a quick move on the one and is heard on purpose.)
+- **Rapper over rapper.** In vocal styles (hip hop, pop, funk/soul, reggae, latin club, afro)
+  bars where both decks are in their vocal part cost 0.15 each past the first. No vocal
+  analysis yet: the vocal part is everything between intro and outro.
+- **Key.** A clash only under moves that hide it (chop, filter, cut, drop-in, the no-grid moves).
+- **Even bars.** Uneven bar lengths where the decks are locked flam.
+
+`python -m dj.tools.critique --library ... --store ... --plan <id>` prints, per transition of
+a stored plan, the critic's notes on the move as played and what the planner picks now.
+
+### Breakdown moves: using the beatless parts
+
+Techno, house, trance and EDM DJs use the parts without a kick as the place to change
+tracks: nothing to beat-match, so nothing can flam. Found from the bar energy (a run of 4+
+bars without groove, mean under half the loud level, that builds into a drop):
+
+- **drop_in** (1 bar): the outgoing plays its breakdown; on the downbeat where it would
+  drop back in, the incoming starts on its own drop. The outgoing's tail fades over one beat.
+  Engine: the outgoing plays to `start`, the incoming starts at `play_from` (its drop
+  downbeat) at full level at `start`; a cut with a 1-beat fade of the outgoing.
+- **breakdown_swap** (4 bars, 2 in hard techno): four bars into the outgoing's breakdown
+  the two beatless parts cross over (equal-power crossfade over `bars` bars of the outgoing,
+  full range, no EQ), and the incoming builds and drops on its own. `play_from` is the start
+  of the incoming's breakdown or beatless intro; it runs at its own tempo (`tempo`).
+  Keys must be ok or near (pads and vocals are all you hear).
+- **intro layer** (`shape: "intro_layer"` on a blend or bass swap): the outgoing's groove
+  carries the incoming's beatless intro, and the incoming drops exactly on the mix end.
+
+Both new moves need no shared grid (`tempo` = the incoming's), join the style's order at
+place 1 (`BREAKDOWN_PLACE`) only where they can be placed, and the beam search counts them
+as good as beat-matched. An engine without them plays them as a cut on `start` into
+`play_from`, which is already close for a drop-in.
+
+## 8c. Accents inside a track
+
+A DJ does more than transitions: a throw on the last beat of a phrase, a filter dip into the
+next section, a scratch fill in hip hop. `app/scripts/dj/accents.py` gives each planned track
+a list `accents` from a budget per hour per style (techno: about 8 echo throws, 4 EQ kills,
+2 loop rolls an hour; hip hop: 6 scratch fills, 3 vocal chops, 3 throws; house: 3 filter
+dips, 2 throws, 1 vocal chop; none in jazz, classical, rock and the other full-song styles),
+scaled by the phase energy (a calm phase about a third, the peak 1.15). Spacing: never the
+same trick twice in a row (a transition counts), one big trick (scratch, loop roll, vocal
+chop, riser) per 150 s, any two at least 30 s apart, nothing in a track's first 16 bars nor in
+its last 4 before the transition. Positions come from the bar energy: a throw on beat 4 of the
+bar before a section change or after a fill, an EQ kill or filter dip in the bar(s) before a
+groove section, a loop roll (2 bars) or riser (8 bars) into a drop, a scratch fill in the last
+bar of a 16-bar phrase, a vocal chop on the beat before a section starts.
+
+Engine contract (each entry of `track["accents"]`): `name`, `at` (file seconds on the deck's
+own clock), `bar` (index into the track's bars), `beat` (beats into that bar), `beats`
+(length), `big`, and the trick's parameters: `echo_throw` {delay_beats, feedback},
+`filter_dip` {lowpass_hz} (closes over `beats`, opens on the next downbeat), `eq_kill`
+{band: "low"} (off for `beats`, back on the next downbeat), `riser` {hp_to}, `loop_roll`
+{sizes, hp_to, drop_at} (`src_at` = `at`), `scratch` {pattern, sample {at, len}},
+`vocal_chop` {pattern, hook {start, end}}. Names and parameters follow `dj_tricks.js`
+`fromPlan` where it has them. An engine that does not know an accent skips it.
 
 ## 9. The learner's place
 
