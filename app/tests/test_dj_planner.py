@@ -1235,7 +1235,13 @@ def test_a_hard_phase_chops_matched_tracks():
     out, inc = _grooving(breakdown_bar=None), _intro_in(intro_bars=16)
     t = planner.choose_transition(out, inc, explore_allowed=False, hard=True)
     assert t["technique"] in ("chop", "bass_swap", "cut") and t["bars"] <= 16
-    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True)["technique"] == "chop"
+    # the rule's first move; a cut on the phrase leads now and then (rulebook.HARD_CUT_SHARE, from pro sets)
+    keep = random.Random(5)
+    keep.random = lambda: 0.99
+    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True, rng=keep)["technique"] == "chop"
+    cut = random.Random(5)
+    cut.random = lambda: 0.0
+    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True, rng=cut)["technique"] == "cut"
 
 
 # ── set flow: the order is a path a DJ can beat-match ────────────────────

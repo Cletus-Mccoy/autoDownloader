@@ -10,7 +10,7 @@ moves on the tracks (grids, intros, loops) and asks the learner.
 import bisect
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 STYLES = ("house", "disco", "funk_soul", "techno", "hard_techno", "trance", "hiphop", "dnb", "afro", "latin_club",
           "reggae", "pop", "rock", "metal_punk", "country", "latin_live", "downtempo", "ambient", "jazz", "classical",
@@ -765,3 +765,63 @@ def fx_for(technique):
     """The engine's FX parameters for a technique, or None."""
     fx = FX.get(technique)
     return dict(fx) if fx else None
+
+
+# ── learned from pro sets ───────────────────────────────────────────────
+# Measured 2026-12-20 on recorded sets (method, numbers and doubts:
+# app/docs/dj-pro-reference.md). Only the knowledge lives here, never audio or
+# per-set data. Shares are of measured transitions; minutes are how long one track
+# is heard (from the end of one mix to the end of the next).
+PRO = {
+    # hardcore: Thunderdome 25 years mix (DJ Promo), 55 min, 38 tracks found, 21 transitions measured
+    "hardcore": {"tracks_per_hour": 40, "play_minutes": (0.6, 1.0, 1.4), "mix_bars": (1, 1, 17),
+                 "cut": 0.52, "bass_swap": 0.33, "filter": 0.10, "blend": 0.05, "breakdown": 0.29,
+                 "swap_on_phrase": 0.73, "downbeat_kept": 0.76, "tempo_gap_over_3pct": 0.56},
+    # industrial techno: Brutalismus 3000 reworked live set, 13 min, 5 transitions (few: a hint, not a rule)
+    "industrial": {"tracks_per_hour": 23, "play_minutes": (1.0, 1.7, 3.2), "mix_bars": (1, 1, 9),
+                   "cut": 0.6, "bass_swap": 0.4, "breakdown": 0.6, "downbeat_kept": 1.0, "tempo_gap_over_3pct": 0.25},
+    # techno: DJ Rush live at Awakenings 2018, 102 min at 134.3-134.8 BPM, 31 changes found (a lower
+    # bound: long stretches hide changes), 19 measured. One DJ, known for fast Chicago-style cutting.
+    "techno": {"tracks_per_hour": 18, "play_minutes": (0.6, 1.9, 4.6), "mix_bars": (1, 2, 17),
+               "cut": 0.47, "bass_swap": 0.21, "filter": 0.16, "blend": 0.16, "breakdown": 0.27,
+               "long_mix_17_32": 0.26, "mix_end_on_phrase": 0.69, "downbeat_kept": 0.89, "tempo_gap_over_3pct": 0.0},
+}
+# Beat-match tightness heard in the pro overlaps: the kick attacks in a mix are
+# spread no more than in either track alone plus about 3 ms (RMS: techno 5.3 against
+# 4.4 ms, hardcore 7.0 against 6.3), and no flam shows in 14 of 17 measured overlaps
+# (the measurement resolves 3 ms; the three were 27-35 ms, layered or loose).
+# The player's target: under this many ms heard offset between the two kicks.
+PRO_KICK_SPREAD_MS = 3.0
+BEAT_MATCH_TARGET_MS = 5.0
+# Hard techno and hardcore DJs make a tempo step above this by a cut on the one,
+# not by bending one track to the other (56% of the hardcore steps were over 3%).
+# Not applied to the moves yet: the set-flow search still counts a cut as unmatched
+# and would then trade the hottest peak tracks for close tempos (see the reference).
+HARD_MATCH_GAP = LONG_GAP
+# Share of hard-techno transitions where a cut on the phrase leads even though a
+# beat-matched move fits (pros: half of the hardcore mixes; kept lower because a
+# planned cut cannot yet hear the drop it lands on).
+HARD_CUT_SHARE = 0.3
+
+
+def _pro_hard_techno(style):
+    # long bass swaps: a third of the hardcore mixes and 40% of the industrial ones run
+    # 9-33 bars, most of them over a breakdown of one of the two tracks
+    moves = style.moves + (_m("bass_swap", 16, min_conf=LOW_CONF), _m("bass_swap", 32, unless=("peak",)))
+    accents = style.accents + ((_m("cut", 1, unless=("calm",)), HARD_CUT_SHARE),)
+    return replace(style, moves=moves, accents=accents, lengths=(8, 32))
+
+
+RULEBOOK["hard_techno"] = _pro_hard_techno(RULEBOOK["hard_techno"])
+
+# Techno at the peak: the pro cut on the one about half the time and otherwise blended
+# long (a quarter of the mixes 17-32 bars, few of 5-8). A cut on the phrase leads this
+# share of peak transitions; outside the peak techno keeps its long blends only.
+TECHNO_PEAK_CUT_SHARE = 0.25
+RULEBOOK["techno"] = replace(RULEBOOK["techno"], accents=RULEBOOK["techno"].accents + (
+    (_m("cut", 1, when=("peak",)), TECHNO_PEAK_CUT_SHARE),))
+
+
+def pro_reference(style):
+    """The measured pro numbers for a style ('hardcore', 'industrial', 'techno'), or None."""
+    return PRO.get(style)

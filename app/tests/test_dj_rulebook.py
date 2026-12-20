@@ -152,7 +152,8 @@ def test_fallbacks_and_accents():
 
 
 def test_lengths_and_tags():
-    assert rulebook.clamp_length("hard_techno", 64) == 16 and rulebook.clamp_length("house", 8) == 8
+    # hard techno reaches 32 bars since the pro sets (long bass swaps over a breakdown), never 64
+    assert rulebook.clamp_length("hard_techno", 64) == 32 and rulebook.clamp_length("house", 8) == 8
     assert rulebook.clamp_length("trance", 8) == 16
     tags = rulebook.tags_for(phase_energy=0.2, energy_step=0.3, room_bars=64, intro_bars=16, gap=1.0, direct=1.0)
     assert tags == {"calm", "energy_up", "long_room", "intro"}
@@ -464,3 +465,24 @@ def test_recorded_sets_are_not_tracks():
                   "Live Forever", "Mixed Emotions", "Club Mix"):
         assert not rulebook.is_dj_mix(title, "Techno", 480), title
     assert not rulebook.is_dj_mix("Song", "Set rock", 240)
+
+
+def test_hard_techno_follows_the_pro_sets():
+    """Hardcore and industrial pros (app/docs/dj-pro-reference.md): cuts on the phrase now
+    and then, long bass swaps over breakdowns."""
+    same = Situation(gap=1.0, direct=1.0)
+    techs = _techs("hard_techno", gap=1.0, direct=1.0)
+    assert techs[:2] == ["chop", "bass_swap"] and ("bass_swap", 32) in rulebook.moves("hard_techno", same)
+    assert ("bass_swap", 32) not in rulebook.moves("hard_techno", Situation(tags=frozenset({"peak"})))
+    assert ("bass_swap", 32) not in rulebook.moves("hard_techno", Situation(gap=4.5, direct=4.5))  # 32 bars: within 3%
+    assert ("cut", 1, rulebook.HARD_CUT_SHARE) in rulebook.accents("hard_techno", same)
+    assert rulebook.accents("hard_techno", Situation(tags=frozenset({"calm"}))) == []
+    assert rulebook.BEAT_MATCH_TARGET_MS <= 5 and rulebook.PRO_KICK_SPREAD_MS < rulebook.BEAT_MATCH_TARGET_MS
+    assert rulebook.pro_reference("hardcore")["cut"] > 0.4 and rulebook.pro_reference("house") is None
+
+
+def test_techno_cuts_on_the_phrase_at_the_peak_only():
+    peak = Situation(tags=frozenset({"peak"}))
+    assert ("cut", 1, rulebook.TECHNO_PEAK_CUT_SHARE) in rulebook.accents("techno", peak)
+    assert rulebook.accents("techno", Situation()) == []
+    assert rulebook.pro_reference("techno")["tempo_gap_over_3pct"] == 0.0

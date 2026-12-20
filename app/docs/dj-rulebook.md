@@ -174,6 +174,31 @@ two floating styles the gentler one (the longer pause) decides. Between club sty
 more cut-minded side decides (hip hop into house is mixed the hip hop way). Jazz into hip
 hop, a classic DJ move: the jazz track finishes, the beat comes in after it.
 
+## 6c. Checked against pro sets
+
+Three recorded sets were measured transition by transition (DJ Rush at Awakenings 2018,
+techno; DJ Promo's Thunderdome 25 years mix, hardcore; Brutalismus 3000's reworked live set,
+industrial). The numbers, the method and what is still apart are in
+[dj-pro-reference.md](dj-pro-reference.md); the rulebook keeps them in `PRO`. What changed:
+
+- **Pros cut or blend long, rarely in between.** About half the transitions in all three sets
+  are cuts on the one (into the incoming's groove, the downbeat kept); a quarter to a third
+  are 17-32 bar blends or bass swaps, mostly over a breakdown; 8-bar mixes are rare (5%).
+  So hard techno now leads with a cut on the phrase in 30% of transitions (`HARD_CUT_SHARE`,
+  chops stay first: the owner asked for short in/out cutting), and gets 16- and 32-bar bass
+  swaps (lengths up to 32). Techno leads with a cut in 25% of peak transitions
+  (`TECHNO_PEAK_CUT_SHARE`); elsewhere it keeps its long blends.
+- **Tempo.** The techno set held one tempo for 100 minutes (134.3 to 134.8 BPM). The hardcore
+  mix jumped tempo at more than half its changes (3-20%), always with a cut, never a bend.
+- **Beat matching.** In the pro overlaps the two kicks are as tight as one: about 3 ms of
+  extra spread (`PRO_KICK_SPREAD_MS`) and no flam in 14 of 17. The player's target is under
+  5 ms heard offset (`BEAT_MATCH_TARGET_MS`).
+- **A DJ set is not a track.** Recorded sets and mixtapes stay out of the pool
+  (`is_dj_mix`: over 20 minutes, or named as a set, live set, mixtape or megamix, or in a set
+  folder such as "Setjes in de mix").
+
+No pro reference yet for house, minimal, disco or the other styles.
+
 ## 7. Effects and when not to use them
 
 - **Echo throw**: a beat-synced delay (3/4 beat, medium feedback) on the outgoing's last
