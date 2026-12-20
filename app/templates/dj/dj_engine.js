@@ -343,6 +343,19 @@ function heardOffset(a, b, beats, maxShift, sr = 48000) {
     return best;
 }
 
+/** The earliest time from which the lock error in `log` ([time, s]) up to
+ * t1 stayed within ERR_STEADY (-Infinity without entries). */
+function steadySince(log, t1) {
+    let lo = Infinity, hi = -Infinity;
+    for (let i = (log || []).length - 1; i >= 0; i--) {
+        const [te, e] = log[i];
+        if (te > t1) continue;
+        lo = Math.min(lo, e); hi = Math.max(hi, e);
+        if (hi - lo > ERR_STEADY) return te + 1e-6;
+    }
+    return -Infinity;
+}
+
 /** The lock's mean error over context times t0..t1 from `log` ([time, s]
  * entries): 0 without entries, null when it moved more than ERR_STEADY there
  * (a heard offset measured over a moving deck is a smear of offsets). */
@@ -1043,6 +1056,7 @@ class DJEngine {
      * correlates, or the track's lock still moved it there (`errLog`, [time,
      * s]: a moving deck smears the offset). */
     headVsTrack(d, from, t, errLog) {
+        from = Math.max(from, steadySince(errLog, t));
         const h = d.head, sr = this.ctx.sampleRate, search = Math.round(HEAR_SEARCH * sr);
         const f0 = Math.max(d.ring.start, Math.round(from * sr) - search), f1 = Math.min(d.ring.end, Math.round(t * sr));
         if (f1 - f0 < 0.8 * sr) return null;
@@ -1163,7 +1177,8 @@ class DJEngine {
         if (!cur.ring || !nxt.ring || h.length < 2) return;
         tw.hearNext = t + HEAR_STEP;
         const search = Math.round(HEAR_SEARCH * sr), last = h[h.length - 1][0];
-        const from = Math.max(h[0][0], nxt.settleUntil, last - HEAR_WINDOW, tw.audioStepAt != null ? tw.audioStepAt + HEAR_SETTLE : -Infinity);
+        // only the stretch since the lock last moved the deck (it settles within the pre-roll; a window over its move would be refused)
+        const from = Math.max(h[0][0], nxt.settleUntil, last - HEAR_WINDOW, tw.audioStepAt != null ? tw.audioStepAt + HEAR_SETTLE : -Infinity, steadySince(tw.errLog, last));
         const f0 = Math.max(cur.ring.start, nxt.ring.start, Math.round(from * sr) - search);
         const f1 = Math.min(cur.ring.end, nxt.ring.end, Math.round(last * sr) + search);
         if (f1 - f0 < 0.8 * sr) return;
