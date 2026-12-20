@@ -81,6 +81,12 @@ const CSS = `
 #dj-vis.fs .djv-stage{cursor:zoom-out}
 `;
 
+// Post effects over the whole picture, picked per scene by the director (switchScene): at most two at once in
+// Upgraded, only a whisper of grain or bloom in Flow, none in Classic. Values are the full strength (0..1).
+const POST_FX = ['quad', 'kal', 'hue', 'bloom', 'vhs', 'edge', 'poster', 'grain', 'vig'];
+const POST_FULL = { quad: 1, kal: 1, hue: 1, bloom: 0.8, vhs: 0.8, edge: 0.85, poster: 0.7, grain: 0.6, vig: 0.8 };
+const POST_GEOMETRIC = ['quad', 'kal'];
+
 class Visual {
     constructor(engine, opts) {
         this.engine = engine;
@@ -100,8 +106,9 @@ class Visual {
         // the director (chooseLook): level, scene, transition, effects
         this.vlevel = 'classic'; this.vbeat = 0; this.lastGridBeat = NaN; this.barsSince = 0; this.hold = 16; this.prevMix = 0;
         this.sceneA = 0; this.seedA = Math.random(); this.tr = null; this.nextAsked = false;
-        this.fx = { fb: 0.3, zoom: 1.004, rot: 0.002, chroma: 0, flash: 0, glitch: 0, mirror: false, speed: 0.7 };
-        this.fxTarget = Object.assign({}, this.fx); this.hueShift = 0; this.hueShiftTarget = 0; this.punch = 0;
+        this.fx = { fb: 0.3, zoom: 1.004, rot: 0.002, chroma: 0, flash: 0, glitch: 0, mirror: false, speed: 0.7, kalN: 6, hueRot: 0 };
+        for (const k of POST_FX) this.fx[k] = 0;
+        this.fxTarget = Object.assign({}, this.fx); this.hueCycle = 0; this.hueShift = 0; this.hueShiftTarget = 0; this.punch = 0;
         this.load();
         this.build();
         document.addEventListener('visibilitychange', () => this.wake());
@@ -380,7 +387,11 @@ class Visual {
         if (!scenes.length) return;
         const from = this.tr ? this.tr.to : this.sceneA;
         if (this.tr) { this.sceneA = this.tr.to; this.seedA = this.tr.seed; }   // a change during a change: carry on from the newer scene
-        let pick = scenes[Math.floor(Math.random() * scenes.length)].index;
+        // Lean on the energy: scenes made for about this energy are likelier, any can come.
+        const e = this.eSm, weights = scenes.map(sc => 0.15 + Math.exp(-Math.pow((sc.energy == null ? 0.5 : sc.energy) - e, 2) / 0.06));
+        let r = Math.random() * weights.reduce((a, b) => a + b, 0), k = 0;
+        while (k < scenes.length - 1 && (r -= weights[k]) > 0) k++;
+        let pick = scenes[k].index;
         if (pick === from && scenes.length > 1) pick = scenes[(scenes.findIndex(sc => sc.index === pick) + 1) % scenes.length].index;
         const upgraded = level === 'upgraded';
         const type = upgraded ? (Math.random() < 0.12 ? 0 : 1 + Math.floor(Math.random() * (this.glx.transitions.length - 1))) : 0;
@@ -396,6 +407,21 @@ class Visual {
             t.mirror = Math.random() < 0.2; t.speed = 0.9 + 0.6 * this.eSm;
         } else {
             t.fb = 0.3; t.zoom = 1.004; t.rot = 0.002; t.mirror = false; t.speed = 0.55 + 0.3 * this.eSm;
+        }
+        // post effects: none, one or two in Upgraded (never both mirror-kinds), a faint grain or glow in Flow
+        for (const k of POST_FX) t[k] = 0;
+        if (upgraded) {
+            const r = Math.random(), n = r < 0.3 ? 0 : r < 0.75 ? 1 : 2, chosen = [];
+            while (chosen.length < n) {
+                const k = POST_FX[Math.floor(Math.random() * POST_FX.length)];
+                if (chosen.includes(k) || (POST_GEOMETRIC.includes(k) && chosen.some(c => POST_GEOMETRIC.includes(c)))) continue;
+                chosen.push(k);
+            }
+            for (const k of chosen) t[k] = POST_FULL[k] * (0.7 + 0.3 * Math.random());
+            if (t.kal) t.kalN = [4, 6, 8][Math.floor(Math.random() * 3)];
+            if (t.quad || t.kal) t.mirror = false;
+        } else if (Math.random() < 0.4) {
+            t[Math.random() < 0.5 ? 'grain' : 'bloom'] = 0.25;
         }
     }
 
@@ -458,6 +484,16 @@ class Visual {
         const ke = 1 - Math.exp(-dt * 2);
         for (const k of ['fb', 'zoom', 'rot', 'speed']) f[k] += (t[k] - f[k]) * ke;
         f.mirror = t.mirror && up;
+        // post effects ease in and out; Flow keeps only faint grain/bloom, Classic none
+        const flow = level === 'flow';
+        for (const k of POST_FX) {
+            const goal = up ? t[k] : flow && (k === 'grain' || k === 'bloom') ? Math.min(t[k], 0.3) : 0;
+            f[k] += (goal - f[k]) * ke;
+            if (f[k] < 0.002 && goal === 0) f[k] = 0;
+        }
+        if (f.kal < 0.02) f.kalN = t.kalN || 6;     // segments change only while the kaleidoscope is off
+        if (newBar && f.hue > 0.01) this.hueCycle += (Math.random() < 0.75 ? 1 : -1) / 6;
+        f.hueRot += (this.hueCycle * 2 * Math.PI - f.hueRot) * (1 - Math.exp(-dt * 3));
         const e = this.eSm;
         f.chroma = up ? 0.003 + 0.014 * (this.pulse || 0) * (0.4 + e) : 0;
         f.flash = up && e > 0.55 ? 0.12 * (this.barFlash || 0) : 0;
@@ -483,6 +519,7 @@ class Visual {
         Object.assign(this.debug, {
             weights: Object.assign({}, this.weights), level, scene: name,
             transition: this.tr && this.glx ? this.glx.transitions[this.tr.type] : null, vbeat: this.vbeat,
+            post: POST_FX.filter(k => f[k] > 0.05),
         });
     }
 
@@ -499,7 +536,9 @@ class Visual {
         this.glx.render({
             a: this.sceneA, seedA: this.seedA, b: tr ? tr.to : null, seedB: tr ? tr.seed : 0,
             prog: tr ? tr.prog || 0 : 0, trans: tr ? tr.type : 0, transSeed: tr ? tr.typeSeed : 0,
-            fx: { fb: f.fb, zoom: this.zoomNow || f.zoom, rot: f.rot, chroma: f.chroma, flash: f.flash, glitch: f.glitch, mirror: f.mirror },
+            fx: { fb: f.fb, zoom: this.zoomNow || f.zoom, rot: f.rot, chroma: f.chroma, flash: f.flash, glitch: f.glitch, mirror: f.mirror,
+                  quad: f.quad, kal: f.kal, kalN: f.kalN, hue: f.hue, hueRot: f.hueRot, bloom: f.bloom, vhs: f.vhs, edge: f.edge,
+                  poster: f.poster, grain: f.grain, vig: f.vig },
             music: {
                 time: ((performance.now() - this.time0) / 1000) % 1000, beat: this.beatPos || 0, pulse: this.pulse || 0, bar: this.barFlash || 0,
                 bass: this.bass || 0, mid: this.mid || 0, high: this.high || 0, level: this.level || 0,
