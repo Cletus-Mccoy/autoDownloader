@@ -401,6 +401,27 @@ function lockChecks(name, r) {
     ok(ev0.every(e => e.type === 'set'), 'first point sets every knob');
 })();
 
+// ── breakdown moves (rulebook 8b): drop_in, breakdown_swap ───────────────
+{
+    ok(C.TECHNIQUES.indexOf('drop_in') >= 0 && C.TECHNIQUES.indexOf('breakdown_swap') >= 0 && C.isSegueLike('drop_in') && C.isSegueLike('breakdown_swap') && !C.isSegueLike('blend'), 'breakdown moves: known, run on the clock like a segue');
+    const d = C.repairTransition({ technique: 'drop_in', bars: 1, tempo: 140 }, 128, 140);
+    ok(d.technique === 'drop_in' && d.bars === 1 && d.tempo === 140, `drop_in: one bar at the incoming tempo (${JSON.stringify(d)})`);
+    const b = C.repairTransition({ technique: 'breakdown_swap', bars: 2, tempo: 150 }, 128, 150);
+    ok(b.technique === 'breakdown_swap' && b.bars === 2, `breakdown_swap: keeps its bars, no shared tempo needed (${JSON.stringify(b)})`);
+    ok(C.repairTransition({ technique: 'breakdown_swap', tempo: 175 }, 128, 175).bars === 4, 'breakdown_swap: 4 bars by default');
+    ok(C.skipTransition({ technique: 'drop_in', bars: 1 }).technique === 'cut', 'drop_in: a skip cuts');
+    const oG = C.normalizeGrid({ bpm: 120, beats: Array.from({ length: 400 }, (_, i) => 0.5 + i * 0.5), downbeats: Array.from({ length: 100 }, (_, i) => 0.5 + i * 2), duration: 210 }, { track_id: 1 });
+    const iG = C.normalizeGrid({ bpm: 140, beats: Array.from({ length: 400 }, (_, i) => 0.3 + i * 60 / 140), downbeats: Array.from({ length: 100 }, (_, i) => 0.3 + i * 240 / 140), duration: 200 }, { track_id: 2 });
+    const wd = C.transitionWindow({ track_id: 1, mix_out: 96.5, transition: { technique: 'drop_in', bars: 1, tempo: 140 } }, oG, { track_id: 2, play_from: 55.157 }, iG);
+    ok(wd.technique === 'drop_in' && wd.inFull === true && wd.rateIn === 1 && wd.rateOut === 1 && wd.startOut === 96.5 && Math.abs(wd.startIn - 55.157) < 1e-9, `drop_in window: out to its re-entry, in from its drop, own tempos (${wd.technique} ${wd.startOut} ${wd.startIn})`);
+    near(wd.overlap, 0.5, 1e-9, 'drop_in: the outgoing fades over one beat');
+    const ws = C.transitionWindow({ track_id: 1, mix_out: 80.5, transition: { technique: 'breakdown_swap', bars: 4, tempo: 140 } }, oG, { track_id: 2, play_from: 10 }, iG);
+    ok(ws.technique === 'breakdown_swap' && !ws.inFull && ws.points.length === 0, 'breakdown_swap window: no grid points, an equal-power crossfade');
+    near(ws.overlap, 8, 1e-9, 'breakdown_swap: crossfade over 4 bars of the outgoing');
+    near(ws.endOut, 88.5, 1e-9, 'breakdown_swap: the outgoing ends with the crossfade');
+    ok(/drop-in/.test(C.describeTransition({ technique: 'drop_in', bars: 1, tempo: 140 })), 'drop_in: has a name');
+}
+
 // ── segue: full songs, no beat grid ──────────────────────────────────────
 (() => {
     ok(C.TECHNIQUES.indexOf('segue') >= 0 && C.TECHNIQUE_NAMES.segue && C.describeTransition({ bars: 0, technique: 'segue', tempo: 90 }).indexOf(C.TECHNIQUE_NAMES.segue) >= 0, 'segue: known, has a name');

@@ -1199,7 +1199,7 @@ class DJEngine {
         const minPos = posA + (PREROLL + 0.5) * cur.rate;
         const make = () => C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, o);
         let tw = make();
-        if (tw.startOut < minPos && tw.technique !== 'segue') { o.startOut = C.skipPoint(cur.grid, minPos); tw = make(); }
+        if (tw.startOut < minPos && !C.isSegueLike(tw.technique)) { o.startOut = C.skipPoint(cur.grid, minPos); tw = make(); }
         const old = this.tw;
         // The incoming deck already runs, muted and locked (pre-roll): when the
         // mix moves N bars, its entry moves N bars too, so it stays where it is
@@ -1245,7 +1245,7 @@ class DJEngine {
         cur.sample(t); nxt.sample(t);
         const posA = cur.pos(t);
         // (a file that played to its end is paused too: a segue or a mix that runs past it goes on)
-        if ((cur.el.paused && !(cur.el.ended && tw && (tw.technique === 'segue' || tw.endedAt != null))) || !cur.started) { this.state(); return; }
+        if ((cur.el.paused && !(cur.el.ended && tw && (C.isSegueLike(tw.technique) || tw.endedAt != null))) || !cur.started) { this.state(); return; }
         cur.remember(t);
         cur.measureLag(t, this.ctx.sampleRate);
         if (cur.head) this.headSolo(t);
@@ -1272,7 +1272,7 @@ class DJEngine {
             return;
         }
 
-        if (tw.technique === 'segue') { this.segueTick(t, posA); this.state(); return; }
+        if (C.isSegueLike(tw.technique)) { this.segueTick(t, posA); this.state(); return; }
         if (tw.endedAt != null && !tw.virtual) { if (t >= tw.finishAt) this.finishTransition(t); this.state(); return; }   // the outgoing file ended mid-mix
         const toMix = (tw.startOut - posA) / cur.rate;
         if (!nxt.started && toMix <= PREROLL) {
@@ -2122,7 +2122,7 @@ class DJEngine {
             done.add(i);
             const tw = this.tw;
             if (this.inTransition || (tw && a.at > tw.startOut - 1)) continue;   // the mix owns the deck
-            this.perform(a.trick || a.name, when, a.params || {}, cur);
+            this.perform(a.trick || a.name, when, a.params || a, cur);   // the critic's accents carry their parameters on the entry itself
         }
     }
 
@@ -2138,7 +2138,7 @@ class DJEngine {
         if (k < 0 || k + bars < 0 || k + bars >= db.length) return null;
         const from = db[k], to = db[k + bars];
         const tw = this.tw;
-        if (tw && tw.technique !== 'segue' && to > tw.startOut - PREROLL * d.rate - 4 * 60 / (d.grid.bpm || 120)) return null;   // the mix comes first
+        if (tw && !C.isSegueLike(tw.technique) && to > tw.startOut - PREROLL * d.rate - 4 * 60 / (d.grid.bpm || 120)) return null;   // the mix comes first
         const when = t + (from - now) / d.rate;
         const at = d.el.seekAt(when, to);
         if (at === false) return null;
@@ -2226,7 +2226,7 @@ class DJEngine {
     onDeckEnded(d) {
         if (this.mode !== 'playing' || d !== this.cur) return;
         const t = this.ctx.currentTime, tw = this.tw;
-        if (tw && tw.technique === 'segue') { tw.segue = tw.segue || { state: 'wait' }; tw.segue.endedAt = t; return; }   // segueTick goes on
+        if (tw && C.isSegueLike(tw.technique)) { tw.segue = tw.segue || { state: 'wait' }; tw.segue.endedAt = t; return; }   // segueTick goes on
         // a cut or an FX whose mix point is (about) the file end: the mix still comes, on the grid
         const atEnd = tw && !this.inTransition && this.nxt.started && (tw.technique === 'cut' || C.isFx(tw.technique)) && (tw.startOut - d.pos(t)) / d.rate <= END_LEFT;
         if (tw && !tw.rescue && (this.inTransition || atEnd)) return this.endedMidMix(t);
@@ -2285,9 +2285,10 @@ class DJEngine {
         const ended = sg.endedAt != null || cur.el.ended || cur.el.currentTime >= (cur.el.duration || Infinity) - 0.02;
         if (sg.state === 'wait' && (posA >= tw.startOut - (LEAD + 0.02) * cur.rate || ended)) {
             this.inTransition = true; tw.startedEvent = true;
-            this.emit('transition_start', { track_id: cur.entry.track_id, next_track_id: nxt.entry.track_id, technique: 'segue', bars: tw.bars, position: posA });
+            this.emit('transition_start', { track_id: cur.entry.track_id, next_track_id: nxt.entry.track_id, technique: tw.technique, bars: tw.bars, position: posA });
             if (tw.bars > 0 && !ended) {
                 const tIn = t + Math.max(LEAD, (tw.startOut - posA) / cur.rate), n = Math.max(16, Math.ceil(tw.overlap * 200)), g = C.segueCurves(n);
+                if (tw.inFull) g.in = new Float32Array(n).fill(1);   // drop-in: the incoming lands on its drop at full level
                 for (const [d, c] of [[cur, g.out], [nxt, g.in]]) { holdAt(d.params.fader, t); d.params.fader.setValueAtTime(d === cur ? d.params.fader.value : 0, tIn - 0.001); d.params.fader.setValueCurveAtTime(c, tIn, tw.overlap); }
                 Object.assign(sg, { state: 'xfade', tIn, until: tIn + tw.overlap });
                 this.segueStart(t, tIn);
