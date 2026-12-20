@@ -723,3 +723,75 @@ def test_chop_is_a_valid_technique_without_an_overlap_part():
     b = {"bpm": 140, "camelot": "3B", "replay_gain": -8, "bar_energy": [1.0] * 64, "downbeats": [i * 1.7 for i in range(64)], "mix_in": 0.0}
     r = learning.check_transition(a, b, technique="chop", bars=8)
     assert "overlap" not in r["parts"]
+
+
+# ── evidence from outside the user's own sets (dj/sets.py) ──────────────
+def _ext(kind, key, value=1.0, weight=0.5, **kw):
+    return {"kind": kind, "key": key, "value": value, "weight": weight, "at": NOW - 100, **kw}
+
+
+def test_external_evidence_is_validated_and_stores_nothing_on_error(tmp_path):
+    learner = Learner(str(tmp_path / "dj.db"))
+    for bad in (_ext("pair", "1-2"), _ext("track", "abc"), _ext("mood", "x"), _ext("pair", "1>2", value=2),
+                _ext("pair", "1>2", weight=0), _ext("length", "a|b|c", value=200), "nope"):
+        with pytest.raises(ValueError):
+            learner.add_external_evidence("mix:x", [_ext("pair", "3>4"), bad], now=NOW)
+    with pytest.raises(ValueError):
+        learner.add_external_evidence("", [], now=NOW)
+    assert learner.external_sources() == {}
+
+
+def test_external_evidence_counts_less_than_the_user_and_replaces_per_source(tmp_path):
+    path = str(tmp_path / "dj.db")
+    learner = Learner(path)
+    assert learner.add_external_evidence("mix:a", [_ext("pair", "1>2", weight=50)], now=NOW) == 1
+    learner.rebuild(now=NOW)
+    capped = learner.pair_score(1, 2)
+    assert capped == pytest.approx(learning.W_EXTERNAL_MAX / (learning.W_EXTERNAL_MAX + learning.PRIOR_PAIR), abs=1e-3)
+    learner.add_external_evidence("mix:a", [_ext("pair", "1>2", weight=50)], now=NOW)    # same mix again
+    learner.rebuild(now=NOW)
+    assert learner.pair_score(1, 2) == capped
+    learner.add_events([_ev(type="feedback", track_id=1, next_track_id=2, value="bad")])
+    learner.rebuild(now=NOW)
+    assert learner.pair_score(1, 2) < 0                                                   # the user wins
+    learner.add_external_evidence("mix:a", [], now=NOW)                                  # removes the source
+    assert learner.external_sources() == {}
+
+
+def test_external_evidence_changes_nothing_when_absent(tmp_path):
+    a, b = Learner(str(tmp_path / "a.db")), Learner(str(tmp_path / "b.db"))
+    events = [_ev(type="feedback", track_id=1, next_track_id=2, value="good"), _ev(type="skip", track_id=3)]
+    a.add_events(events)
+    b.add_events(events)
+    b.add_external_evidence("mix:empty", [], now=NOW)
+    a.rebuild(now=NOW)
+    b.rebuild(now=NOW)
+    assert (a.pair_score(1, 2), a.track_score(3)) == (b.pair_score(1, 2), b.track_score(3))
+
+
+def test_external_evidence_counts_from_the_next_rebuild(tmp_path):
+    path = str(tmp_path / "dj.db")
+    learner = Learner(path)
+    learner.rebuild(now=NOW)
+    learner.add_external_evidence("mix:b", [_ext("pair", "5>6")], now=NOW)
+    assert Learner(path).pair_score(5, 6) == 0.0        # reading never rebuilds
+    learner.rebuild(now=NOW)
+    assert Learner(path).pair_score(5, 6) > 0
+
+
+def test_transition_lengths_back_off(tmp_path):
+    learner = Learner(str(tmp_path / "dj.db"))
+    assert NeutralLearner().transition_lengths("House", 124)["count"] == 0
+    assert learner.transition_lengths()["level"] is None
+    items = [_ext("length", "House|120-130|blend", value=v, weight=1.0) for v in (16, 32, 30)]
+    items += [_ext("length", "House|120-130|bass_swap", value=8, weight=1.0),
+              _ext("length", "Techno|130-140|cut", value=0, weight=1.0)]
+    learner.add_external_evidence("mix:c", items, now=NOW)
+    exact = learner.transition_lengths("House", 125)
+    assert exact["level"] == "playlist+bpm" and exact["count"] == 4 and exact["median_bars"] == 16
+    assert exact["bars"] == {"8": 0.25, "16": 0.25, "32": 0.5}
+    assert exact["techniques"] == {"bass_swap": 0.25, "blend": 0.75}
+    assert learner.transition_lengths("Techno", 135)["level"] == "all"                   # only 1 techno row
+    assert learner.transition_lengths(bpm=125)["level"] == "bpm"
+    assert learning.bpm_band(124) == "120-130" and learning.bpm_band(None) == "?"
+    assert learning.bar_bucket(0.4) == 0 and learning.bar_bucket(5.8) == 8

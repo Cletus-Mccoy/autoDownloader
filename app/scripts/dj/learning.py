@@ -89,6 +89,18 @@ CREATE TABLE IF NOT EXISTS dj_state (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS dj_external (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    source   TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    key      TEXT NOT NULL,
+    value    REAL NOT NULL,
+    weight   REAL NOT NULL,
+    at       REAL NOT NULL,
+    reason   TEXT NOT NULL,
+    added_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dj_external_source ON dj_external (source);
 """
 
 # "error": a track the player could not play (broken stream). Stored for the
@@ -118,6 +130,13 @@ W_SAID = 3.0
 W_NOTE = 0.8 * W_SAID           # a written note with a clear verdict: almost a good/bad press
 NOTE_TAG_MIN = 3                # notes with the same tag and technique before the summary mentions it
 W_SELF_CHECK = 1.0
+
+# Evidence from outside the user's own sets (transitions found in other DJs' mixes,
+# dj/sets.py). Capped well below W_SAID: someone else's taste never outvotes his.
+W_EXTERNAL_MAX = 1.0
+EXTERNAL_KINDS = ("track", "pair", "technique", "length")
+MAX_EXTERNAL_ITEMS = 5000
+MIN_LENGTH_SAMPLES = 3
 
 _WORD = re.compile(r"[a-z0-9]+")
 _STOP = {"the", "and", "with", "for", "from", "end", "start", "around", "some", "set", "music",
@@ -313,6 +332,46 @@ def context_keys(technique, context=None):
     return keys
 
 
+def bpm_band(bpm):
+    """124 -> '120-130'; None -> '?'."""
+    if isinstance(bpm, bool) or not isinstance(bpm, (int, float)) or not math.isfinite(bpm) or bpm <= 0:
+        return "?"
+    low = int(bpm // 10 * 10)
+    return f"{low}-{low + 10}"
+
+
+def bar_bucket(bars):
+    """Overlap length to the nearest planner size: 0 (a cut), 1, 2, 4, 8, 16, 32 or 64 bars."""
+    if bars is None or bars < 1:
+        return 0
+    return min((1, 2, 4, 8, 16, 32, 64), key=lambda b: abs(math.log2(b) - math.log2(bars)))
+
+
+def validate_external(item, now):
+    """One external evidence item -> (clean dict, None) or (None, reason)."""
+    if not isinstance(item, dict):
+        return None, "an item must be an object"
+    kind, key = item.get("kind"), item.get("key")
+    if kind not in EXTERNAL_KINDS:
+        return None, f"kind must be one of {', '.join(EXTERNAL_KINDS)}"
+    if not isinstance(key, str) or not key or len(key) > MAX_TEXT:
+        return None, "key must be a short string"
+    if kind == "pair" and not re.fullmatch(r"\d+>\d+", key):
+        return None, "a pair key is 'from_id>to_id'"
+    if kind == "track" and not key.isdigit():
+        return None, "a track key is a track id"
+    value = _num(item.get("value"), 0, 128) if kind == "length" else _num(item.get("value"), -1, 1)
+    if value is None:
+        return None, "value must be bars 0..128 for length, -1..1 otherwise"
+    weight = _num(item.get("weight"), 0, 1e6)
+    if not weight:
+        return None, "weight must be a positive number"
+    at = _num(item.get("at"), 1.5e9, now + 86400) if item.get("at") is not None else None
+    reason = str(item.get("reason") or "external evidence")[:MAX_TEXT]
+    return {"kind": kind, "key": key, "value": value, "weight": min(weight, W_EXTERNAL_MAX),
+            "at": at if at is not None else now, "reason": reason}, None
+
+
 def words(text):
     """Event kind words: 'BBQ with friends' -> ['bbq', 'friends']."""
     return sorted({w for w in _WORD.findall(str(text or "").lower()) if len(w) >= 3 and w not in _STOP})
@@ -460,6 +519,86 @@ class Learner(NeutralLearner):
         self._scores = None
         return ids
 
+    # evidence from outside the user's own sets
+    def add_external_evidence(self, source, items, now=None):
+        """Store evidence that does not come from the user's own sets, e.g. the
+        transitions dj/sets.py found in another DJ's mix. Each item:
+        {kind: track|pair|technique|length, key, value, weight, at, reason}.
+
+        Everything stored earlier under the same source is replaced, so scanning a mix
+        again never counts it twice; items=[] removes the source. Weights are capped at
+        W_EXTERNAL_MAX (the user's own good/bad weighs W_SAID). track, pair and technique
+        items join the scores at the next rebuild (the nightly job, or the caller, never a
+        request) and decay like events; length items feed transition_lengths() at once. Raises ValueError on a bad item, storing nothing.
+        Returns how many items were stored."""
+        now = time.time() if now is None else now
+        if not isinstance(source, str) or not source.strip() or len(source) > MAX_TEXT:
+            raise ValueError("source must be a short name, e.g. 'mix:some-mix'")
+        items = list(items or [])
+        if len(items) > MAX_EXTERNAL_ITEMS:
+            raise ValueError(f"at most {MAX_EXTERNAL_ITEMS} items per source")
+        clean = []
+        for i, item in enumerate(items):
+            row, error = validate_external(item, now)
+            if error:
+                raise ValueError(f"item {i}: {error}")
+            clean.append(row)
+        with self._conn() as c:
+            c.execute("DELETE FROM dj_external WHERE source=?", (source,))
+            c.executemany("INSERT INTO dj_external (source, kind, key, value, weight, at, reason, added_at) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          [(source, r["kind"], r["key"], r["value"], r["weight"], r["at"], r["reason"], now)
+                           for r in clean])
+        self._scores = None
+        return len(clean)
+
+    def external_sources(self):
+        """{source: number of items}, e.g. which mixes were scanned."""
+        with self._conn() as c:
+            return {r[0]: r[1] for r in c.execute("SELECT source, COUNT(*) FROM dj_external GROUP BY source")}
+
+    def transition_lengths(self, genre=None, bpm=None, min_count=MIN_LENGTH_SAMPLES):
+        """How long DJs overlap two tracks, from scanned mixes: {level, count, median_bars,
+        bars: {bucket: share}, techniques: {name: share}}. Backs off from playlist + bpm
+        band to the playlist alone, the bpm band alone, then everything."""
+        with self._conn() as c:
+            rows = [(r["key"], r["value"], r["weight"])
+                    for r in c.execute("SELECT key, value, weight FROM dj_external WHERE kind='length'")]
+        parsed = []
+        for key, value, weight in rows:
+            parts = key.split("|", 2)
+            if len(parts) == 3:
+                parsed.append((parts[0], parts[1], parts[2], value, weight))
+        band = bpm_band(bpm) if bpm is not None else None
+        levels = []
+        if genre is not None and band is not None:
+            levels.append(("playlist+bpm", lambda g, b: g == genre and b == band))
+        if genre is not None:
+            levels.append(("playlist", lambda g, b: g == genre))
+        if band is not None:
+            levels.append(("bpm", lambda g, b: b == band))
+        levels.append(("all", lambda g, b: True))
+        for name, keep in levels:
+            chosen = [p for p in parsed if keep(p[0], p[1])]
+            if len(chosen) < min_count:
+                continue
+            total = sum(p[4] for p in chosen)
+            bars, techniques = defaultdict(float), defaultdict(float)
+            for _, _, technique, value, weight in chosen:
+                bars[str(bar_bucket(value))] += weight / total
+                techniques[technique] += weight / total
+            ordered = sorted(chosen, key=lambda p: p[3])
+            half, run, median = total / 2, 0.0, ordered[-1][3]
+            for p in ordered:
+                run += p[4]
+                if run >= half:
+                    median = p[3]
+                    break
+            return {"level": name, "count": len(chosen), "median_bars": round(median, 2),
+                    "bars": {k: round(v, 3) for k, v in sorted(bars.items(), key=lambda kv: int(kv[0]))},
+                    "techniques": {k: round(v, 3) for k, v in sorted(techniques.items())}}
+        return NeutralLearner.transition_lengths(self)
+
     # scores
     def _state(self, c, key):
         row = c.execute("SELECT value FROM dj_state WHERE key=?", (key,)).fetchone()
@@ -577,7 +716,11 @@ class Learner(NeutralLearner):
             if recheck:
                 c.execute("DELETE FROM dj_checks")
             checks = {r["event_id"]: r["score"] for r in c.execute("SELECT event_id, score FROM dj_checks")}
+            externals = [dict(r) for r in c.execute(
+                "SELECT kind, key, value, weight, at, reason FROM dj_external WHERE kind != 'length' ORDER BY id")]
         builder = _build(events, now, plans, analyses, checks)
+        for x in externals:
+            builder.add(x["kind"], x["key"], x["value"], x["weight"], x["at"], x["reason"])
         last_id = events[-1]["id"] if events else 0
         with self._conn() as c:
             for event_id, (a, b, result) in builder.new_checks.items():
