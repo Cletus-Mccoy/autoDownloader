@@ -21,7 +21,8 @@ mixable set out.
    scores; skips weigh more than plays, and a skipped track does not open the
    set), and variety (no artist twice in a row of six). A phase stays in its
    playlists while any are left (a close genre may step in where none of them
-   mixes any more). The peak's hottest tracks are kept for the peak. Liked
+   mixes any more). The peak's hottest tracks are kept for the peak. The
+   result is polished as a whole (swaps, moves, trades: refine_path); liked
    pairs are put back in order.
 4. **Transitions:** length and technique per pair from tempo gap, key, grid
    confidence and the room the outro/intro leave (to the last beat; a long
@@ -1248,7 +1249,152 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     if not finished:
         return first
     finished.sort(key=lambda b: (b[2] >= target, b[0] / max(1, len(b[1]))), reverse=True)
-    return rechain(finished[0][1], learner, keep_first=bool(start))
+    seq = finished[0][1]
+    # the phase each place plays in, from where the search put it
+    places, clock = [], start_seconds
+    for t in seq:
+        index = _phase_index(event, clock)
+        places.append(index)
+        clock += _seconds(pairs, t, event["phases"][index])
+    skipped = None if start else {t["track_id"] for t in candidates if learned[t["track_id"]] <= DISLIKED}
+    seq = refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep_first=bool(start),
+                      opening=skipped)
+    return rechain(seq, learner, keep_first=bool(start))
+
+
+REFINE_PASSES = 3     # rounds of the path polish (the same seed gives the same set) ...
+REFINE_SECONDS = 3.0  # ... and a safety stop on a very slow host
+MOVE_REACH = 6        # a record may move this many places up or down
+
+
+def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep_first=False, opening=None):
+    """Polish the searched order as a whole path, like a DJ who looks over the
+    crate list once more: swap two records, move one a few places, or trade one
+    for an unused record of the same phase playlists, wherever that makes the
+    path score better (phase fit, tempo step, key move, beat-matchable transition). The beam search
+    decides step by step; this fixes what it could not see coming (a run into a
+    record nothing mixes into, the last record of a small pool that clashes).
+    Every record keeps its place's phase; artists stay ARTIST_GAP apart; a
+    skipped record (`opening`) does not move into the first OPENING_SLOTS."""
+    seq = list(seq)
+    n = len(seq)
+    if n < 3:
+        return seq
+    phases = event["phases"]
+    wanted = [set(phases[i]["genres"]) | set(phases[i].get("also") or ()) for i in places]
+
+    def step(k):
+        """The score of place k: the record's own fit there plus how it follows k-1."""
+        t, index = seq[k], places[k]
+        score = own_scores(index)[t["track_id"]]
+        if k:
+            prev = seq[k - 1]
+            phase = phases[index]
+            switching = bool(wanted[k] and prev["playlist"] not in wanted[k]
+                             and not _related_genre(prev, wanted[k]))
+            score += mix_score(prev, t, learner, switching, seq[k - 2] if k >= 2 else None, bool(phase.get("hard")))
+            if _pair_technique(pairs, prev, t, phases[places[k - 1]]) not in BEAT_MATCHED:
+                score -= UNMATCHED
+        return score
+
+    def fits(k, t):
+        """May record t stand at place k (genre kept, artist gap, opening rule)?"""
+        if opening and k < OPENING_SLOTS and t["track_id"] in opening:
+            return False
+        if t["artist"]:
+            for j in range(max(0, k - ARTIST_GAP), min(n, k + ARTIST_GAP + 1)):
+                if j != k and seq[j]["artist"] == t["artist"] and seq[j] is not t:
+                    return False
+        return True
+
+    def flow(k):
+        """The tempo step into place k."""
+        return tempo_gap(work_bpm(seq[k - 1]), work_bpm(seq[k]))
+
+    def touched(ks):
+        return sorted({j for k in ks for j in (k, k + 1, k + 2) if j < n})
+
+    first = 1 if keep_first else 0
+    used = {t["track_id"] for t in seq}
+    spare = [t for t in candidates if t["track_id"] not in used]
+    deadline = time.time() + REFINE_SECONDS
+    improved, passes = True, 0
+    while improved and passes < REFINE_PASSES and time.time() < deadline:
+        improved, passes = False, passes + 1
+        for i in range(first, n):
+            if time.time() > deadline:
+                break
+            # trade the record at i for an unused one of the same phase playlists that mixes
+            # with both neighbours (a step under 6 %), when that scores better
+            here = seq[i]
+            inside = here["playlist"] in wanted[i]
+            lo = work_bpm(seq[i - 1]) if i else None
+            hi = work_bpm(seq[i + 1]) if i + 1 < n else None
+            options = [t for t in spare if (t["playlist"] in wanted[i]) == inside
+                       and (lo is None or tempo_gap(lo, work_bpm(t)) <= 6)
+                       and (hi is None or tempo_gap(work_bpm(t), hi) <= 6)]
+            ks = touched([i])
+            before = sum(step(k) for k in ks)
+            best, best_gain = None, 1e-6
+            for t in options:
+                if not fits(i, t):
+                    continue
+                seq[i] = t
+                gain = sum(step(k) for k in ks) - before
+                seq[i] = here
+                if gain > best_gain:
+                    best, best_gain = t, gain
+            if best is not None:
+                seq[i] = best
+                spare.remove(best)
+                spare.append(here)
+                improved = True
+            # swap the record at i with a later one
+            for j in range(i + 1, n):
+                a, b = seq[i], seq[j]
+                if (a["playlist"] in wanted[j]) != (a["playlist"] in wanted[i]) or \
+                        (b["playlist"] in wanted[i]) != (b["playlist"] in wanted[j]):
+                    continue        # a swap never takes a record out of its genre
+                seams = [k for k in {i, i + 1, j, j + 1} if 0 < k < n]
+                worst = max(flow(k) for k in seams)
+                seq[i], seq[j] = b, a
+                smooth = all(flow(k) <= max(6.0, worst) for k in seams)
+                seq[i], seq[j] = a, b
+                if not smooth:
+                    continue        # a seam a beat match cannot cross: not worth asking the transition
+                ks = touched([i, j])
+                before = sum(step(k) for k in ks)
+                seq[i], seq[j] = b, a
+                if fits(i, b) and fits(j, a) and sum(step(k) for k in ks) - before > 1e-6:
+                    improved = True
+                else:
+                    seq[i], seq[j] = a, b
+            # move the record at i to another place close by (the ones between shift up one)
+            for j in range(max(first, i - MOVE_REACH), min(n, i + MOVE_REACH + 1)):
+                if j == i:
+                    continue
+                lo_k, hi_k = min(i, j), max(i, j)
+                if any((seq[k]["playlist"] in wanted[k]) != (seq[k]["playlist"] in wanted[k + (1 if j < i else -1)])
+                       for k in range(lo_k, hi_k + 1) if k != i) or \
+                        (seq[i]["playlist"] in wanted[i]) != (seq[i]["playlist"] in wanted[j]):
+                    continue        # a move never takes a record out of its genre
+                ks = range(lo_k, min(n, hi_k + 3))
+                old = list(seq)
+                old_seams = [k for k in {i, i + 1} if 0 < k < n]
+                worst = max([flow(k) for k in old_seams] or [0.0])
+                seq.insert(j, seq.pop(i))
+                new_seams = [k for k in {j, j + 1, i if j > i else i + 1} if 0 < k < n]
+                if any(flow(k) > max(6.0, worst) for k in new_seams):
+                    seq[:] = old
+                    continue
+                seq[:] = old
+                before = sum(step(k) for k in ks)
+                seq.insert(j, seq.pop(i))
+                if all(fits(k, seq[k]) for k in range(lo_k, hi_k + 1)) and sum(step(k) for k in ks) - before > 1e-6:
+                    improved = True
+                    break
+                seq[:] = old
+    return seq
 
 
 LIKED_PAIR = 0.3      # a learner pair score from here on counts as "play these two in this order again"

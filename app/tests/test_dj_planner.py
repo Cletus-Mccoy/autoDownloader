@@ -1251,3 +1251,17 @@ def test_a_track_with_untrusted_downbeats_waits_for_the_others():
         t["downbeat_confidence"] = 0.3 if t["track_id"] in unsure else 0.9
     _, tracks = _evening(pool, "disco funky 30 min")
     assert len(tracks) >= 5 and not unsure & {t["track_id"] for t in tracks}
+
+
+def test_the_path_is_polished_where_the_search_could_not_see_ahead():
+    event = {"phases": [{"name": "main", "minutes": 30, "energy": 0.5, "genres": ["House"], "also": [],
+                         "bpm": (118, 135)}]}
+    seq = [_t(i + 1, bpm=bpm, camelot=key) for i, (bpm, key) in
+           enumerate([(124.0, "8A"), (131.0, "8A"), (124.5, "8A"), (125.0, "9A"), (130.5, "9A")])]
+    zero = {t["track_id"]: 0.0 for t in seq}
+    out = planner.refine_path(event, seq, [0] * len(seq), lambda i: zero, planner.NeutralLearner(), {}, seq)
+    gaps = [planner.tempo_gap(a["bpm"], b["bpm"]) for a, b in zip(out, out[1:])]
+    assert sorted(t["track_id"] for t in out) == [1, 2, 3, 4, 5] and max(gaps) <= 4.5, gaps
+    kept = planner.refine_path(event, seq, [0] * len(seq), lambda i: zero, planner.NeutralLearner(), {}, seq,
+                               keep_first=True)
+    assert kept[0] is seq[0]
