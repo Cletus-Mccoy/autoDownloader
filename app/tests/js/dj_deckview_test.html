@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ decks and mixer view test (real time)</title>
+<!-- The real engine mixes two made-up kick tracks (124 and 120 bpm) with a
+     4-bar bass swap at 122 bpm, key lock off, while dj_deckview.js draws.
+     Checks what the view drew: both waveforms load, they scroll at the right
+     speed, the beat lines of both decks coincide during the mix, the EQ and
+     faders it shows move like the technique, the countdown names the
+     technique, and a frame takes little time. About 25 s.
+     window.midmix turns true halfway through the mix (for a screenshot). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_deckview.js"></script>
+<style>body { background: #030712; color: #e5e7eb; font: 12px sans-serif; margin: 12px; } .hidden { display: none; } #decks { width: 1000px; }</style>
+</head>
+<body>
+<div id="decks"></div>
+<div id="result">RUNNING</div>
+<pre id="log"></pre>
+<script>
+'use strict';
+const C = window.DJCore;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const median = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+
+/** A WAV with a kick on every beat (louder on downbeats), a quiet tone and a hat on the off-beats. */
+function kickTrack(bpm, firstBeat, seconds, padHz, sr = 22050) {
+    const n = Math.floor(seconds * sr), data = new Float32Array(n), beats = [];
+    for (let k = 0; k < n; k++) data[k] = 0.06 * Math.sin(k / sr * 2 * Math.PI * padHz);
+    let seed = 7;
+    for (let b = firstBeat, i = 0; b < seconds - 0.2; b += 60 / bpm, i++) {
+        beats.push(b);
+        const s0 = Math.round(b * sr), amp = i % 4 === 0 ? 0.9 : 0.55;
+        for (let k = 0; k < sr * 0.08; k++) data[s0 + k] += amp * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02));
+        const h0 = s0 + Math.round(30 / bpm * sr);
+        for (let k = 0; k < sr * 0.03 && h0 + k < n; k++) { seed = (seed * 16807) % 2147483647; data[h0 + k] += 0.15 * (seed / 2147483647 * 2 - 1) * Math.exp(-k / (sr * 0.008)); }
+    }
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    const pcm = new Int16Array(buf, 44);
+    for (let k = 0; k < n; k++) pcm[k] = Math.max(-32767, Math.min(32767, Math.round(data[k] * 32767)));
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+
+(async () => {
+    const A = kickTrack(124, 0.3, 40, 330), B = kickTrack(120, 0.5, 40, 523);
+    const grid = (t, bpm) => ({ bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), phrases: t.beats.filter((_, i) => i % 32 === 0),
+                               bar_seconds: 240 / bpm, duration: 40, replay_gain: -3, camelot: bpm === 124 ? '8A' : '9A' });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const plan = { plan_id: 'test', event: { title: 'test' }, tracks: [
+        { track_id: 1, title: 'Kick tool A', artist: 'Test', bpm: 124, set_time: 0, energy: 0.4, play_from: gA.downbeats[0], mix_out: gA.downbeats[5] + 0.01,
+          transition: { bars: 4, technique: 'bass_swap', tempo: 122 } },
+        { track_id: 2, title: 'Kick tool B', artist: 'Test', bpm: 120, set_time: 10, energy: 0.6, play_from: gB.downbeats[2], mix_out: gB.downbeats[14], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB), keyLock: false,
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const view = window.DJDeckView.attach(engine, document.getElementById('decks'), { on: true });
+    // time every draw
+    const drawMs = [], draw0 = view.draw.bind(view);
+    view.draw = (s, dt) => { const a = performance.now(); draw0(s, dt); drawMs.push(performance.now() - a); };
+    await engine.start(plan);
+    const frames = [];
+    const t0 = performance.now();
+    let lastFrame = null;
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 40000) {
+        await new Promise(r => setTimeout(r, 40));
+        const f = view.lastFrame;
+        if (!f || f === lastFrame) continue;
+        lastFrame = f;
+        frames.push({ f, inT: engine.inTransition, lags: engine.decks.map(d => d.heardLag()), off: engine.audioOffset, err: engine.lastPhaseError });
+        if (engine.inTransition && /bars? left/.test(f.status || '') && /^[12] bar/.test(f.status.split(', ')[1] || '')) window.midmix = true;
+    }
+    await new Promise(r => setTimeout(r, 400));
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `the mix ran (${events.map(e => e.type).join(' ')})`);
+    log(`${frames.length} frames sampled, ${drawMs.length} drawn, draw median ${median(drawMs).toFixed(2)} ms, 95% ${drawMs.slice().sort((a, b) => a - b)[Math.floor(drawMs.length * 0.95)].toFixed(2)} ms`);
+    ok(frames.length > 100, `view drew while the set played (${frames.length} frames)`);
+    ok(median(drawMs) < 4, `a frame draws fast (${median(drawMs).toFixed(2)} ms)`);
+    const mix = frames.filter(x => x.inT);
+    ok(mix.length > 20, `frames during the mix (${mix.length})`);
+    // both waveforms loaded by the mix
+    ok(mix.length && mix[0].f.lanes.length >= 2 && mix[0].f.lanes[0].wave && mix[0].f.lanes[1].wave, 'both waveforms drawn during the mix');
+    // scroll speed: a beat line moves left at pxPerSec (wall time), in every lane that plays
+    const pps = frames[0].f.pxPerSec, speeds = [];
+    for (let i = 1; i < frames.length; i++) {
+        const a = frames[i - 1].f, b = frames[i].f, dt = b.t - a.t;
+        if (dt <= 0.01 || dt > 0.2) continue;
+        for (let l = 0; l < a.lanes.length; l++) {
+            const la = a.lanes[l], lb = b.lanes[l];
+            if (!lb || la.track_id !== lb.track_id) continue;
+            for (const x of la.beatXs) {
+                const want = x - pps * dt, got = lb.beatXs.reduce((m, y) => (Math.abs(y - want) < Math.abs(m - want) ? y : m), Infinity);
+                if (Math.abs(got - want) < 15) speeds.push((x - got) / dt);
+            }
+        }
+    }
+    const sp = median(speeds);
+    log(`scroll: ${speeds.length} beat-line moves, median ${sp.toFixed(1)} px/s (view ${pps.toFixed(1)} px/s)`);
+    ok(speeds.length > 200 && Math.abs(sp / pps - 1) < 0.03, `waveforms scroll at the view speed (${sp.toFixed(1)} vs ${pps.toFixed(1)} px/s)`);
+    // beat lines of both decks coincide during the mix (after its first bar: the lock settles in the pre-roll already)
+    const gaps = [], signed = [];
+    for (const { f } of mix) {
+        const [la, lb] = f.lanes;
+        if (!la || !lb) continue;
+        for (const x of la.beatXs) {
+            if (Math.abs(x - f.center) > 300) continue;
+            const near = lb.beatXs.reduce((m, y) => (Math.abs(y - x) < Math.abs(m - x) ? y : m), Infinity);
+            if (Number.isFinite(near)) { gaps.push(Math.abs(near - x)); signed.push(near - x); }
+        }
+    }
+    const gmed = median(gaps), gmax = Math.max(...gaps);
+    const mm = mix[Math.floor(mix.length / 2)];
+    log(`grid gap signed median ${median(signed).toFixed(2)} px (B after A +); mid-mix: heard lags ${mm.lags.map(v => (v * 1000).toFixed(1)).join('/')} ms, audioOffset ${mm.off == null ? '-' : (mm.off * 1000).toFixed(1)} ms, clock phase error ${mm.err == null ? '-' : (mm.err * 1000).toFixed(1)} ms`);
+    log(`grid lines during the mix: ${gaps.length} pairs, gap median ${gmed.toFixed(2)} px, max ${gmax.toFixed(2)} px (1 px = ${(1000 / pps).toFixed(1)} ms)`);
+    ok(gaps.length > 50 && gmed < 1 && gmax < 3, `beat lines of both decks coincide (median ${gmed.toFixed(2)}, max ${gmax.toFixed(2)} px)`);
+    // the mixer moved like a bass swap: outgoing low goes down to the kill, incoming low comes up, faders end out 0 / in 1
+    const lows = mix.map(({ f }) => f.mixer.map(k => k.low)), fad = frames[frames.length - 1].f.mixer;
+    const outLow = lows.map(v => v[0]), inLow = lows.map(v => v[1]);
+    log(`mixer during the mix: A low ${outLow[0].toFixed(1)} -> ${Math.min(...outLow).toFixed(1)} dB, B low ${inLow[0].toFixed(1)} -> ${Math.max(...inLow).toFixed(1)} dB; faders at the end A ${fad[0].fader.toFixed(2)} B ${fad[1].fader.toFixed(2)}; balance ${frames[frames.length - 1].f.balance.toFixed(2)}`);
+    ok(Math.min(...outLow) < -20 && outLow[0] > -1, 'outgoing low EQ drawn going down to the kill');
+    log(`B low through the mix: ${inLow.filter((v, i) => i % 4 === 0).map(v => v.toFixed(0)).join(',')}; A low: ${outLow.filter((v, i) => i % 4 === 0).map(v => v.toFixed(0)).join(',')}`);
+    ok(Math.min(...inLow) < -20 && inLow[inLow.length - 1] > -1, 'incoming low EQ drawn coming up');
+    ok(fad[0].fader < 0.05 && fad[1].fader > 0.95, 'faders drawn at the end: out shut, in open');
+    ok(mix.some(({ f }) => /^bass swap, [1-4] bars? left$/.test(f.status)), `countdown names the technique (${mix.map(x => x.f.status).filter((v, i, a) => a.indexOf(v) === i).join(' / ')})`);
+    // platters turn at the playback rate; pitch shown
+    const lastDecks = mix[mix.length - 1].f.decks;
+    log(`decks at the end of the mix: ${lastDecks.map(d => `${d.name} ${d.bpm && d.bpm.toFixed(2)} bpm ${d.pitch && d.pitch.toFixed(2)}% spin ${d.spin.toFixed(4)}`).join(', ')}`);
+    ok(lastDecks.every(d => Math.abs(d.bpm - 122) < 0.3), 'both decks show the mix tempo (122 bpm)');
+    ok(lastDecks.every(d => Math.abs(d.spin - d.bpm / (d.name === 'A' ? 124 : 120)) < 0.003), 'platters turn at the playback rate');
+    engine.stop(true);
+    window.midmix = true;
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.join('; ')}` : 'PASS') + ` (${checks} checks) | ` + logs.join(' | ');
+})().catch(e => { document.getElementById('result').textContent = `FAIL error: ${e && e.stack || e}`; });
+</script>
+</body>
+</html>
