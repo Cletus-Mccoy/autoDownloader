@@ -1,0 +1,197 @@
+/* lagscope, the in-page half. Added as an init script before the player's own
+ * scripts run; changes no product code and no sound. It finds the engine the
+ * view builds (by wrapping window.DJEngine), then records:
+ *   - every media event of both decks (waiting, stalled, seeking, ...) with
+ *     readyState, buffered ranges, network state, on the AudioContext clock,
+ *   - every seek and rate change the engine makes on a deck,
+ *   - main-thread long tasks and the engine's tick gaps,
+ *   - per tick what the engine believed (positions, rates, faders, phase
+ *     error, heard lag per deck, audio offset, audio correction),
+ *   - the raw sound of each deck (before EQ and fader: the timing truth)
+ *     and the master after the compressor, as AudioWorklet taps.
+ * The driver (lagscope.py) drains it about once a second.
+ */
+(function () {
+'use strict';
+const TAP_JS = `class LagTap extends AudioWorkletProcessor {
+  constructor(o) {
+    super();
+    this.dec = o.processorOptions.dec;
+    this.cap = Math.ceil(sampleRate / this.dec * 0.25);
+    this.buf = new Float32Array(this.cap + 256); this.n = 0; this.acc = 0; this.k = 0; this.bufFrame = null;
+  }
+  process(inputs) {
+    const inp = inputs[0];
+    const l = inp && inp.length ? inp[0] : null, r = inp && inp.length > 1 ? inp[1] : l;
+    const len = l ? l.length : 128;
+    for (let i = 0; i < len; i++) {
+      if (this.k === 0 && this.bufFrame === null) this.bufFrame = currentFrame + i;
+      this.acc += l ? (l[i] + r[i]) * 0.5 : 0;
+      if (++this.k === this.dec) { this.buf[this.n++] = this.acc / this.dec; this.acc = 0; this.k = 0; }
+    }
+    if (this.n >= this.cap) { this.port.postMessage({ frame: this.bufFrame, data: this.buf.slice(0, this.n) }); this.n = 0; this.bufFrame = null; }
+    return true;
+  }
+}
+registerProcessor('lag-tap', LagTap);`;
+
+const S = window.__lagscope = {
+    engine: null, ctx: null, t0wall: performance.now(),
+    media: [], seeks: [], rates: [], longtasks: [], ticks: [], events: [], windows: [], notes: [],
+    taps: {}, tapped: false, tickGaps: [],
+};
+const now = () => (S.ctx ? S.ctx.currentTime : null);
+const ranges = tr => { const o = []; try { for (let i = 0; i < tr.length; i++) o.push([+tr.start(i).toFixed(2), +tr.end(i).toFixed(2)]); } catch (e) { /* none */ } return o; };
+
+// 1. Find the engine: wrap the class the view constructs.
+let Real = null;
+Object.defineProperty(window, 'DJEngine', {
+    configurable: true,
+    get() { return Real; },
+    set(C) {
+        Real = class extends C {
+            constructor(hooks) {
+                const emit = hooks.emit;
+                hooks = Object.assign({}, hooks, {
+                    emit: (type, f) => { S.events.push(Object.assign({ type, t: now(), wall: performance.now() }, f || {})); return emit(type, f); },
+                });
+                super(hooks);
+                S.engine = this;
+            }
+        };
+    },
+});
+
+// 2. Long tasks on the main thread (the engine's tick and the visuals share it).
+try {
+    new PerformanceObserver(list => {
+        for (const e of list.getEntries()) S.longtasks.push([e.startTime, e.duration, now()]);
+    }).observe({ type: 'longtask', buffered: true });
+} catch (e) { S.notes.push('no longtask observer'); }
+
+// 3. Once the engine has its decks: media events, seeks, rates, the tick log, the taps.
+function instrumentDeck(d) {
+    const el = d.el;
+    const evs = ['loadstart', 'loadedmetadata', 'canplay', 'canplaythrough', 'play', 'playing', 'pause', 'waiting', 'stalled',
+                 'seeking', 'seeked', 'suspend', 'emptied', 'ended', 'error', 'ratechange'];
+    for (const type of evs) el.addEventListener(type, () => {
+        S.media.push({ deck: d.name, type, t: now(), wall: performance.now(), cur: el.currentTime, rs: el.readyState,
+                       ns: el.networkState, buf: ranges(el.buffered), src: (el.currentSrc || '').split('/').pop(),
+                       fader: d.params ? d.params.fader.value : null, paused: el.paused });
+    });
+    // every seek the engine makes, with how loud the deck was at that moment
+    const proto = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime');
+    Object.defineProperty(el, 'currentTime', {
+        configurable: true,
+        get() { return proto.get.call(el); },
+        set(v) {
+            S.seeks.push({ deck: d.name, t: now(), wall: performance.now(), from: proto.get.call(el), to: v,
+                           fader: d.params ? d.params.fader.value : null, rs: el.readyState, buffered: ranges(el.buffered) });
+            proto.set.call(el, v);
+        },
+    });
+}
+
+function startTaps(engine) {
+    const ctx = engine.ctx;
+    const sink = ctx.createGain(); sink.gain.value = 0; sink.connect(ctx.destination);
+    const [dA, dB] = engine.decks;
+    const plan = [['rawA', [dA.trim], 2], ['rawB', [dB.trim], 2], ['master', [engine.analyser], 1]];
+    S.tapKind = ctx.audioWorklet ? 'worklet' : 'scriptprocessor';
+    if (!ctx.audioWorklet) {
+        // An insecure origin (plain http to an IP) has no AudioWorklet, the
+        // engine falls back to ScriptProcessorNodes too: record the same way,
+        // on the main thread. Lost buffers show as gaps in the frame numbers.
+        for (const [name, nodes, dec] of plan) {
+            const sp = ctx.createScriptProcessor(4096, 2, 1);
+            const t = S.taps[name] = { dec, chunks: [] };
+            sp.onaudioprocess = e => {
+                const b = e.inputBuffer, l = b.getChannelData(0), r = b.numberOfChannels > 1 ? b.getChannelData(1) : l;
+                const n = Math.floor(l.length / dec), out = new Float32Array(n);
+                for (let i = 0; i < n; i++) { let a = 0; for (let k = 0; k < dec; k++) a += l[i * dec + k] + r[i * dec + k]; out[i] = a / (2 * dec); }
+                t.chunks.push([Math.round(e.playbackTime * ctx.sampleRate), out, performance.now()]);
+            };
+            for (const n of nodes) n.connect(sp);
+            sp.connect(sink);
+            t.node = sp;
+        }
+        return Promise.resolve();
+    }
+    return ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP_JS], { type: 'text/javascript' }))).then(() => {
+        for (const [name, nodes, dec] of plan) {
+            const node = new AudioWorkletNode(ctx, 'lag-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { dec } });
+            const t = S.taps[name] = { dec, chunks: [] };
+            node.port.onmessage = e => t.chunks.push([e.data.frame, e.data.data, performance.now()]);
+            for (const n of nodes) n.connect(node);
+            node.connect(sink);
+        }
+    });
+}
+
+function wrapTick(engine) {
+    const orig = engine.tick.bind(engine);
+    let lastWall = null, lastTw = null;
+    engine.tick = () => {
+        const w0 = performance.now();
+        if (lastWall != null) { const gap = w0 - lastWall; if (gap > 60) S.tickGaps.push([w0, gap, now()]); }
+        lastWall = w0;
+        orig();
+        const e = engine, t = e.ctx.currentTime, tw = e.tw;
+        if (tw && tw !== lastTw) {
+            lastTw = tw;
+            S.windows.push({ t, technique: tw.technique, bars: tw.bars, tempo: tw.tempo, startOut: tw.startOut, endOut: tw.endOut,
+                             startIn: tw.startIn, endIn: tw.endIn, durationWall: tw.durationWall, outDeck: e.cur.name,
+                             outTrack: e.cur.entry && e.cur.entry.track_id, inTrack: e.nxt.entry && e.nxt.entry.track_id,
+                             gridOut: e.cur.grid ? { beats: e.cur.grid.beats, downbeats: e.cur.grid.downbeats, bpm: e.cur.grid.bpm } : null,
+                             gridIn: e.nxt.grid ? { beats: e.nxt.grid.beats, downbeats: e.nxt.grid.downbeats, bpm: e.nxt.grid.bpm } : null });
+        }
+        const row = [t, w0, performance.now() - w0];
+        for (const d of e.decks) {
+            row.push(d.started ? d.pos(t) : null, d.el.currentTime, d.rate, d.params.fader.value, d.lag, d.lagN, d.el.readyState, d.el.paused ? 1 : 0, d.params.low.value);
+        }
+        row.push(e.cur.name, e.inTransition ? 1 : 0, e.inTransition || (e.nxt && e.nxt.started) ? (e.lastPhaseError == null ? null : e.lastPhaseError) : null,
+                 e.audioOffset, tw ? (tw.audioCorr || 0) : null, tw && tw.rescue ? 1 : 0);
+        S.ticks.push(row);
+    };
+}
+
+S.tickCols = ['t', 'wall', 'tickMs', ...['A', 'B'].flatMap(d => ['pos', 'el', 'rate', 'fader', 'lag', 'lagN', 'rs', 'paused', 'low'].map(c => c + d)),
+              'cur', 'inTr', 'phaseErr', 'audioOffset', 'audioCorr', 'rescue'];
+
+const iv = setInterval(() => {
+    const e = S.engine;
+    if (!e || !e.ctx || !e.decks || S.tapped) return;
+    S.tapped = true; S.ctx = e.ctx;
+    for (const d of e.decks) instrumentDeck(d);
+    wrapTick(e);
+    try { startTaps(e).catch(err => S.notes.push('taps failed: ' + err)); } catch (err) { S.notes.push('taps failed: ' + err); }
+    S.notes.push('secure context ' + window.isSecureContext + ', audioWorklet ' + !!e.ctx.audioWorklet);
+    clearInterval(iv);
+}, 50);
+
+// 4. The driver drains this about once a second.
+const b64 = pcm => { let s = ''; const bytes = new Uint8Array(pcm.buffer); for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
+S.drain = () => {
+    const out = { taps: {} };
+    for (const k of ['media', 'seeks', 'longtasks', 'ticks', 'events', 'windows', 'notes', 'tickGaps']) { out[k] = S[k]; S[k] = []; }
+    for (const [name, tp] of Object.entries(S.taps)) {
+        const ch = tp.chunks; tp.chunks = [];
+        out.taps[name] = ch.map(([f, data, w]) => {
+            const pcm = new Int16Array(data.length);
+            for (let i = 0; i < data.length; i++) pcm[i] = Math.max(-32767, Math.min(32767, Math.round(data[i] * 16384)));
+            return [f, tp.dec, w, b64(pcm)];
+        });
+    }
+    const e = S.engine;
+    if (e && e.ctx) {
+        out.ctx = { t: e.ctx.currentTime, sr: e.ctx.sampleRate, baseLatency: e.ctx.baseLatency, outputLatency: e.ctx.outputLatency,
+                    state: e.ctx.state, mode: e.mode, inTransition: e.inTransition, nxtReady: e.nxtReady, idx: e.idx,
+                    queueLen: e.queue.length, cur: e.cur && e.cur.name,
+                    curTrack: e.cur && e.cur.entry ? e.cur.entry.track_id : null, nxtTrack: e.nxt && e.nxt.entry ? e.nxt.entry.track_id : null,
+                    toMix: e.tw && e.cur ? (e.tw.startOut - e.cur.pos(e.ctx.currentTime)) / (e.cur.rate || 1) : null,
+                    lastRescue: e.lastRescue };
+        try { const ts = e.ctx.getOutputTimestamp(); out.ctx.outTs = [ts.contextTime, ts.performanceTime, performance.now()]; } catch (err) { /* old browser */ }
+    }
+    return out;
+};
+})();
