@@ -598,7 +598,8 @@ def load_pool(library_db, store_path):
             "json_extract(data, '$.bar_energy') AS bar_energy_json, "
             "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence, "
             "json_extract(data, '$.beats[#-1]') AS last_beat, json_extract(data, '$.beats') AS beats_json, "
-            "json_extract(data, '$.downbeats[#-1]') AS last_downbeat FROM analysis").fetchall()
+            "json_extract(data, '$.downbeats[#-1]') AS last_downbeat, json_extract(data, '$.downbeats') AS downbeats_json "
+            "FROM analysis").fetchall()
     finally:
         dj.close()
     pool = []
@@ -774,6 +775,31 @@ MISSED_BEAT = 1.5       # over this share: a missed beat (a hole)
 STEADY = 0.15           # a beat within this share of the local beat counts as steady
 STEADY_SHARE = 0.9      # a mix window needs at least this share of steady beats
 LEAD_BARS = 8           # bars before the mix (outgoing) or after it (incoming) that must be regular too
+
+
+LOCAL_CONF = 0.6        # the confidence a track gets where its bars are regular around the mix
+LOCAL_BARS_SHARE = 0.9  # share of bars that must be exactly one bar long there
+
+
+def downbeats_regular(track, start, end):
+    """True when the downbeats between `start` and `end` come one bar apart
+    (LOCAL_BARS_SHARE of them, at least 4): the model was unsure about the
+    track as a whole (low downbeat_confidence), but here its bars are steady,
+    so a medium beat-matched mix is safe. Without downbeats: False."""
+    downs = track.get("downbeats")
+    if downs is None and track.get("downbeats_json"):
+        try:
+            downs = track["downbeats"] = json.loads(track["downbeats_json"])
+        except (TypeError, ValueError):
+            downs = track["downbeats"] = []
+    bar = float(track.get("bar_seconds") or 0.0)
+    if not downs or bar <= 0:
+        return False
+    lo, hi = bisect.bisect_left(downs, start), bisect.bisect_right(downs, end)
+    steps = [b - a for a, b in zip(downs[lo:hi], downs[lo + 1:hi])]
+    if len(steps) < 4:
+        return False
+    return sum(abs(v - bar) <= STEADY * bar for v in steps) / len(steps) >= LOCAL_BARS_SHARE
 
 
 REPAIRED_SHARE = 1 / 8  # the player repairs a split beat or a whole-beat gap; at most one per 8 beats in a mix window
@@ -1298,11 +1324,22 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         return min(out_room, in_room) if in_room else min(out_room, 16)
 
     entries = entry_points(inc)
+    if conf < SOME_CONFIDENCE:
+        # unsure model, but steady bars where this mix would run: medium mixes are safe
+        # (the 64-bar blends keep asking for the track-wide confidence, see cap below)
+        out_lo = min(starts) - LEAD_BARS * bar
+        if (downbeats_regular(out, max(0.0, out_lo), end)
+                and downbeats_regular(inc, entries[0], entries[0] + (32 + LEAD_BARS) * in_bar)):
+            conf_mix = LOCAL_CONF
+        else:
+            conf_mix = conf
+    else:
+        conf_mix = conf
     style = rulebook.pair_style(rulebook.track_style(out.get("playlist"), work_bpm(out)),
                                 rulebook.track_style(inc.get("playlist"), work_bpm(inc)), hard)
     step = float(inc.get("energy01", 0.5) or 0.5) - float(out.get("energy01", 0.5) or 0.5)
     sit = rulebook.Situation(
-        gap=gap, direct=direct, key=rulebook.key_class(out.get("camelot"), inc.get("camelot")), conf=conf,
+        gap=gap, direct=direct, key=rulebook.key_class(out.get("camelot"), inc.get("camelot")), conf=conf_mix,
         tags=rulebook.tags_for(phase_energy, step, room_from(entries[0]), (intro_end - entries[0]) / in_bar,
                                gap, direct))
     allowed = rulebook.moves(style, sit)

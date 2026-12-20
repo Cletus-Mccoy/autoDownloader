@@ -1201,3 +1201,19 @@ def test_a_hard_phase_chops_matched_tracks():
     t = planner.choose_transition(out, inc, explore_allowed=False, hard=True)
     assert t["technique"] in ("chop", "bass_swap", "cut") and t["bars"] <= 16
     assert planner.choose_transition(out, inc, explore_allowed=False, hard=True)["technique"] == "chop"
+
+
+def test_steady_bars_around_the_mix_stand_in_for_a_low_confidence():
+    """Techno analyses average 0.56 downbeat confidence; many sit under 0.5 and got
+    no beat-matched mix at all. Where the bars around the mix are steady, a medium
+    mix is safe; the 64-bar blends still ask for the track-wide confidence."""
+    bar = 240 / 128
+    downs = [0.5 + k * bar for k in range(200)]
+    out = _t(1, bpm=128.0, conf=0.35, playlist="House", downbeats=downs)
+    inc = _t(2, bpm=128.0, conf=0.35, playlist="House", downbeats=downs)
+    t = planner.choose_transition(out, inc, explore_allowed=False)
+    assert t["technique"] in planner.BEAT_MATCHED and t["bars"] <= 16
+    wobbly = [d + (0.4 if k % 3 == 0 else 0.0) for k, d in enumerate(downs)]
+    t = planner.choose_transition({**out, "downbeats": wobbly}, inc, explore_allowed=False)
+    assert t["technique"] not in planner.BEAT_MATCHED
+    assert not planner.downbeats_regular({"bar_seconds": bar}, 0, 100)
