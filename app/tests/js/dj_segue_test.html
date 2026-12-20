@@ -15,6 +15,7 @@
      a half. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
 </head>
 <body>
@@ -136,7 +137,9 @@ const done = async res => { res.engine.stop(); await res.engine.ctx.close(); };
 
 /** Position of a deck from its ramp channel (only where its envelope is 1), its trim gain taken out. */
 const gains = { 0: 1, 2: 1 };
-const posOf = (R, c, x) => (R.mean(c, x - 0.01, x + 0.01) / gains[c] + 0.45) / RAMP;
+// a deck that is silent there (not started yet: the exact decks fetch and decode first) has no position:
+// its ramp would read as 0.45 / RAMP; a stretch the recorder dropped reads NaN too
+const posOf = (R, c, x) => (R.rms(c + 1, x - 0.01, x + 0.01) > 1e-3 ? (R.mean(c, x - 0.01, x + 0.01) / gains[c] + 0.45) / RAMP : NaN);
 /** When the deck's ramp says it passed position p (first crossing). */
 function timeAtPos(R, c, p, from, to) {
     for (let x = from; x < to; x += 0.005) if (posOf(R, c, x) >= p) return x;
@@ -147,6 +150,7 @@ function steps(R, c, from, to) {
     let back = 0, jump = 0, prev = null;
     for (let x = from; x < to; x += 0.05) {
         const p = posOf(R, c, x);
+        if (!Number.isFinite(p)) { prev = null; continue; }   // nothing recorded there (a recorder gap)
         if (prev != null) { back = Math.max(back, prev - p); jump = Math.max(jump, p - prev - 0.05); }
         prev = p;
     }
@@ -224,6 +228,54 @@ async function main() {
             const st = steps(R, 2, tIn + 0.3, res.te.t + 0.9);
             ok(st.back < 0.01 && st.jump < 0.03, `segue crossfade: incoming plays straight on (back ${st.back.toFixed(3)}, jump ${st.jump.toFixed(3)})`);
         } else ok(false, `segue crossfade: found the mix point and the fades (${tMix}, ${t707}, ${tA707})`);
+        await done(res);
+    }
+    // ── drop_in (rulebook 8b): the outgoing plays its breakdown to mix_out, the incoming starts on its
+    // ── drop there at full level, the outgoing's tail fades over one beat; both at their own tempo
+    {
+        const songs = { 1: song({ seconds: 24, freq: 220, bpm: 120 }), 2: song({ seconds: 24, freq: 330, bpm: 140 }) };
+        const plan = { plan_id: 'di', tracks: [
+            { track_id: 1, bpm: 120, play_from: 6, mix_out: 12, transition: { technique: 'drop_in', bars: 1, tempo: 140 } },
+            { track_id: 2, bpm: 140, play_from: 3.0, mix_out: 20, transition: null }] };
+        const res = await playMix('drop in', plan, songs, { after: 1.0 });
+        const { R, ts } = res;
+        ok(ts && ts.technique === 'drop_in', `drop in: the event names the move (${ts && ts.technique})`);
+        const tMix = timeAtPos(R, 0, 12, R.t[0] + 0.1, R.t[R.t.length - 1]);
+        let tB = null, tA0 = null;
+        for (let x = R.t[0] + 0.1; x < R.t[R.t.length - 1] - 0.1 && (tB == null || tA0 == null); x += 0.005) {
+            const gB = R.rms(4, x, x + 0.02) / Math.max(1e-9, R.rms(3, x, x + 0.02)), gA = R.rms(5, x, x + 0.02) / Math.max(1e-9, R.rms(1, x, x + 0.02));
+            if (tB == null && gB >= 0.9) tB = x;
+            if (tA0 == null && tMix && x > tMix && gA <= 0.05) tA0 = x + 0.02;
+        }
+        if (tMix && tB && tA0) {
+            const pB = posOf(R, 2, tB + 0.3) - 0.3;
+            log(`drop in: B at full level ${ms(tB - tMix)} ms after A reached mix_out; A gone ${ms(tA0 - tMix)} ms after it (one beat 500 ms); B from ${pB.toFixed(3)} s`);
+            ok(Math.abs(tB - tMix) < 0.04, `drop in: the incoming lands at full level on the mix point (${ms(tB - tMix)} ms)`);
+            ok(tA0 - tMix > 0.35 && tA0 - tMix < 0.6, `drop in: the outgoing fades over one beat (${ms(tA0 - tMix)} ms)`);
+            ok(Math.abs(pB - 3.0) < 0.06, `drop in: the incoming from its drop (play_from, ${pB.toFixed(3)})`);
+        } else ok(false, `drop in: found the mix point and the fades (${tMix}, ${tB}, ${tA0})`);
+        await done(res);
+    }
+    // ── breakdown_swap: an equal-power crossfade over 2 bars of the outgoing from mix_out
+    {
+        const songs = { 1: song({ seconds: 24, freq: 220, bpm: 120 }), 2: song({ seconds: 24, freq: 330, bpm: 150 }) };
+        const plan = { plan_id: 'bs', tracks: [
+            { track_id: 1, bpm: 120, play_from: 6, mix_out: 12, transition: { technique: 'breakdown_swap', bars: 2, tempo: 150 } },
+            { track_id: 2, bpm: 150, play_from: 2.0, mix_out: 20, transition: null }] };
+        const res = await playMix('breakdown swap', plan, songs, { after: 1.0 });
+        const { R, ts, te } = res;
+        ok(ts && ts.technique === 'breakdown_swap', `breakdown swap: the event names the move (${ts && ts.technique})`);
+        const tMix = timeAtPos(R, 0, 12, R.t[0] + 0.1, R.t[R.t.length - 1]);
+        let t707 = null, tA707 = null;
+        for (let x = R.t[0] + 0.1; x < R.t[R.t.length - 1] - 0.1 && (t707 == null || tA707 == null); x += 0.01) {
+            const gB = R.rms(4, x, x + 0.05) / Math.max(1e-9, R.rms(3, x, x + 0.05)), gA = R.rms(5, x, x + 0.05) / Math.max(1e-9, R.rms(1, x, x + 0.05));
+            if (t707 == null && gB >= Math.SQRT1_2) t707 = x + 0.025;
+            if (tA707 == null && tMix && x > tMix && gA <= Math.SQRT1_2) tA707 = x + 0.025;
+        }
+        if (tMix && t707 && tA707 && te) {
+            log(`breakdown swap: both at -3 dB ${ms(t707 - tMix)} / ${ms(tA707 - tMix)} ms after mix_out (want 2000: half of 2 bars at 120); mix ${ms(te.t - ts.t)} ms`);
+            ok(Math.abs(t707 - tMix - 2) < 0.06 && Math.abs(tA707 - t707) < 0.03, `breakdown swap: equal-power over 2 bars of the outgoing (${ms(t707 - tMix)}, ${ms(tA707 - t707)} ms)`);
+        } else ok(false, `breakdown swap: found the mix point and the fades (${tMix}, ${t707}, ${tA707})`);
         await done(res);
     }
     // ── a blend whose outgoing file ends 0.6 s before the planned end: it plays out on the grid
