@@ -17,7 +17,9 @@ import tempfile
 from dj import planner, rulebook
 
 TEXTS = ("afternoon coding disco funky 1h uptempo", "deep house dinner 90 min", "techno warehouse 2h",
-         "industrial hard techno fast mixing 1h", "hip hop party 1h", "drum and bass 1h", "trance night 1h")
+         "industrial hard techno fast mixing 1h", "hip hop party 1h", "drum and bass 1h", "trance night 1h",
+         "sunday morning jazz 1h", "classical dinner 90 min", "rock party 1h", "latin reggaeton night 1h",
+         "country road trip 1h", "mixed genre party 2h")
 
 
 def why_no_grid(a, b, by_id):
@@ -36,10 +38,13 @@ def why_no_grid(a, b, by_id):
 
 def stats(text, library, store, seeds):
     techniques, styles, why, n = collections.Counter(), collections.Counter(), collections.Counter(), 0
+    full = tracks_total = 0
     by_id = {t["track_id"]: t for t in planner.load_pool(library, store)}
     for seed in seeds:
         result = planner.plan(text, library, store, llm=False, seed=seed)
         tracks = result["tracks"]
+        tracks_total += len(tracks)
+        full += sum(1 for t in tracks if rulebook.play_rule(rulebook.track_style(t["playlist"], t["bpm"])) == "full")
         for a, b in zip(tracks, tracks[1:]):
             tr = a["transition"]
             techniques[tr["technique"]] += 1
@@ -50,7 +55,7 @@ def stats(text, library, store, seeds):
             if tr["technique"] not in planner.BEAT_MATCHED:
                 why[why_no_grid(a, b, by_id)] += 1
             n += 1
-    return n, techniques, styles, why
+    return n, techniques, styles, why, (full, tracks_total)
 
 
 def main(argv=None):
@@ -68,12 +73,12 @@ def main(argv=None):
         total = collections.Counter()
         all_n = 0
         for text in args.texts or TEXTS:
-            n, techniques, styles, why = stats(text, lib, store, args.seeds)
+            n, techniques, styles, why, (full, played) = stats(text, lib, store, args.seeds)
             if not n:
                 print(f"{text!r}: no transitions")
                 continue
             matched = sum(v for k, v in techniques.items() if k in planner.BEAT_MATCHED)
-            print(f"{text!r}: {n} transitions, beat-matched {matched / n:.0%}")
+            print(f"{text!r}: {n} transitions, beat-matched {matched / n:.0%}; {full} of {played} tracks played full")
             print("   " + ", ".join(f"{k} {v / n:.0%}" for k, v in techniques.most_common()))
             print("   styles: " + ", ".join(f"{k} {v / n:.0%}" for k, v in styles.most_common()))
             print("   not beat-matched because: " + ", ".join(f"{k} {v / n:.0%}" for k, v in why.most_common()))
