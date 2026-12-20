@@ -305,13 +305,13 @@ function shiftUnits() {
             kick(a, f, i % 4 ? 0.3 : 0.6);
             kick(b, f + Math.round((lag + jitter[i % jitter.length]) * sr), i % 4 ? 0.3 : 0.6);
         }
-        const m = ho({ l: a, r: a }, { l: b, r: b }, beats, search);
-        log(`heardOffset: B ${ms(lag)} ms late -> ${m ? ms(m.shift / sr) + ' ms from ' + m.votes + ' beats' : 'null'}`);
+        const m = ho({ l: a, r: a }, { l: b, r: b }, beats, search, sr);
+        log(`heardOffset: B ${ms(lag)} ms late -> ${m ? ms(m.shift / sr) + ' ms (' + m.band + ', correlation ' + m.corr.toFixed(2) + ')' : 'null'}`);
         ok(m && Math.abs(m.shift / sr - lag) <= 0.003, `heardOffset finds a ${ms(lag)} ms lag within 3 ms (${m ? ms(m.shift / sr) : 'null'})`);
     }
     const quiet = new Float32Array(n), loud = new Float32Array(n), bt = [];
     for (let f = search; f < n - search; f += beatN) { bt.push(f); kick(loud, f, 0.5); }
-    ok(ho({ l: loud, r: loud }, { l: quiet, r: quiet }, bt, search) === null, 'heardOffset: no kicks on one deck, no answer');
+    ok(ho({ l: loud, r: loud }, { l: quiet, r: quiet }, bt, search, sr) === null, 'heardOffset: no kicks on one deck, no answer');
     // kickStarts (how late a deck's beats sound, so knob changes land on the heard beat): the attack, to a millisecond
     const ks = window.DJEngine.kickStarts;
     ok(typeof ks === 'function', 'kickStarts exported for tests');

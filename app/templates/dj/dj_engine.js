@@ -39,9 +39,11 @@ const GLIDE_JOIN = 0.002;      // a deck further than this from its own rate is 
 const HEAR_STEP = 0.25;        // seconds between two measurements of the heard offset between the decks
 const HEAR_WINDOW = 2.0;       // seconds of both recordings one measurement looks at
 const HEAR_SEARCH = 0.12;      // a kick is looked for this far (s) either side of the outgoing deck's beat
+const HEAR_SMOOTH = 7;          // hops (32 samples) of the box the heard-offset envelopes are smoothed with, twice
+const ERR_STEADY = 0.004;      // the lock error may move at most this much (s) over a heard-offset window
 const HEAR_SETTLE = 0.8;       // a measurement only looks at sound from this long after the last correction step
-const AUDIO_MAX = 0.04;        // the audio-based phase correction stays within this (s)
-const AUDIO_DEAD = 0.004;      // a heard offset below this is left alone (key lock off sits at 0-3 ms)
+const AUDIO_MAX = 0.08;        // the audio-based phase correction stays within this (s): two grids each off by up to ~35 ms
+const AUDIO_DEAD = 0.0025;     // a heard offset below this is left alone
 const AUDIO_GAIN = 0.7;        // share of a heard offset one correction step takes
 const AUDIO_STEP_MAX = 0.006;  // the largest correction step (s) once the incoming deck can be heard
 const LAG_STEP = 0.5;          // seconds between two measurements of how late the outgoing deck's beats sound
@@ -153,32 +155,109 @@ function onsetEnvelope(l, r) {
     return { env, hop };
 }
 
-/** How much later (samples) the incoming deck's kicks sound than the outgoing
- * deck's, from both decks' recordings over the same stretch of the context
- * clock. `beats`: the outgoing deck's beats as frames into both. Each beat
- * votes once (the strongest onset of each deck within +-maxShift of it), so a
- * loud downbeat counts no more than a quiet beat; the answer is the mean of
- * the votes near their median. Null unless at least 3 beats show a clear kick
- * on both decks. */
-function heardOffset(a, b, beats, maxShift) {
-    const A = onsetEnvelope(a.l, a.r), B = onsetEnvelope(b.l, b.r), hop = A.hop, n = Math.min(A.env.length, B.env.length);
-    const typical = env => { const s = Array.from(env.subarray(0, n)).sort((x, y) => x - y); return s[Math.floor(s.length * 0.9)] || 0; };
-    const ta = typical(A.env), tb = typical(B.env), w = Math.ceil(maxShift / hop), votes = [];
-    const peak = (env, c) => { let bi = -1, bv = 0; for (let i = Math.max(1, c - w); i <= Math.min(n - 1, c + w); i++) if (env[i] > bv) { bv = env[i]; bi = i; } return [bi, bv]; };
-    for (const f of beats) {
-        const c = Math.round(f / hop);
-        if (c - w < 1 || c + w >= n) continue;
-        const [ia, va] = peak(A.env, c), [ib, vb] = peak(B.env, c);
-        // a clear kick: well above the usual onset strength of that recording
-        if (ia < 0 || ib < 0 || !(va > 1e-9 && vb > 1e-9) || va < 3 * ta || vb < 3 * tb) continue;
-        votes.push((ib - ia) * hop);
+/** A recording split into two bands and turned into onset envelopes (32-sample
+ * hops): the kick body (under ~150 Hz) and the transients (over ~2 kHz: the
+ * kick's click, claps, hats). One-pole filters, two passes each. */
+function bandEnvelopes(l, r, sr) {
+    const n = l.length, lo = new Float32Array(n), hi = new Float32Array(n);
+    const aL = 1 - Math.exp(-2 * Math.PI * 150 / sr), aH = 1 - Math.exp(-2 * Math.PI * 2000 / sr);
+    let l1 = 0, l2 = 0, h1 = 0, h2 = 0;
+    for (let k = 0; k < n; k++) {
+        const x = l[k] + r[k];
+        l1 += aL * (x - l1); l2 += aL * (l1 - l2); lo[k] = l2;
+        h1 += aH * (x - h1); h2 += aH * (h1 - h2); hi[k] = x - h2;
     }
-    if (votes.length < 3) return null;
-    votes.sort((x, y) => x - y);
-    const med = votes[votes.length >> 1];
-    // the stretch moves single hits by up to ~25 ms: average the votes near the median, so a stray onset cannot pull it
-    const near = votes.filter(v => Math.abs(v - med) <= 1.5 * maxShift / 4);
-    return { shift: near.reduce((x, y) => x + y, 0) / near.length, votes: votes.length, median: med };
+    return [onsetEnvelope(lo, lo), onsetEnvelope(hi, hi)].map(e => ({ env: smoothEnvelope(e.env, HEAR_SMOOTH), hop: e.hop }));
+}
+
+/** An envelope run through a box of `k` hops twice (a triangle): a hit the
+ * stretch moved a few ms still overlaps its neighbours in a correlation. */
+function smoothEnvelope(env, k) {
+    let x = env;
+    for (let pass = 0; pass < 2; pass++) {
+        const out = new Float32Array(x.length), h = k >> 1;
+        let acc = 0;
+        for (let i = 0; i < x.length + h; i++) {
+            if (i < x.length) acc += x[i];
+            if (i - k >= 0) acc -= x[i - k];
+            if (i - h >= 0 && i - h < x.length) out[i - h] = acc / k;
+        }
+        x = out;
+    }
+    return x;
+}
+
+/** How much later (samples) the incoming deck's beats sound than the outgoing
+ * deck's, from both decks' recordings over the same stretch of the context
+ * clock. `beats`: the outgoing deck's beats as frames into both. Per band
+ * (kick body, transients) the onset envelopes are cross-correlated over lags
+ * within +-maxShift, counting only the stretches around the beats (so offbeat
+ * hats and a rolling bassline weigh little). Each beat's stretch correlates
+ * on its own (normalized) and the beats are averaged, so a loud downbeat
+ * weighs no more than a quiet beat and the stretch's single-hit jitter
+ * averages out; the band that correlates better wins, refined between its
+ * neighbouring lags. Null when no band
+ * correlates (>= 0.3) at a clear peak. `sr` defaults to 48 kHz. */
+function heardOffset(a, b, beats, maxShift, sr = 48000) {
+    const EA = bandEnvelopes(a.l, a.r, sr), EB = bandEnvelopes(b.l, b.r, sr), hop = EA[0].hop;
+    const n = Math.min(EA[0].env.length, EB[0].env.length), w = Math.ceil(maxShift / hop), h = w >> 1;
+    // the beats with room for the whole search either side
+    const cs = [];
+    for (const f of beats) { const c = Math.round(f / hop); if (c - w - h >= 0 && c + w + h < n) cs.push(c); }
+    if (cs.length < 2) return null;
+    let best = null;
+    for (let band = 0; band < 2; band++) {
+        const A = EA[band].env, B = EB[band].env;
+        // a beat counts only where both recordings show a clear onset (well over their usual level):
+        // a stretch without a hit would otherwise weigh as much as one with a kick, noise over noise
+        const typical = env => { const xs = Array.from(env.subarray(0, n)).sort((x, y) => x - y); return xs[Math.floor(xs.length * 0.9)] || 0; };
+        const ta = typical(A), tb = typical(B);
+        const peak = (env, lo, hi) => { let v = 0; for (let i = lo; i <= hi; i++) if (env[i] > v) v = env[i]; return v; };
+        // per beat a normalized correlation over the stretch around it (half a search either side),
+        // then the mean over the beats: each beat weighs the same, however loud it is
+        const score = new Float64Array(2 * w + 1);
+        let used = 0;
+        for (const c of cs) {
+            const pa = peak(A, c - h, c + h), pb = peak(B, c - h - w, c + h + w);
+            if (!(pa > 1e-9 && pb > 1e-9) || pa < 3 * ta || pb < 3 * tb) continue;
+            let sa = 0;
+            for (let i = c - h; i <= c + h; i++) sa += A[i] * A[i];
+            if (!(sa > 1e-12)) continue;
+            // B's energy over the whole searched stretch, the same for every lag: normalizing by the
+            // energy under each lag instead favours lags where B is near silent (noise over noise)
+            let sb = 0;
+            for (let i = c - h - w; i <= c + h + w; i++) sb += B[i] * B[i];
+            if (!(sb > 1e-12)) continue;
+            const one = new Float64Array(2 * w + 1), norm = 1 / Math.sqrt(sa * sb);
+            for (let L = -w; L <= w; L++) {
+                let sab = 0;
+                for (let i = c - h; i <= c + h; i++) sab += A[i] * B[i + L];
+                one[L + w] = sab * norm;
+            }
+            used++;
+            for (let q = 0; q < one.length; q++) score[q] += one[q];
+        }
+        if (used < 2) continue;
+        for (let q = 0; q < score.length; q++) score[q] /= used;
+        let k = 0;
+        for (let q = 1; q < score.length; q++) if (score[q] > score[k]) k = q;
+        const top = score[k], mean = score.reduce((x, y) => x + y, 0) / score.length;
+        if (!(top >= 0.3 && top > 1.3 * mean) || k === 0 || k === score.length - 1) continue;
+        const y0 = score[k - 1], y2 = score[k + 1], d = y0 - 2 * top + y2;
+        const frac = d < 0 ? C.clamp(0.5 * (y0 - y2) / d, -0.5, 0.5) : 0;
+        if (!best || top > best.corr) best = { shift: (k - w + frac) * hop, corr: top, band: band ? 'transients' : 'kick', beats: used };
+    }
+    return best;
+}
+
+/** The lock's mean error over context times t0..t1 from `log` ([time, s]
+ * entries): 0 without entries, null when it moved more than ERR_STEADY there
+ * (a heard offset measured over a moving deck is a smear of offsets). */
+function steadyErr(log, t0, t1) {
+    const xs = (log || []).filter(([te]) => te >= t0 && te <= t1).map(([, e]) => e);
+    if (!xs.length) return 0;
+    if (Math.max(...xs) - Math.min(...xs) > ERR_STEADY) return null;
+    return xs.reduce((a, b) => a + b, 0) / xs.length;
 }
 
 /** Where the kicks start in a recording against the frames `beats` say: per
@@ -662,13 +741,14 @@ class DJEngine {
         return { l, r };
     }
 
-    /** The beats as heard. With key lock (Chrome's WSOLA) a deck's sound can
-     * sit 10-20 ms off what its currentTime says, so the decks' kicks are apart
-     * while the phase error says 0. Both decks are recorded before their
-     * faders (a silent incoming deck too), on the context clock: over the same
-     * stretch, the incoming kicks are compared with the outgoing ones at the
-     * outgoing deck's beats (heardOffset; the lock's own remaining error over
-     * that stretch taken out). A clear offset (over AUDIO_DEAD)
+    /** The beats as heard, for every beat-matched mix. A deck's sound can sit
+     * off what its currentTime says (key lock: 10-20 ms; analysis grids that
+     * put the beat a little before or after the kick: up to ~35 ms each), so
+     * the decks' kicks are apart while the phase error says 0. Both decks are
+     * recorded before their faders (a silent incoming deck too), on the
+     * context clock: over the same stretch, the incoming kicks are compared
+     * with the outgoing ones at the outgoing deck's beats (heardOffset), only
+     * over stretches the lock held the deck still. A clear offset (over AUDIO_DEAD)
      * moves the lock target by AUDIO_GAIN of it (tw.audioCorr, incoming track
      * seconds, within AUDIO_MAX); the next measurement only listens from
      * HEAR_SETTLE after that step, when the lock has moved the deck, so it
@@ -692,12 +772,12 @@ class DJEngine {
         const beats = [];
         for (const b of cur.grid.beats) { const tb = cur.timeAt(b); if (Number.isFinite(tb)) beats.push(Math.round(tb * sr) - f0); }
         const a = this.deckSound(cur, f0, f1 - f0);
-        const m = a && heardOffset(a, nxt.ring.read(f0, f1 - f0), beats, search);
+        const m = a && heardOffset(a, nxt.ring.read(f0, f1 - f0), beats, search, sr);
         if (!m) return;
-        // what the lock has still to close over that stretch is not the sound's fault: take it out
-        const inWin = tw.errLog.filter(([te]) => te >= (f0 + search) / sr && te <= (f1 - search) / sr);
-        const errNow = inWin.length ? inWin.reduce((x, [, e]) => x + e, 0) / inWin.length : 0;
-        const off = m.shift / sr + errNow / nxt.rate;
+        // the lock must have held the deck still over that stretch (a moving deck smears the offset); its
+        // standing error (inside its dead band) is part of what is heard, so the heard offset is corrected whole
+        if (steadyErr(tw.errLog, (f0 + search) / sr, (f1 - search) / sr) == null) return;
+        const off = m.shift / sr;
         this.audioOffset = off;
         if (Math.abs(off) < AUDIO_DEAD) return;
         const silentFor = (tw.startOut - posA) / cur.rate + tw.firstAudibleBar * tw.durationWall / tw.bars;
