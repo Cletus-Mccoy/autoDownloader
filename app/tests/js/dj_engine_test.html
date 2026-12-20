@@ -254,6 +254,13 @@ async function skipDuringPreroll() {
     ok(N.startOut > S.oldStartOut + 0.1, `${tag}: the mix moved on (it was too close to skip to)`);
     ok(N.targetIn(S.posA) >= 0, `${tag}: the new window wants the incoming deck inside its file at the skip (${N.targetIn(S.posA).toFixed(2)} s)`);
     ok(ts.next_track_id === 2 && ts.bars === 8 && ts.technique === 'blend', `${tag}: short transition (${ts.bars} bars ${ts.technique})`);
+    // the outgoing deck was gliding into the mix tempo when the skip came: the new glide goes on from that rate
+    const around = rateLog.filter(([t]) => t >= S.at - 2 && t <= ts.t + 0.05);
+    let jump = 0;
+    for (let i = 1; i < around.length; i++) jump = Math.max(jump, Math.abs(around[i][1] / around[i - 1][1] - 1));
+    log(`${tag}: outgoing rate at the skip ${S.rate.toFixed(4)} (mix tempo ${N.rateOut.toFixed(4)}); rates set around it ${around.map(([, r]) => r.toFixed(4)).join(',')}; largest step ${(jump * 100).toFixed(2)}%`);
+    ok(Math.abs(S.rate - 1) > 0.003, `${tag}: the skip came in the middle of the glide (rate ${S.rate.toFixed(4)})`);
+    ok(around.length >= 2 && jump < 0.003, `${tag}: no tempo jump at the skip (largest step ${(jump * 100).toFixed(2)}%)`);
     // beats as heard, key lock off limits
     const oa = onsets(rec[0], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
     const ob = onsets(rec[1], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);

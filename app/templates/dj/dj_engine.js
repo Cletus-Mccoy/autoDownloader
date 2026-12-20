@@ -35,6 +35,7 @@ const RESCUE_LEAD = 1.5;       // at least this many seconds from a rescue to it
 const RING_SECONDS = 40;       // how much of each deck's sound the loop recorder keeps
 const LOOP_FADE = 0.004;       // seconds the track and its loop cross over on the mix downbeat
 const LOOP_ALIGN = 0.08;       // the loop's cut may move this far (s) to sit on the kicks it recorded
+const GLIDE_JOIN = 0.002;      // a deck further than this from its own rate is mid-glide: a new glide starts from where it is
 const MOVE_ENTRY_BARS = 8;      // a re-plan during the pre-roll moves the running incoming deck's entry at most this many bars
 
 /** Records a deck's raw sound into a ring buffer, sample frames numbered on the
@@ -410,7 +411,12 @@ class DJEngine {
             if (Math.abs(bars) <= MOVE_ENTRY_BARS) { o.startIn = C.barsFrom(nxt.grid.downbeats, old.startIn, bars); tw = make(); }
             if (Math.abs(bars) > MOVE_ENTRY_BARS || !(tw.targetIn(posA + 0.1 * cur.rate) >= 0)) { nxt.stop(); nxt.settleUntil = Infinity; }
         }
-        tw.glideStart = Math.max(tw.glideStart, posA);
+        // The glide into the mix tempo goes on from the rate the deck runs at
+        // now when it has begun already, or when the deck is not at the rate
+        // the glide would start from (a skip in the middle of an earlier
+        // glide): never a jump in tempo.
+        const baseNow = cur.drift ? C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, posA) - cur.drift.bar, cur.drift.bars) : 1;
+        if (tw.glideStart <= posA || Math.abs(cur.rate - baseNow) > GLIDE_JOIN) { tw.glideStart = posA; tw.glideFrom = cur.rate; }
         if (old && !this.inTransition) this.dropLoop(old);
         if (old && old.scheduled > 0 && !this.inTransition) {
             // The old window already put knob changes on the clock: drop them, or
@@ -442,7 +448,7 @@ class DJEngine {
             let base = 1;
             if (cur.drift) base = C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, posA) - cur.drift.bar, cur.drift.bars);
             if (tw) {
-                const glideBase = cur.drift ? C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, tw.glideStart) - cur.drift.bar, cur.drift.bars) : 1;
+                const glideBase = tw.glideFrom != null ? tw.glideFrom : cur.drift ? C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, tw.glideStart) - cur.drift.bar, cur.drift.bars) : 1;
                 base = posA > tw.glideStart ? C.outgoingRate(posA, glideBase, tw.glideStart, tw.glideEnd || tw.startOut, tw.rateOut) : base;
             }
             cur.setRate(base, t);
