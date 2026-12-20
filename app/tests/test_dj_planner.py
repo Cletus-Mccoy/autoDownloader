@@ -393,6 +393,32 @@ def test_tracks_too_short_to_mix_stay_out_of_the_pool(tmp_path):
     assert 1 not in {t["track_id"] for t in planner.load_pool(lib, store_path)}
 
 
+def test_recorded_dj_sets_stay_out_of_the_pool(tmp_path):
+    """A 2-hour set file, a mixtape or a short live set in the set folder is never one track in a set."""
+    lib, store_path = _make_library(tmp_path)
+    conn = sqlite3.connect(lib)
+    conn.execute("INSERT INTO playlists VALUES (99, 'Setjes in de mix', 'folder', 'Setjes_in_de_mix')")
+    names = {1001: ("Setjes_in_de_mix/NA - Awakenings_Festival_2018_Live_set.mp3", 7600.0),
+             1002: ("Setjes_in_de_mix/NA - Brutalismus_3000_REWORKED_LIVESET.mp3", 773.0),
+             1003: ("Techno/Some long track (Original Mix).mp3", 900.0),
+             1004: ("Techno/Mixtape vol 2.mp3", 3600.0)}
+    store = Store(store_path)
+    for tid, (relpath, duration) in names.items():
+        conn.execute("INSERT INTO tracks VALUES (?, '/r', ?, ?, 'x', ?, 10, 1.0)",
+                     (tid, relpath, relpath.rsplit("/", 1)[-1][:-4], int(duration)))
+        if relpath.startswith("Setjes"):
+            conn.execute("INSERT INTO playlist_tracks VALUES (99, ?, 0)", (tid,))
+        store.save({"id": tid, "root": "/r", "relpath": relpath, "size": 10, "mtime": 1.0},
+                   {"version": 1, "duration": duration, "bpm": 130.0, "camelot": "8A", "energy": -8.0,
+                    "danceability": 1.2, "mix_in": 0.5, "mix_out": duration - 20, "bar_seconds": 1.846,
+                    "phrases": []})
+    conn.commit()
+    conn.close()
+    ids = {t["track_id"] for t in planner.load_pool(lib, store_path)}
+    assert 1003 in ids                       # a 15-minute "Original Mix" is a track
+    assert not ids & {1001, 1002, 1004}      # sets and mixtapes are not
+
+
 def test_plan_without_analysis_says_so(tmp_path):
     lib, store = _make_library(tmp_path, analysed=False)
     with pytest.raises(LookupError):
@@ -1213,7 +1239,13 @@ def test_a_hard_phase_chops_matched_tracks():
     out, inc = _grooving(breakdown_bar=None), _intro_in(intro_bars=16)
     t = planner.choose_transition(out, inc, explore_allowed=False, hard=True)
     assert t["technique"] in ("chop", "bass_swap", "cut") and t["bars"] <= 16
-    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True)["technique"] == "chop"
+    # the rule's first move; a cut on the phrase leads now and then (rulebook.HARD_CUT_SHARE, from pro sets)
+    keep = random.Random(5)
+    keep.random = lambda: 0.99
+    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True, rng=keep)["technique"] == "chop"
+    cut = random.Random(5)
+    cut.random = lambda: 0.0
+    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True, rng=cut)["technique"] == "cut"
 
 
 # ── set flow: the order is a path a DJ can beat-match ────────────────────

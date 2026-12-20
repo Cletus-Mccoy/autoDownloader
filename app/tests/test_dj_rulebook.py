@@ -152,7 +152,8 @@ def test_fallbacks_and_accents():
 
 
 def test_lengths_and_tags():
-    assert rulebook.clamp_length("hard_techno", 64) == 16 and rulebook.clamp_length("house", 8) == 8
+    # hard techno reaches 32 bars since the pro sets (long bass swaps over a breakdown), never 64
+    assert rulebook.clamp_length("hard_techno", 64) == 32 and rulebook.clamp_length("house", 8) == 8
     assert rulebook.clamp_length("trance", 8) == 16
     tags = rulebook.tags_for(phase_energy=0.2, energy_step=0.3, room_bars=64, intro_bars=16, gap=1.0, direct=1.0)
     assert tags == {"calm", "energy_up", "long_room", "intro"}
@@ -452,3 +453,38 @@ def test_bar_energy_lookup_follows_uneven_downbeats():
     # without downbeats, or with a count that does not match, the bar grid is used
     plain = {"bar_seconds": bar, "mix_in": 0.0, "bar_energy": energy}
     assert rulebook.bar_index(plain, 60.0) == 30
+
+
+def test_recorded_sets_are_not_tracks():
+    """Rainer's set folder (2026-12-20) and the usual set names; real tracks with "mix" stay."""
+    assert rulebook.is_dj_mix(duration=rulebook.MAX_POOL_TRACK_SECONDS + 1)
+    assert rulebook.is_dj_mix("NA - Thunderdome_2017_25_years_mix_by_DJ_Promo", "Setjes in de mix", 3300)
+    assert rulebook.is_dj_mix("NA - Birthday_Mixtape", None, 600)
+    assert rulebook.is_dj_mix("NA - House_Rally_Playlist", None, 600)
+    assert rulebook.is_dj_mix("Brutalismus 3000 - GOODBYE SALO REWORKED LIVESET", None, 773)
+    assert rulebook.is_dj_mix("x", None, 300, relpath="Setjes_in_de_mix/x.mp3")
+    for title in ("Chained to a Dead Camel (Original Mix)", "Samba De Bochum Extended Mix", "Set It Off",
+                  "Live Forever", "Mixed Emotions", "Club Mix"):
+        assert not rulebook.is_dj_mix(title, "Techno", 480), title
+    assert not rulebook.is_dj_mix("Song", "Set rock", 240)
+
+
+def test_hard_techno_follows_the_pro_sets():
+    """Hardcore and industrial pros (app/docs/dj-pro-reference.md): cuts on the phrase now
+    and then, long bass swaps over breakdowns."""
+    same = Situation(gap=1.0, direct=1.0)
+    techs = _techs("hard_techno", gap=1.0, direct=1.0)
+    assert techs[:2] == ["chop", "bass_swap"] and ("bass_swap", 32) in rulebook.moves("hard_techno", same)
+    assert ("bass_swap", 32) not in rulebook.moves("hard_techno", Situation(tags=frozenset({"peak"})))
+    assert ("bass_swap", 32) not in rulebook.moves("hard_techno", Situation(gap=4.5, direct=4.5))  # 32 bars: within 3%
+    assert ("cut", 1, rulebook.HARD_CUT_SHARE) in rulebook.accents("hard_techno", same)
+    assert rulebook.accents("hard_techno", Situation(tags=frozenset({"calm"}))) == []
+    assert rulebook.BEAT_MATCH_TARGET_MS <= 5 and rulebook.PRO_KICK_SPREAD_MS < rulebook.BEAT_MATCH_TARGET_MS
+    assert rulebook.pro_reference("hardcore")["cut"] > 0.4 and rulebook.pro_reference("house") is None
+
+
+def test_techno_cuts_on_the_phrase_at_the_peak_only():
+    peak = Situation(tags=frozenset({"peak"}))
+    assert ("cut", 1, rulebook.TECHNO_PEAK_CUT_SHARE) in rulebook.accents("techno", peak)
+    assert rulebook.accents("techno", Situation()) == []
+    assert rulebook.pro_reference("techno")["tempo_gap_over_3pct"] == 0.0
