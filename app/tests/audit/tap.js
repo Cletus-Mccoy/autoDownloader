@@ -158,7 +158,7 @@ async function run(A, B, opts) {
         const iv = setInterval(() => {
             if (!gA && engine.tw) { gA = gridOf(engine.cur); gB = gridOf(engine.nxt); }
             const end = events.find(e => e.type === 'transition_end');
-            const tooLong = (performance.now() - t0wall) / 1000 > o.timeout;
+            const tooLong = (performance.now() - t0wall) / 1000 > o.timeout || errors.some(e => e.startsWith('start:'));
             if ((end && ctx.currentTime > end.t + o.post) || tooLong || engine.mode !== 'playing') {
                 if (tooLong) errors.push('timeout');
                 if (engine.mode !== 'playing') errors.push('engine mode ' + engine.mode);

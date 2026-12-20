@@ -221,9 +221,21 @@ def main():
               f"{a.parallel} at a time", flush=True)
         asyncio.run(play_all(a.base, jobs, rec_dir, a.parallel, a.post))
     play_seconds = time.time() - started
+    old_run = {}
+    if a.analyze_only:          # keep what the playing run knew (its time, its plans)
+        try:
+            with open(os.path.join(a.out, "report.json")) as f:
+                old_run = json.load(f).get("run") or {}
+        except (OSError, ValueError):
+            old_run = {}
+        if not old_run.get("plans"):
+            import glob as _glob
+            old_run["plans"] = [json.load(open(p)).get("_text", "") for p in sorted(_glob.glob(os.path.join(a.out, "plan-*.json")))]
     report = analyze.analyze_dir(rec_dir, label=a.label)
     report["run"] = {"play_seconds": round(play_seconds, 1), "parallel": a.parallel, "label": a.label,
                      "plans": a.plan + a.plan_file}
+    if a.analyze_only:
+        report["run"].update({k: v for k, v in old_run.items() if k in ("play_seconds", "parallel", "plans") and v})
     with open(os.path.join(a.out, "report.json"), "w") as f:
         json.dump(report, f, indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
     with open(os.path.join(a.out, "report.md"), "w") as f:

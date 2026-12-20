@@ -449,8 +449,9 @@ def analyze_one(base):
         pen.append({"points": round(float(points), 1), "reason": text, "kind": kind})
 
     if not start or not end:
-        res.update({"score": 0, "reasons": ["the transition never happened (" + ", ".join(m.get("errors") or ["no events"]) + ")"],
-                    "technique": plan["technique"], "measurable": False, "penalties": [], "health": health(rec)})
+        # not scored: a stream that never started on the test host says nothing about the mix
+        res.update({"score": None, "error": "the transition never happened (" + ", ".join(m.get("errors") or ["no events"]) + ")",
+                    "reasons": [], "technique": plan["technique"], "measurable": False, "penalties": [], "health": health(rec)})
         return res
     T0, T1 = start["t"], end["t"]
     w = [x for x in m["windows"] if x["t"] <= T0 + 0.05][-1] if m["windows"] else None
@@ -674,7 +675,10 @@ def analyze_one(base):
         dbl = both.sum() * HOP / bar_wall
         loud = np.maximum(lv["outA"], lv["outB"])
         comparable = inmix & (np.minimum(lv["outA"], lv["outB"]) > loud - 6) & (loud > ref - 20)
-        piled = float(np.median((lsum - loud)[comparable])) if comparable.sum() >= 5 else 0.0
+        # piled = the summed low end above the louder track's own full bass (a crossfade
+        # where both sit at -13 dB sums to less than one track alone: not piled)
+        full = np.maximum(lv["rawA"], lv["rawB"])
+        piled = float(np.median((lsum - full)[comparable])) if comparable.sum() >= 5 else 0.0
         piled_bars = comparable.sum() * HOP / bar_wall
         hole = inmix & (lsum < ref - 20)
         hol = max([r[0] for r in runs(hole[inmix], HOP)], default=0) / bar_wall
@@ -682,7 +686,7 @@ def analyze_one(base):
                      "piled_db": round(piled, 1), "hole_bars": round(float(hol), 1)})
         if dbl >= 1:
             penalize(min(25, 3 * dbl), f"bass doubled for {dbl:.0f} bar{'s' if dbl >= 1.5 else ''} (both basslines through at full)", "bass")
-        elif piled_bars >= 2 and piled > 2.5:
+        elif piled_bars >= 2 and piled > 1.5:
             penalize(min(15, 2 * piled_bars), f"two basslines at once for {piled_bars:.0f} bars (+{piled:.1f} dB low end)", "bass")
         if hol >= 2 and tech not in NO_GRID | {"echo_out"}:
             a_gone = float(np.median(lv["rawA"][hole])) < ref - 20 if hole.any() else False

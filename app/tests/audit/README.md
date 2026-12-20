@@ -125,7 +125,7 @@ Score = 100 minus penalties (floor 0). T0/T1 = the engine's transition start/end
   breakdown in either track is not taken for a cut bass. "Doubled" = both decks'
   bass through within 6 dB of their own full bass at once: 3 per bar (max 25).
   Otherwise "two basslines at once" = both within 6 dB of each other and their
-  sum more than 2.5 dB over the louder one for >= 2 bars: 2 per bar (max 15).
+  sum more than 1.5 dB over the louder track's own full bass for >= 2 bars: 2 per bar (max 15).
   No bass at all (the sum 20 dB under the tracks' own) for >= 2 bars mid-mix: 5.
 - **Abruptness**: every knob jump the engine applied (tick to tick: fader
   > 0.3, EQ > 9 dB, filter > 1.3 octaves, echo send > 0.3), against the step
@@ -155,7 +155,10 @@ exact blend, a 15 ms grid error, a stretched bass swap (124 -> 120 bpm), an
 acid echo out with -25 ms, a cold-start cut (entry at the file start), a
 silent intro, and the stretched case again without key lock. First result
 (2026-12-20): the acid echo out measured -26.0 ms for -25 expected; the
-silent intro was caught (14.6 s near-silence).
+silent intro was caught (14.6 s near-silence). Second run: exact 0.0, 15 -> 15.9,
+-25 -> -25.1; an echo out whose outgoing deck is stretched 124 -> 120 bpm
+measured +18 ms with key lock and -0.6 ms without (s8/s9): the browser's
+pitch-keeping stretch shifts a stretched deck against its reported position.
 
 ## Limits
 
