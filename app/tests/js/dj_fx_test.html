@@ -18,6 +18,8 @@
      minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
 </head>
 <body>
@@ -185,10 +187,14 @@ async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt =
     // 5 effect return, 6 its highs (>1 kHz), 7 its lows (<150 Hz), 8 A beats after its fader, 9 B's ramp in the effect return,
     // 10 A's highs before its fader (its blips: what the echo repeats)
     const ah1 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' }), ah2 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' });
-    ah1.frequency.value = 1000; ah2.frequency.value = 1000; dA.trim.connect(ah1).connect(ah2);
-    const rec = recorder(ctx, [[dA.trim, 0], [dA.trim, 1], [dB.fader, 1], [engine.analyser, 0], [engine.analyser, 1],
+    // deck A as it reaches its trim, but before the tricks insert (its idle 10 Hz high-pass would take the ramp's DC away):
+    // the track (srcGain) plus the effect return (fxGain), at the trim's gain
+    const preA = ctx.createGain(); dA.srcGain.connect(preA); dA.fxGain.connect(preA);
+    ah1.frequency.value = 1000; ah2.frequency.value = 1000; preA.connect(ah1).connect(ah2);
+    const rec = recorder(ctx, [[preA, 0], [preA, 1], [dB.fader, 1], [engine.analyser, 0], [engine.analyser, 1],
                                [fxTap, 1], [hi2, 1], [lo2, 1], [dA.fader, 1], [fxTap, 0], [ah2, 1]]);
     await engine.start(plan);
+    preA.gain.value = dA.trim.gain.value;
     const t0w = performance.now();
     let fxSeen = null, stopped = null, srcMid = null;
     while (performance.now() - t0w < 40000) {
@@ -390,8 +396,10 @@ async function main() {
         res.engine.stop(); await res.engine.ctx.close();
     }
     // ── scratch in: the strokes, read back from B's ramp in the scratch, against the pattern
-    {
-        const res = await fxMix({ technique: 'scratch_in' });
+    // (built-in pattern; then the planner's pattern through DJTricks: a baby routine, vinyl on)
+    for (const sfx of [null, { pattern: [['baby', 1], ['forward', 1]], scratch_beats: 2 }]) {
+        const res = await fxMix({ technique: 'scratch_in', fx: sfx });
+        const S = sfx ? window.DJTricks : C, tag = sfx ? 'scratch (planner pattern)' : 'scratch';
         const { R, F } = res;
         if (F && F.pattern) {
             const p = F.pattern, g = F.level, sr = R.sr;
@@ -399,8 +407,9 @@ async function main() {
             // the ramp value at the cue: from the first open stretch, where the pattern position is known
             const pts = [];
             for (let u = 0.002; u < p.dur - 0.002; u += 0.002) {
-                const a = C.scratchAt(p, u);
-                if (a.gate < 1 || C.scratchAt(p, u - 0.003).gate < 1 || C.scratchAt(p, u + 0.003).gate < 1) continue;
+                const a = S.scratchAt(p, u);
+                if (a.gate < 1 || S.scratchAt(p, u - 0.003).gate < 1 || S.scratchAt(p, u + 0.003).gate < 1) continue;
+                if (sfx && Math.abs(a.rate) < 0.4) continue;   // vinyl: a slow record is quieter and duller
                 const v = R.ch[9][R.at(F.t0 + u)] / g;
                 pts.push([a.pos, v]);
             }
@@ -409,14 +418,15 @@ async function main() {
             const errs = [];
             for (const [pos, v] of pts) { const m = (v - v0) / RAMP; errs.push(m - pos); n++; if (shown.length < 10 && n % 12 === 0) shown.push(`${(pos * 1000).toFixed(0)}/${(m * 1000).toFixed(0)}`); }
             const p90 = quant(errs, 0.9); worst = quant(errs, 1);
-            log(`scratch: from ${F.source} (cue moved ${ms(F.snap / sr)} ms onto the attack); record position pattern/measured ms: ${shown.join(' ')}; 90% within ${ms(p90)} ms, worst ${ms(worst)} ms over ${n} points`);
-            ok(n > 40 && p90 < 0.003, `scratch: the record follows the strokes (90% within ${ms(p90)} ms of audio)`);
-            ok(F.source === 'decoded', `scratch: the sample is the incoming's own drop downbeat, decoded (${F.source})`);
-            ok(Math.abs(F.t0 + p.dur - F.tDrop) < 1e-6, 'scratch: ends on the drop');
+            log(`${tag}: from ${F.source} (cue moved ${ms(F.snap / sr)} ms onto the attack); record position pattern/measured ms: ${shown.join(' ')}; 90% within ${ms(p90)} ms, worst ${ms(worst)} ms over ${n} points`);
+            ok(n > 40 && p90 < 0.003, `${tag}: the record follows the strokes (90% within ${ms(p90)} ms of audio)`);
+            ok(F.source === 'decoded', `${tag}: the sample is the incoming's own drop downbeat, decoded (${F.source})`);
+            ok(Math.abs(F.t0 + p.dur - F.tDrop) < 1e-6, `${tag}: ends on the drop`);
             const sc = R.rms(5, F.t0, F.tDrop), bDry = R.rms(2, F.tDrop + 0.01, F.tDrop + 2 * F.beatWall);
-            log(`scratch level ${db(sc)} dBFS rms (B after the drop ${db(bDry)})`);
-            ok(sc > 0.2 * bDry, 'scratch: heard over the outgoing track');
-        } else ok(false, 'scratch: no pattern');
+            log(`${tag} level ${db(sc)} dBFS rms (B after the drop ${db(bDry)})`);
+            ok(sc > 0.2 * bDry, `${tag}: heard over the outgoing track`);
+            ok(F.patternSource === (sfx ? 'planner' : 'built-in') && (!sfx || p.names.join() === 'baby,forward'), `${tag}: pattern from ${F.patternSource}`);
+        } else ok(false, `${tag}: no pattern`);
         res.engine.stop(); await res.engine.ctx.close();
     }
     // ── reverb wash: dry fades over a bar, wet tail rings on under the incoming track

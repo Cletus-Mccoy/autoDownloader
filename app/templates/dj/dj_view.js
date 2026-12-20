@@ -32,6 +32,9 @@ const engine = new window.DJEngine({ emit: sendEvent, onState: render, loadGrid 
 // The visuals window: optional, it only reads the engine (see dj_visual.js).
 const visual = window.DJVisual ? window.DJVisual.attach(engine) : null;
 el('dj-visuals').addEventListener('click', () => { if (visual) visual.toggle(); });
+// The decks and mixer: optional, it only reads the engine (see dj_deckview.js).
+const decks = window.DJDeckView ? window.DJDeckView.attach(engine, el('dj-decks')) : null;
+el('dj-decks-btn').addEventListener('click', () => { if (decks) decks.toggle(); });
 
 async function requestPlan(body) {
     const r = await fetch('/api/dj/plan', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, body: JSON.stringify(body) });
@@ -231,6 +234,7 @@ function render(s) {
     else if (s.inTransition && s.window) status = `Mixing: ${C.describeTransition(s.window)}${s.phaseError != null ? ` · phase ${(s.phaseError * 1000).toFixed(0)} ms` : ''}`;
     else if (s.window) status = `Next mix in ${mmss(s.window.toMix)} · ${C.describeTransition(s.window)}`;
     else if (s.mode === 'playing' && !(s.queue || [])[s.idx + 1]) status = 'Last track of the set.';
+    if (s.warning) status = `${s.warning}${status ? ' · ' + status : ''}`;   // e.g. no secure context: no key lock
     el('dj-status').textContent = status;
 
     const tracks = s.queue || [];

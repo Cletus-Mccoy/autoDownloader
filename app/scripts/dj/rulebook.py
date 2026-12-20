@@ -10,7 +10,7 @@ moves on the tracks (grids, intros, loops) and asks the learner.
 import bisect
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 STYLES = ("house", "disco", "funk_soul", "techno", "hard_techno", "trance", "hiphop", "dnb", "afro", "latin_club",
           "reggae", "pop", "rock", "metal_punk", "country", "latin_live", "downtempo", "ambient", "jazz", "classical",
@@ -19,7 +19,11 @@ STYLES = ("house", "disco", "funk_soul", "techno", "hard_techno", "trance", "hip
 # Techniques that need no shared beat grid: the incoming plays at its own tempo.
 # "segue": the song plays to its real end, then a crossfade over its fade-out or a
 # short gap after a hard ending (radio style); in time, not on the beat grid.
-NO_GRID = ("cut", "echo_out", "echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue")
+# "breakdown_swap" and "drop_in" use the beatless parts (critic.breakdown_spots): no
+# beat sounds on both decks at once, so no shared grid is needed either.
+NO_GRID = ("cut", "echo_out", "echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue",
+           "breakdown_swap", "drop_in")
+BREAKDOWN_MOVES = ("breakdown_swap", "drop_in")
 # Accents: the new no-grid moves with their own sound (the engine falls back to a cut).
 ACCENTS = ("echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue")
 
@@ -142,6 +146,16 @@ SEGUE = {
 DEFAULT_SEGUE = (4.0, 1.0)
 
 
+# A club style whose tracks a DJ plays shorter than the phase's play target: hip hop
+# DJs play a track's best verse and hook (1-2 minutes at a party), not the whole song.
+PLAY_SCALE = {"hiphop": 0.45}
+
+
+def play_scale(style):
+    """How much of the phase's play target a track of this style gets (1.0: all)."""
+    return PLAY_SCALE.get(style, 1.0)
+
+
 def play_rule(style):
     """'club', 'song' or 'full' (PLAY_RULES); unknown styles play club-style."""
     return PLAY_RULES.get(style, "club")
@@ -252,6 +266,32 @@ def same_work(title_a, title_b):
         return re.sub(r"[^a-z0-9]+", " ", t[:m.start()]).strip() if m else ""
     a, b = work(title_a), work(title_b)
     return bool(a) and len(a) >= 6 and a == b
+
+
+# ── whole DJ sets are not tracks ────────────────────────────────────────
+# A recorded DJ set or mixtape in the library (the folder "Setjes in de mix": a 2-hour
+# Awakenings set, a Thunderdome megamix, a 13-minute live set) must never be played
+# as one "track" inside a set. Left out of the pool by length, or by a name that says
+# it is a mix. "Original Mix" / "Extended Mix" are tracks: the words below never match them.
+MAX_POOL_TRACK_SECONDS = 20 * 60
+MIX_PLAYLIST_WORDS = ("setjes", "sets", "dj sets", "live sets", "liveset", "livesets", "mixes", "dj mixes",
+                      "mixtape", "mixtapes", "podcast", "podcasts", "radio show", "radio shows")
+MIX_TITLE_WORDS = ("liveset", "live set", "dj set", "djset", "mixtape", "megamix", "continuous mix", "mixed by",
+                   "mix by", "full set", "boiler room", "essential mix", "podcast", "radio show", "playlist")
+
+
+def is_dj_mix(title=None, playlist=None, duration=None, relpath=None):
+    """True for a recorded DJ set or mixtape: longer than MAX_POOL_TRACK_SECONDS, in a
+    playlist (or folder) named like a set collection, or titled like a set."""
+    if duration and float(duration) > MAX_POOL_TRACK_SECONDS:
+        return True
+    folder = str(relpath or "").split("/")[0] if "/" in str(relpath or "") else ""
+    for name in (playlist, folder):
+        text = _words(name)
+        if any(f" {w} " in text for w in MIX_PLAYLIST_WORDS):
+            return True
+    text = _words(title) + _words(str(relpath or "").rsplit("/", 1)[-1].rsplit(".", 1)[0])
+    return any(f" {w} " in text for w in MIX_TITLE_WORDS)
 
 
 def _words(name):
@@ -401,10 +441,21 @@ class Style:
     accents: tuple = ()   # (Move, share): put first now and then, even when a blend fits
     lengths: tuple = (8, 64)   # learned overlap lengths are kept inside this range
     variety: float = 0.0  # how often one of the next two fallbacks leads instead (no move every time)
+    breakdown: tuple = ()  # moves over the beatless parts (drop_in, breakdown_swap), only where they exist
 
 
 # Bars: 1 for a cut, spinback, brake, scratch-in or reverb wash (the change is on one
 # downbeat); 2 for an echo throw (its tail runs into the incoming); 4 for the long echo-out.
+# Over the beatless parts (critic.breakdown_spots; app/docs/dj-rulebook.md section 9):
+# a drop-in (the incoming starts on its drop where the outgoing's breakdown would drop)
+# and a breakdown swap (breakdown into breakdown, 4 bars; 2 in hard techno). Techno,
+# house, trance and EDM DJs use them a lot; drum and bass the drop-in.
+BREAKDOWN_4 = (_m("drop_in", 1, keys=ALL_KEYS, unless=("calm",)), _m("breakdown_swap", 4, keys=("ok", "near")))
+BREAKDOWN_2 = (_m("drop_in", 1, keys=ALL_KEYS), _m("breakdown_swap", 2, keys=("ok", "near")))
+BREAKDOWN_DROP = (_m("drop_in", 1, keys=ALL_KEYS),)
+BREAKDOWN_PLACE = 1       # they join the style's order at this place (the critic decides from there) ...
+BREAKDOWN_LEAD = 0.25     # ... and lead this share of the time when one can be placed
+
 RULEBOOK = {
     # House, deep house: long phrase-matched blends over intro and outro, one bassline
     # at a time (bass swap on a phrase), filters on busy or off-key pairs.
@@ -419,7 +470,7 @@ RULEBOOK = {
         _m("bass_swap", 8, keys=ALL_KEYS),
     ), fallbacks=(
         _m("echo_throw", 2), _m("reverb_wash", 1, when=("calm",)), _m("cut", 1),
-    ), lengths=(8, 64)),
+    ), breakdown=BREAKDOWN_4, lengths=(8, 64)),
     # Disco, funk, disco house: tidy 8-16 bar mixes, rarely long; edits and cuts on
     # the phrase; scratches and spinbacks as accents where the energy jumps.
     "disco": Style("disco", (
@@ -451,7 +502,7 @@ RULEBOOK = {
         _m("chop", 8, keys=ALL_KEYS, min_conf=LOW_CONF),
     ), fallbacks=(
         _m("echo_throw", 2), _m("reverb_wash", 1), _m("cut", 1),
-    ), lengths=(8, 64)),
+    ), breakdown=BREAKDOWN_4, lengths=(8, 64)),
     # Hard / industrial techno, hardcore: fast. Chops and 8-bar swaps on matched beats,
     # hard cuts on the phrase; a clash hardly shows in a chop (no long overlap).
     "hard_techno": Style("hard_techno", (
@@ -461,7 +512,7 @@ RULEBOOK = {
         _m("chop", 16),
     ), fallbacks=(
         _m("cut", 1), _m("echo_throw", 2), _m("reverb_wash", 1),
-    ), lengths=(8, 16)),
+    ), breakdown=BREAKDOWN_2, lengths=(8, 16)),
     # Trance, progressive, euro: long harmonic blends; key matters most here.
     "trance": Style("trance", (
         _m("blend", 64, min_conf=LONG_CONF, when=("long_room",)),
@@ -473,15 +524,18 @@ RULEBOOK = {
         _m("bass_swap", 8, keys=ALL_KEYS),
     ), fallbacks=(
         _m("reverb_wash", 1), _m("echo_throw", 2), _m("cut", 1),
-    ), lengths=(16, 64)),
+    ), breakdown=BREAKDOWN_4, lengths=(16, 64)),
     # Hip hop, RnB: short. A quick 8-bar swap where tempos match, cuts on the one,
     # scratches, spinbacks and echo throws as the native moves.
     "hiphop": Style("hiphop", (
-        _m("bass_swap", 8),
-        _m("blend", 8, keys=("ok",)),
-        _m("loop_bass", 8),
-        _m("filter", 8, keys=ALL_KEYS),
+        # short: a 4-bar blend or swap on the one, or a cut into the next verse or hook;
+        # rapper over rapper is the worst sin (the critic counts vocal over vocal bars)
+        _m("blend", 4, keys=("ok",)),
+        _m("bass_swap", 4),
         _m("cut", 1, keys=ALL_KEYS),
+        _m("bass_swap", 8),
+        _m("filter", 8, keys=ALL_KEYS),
+        _m("loop_bass", 8),
     ), fallbacks=(
         _m("scratch_in", 1, unless=("calm",)), _m("echo_throw", 2),
         _m("spinback", 1, unless=("calm",), lead=("energy_up",)),
@@ -504,7 +558,7 @@ RULEBOOK = {
         _m("echo_throw", 2), _m("spinback", 1, lead=("energy_up",)), _m("cut", 1),
     ), accents=(
         (_m("spinback", 1, when=("energy_up",)), 0.15),
-    ), lengths=(8, 32)),
+    ), breakdown=BREAKDOWN_DROP, lengths=(8, 32)),
     # Pop, rock, commercial, latin: short mixes over the outro or a cut on the phrase;
     # songs have vocals almost throughout, so overlaps stay short.
     "pop": Style("pop", (
@@ -673,6 +727,11 @@ def moves(style, sit):
     return [(m.technique, m.bars) for m in _ordered(style_of(style).moves, sit)]
 
 
+def breakdown_moves(style, sit):
+    """Moves over beatless parts the style uses, best first: [(technique, bars)]."""
+    return [(m.technique, m.bars) for m in _ordered(style_of(style).breakdown, sit)]
+
+
 def fallbacks(style, sit):
     """No-grid moves for when no beat-matched move can be placed, best first."""
     return [(m.technique, m.bars) for m in _ordered(style_of(style).fallbacks, sit)]
@@ -687,6 +746,7 @@ def accents(style, sit):
 def allowed(style, sit):
     """Every technique the rulebook allows for this pair: the learner can only pick among these."""
     found = {t for t, _ in moves(style, sit)} | {t for t, _ in fallbacks(style, sit)}
+    found |= {t for t, _ in breakdown_moves(style, sit)}
     return found | {t for t, _, _ in accents(style, sit)}
 
 
@@ -739,3 +799,63 @@ def fx_for(technique):
     """The engine's FX parameters for a technique, or None."""
     fx = FX.get(technique)
     return dict(fx) if fx else None
+
+
+# ── learned from pro sets ───────────────────────────────────────────────
+# Measured 2026-12-20 on recorded sets (method, numbers and doubts:
+# app/docs/dj-pro-reference.md). Only the knowledge lives here, never audio or
+# per-set data. Shares are of measured transitions; minutes are how long one track
+# is heard (from the end of one mix to the end of the next).
+PRO = {
+    # hardcore: Thunderdome 25 years mix (DJ Promo), 55 min, 38 tracks found, 21 transitions measured
+    "hardcore": {"tracks_per_hour": 40, "play_minutes": (0.6, 1.0, 1.4), "mix_bars": (1, 1, 17),
+                 "cut": 0.52, "bass_swap": 0.33, "filter": 0.10, "blend": 0.05, "breakdown": 0.29,
+                 "swap_on_phrase": 0.73, "downbeat_kept": 0.76, "tempo_gap_over_3pct": 0.56},
+    # industrial techno: Brutalismus 3000 reworked live set, 13 min, 5 transitions (few: a hint, not a rule)
+    "industrial": {"tracks_per_hour": 23, "play_minutes": (1.0, 1.7, 3.2), "mix_bars": (1, 1, 9),
+                   "cut": 0.6, "bass_swap": 0.4, "breakdown": 0.6, "downbeat_kept": 1.0, "tempo_gap_over_3pct": 0.25},
+    # techno: DJ Rush live at Awakenings 2018, 102 min at 134.3-134.8 BPM, 31 changes found (a lower
+    # bound: long stretches hide changes), 19 measured. One DJ, known for fast Chicago-style cutting.
+    "techno": {"tracks_per_hour": 18, "play_minutes": (0.6, 1.9, 4.6), "mix_bars": (1, 2, 17),
+               "cut": 0.47, "bass_swap": 0.21, "filter": 0.16, "blend": 0.16, "breakdown": 0.27,
+               "long_mix_17_32": 0.26, "mix_end_on_phrase": 0.69, "downbeat_kept": 0.89, "tempo_gap_over_3pct": 0.0},
+}
+# Beat-match tightness heard in the pro overlaps: the kick attacks in a mix are
+# spread no more than in either track alone plus about 3 ms (RMS: techno 5.3 against
+# 4.4 ms, hardcore 7.0 against 6.3), and no flam shows in 14 of 17 measured overlaps
+# (the measurement resolves 3 ms; the three were 27-35 ms, layered or loose).
+# The player's target: under this many ms heard offset between the two kicks.
+PRO_KICK_SPREAD_MS = 3.0
+BEAT_MATCH_TARGET_MS = 5.0
+# Hard techno and hardcore DJs make a tempo step above this by a cut on the one,
+# not by bending one track to the other (56% of the hardcore steps were over 3%).
+# Not applied to the moves yet: the set-flow search still counts a cut as unmatched
+# and would then trade the hottest peak tracks for close tempos (see the reference).
+HARD_MATCH_GAP = LONG_GAP
+# Share of hard-techno transitions where a cut on the phrase leads even though a
+# beat-matched move fits (pros: half of the hardcore mixes; kept lower because a
+# planned cut cannot yet hear the drop it lands on).
+HARD_CUT_SHARE = 0.3
+
+
+def _pro_hard_techno(style):
+    # long bass swaps: a third of the hardcore mixes and 40% of the industrial ones run
+    # 9-33 bars, most of them over a breakdown of one of the two tracks
+    moves = style.moves + (_m("bass_swap", 16, min_conf=LOW_CONF), _m("bass_swap", 32, unless=("peak",)))
+    accents = style.accents + ((_m("cut", 1, unless=("calm",)), HARD_CUT_SHARE),)
+    return replace(style, moves=moves, accents=accents, lengths=(8, 32))
+
+
+RULEBOOK["hard_techno"] = _pro_hard_techno(RULEBOOK["hard_techno"])
+
+# Techno at the peak: the pro cut on the one about half the time and otherwise blended
+# long (a quarter of the mixes 17-32 bars, few of 5-8). A cut on the phrase leads this
+# share of peak transitions; outside the peak techno keeps its long blends only.
+TECHNO_PEAK_CUT_SHARE = 0.25
+RULEBOOK["techno"] = replace(RULEBOOK["techno"], accents=RULEBOOK["techno"].accents + (
+    (_m("cut", 1, when=("peak",)), TECHNO_PEAK_CUT_SHARE),))
+
+
+def pro_reference(style):
+    """The measured pro numbers for a style ('hardcore', 'industrial', 'techno'), or None."""
+    return PRO.get(style)

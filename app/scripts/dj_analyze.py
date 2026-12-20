@@ -83,7 +83,10 @@ def run(tracks, store, analyze, limit=50, track_ids=None,
         try:
             if not path or not os.path.isfile(path):
                 raise FileNotFoundError("file missing")
-            result = analyze(path)
+            # an older analysis of the same file whose beats only need re-locking: no beat tracker
+            previous = None if force or not hasattr(analyze, "regrid") else \
+                store.reusable(track, analysis.REGRID_FROM)
+            result = analyze.regrid(path, previous) if previous else analyze(path)
             store.save(track, result)
             done += 1
             out(f"  {track['id']:>6}  {result['bpm']:6.1f} bpm  {result.get('camelot') or '--':>3}  "

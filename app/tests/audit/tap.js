@@ -153,9 +153,15 @@ async function run(A, B, opts) {
         await Promise.race([engine.start({ plan_id: 'audit', tracks: [A, B] }),
                             new Promise((_, no) => setTimeout(() => no(new Error('track A did not start in 60 s')), 60000))]);
     } catch (e) { errors.push('start: ' + e.message); }
+    // Real time: the audio clock against the wall clock (a render thread that
+    // cannot keep up falls behind), and the browser's own underrun counts.
+    const rt = { clock: [], playout0: null };
+    const playout = () => { const s = ctx.playoutStats; return s ? { underrunDuration: s.underrunDuration, underrunEvents: s.underrunEvents, fallbackFramesEvents: s.fallbackFramesEvents, totalFramesDuration: s.totalFramesDuration } : null; };
+    try { rt.playout0 = playout(); } catch (e) { /* not in this browser */ }
     // Wait for the end of the transition plus `post` seconds, or a timeout.
     await new Promise(resolve => {
         const iv = setInterval(() => {
+            rt.clock.push([performance.now() / 1000, ctx.currentTime]);
             if (!gA && engine.tw) { gA = gridOf(engine.cur); gB = gridOf(engine.nxt); }
             const end = events.find(e => e.type === 'transition_end');
             const tooLong = (performance.now() - t0wall) / 1000 > o.timeout || errors.some(e => e.startsWith('start:'));
@@ -166,6 +172,12 @@ async function run(A, B, opts) {
             }
         }, 100);
     });
+    // the audio clock's worst slip behind the wall clock over any stretch, ms
+    let slip = 0, lo = Infinity;
+    for (const [w, c] of rt.clock) { const d = w - c; lo = Math.min(lo, d); slip = Math.max(slip, d - lo); }
+    let playout1 = null; try { playout1 = playout(); } catch (e) { /* none */ }
+    const realtime = { clock_slip_ms: Math.round(slip * 10000) / 10, seconds: rt.clock.length ? rt.clock[rt.clock.length - 1][1] - rt.clock[0][1] : 0,
+                       playout_start: rt.playout0, playout_end: playout1, decks: engine.decks.map(d => d.el.constructor.name || 'Audio') };
     for (const k in taps) taps[k].node.port.postMessage('flush');
     await new Promise(r => setTimeout(r, 300));
     const lastRescue = engine.lastRescue;
@@ -191,7 +203,7 @@ async function run(A, B, opts) {
         out[name] = { frame0: f0, dec: tp.dec, scale: 16384, peak, b64: btoa(s),
                       wall: ch.map(c => [c[0], c[2]]).filter((_, i) => i % 4 === 0) };
     }
-    return { sampleRate: ctx.sampleRate, events, log, seeks, windows, errors, gridA: gA, gridB: gB, lastRescue,
+    return { sampleRate: ctx.sampleRate, realtime, events, log, seeks, windows, errors, gridA: gA, gridB: gB, lastRescue,
              logCols: ['t', 'wall', ...['A', 'B'].flatMap(d => ['pos', 'el', 'rate', 'fader', 'low', 'mid', 'high', 'hp', 'lp', 'echo', 'src'].map(c => c + d)),
                        'cur', 'inTr', 'phaseErr', 'loop', 'rescue'],
              taps: out };

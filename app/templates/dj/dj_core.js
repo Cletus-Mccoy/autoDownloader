@@ -24,7 +24,12 @@ const FX_TECHNIQUES = ['spinback', 'brake', 'echo_throw', 'scratch_in', 'reverb_
 /** segue: full songs (classical, jazz, rock, ballads, live): the outgoing plays
  * to its natural end, the incoming follows after a gap (bars 0) or over a
  * crossfade in seconds; no beat grid, no tempo lock, both at their own speed. */
-const TECHNIQUES = ['blend', 'bass_swap', 'filter', 'echo_out', 'cut', 'loop_blend', 'loop_bass', 'chop', 'segue'].concat(FX_TECHNIQUES);
+// moves through the beatless parts (rulebook 8b): no shared grid, both decks at their own tempo,
+// run by the engine like a segue that starts on the outgoing's mix point
+const BREAKDOWN_TECHNIQUES = ['drop_in', 'breakdown_swap'];
+const TECHNIQUES = ['blend', 'bass_swap', 'filter', 'echo_out', 'cut', 'loop_blend', 'loop_bass', 'chop', 'segue'].concat(BREAKDOWN_TECHNIQUES, FX_TECHNIQUES);
+/** A window the engine runs on the clock in seconds (segueTick), not on a shared grid. */
+const isSegueLike = technique => technique === 'segue' || BREAKDOWN_TECHNIQUES.indexOf(technique) >= 0;
 const SEGUE_GAP = 1.5;         // seconds of silence between two songs (bars 0)
 const isFx = technique => FX_TECHNIQUES.indexOf(technique) >= 0;
 const KILL_DB = -26;           // a "killed" EQ band: low enough to vanish under the other deck
@@ -324,6 +329,8 @@ function repairTransition(planned, aBpm, bBpm) {
     if (TECHNIQUES.indexOf(p.technique) < 0) return Object.assign({}, p, { technique: 'cut', bars: 1, tempo: fits(p.tempo) ? p.tempo : bBpm });
     if (p.technique === 'cut') return Object.assign({}, p, { tempo: fits(p.tempo) ? p.tempo : bBpm });
     if (p.technique === 'segue') return Object.assign({}, p, { bars: clamp(Math.round(p.bars) || 0, 0, 32), tempo: bBpm });
+    if (p.technique === 'drop_in') return Object.assign({}, p, { bars: 1, tempo: bBpm });
+    if (p.technique === 'breakdown_swap') return Object.assign({}, p, { bars: clamp(Math.round((planned && planned.bars) || 4), 1, 16), tempo: bBpm });
     if (isFx(p.technique)) return Object.assign({}, p, { bars: clamp(Math.round(p.bars) || 1, 1, 8), tempo: fits(p.tempo) ? p.tempo : bBpm });
     for (const tempo of [p.tempo, aBpm, bBpm, (aBpm + bBpm) / 2]) {
         if (tempo && fits(tempo)) return Object.assign({}, p, { tempo });
@@ -336,6 +343,8 @@ function skipTransition(planned) {
     const p = Object.assign({ bars: 8, technique: 'blend' }, planned || {});
     // a loop needs its bars recorded at a steady tempo before the mix: a skip has no time for that
     const technique = LOOP_BASE[p.technique] || p.technique;
+    // a move through a breakdown needs the breakdown: a skip cuts on the next downbeat
+    if (BREAKDOWN_TECHNIQUES.indexOf(technique) >= 0) return Object.assign({}, p, { technique: 'cut', bars: 1 });
     // a skipped song does not play to its end: a short crossfade from where it is
     if (technique === 'segue') return Object.assign({}, p, { technique, bars: 1, fx: Object.assign({}, p.fx, { overlap_seconds: 3 }) });
     // an FX needs one bar or two: a skip keeps it short
@@ -415,7 +424,7 @@ class PosTracker {
 function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
     const o = opts || {};
     const tr = repairTransition(o.transition || outTrack.transition, outGrid.bpm, inGrid.bpm);
-    if (tr.technique === 'segue') return segueWindow(outTrack, outGrid, inTrack, tr, o);
+    if (isSegueLike(tr.technique)) return segueWindow(outTrack, outGrid, inTrack, tr, o);
     const bars = Math.max(1, Math.round(tr.bars));
     const rateOut = clampRate(tr.tempo / outGrid.bpm);
     const rateIn = clampRate(tr.tempo / inGrid.bpm);
@@ -480,13 +489,18 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
  * their own speed (rate 1), no knob curves, no lock. */
 function segueWindow(outTrack, outGrid, inTrack, tr, o) {
     const f = tr.fx || {}, bars = tr.bars;
-    const overlap = bars > 0 ? clamp(Number.isFinite(+f.overlap_seconds) && f.overlap_seconds !== null ? +f.overlap_seconds : bars * outGrid.barSeconds, 0.5, 60) : 0;
+    // drop_in: the incoming starts on its drop at full level, the outgoing's tail fades over one beat;
+    // breakdown_swap: equal-power crossfade over `bars` bars of the outgoing, full range
+    const dropIn = tr.technique === 'drop_in', swap = tr.technique === 'breakdown_swap';
+    const overlap = dropIn ? outGrid.barSeconds / BEATS_PER_BAR
+        : swap ? clamp(bars * outGrid.barSeconds, 0.5, 60)
+        : bars > 0 ? clamp(Number.isFinite(+f.overlap_seconds) && f.overlap_seconds !== null ? +f.overlap_seconds : bars * outGrid.barSeconds, 0.5, 60) : 0;
     const gap = clamp(Number.isFinite(+f.gap_seconds) && f.gap_seconds !== null ? +f.gap_seconds : SEGUE_GAP, 0, 10);
     const startOut = clamp(o.startOut != null ? o.startOut : (outTrack.mix_out != null ? outTrack.mix_out : outGrid.duration), 0, outGrid.duration);
     const startIn = Math.max(0, o.startIn != null ? o.startIn : (inTrack.play_from || 0));
     const curves = techniqueCurves('segue', 1, tr.tempo);
     return {
-        technique: 'segue', bars, tempo: tr.tempo, rateOut: 1, rateIn: 1, transition: tr, overlap, gap,
+        technique: tr.technique, bars, tempo: tr.tempo, rateOut: 1, rateIn: 1, transition: tr, overlap, gap, inFull: dropIn,
         startOut, endOut: bars > 0 ? Math.min(outGrid.duration, startOut + overlap) : outGrid.duration, startIn, endIn: startIn + overlap,
         glideStart: barsFrom(outGrid.downbeats, startOut, -4), glideEnd: startOut, loop: null,
         points: [], curves, firstAudibleBar: 0, durationWall: Math.max(overlap, 0.001),
@@ -541,8 +555,13 @@ function fxSpec(technique, B, tempo, fx) {
                  tailBeats: num(f.tail_beats, 3, 2, 4), wet: num(f.wet, 0.8, 0.2, 1) };
     }
     case 'scratch_in': {
-        const beats = num(f.scratch_beats, 2, 1, 2) >= 1.5 ? 2 : 1;
-        return { kind: 'scratch_in', startBeat: drop - beats, dropBeat: drop, beats, level: num(f.level, 0.9, 0.3, 1.2) };
+        // 1, 2, 4 or 8 beats (never longer than the transition); the planner's pattern
+        // (a DJTricks pattern name or routine) is played when dj_tricks.js is loaded
+        const want = num(f.scratch_beats != null ? f.scratch_beats : f.beats, 2, 1, 8);
+        const beats = [8, 4, 2, 1].find(b => b <= want + 0.25 && b <= drop) || 1;
+        const pattern = typeof f.pattern === 'string' || Array.isArray(f.pattern) ? f.pattern : null;
+        const sampleLen = f.sample && Number.isFinite(+f.sample.len) ? +f.sample.len : null;
+        return { kind: 'scratch_in', startBeat: drop - beats, dropBeat: drop, beats, level: num(f.level, 0.9, 0.3, 1.2), pattern, sampleLen };
     }
     case 'reverb_wash': {
         const beats = Math.min(drop, num(f.wash_beats, BEATS_PER_BAR, 2, 8));
@@ -600,11 +619,15 @@ function techniqueCurves(technique, bars, tempo, fx) {
         inn.fader = [[0, 0, 'step'], [mid, 1, 'eqp']];
         inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
         out.low = [[mid, KILL_DB, 'step']];
-        // After the swap the outgoing track does not just fade: its highs and mids
-        // step back on the EQ first, then it leaves over the last quarter.
-        out.high = [[mid, 0, 'hold'], [Math.max(mid + 1, B - q), KILL_DB, 'lin']];
-        out.mid = [[mid, 0, 'hold'], [B, -12, 'lin']];
-        out.fader = [[Math.max(mid, B - q), 1, 'hold'], [B, 0, 'eqp']];
+        // After the swap the outgoing track leaves so you do not hear it go: its
+        // highs and mids sink on the EQ over the whole second half, a lowpass
+        // rolls it off over the last bars, and its fader falls equal-power from
+        // the swap to the end, never a step in loudness (only cut, chop and the
+        // echo and FX techniques may be heard on purpose).
+        out.high = [[mid, 0, 'hold'], [B, KILL_DB, 'lin']];
+        out.mid = [[mid, 0, 'hold'], [B, -18, 'lin']];
+        out.lp = [[Math.max(mid, B - Math.max(2, q)), LP_OFF, 'hold'], [B, 700, 'exp']];
+        out.fader = [[mid, 1, 'hold'], [B, 0, 'eqp']];
         break;
     case 'filter':
         // The outgoing track thins out under a rising highpass while the
@@ -652,6 +675,8 @@ function techniqueCurves(technique, bars, tempo, fx) {
         break;
     }
     case 'segue':           // no knob curves: the engine fades in seconds (segueCurves), not on bars
+    case 'drop_in':
+    case 'breakdown_swap':
         break;
     case 'loop_blend':      // the blend, over a loop of the outgoing groove (the engine adds the loop)
     case 'blend':
@@ -908,7 +933,7 @@ function energyPoints(tracks, width, height) {
 }
 const setLength = tracks => Math.max(1, ...tracks.map(t => (t.set_time || 0) + Math.max(30, (t.mix_out || 0) - (t.play_from || 0))));
 
-const TECHNIQUE_NAMES = { blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut',
+const TECHNIQUE_NAMES = { drop_in: 'drop-in', breakdown_swap: 'breakdown swap', blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut',
                          loop_blend: 'blend over a loop', loop_bass: 'bass loop', chop: 'chop',
                          segue: 'segue', spinback: 'spinback', brake: 'brake stop', echo_throw: 'echo throw', scratch_in: 'scratch in', reverb_wash: 'reverb wash' };
 const describeTransition = tr => !tr ? '' : tr.technique === 'segue'
@@ -934,6 +959,6 @@ root.DJCore = {
     firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
     FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
-    scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, SEGUE_GAP,
+    scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, SEGUE_GAP, BREAKDOWN_TECHNIQUES, isSegueLike,
 };
 })(typeof window !== 'undefined' ? window : globalThis);

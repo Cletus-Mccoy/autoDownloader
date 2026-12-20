@@ -108,13 +108,14 @@ CREATE INDEX IF NOT EXISTS idx_dj_external_source ON dj_external (source);
 EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
                "feedback", "volume", "replay", "nudge", "replan", "error", "note")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop",
-              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue")
+              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue", "breakdown_swap", "drop_in")
 # a loop technique is judged as the mix it is built on
 LOOP_BASE = {"loop_blend": "blend", "loop_bass": "bass_swap"}
 # every technique's base for the self-check: the loops as their mix; the rulebook's
 # no-grid accents as a cut (one downbeat, no shared grid) or as the echo-out (a tail)
 TECHNIQUE_BASE = {**LOOP_BASE, "spinback": "cut", "brake": "cut", "scratch_in": "cut", "segue": "cut",
-                  "echo_throw": "echo_out", "reverb_wash": "echo_out"}
+                  "echo_throw": "echo_out", "reverb_wash": "echo_out",
+                  "breakdown_swap": "cut", "drop_in": "cut"}
 MAX_BATCH = 200                 # events per POST
 MAX_TEXT = 300                  # characters of a nudge / note / value text
 MAX_PLAN_ID = 64

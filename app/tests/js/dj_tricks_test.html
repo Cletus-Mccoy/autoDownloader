@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ tricks test (offline)</title>
+<!-- dj_tricks.js on made-up sources, rendered on an OfflineAudioContext:
+     scratch record positions, speeds and fader per pattern (a source whose
+     left channel is a ramp = its own position, right channel a 1 kHz sine:
+     the heard pitch is 1 kHz x the record speed), loop rolls (repeats on the
+     beat grid, the drop on its exact sample, silence after it, no clicks on
+     a sine), vocal chops on the grid, the acapella layer (grid, pitch kept),
+     the scratch sample finder, and the plan entry point. About 20 seconds.
+     Run with run_page.py (test_dj_view.py does). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const T = window.DJTricks;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const SR = 44100;
+const ms = x => (x * 1000).toFixed(3);
+
+// ── sources ──
+const RAMP = 0.05;                    // left channel: RAMP x file second
+function rampSine(seconds, hz = 1000) {
+    const n = Math.round(seconds * SR), L = new Float32Array(n), R = new Float32Array(n);
+    for (let k = 0; k < n; k++) { L[k] = RAMP * k / SR; R[k] = 0.5 * Math.sin(2 * Math.PI * hz * k / SR); }
+    return { channels: [L, R], sampleRate: SR };
+}
+/** Clicks (a 2 kHz burst decaying in 3 ms) on every beat of `bpm` from `first`. */
+function clicks(seconds, bpm, first = 0, sine = 0) {
+    const n = Math.round(seconds * SR), L = new Float32Array(n), beats = [];
+    for (let k = 0; k < n; k++) L[k] = sine * Math.sin(2 * Math.PI * 220 * k / SR);
+    for (let b = first; b < seconds - 0.05; b += 60 / bpm) {
+        beats.push(b);
+        const s0 = Math.round(b * SR);
+        for (let k = 0; k < 0.02 * SR && s0 + k < n; k++) L[s0 + k] += 0.8 * Math.sin(2 * Math.PI * 2000 * k / SR) * Math.exp(-k / SR / 0.003);
+    }
+    return { channels: [L, L.slice()], sampleRate: SR, beats };
+}
+/** Onsets: first sample of each burst above `thr`, after `quiet` samples under it. */
+function onsets(x, thr = 0.2, quiet = 200) {
+    const out = [];
+    let last = -1e9;
+    for (let k = 0; k < x.length; k++) if (Math.abs(x[k]) > thr) { if (k - last > quiet) out.push(k); last = k; }
+    return out;
+}
+async function renderOn(seconds, build) {
+    const ctx = new OfflineAudioContext(2, Math.round(seconds * SR), SR);
+    const handles = await build(ctx);
+    const buf = await ctx.startRendering();
+    return { L: buf.getChannelData(0), R: buf.getChannelData(1), handles };
+}
+const finite = xs => xs.every(Number.isFinite);
+const allFinite = a => { for (let k = 0; k < a.length; k++) if (!Number.isFinite(a[k])) return false; return true; };
+
+// ── 1. scratch patterns: positions, speed, fader, pitch ──
+function testScratchMaths() {
+    const bpm = 90, beat = 60 / bpm, src = rampSine(4);
+    for (const name of T.PATTERN_NAMES) {
+        const beats = ['transformer', 'flare', 'crab'].includes(name) ? 2 : 1;
+        const p = T.scratchPattern(name, beat, beats * 2, { sampleLen: 0.35 });
+        ok(Math.abs(p.dur - beats * 2 * beat) < 1e-9, `${name}: lasts ${beats * 2} beats (${p.dur})`);
+        ok(Math.abs(p.strokes[p.strokes.length - 1].to) < 1e-12, `${name}: ends on the cue`);
+        // the position curve is continuous and its slope is the speed (sampled every ms)
+        let maxJump = 0, maxErr = 0, maxRate = 0;
+        let prev = T.scratchAt(p, 0);
+        for (let t = 0.001; t < p.dur; t += 0.001) {
+            const a = T.scratchAt(p, t);
+            maxJump = Math.max(maxJump, Math.abs(a.pos - prev.pos));
+            const slope = (a.pos - prev.pos) / 0.001;
+            // a released record caught by the hand stops at once: skip the ms with a stroke change
+            const sameStroke = p.strokes.findIndex(st => t - 0.001 < st.t0 + st.dur) === p.strokes.findIndex(st => t < st.t0 + st.dur);
+            if (sameStroke) maxErr = Math.max(maxErr, Math.abs(slope - (a.rate + prev.rate) / 2));
+            maxRate = Math.max(maxRate, Math.abs(a.rate));
+            prev = a;
+        }
+        ok(maxJump < 0.006, `${name}: position continuous (max step ${maxJump.toFixed(4)} s per ms)`);
+        ok(maxErr < 0.02, `${name}: speed = slope of the position (err ${maxErr.toFixed(4)})`);
+        ok(maxRate <= 5.001, `${name}: no stroke faster than 5x (${maxRate.toFixed(2)})`);
+        // every stroke turns at zero speed (hand strokes), so the turn never jumps in pitch
+        for (const st of p.strokes) if (st.shape === 'hand') {
+            const r0 = Math.abs(T.scratchAt(p, st.t0 + 1e-7).rate), r1 = Math.abs(T.scratchAt(p, st.t0 + st.dur - 1e-7).rate);
+            if (r0 > 0.01 || r1 > 0.01) { ok(false, `${name}: a stroke does not turn at zero speed (${r0}, ${r1})`); break; }
+        }
+        // the fader: per-pattern rule
+        let openFwd = 0, openBack = 0, samples = 0, opens = 0, wasOpen = false, longest = 0, runStart = 0;
+        for (let t = 0; t < p.dur; t += 0.0005) {
+            const a = T.scratchAt(p, t), open = a.gate > 0.5;
+            samples++;
+            if (open && a.rate > 0.05) openFwd++;
+            if (open && a.rate < -0.05) openBack++;
+            if (open && !wasOpen) { opens++; runStart = t; }
+            if (open) longest = Math.max(longest, t - runStart);
+            wasOpen = open;
+        }
+        const rule = {
+            baby: openFwd > 0 && openBack > 0 && opens === 1,
+            forward: openFwd > 0 && openBack === 0 && opens === 2 * beats,
+            backward: openFwd === 0 && openBack > 0,
+            release: openBack === 0 && openFwd > 0,
+            chirp: openFwd > 0 && openBack > 0 && opens >= 8,
+            transformer: opens === 4 * beats * 2 / 1 && longest < 0.05,
+            tear: opens === 1 && openBack > 0,
+            stab: openBack === 0 && opens === 2 * beats && longest < 0.08,
+            flare1: opens >= 4 * beats,
+            flare: opens === 2 * (2 * beats) + 1,          // 3 sounds a stroke, the turns open (merged)
+            crab: opens === 4 * 2 * beats && longest < 0.02,
+        }[name];
+        ok(rule, `${name}: fader rule (opens ${opens}, longest open ${ms(longest)} ms, fwd ${openFwd}, back ${openBack})`);
+        log(`${name}: ${p.strokes.length} strokes, ${opens} fader opens, top speed ${maxRate.toFixed(2)}x, longest open ${(longest * 1000).toFixed(0)} ms`);
+    }
+    // a routine of [name, beats]
+    const r = T.scratchPattern([['forward', 3], ['baby', 2], ['chirp', 1], ['transformer', 2]], beat, 8, { sampleLen: 0.35 });
+    ok(Math.abs(r.dur - 8 * beat) < 1e-9 && r.names.join() === 'forward,baby,chirp,transformer', 'a routine of four patterns lasts its 8 beats');
+}
+
+/** Render a scratch with vinyl off: where the fader is fully open the left
+ * channel is exactly the ramp at the record position, and the right channel's
+ * pitch is 1 kHz x the record speed. */
+function testScratchRender() {
+    const bpm = 96, beat = 60 / bpm, src = rampSine(3), cue = 1.0;
+    for (const name of ['baby', 'chirp', 'transformer', 'release', 'stab']) {
+        const p = T.scratchPattern(name, beat, 2, { sampleLen: 0.4 });
+        const when = 0.5 + 1 / (3 * SR);                // a time between two samples
+        const r = T.renderScratch(src, cue, p, SR, when, { vinyl: false });
+        const k0 = Math.round(when * SR), off = k0 / SR - when;
+        let maxErr = 0, n = 0, silentErr = 0;
+        for (let k = 0; k < r.channels[0].length; k++) {
+            const a = T.scratchAt(p, k / SR + off);
+            if (a.gate >= 1) { maxErr = Math.max(maxErr, Math.abs(r.channels[0][k] - RAMP * (cue + a.pos))); n++; }
+            if (a.gate === 0) silentErr = Math.max(silentErr, Math.abs(r.channels[0][k]) + Math.abs(r.channels[1][k]));
+        }
+        ok(n > 100 && maxErr < 1e-5, `${name}: record position heard exactly on its sample (err ${maxErr.toExponential(1)}, ${n} samples)`);
+        ok(silentErr === 0, `${name}: shut fader is silent`);
+        // pitch: zero crossings of the sine over 6 ms windows where the speed is steady and the fader open
+        let worst = 0, windows = 0;
+        const R = r.channels[1], W = Math.round(0.006 * SR);
+        for (let k = 0; k + W < R.length; k += W) {
+            const a0 = T.scratchAt(p, k / SR + off), a1 = T.scratchAt(p, (k + W) / SR + off), am = T.scratchAt(p, (k + W / 2) / SR + off);
+            if (a0.gate < 1 || a1.gate < 1 || am.gate < 1) continue;
+            const sp = Math.abs(am.rate);
+            if (sp < 0.5 || Math.abs(Math.abs(a0.rate) - Math.abs(a1.rate)) > 0.05 * sp) continue;
+            // the time between the first and the last zero crossing (interpolated) over the crossings between them
+            let zc = 0, first = -1, last = -1;
+            for (let j = k + 1; j < k + W; j++) if ((R[j - 1] < 0) !== (R[j] < 0)) {
+                const x = j - 1 + R[j - 1] / (R[j - 1] - R[j]);
+                if (first < 0) first = x;
+                last = x; zc++;
+            }
+            if (zc < 4) continue;
+            const hz = (zc - 1) / 2 / ((last - first) / SR), err = Math.abs(hz - 1000 * sp) / (1000 * sp);
+            worst = Math.max(worst, err); windows++;
+        }
+        ok(windows >= 2 && worst < 0.1, `${name}: pitch follows the record speed (${windows} windows, worst ${(worst * 100).toFixed(1)}%)`);
+        log(`${name} render: position err ${maxErr.toExponential(1)}, pitch worst ${(worst * 100).toFixed(1)}% over ${windows} windows`);
+    }
+    // with vinyl on: no clicks, a slow record is quieter
+    const p = T.scratchPattern('baby', beat, 2, { sampleLen: 0.4 });
+    const r = T.renderScratch(src, cue, p, SR, 0, {});
+    let maxD = 0;
+    for (let k = 1; k < r.channels[1].length; k++) maxD = Math.max(maxD, Math.abs(r.channels[1][k] - r.channels[1][k - 1]));
+    ok(allFinite(r.channels[1]) && maxD < 0.5, `vinyl scratch: no jumps (max step ${maxD.toFixed(3)})`);
+}
+
+/** On the context clock: the scratch's first sample on the sample nearest `when`. */
+async function testScratchClock() {
+    const bpm = 90, src = rampSine(3), when = 0.3 + 0.4 / SR;
+    const out = await renderOn(2, async ctx => [T.scratch(ctx, ctx.destination, src, 1.0, when, bpm, 2, { pattern: 'forward', sampleLen: 0.3, vinyl: false })]);
+    const h = out.handles[0], want = T.renderScratch(src, 1.0, h.pattern, SR, when, { vinyl: false });
+    const k0 = Math.round(when * SR);
+    let err = 0;
+    for (let k = 0; k < want.channels[0].length; k++) err = Math.max(err, Math.abs(out.L[k0 + k] - want.channels[0][k]));
+    let before = 0;
+    for (let k = 0; k < k0; k++) before = Math.max(before, Math.abs(out.L[k]));
+    ok(err < 1e-6 && before === 0, `scratch on the context clock: sample-exact (err ${err.toExponential(1)}, before ${before})`);
+}
+
+// ── 2. loop roll ──
+async function testLoopRoll() {
+    for (const [bpm, bars, srcBpm] of [[128, 4, 128], [128, 1, 128], [140, 2, 136], [174, 2, 174]]) {
+        const beat = 60 / bpm, srcBeat = 60 / srcBpm, src = clicks(30, srcBpm, 0.5);
+        const drop = 9.0 + 0.37 / SR;                   // between samples on purpose
+        const rollStart = drop - bars * 4 * beat;
+        const srcAt = 0.5 + 4 * srcBeat;                // the source is on a beat (a click) at the roll's start
+        // the deck: the same track at the set tempo grid from the drop on (what slip gives back)
+        const deck = clicks(20, bpm, 0);
+        const out = await renderOn(12, async ctx => {
+            const h = T.loopRoll(ctx, ctx.destination, src, srcAt, srcBeat, drop, bpm, bars, { hpTo: 0, liftDb: 0 });
+            const d = ctx.createBufferSource(), b = ctx.createBuffer(1, deck.channels[0].length, SR);
+            b.copyToChannel(deck.channels[0], 0);
+            d.buffer = b;
+            d.connect(ctx.destination);
+            d.start(drop);                                  // the deck's beat 0 (a click) on the drop
+            return [h];
+        });
+        const h = out.handles[0], r = h.rendered;
+        const kStart = Math.round(rollStart * SR), kDrop = Math.round(drop * SR);
+        ok(Math.round(r.start * SR) === kStart && Math.round(r.end * SR) === kDrop, `roll ${bars} bar(s) at ${bpm}: spans roll start to drop sample`);
+        // repeats on the grid: every repeat starts with a click
+        const want = [];
+        for (const st of r.stages) for (let b = st.fromBeat; b < st.toBeat - 1e-9; b += st.size) want.push(rollStart + b * beat);
+        const got = onsets(out.L.subarray(0, kDrop), 0.2, Math.round(0.008 * SR)).map(k => k / SR);
+        let worst = 0, matched = 0;
+        for (const w of want) {
+            const g = got.reduce((a, x) => (Math.abs(x - w) < Math.abs(a - w) ? x : a), Infinity);
+            if (Math.abs(g - w) < 0.004) { matched++; worst = Math.max(worst, Math.abs(g - w)); }
+        }
+        ok(matched === want.length && worst < 0.001, `roll ${bars} bar(s) at ${bpm} (src ${srcBpm}): ${matched}/${want.length} repeats on the grid, worst ${ms(worst)} ms`);
+        // the drop: the deck's click on the drop sample (<1 ms), the roll silent from the drop on
+        const after = onsets(out.L.subarray(kDrop - 50, kDrop + 2000), 0.2, 100);
+        const dropErr = after.length ? Math.abs((after[0] + kDrop - 50) / SR - drop) : 1;
+        const tail = r.channels[0].length === kDrop - kStart;
+        ok(dropErr < 0.001 && tail, `roll ${bars} bar(s) at ${bpm}: drop on the 1 within ${ms(dropErr)} ms, roll ends on the drop sample`);
+        // the last repeat is faded out by the drop: its last sample is ~0
+        const lastAbs = Math.abs(r.channels[0][r.channels[0].length - 1]);
+        ok(lastAbs < 0.01, `roll ${bars} bar(s) at ${bpm}: faded out on the drop (${lastAbs.toFixed(4)})`);
+        log(`roll ${bars} bar(s) at ${bpm} from ${srcBpm}: stages ${r.stages.map(s => s.size + 'x' + Math.round((s.toBeat - s.fromBeat) / s.size)).join(' ')}, repeats worst ${ms(worst)} ms, drop ${ms(dropErr)} ms`);
+    }
+    // the default stages follow the research layout
+    const p4 = T.loopRollPlan(4), p1 = T.loopRollPlan(1);
+    ok(p4.map(s => `${s.size}:${s.fromBeat}-${s.toBeat}`).join(' ') === '1:0-8 0.5:8-12 0.25:12-14 0.125:14-16', `4-bar roll stages ${JSON.stringify(p4)}`);
+    ok(p1.map(s => `${s.size}:${s.fromBeat}-${s.toBeat}`).join(' ') === '0.5:0-2 0.25:2-3 0.125:3-4', `1-bar roll stages ${JSON.stringify(p1)}`);
+    const pts = T.rollFilterPoints(p4, 4, {});
+    ok(pts[0][1] === 20 && pts[pts.length - 1][0] === 16 && pts[pts.length - 1][1] === 2000 && pts.every((x, i) => !i || x[1] >= pts[i - 1][1]),
+       `high-pass rises 20 Hz -> 2 kHz on the drop: ${JSON.stringify(pts)}`);
+}
+
+/** No clicks: a roll over a 220 Hz sine never steps more than the sine itself does
+ * (plus a little), with the filter on the output stays finite and under 1. */
+async function testRollClicks() {
+    const n = Math.round(20 * SR), L = new Float32Array(n);
+    for (let k = 0; k < n; k++) L[k] = 0.5 * Math.sin(2 * Math.PI * 220 * k / SR);
+    const src = { channels: [L, L], sampleRate: SR }, bpm = 128;
+    const r = T.renderLoopRoll(src, 1.123, 60 / bpm, 1.0, 60 / bpm, 4, SR, {});
+    let maxD = 0;
+    const x = r.channels[0];
+    for (let k = 1; k < x.length; k++) maxD = Math.max(maxD, Math.abs(x[k] - x[k - 1]));
+    // a hard cut would step up to 1.0; the 1 ms fade-in allows the sine's own step plus amplitude / fade samples
+    const natural = 0.5 * 2 * Math.PI * 220 / SR, allowed = natural + 0.5 / Math.round(T.EDGE_IN * SR);
+    ok(maxD < 1.05 * allowed, `roll over a sine: largest step ${maxD.toFixed(4)} (sine ${natural.toFixed(4)}, allowed ${allowed.toFixed(4)}: no clicks)`);
+    const out = await renderOn(10, async ctx => [T.loopRoll(ctx, ctx.destination, src, 1.123, 60 / bpm, 8.0, bpm, 4, {})]);
+    let peak = 0;
+    for (const v of out.L) peak = Math.max(peak, Math.abs(v));
+    ok(allFinite(out.L) && peak < 1, `roll with the rising high-pass and lift: finite, peak ${peak.toFixed(3)}`);
+    const kd = Math.round(8.0 * SR);
+    let after = 0, ring = 0;
+    for (let k = kd; k < kd + 441; k++) ring = Math.max(ring, Math.abs(out.L[k]));
+    for (let k = kd + 441; k < kd + 4000; k++) after = Math.max(after, Math.abs(out.L[k]));
+    ok(ring < 0.05 && after < 1e-3, `roll with filter: clean after the drop (first 10 ms ${ring.toExponential(1)}, then ${after.toExponential(1)})`);
+    log(`roll clicks: max step ${maxD.toFixed(4)} (sine ${natural.toFixed(4)}), filtered peak ${peak.toFixed(3)}, after drop ${after.toExponential(1)}`);
+}
+
+// ── 3. vocal chops and acapella ──
+async function testChops() {
+    // a "hook": a click at its start (the syllable's attack) then a 300 Hz body
+    const n = Math.round(10 * SR), L = new Float32Array(n), start = 2.0;
+    for (let k = Math.round(start * SR); k < Math.round((start + 2) * SR); k++) {
+        const t = k / SR - start;
+        L[k] = 0.3 * Math.sin(2 * Math.PI * 300 * t) + (t < 0.01 ? 0.8 * Math.sin(2 * Math.PI * 2000 * t) * Math.exp(-t / 0.003) : 0);
+    }
+    const src = { channels: [L, L], sampleRate: SR }, hook = { start, end: start + 2 };
+    for (const name of T.CHOP_NAMES) {
+        const bpm = 124, beat = 60 / bpm, when = 1.0 + 0.3 / SR;
+        const r = T.renderChops(src, hook, 60 / 120, name, when, beat, SR, {});
+        const pat = T.CHOPS[name];
+        const want = pat.hits.filter(h => h[2] === 0).map(h => when + h[0] * beat);
+        const got = onsets(r.channels[0], 0.45, Math.round(0.004 * SR)).map(k => r.start + k / SR);
+        let worst = 0, matched = 0;
+        for (const w of want) {
+            const g = got.reduce((a, x) => (Math.abs(x - w) < Math.abs(a - w) ? x : a), Infinity);
+            if (Math.abs(g - w) < 0.003) { matched++; worst = Math.max(worst, Math.abs(g - w)); }
+        }
+        let maxD = 0;
+        for (let k = 1; k < r.channels[0].length; k++) maxD = Math.max(maxD, Math.abs(r.channels[0][k] - r.channels[0][k - 1]));
+        ok(matched === want.length && worst < 0.001, `chop ${name}: ${matched}/${want.length} syllables on the grid, worst ${ms(worst)} ms`);
+        ok(allFinite(r.channels[0]), `chop ${name}: finite`);
+        log(`chop ${name}: ${r.onsets.length} hits, syllables worst ${ms(worst)} ms`);
+    }
+}
+
+async function testAcapella() {
+    // a hook at 120 bpm: a click on each beat over a 440 Hz tone, 4 beats long
+    const hookBpm = 120, n = Math.round(10 * SR), L = new Float32Array(n), start = 1.0;
+    for (let k = Math.round(start * SR); k < Math.round((start + 4 * 60 / hookBpm) * SR); k++) L[k] = 0.3 * Math.sin(2 * Math.PI * 440 * k / SR);
+    const src = { channels: [L, L], sampleRate: SR }, hook = { start, end: start + 4 * 60 / hookBpm };
+    for (const bpm of [120, 124, 114]) {
+        const when = 0.5 + 0.2 / SR, beat = 60 / bpm;
+        const r = T.renderAcapella(src, hook, hookBpm, when, bpm, 2, SR, { fadeBeats: 0 });
+        ok(r.hookBeats === 4 && r.onsets.length === 2, `acapella at ${bpm}: the 4-beat hook twice over 2 bars`);
+        const want = [0, 1].map(i => Math.round((when + i * 4 * beat) * SR) - Math.round(when * SR));
+        ok(r.onsets.every((k, i) => k === want[i]), `acapella at ${bpm}: each repeat on its grid sample`);
+        ok(Math.abs(r.channels[0].length - Math.round(8 * beat * SR)) <= 1, `acapella at ${bpm}: exactly 2 bars at the set tempo`);
+        // pitch kept: zero crossings in the middle of the first repeat
+        const x = r.channels[0], a = Math.round(0.5 * beat * SR), b = Math.round(3 * beat * SR);
+        let zc = 0;
+        for (let k = a + 1; k < b; k++) if ((x[k - 1] < 0) !== (x[k] < 0)) zc++;
+        const hz = zc / 2 / ((b - a) / SR);
+        ok(Math.abs(hz - 440) < 4, `acapella at ${bpm}: pitch kept (${hz.toFixed(1)} Hz)`);
+        log(`acapella ${hookBpm} -> ${bpm}: ${hz.toFixed(1)} Hz, repeats at ${r.onsets.join(', ')}`);
+    }
+}
+
+// ── 4. sample finder and the plan entry point ──
+function testFinder() {
+    const n = Math.round(4 * SR), L = new Float32Array(n);
+    let st = 12345;
+    const rnd = () => { st = (st * 1103515245 + 12345) >>> 0; return st / 4294967296 * 2 - 1; };
+    for (let k = 0; k < n; k++) L[k] = 0.01 * rnd();
+    const at = 1.734;
+    for (let k = 0; k < 0.2 * SR; k++) L[Math.round(at * SR) + k] += 0.6 * rnd() * Math.exp(-k / SR / 0.06);
+    // a weaker, shorter tick that must lose
+    for (let k = 0; k < 0.01 * SR; k++) L[Math.round(2.6 * SR) + k] += 0.2 * rnd();
+    const f = T.findScratchSample({ channels: [L, L], sampleRate: SR }, 1.0, 3.5);
+    ok(f && Math.abs(f.cue - at) < 0.005 && f.len > 0.06, `finder: the stab at ${at} s (found ${f && f.cue.toFixed(4)}, len ${f && f.len.toFixed(3)})`);
+    log(`finder: cue ${f && f.cue.toFixed(4)} (true ${at}), len ${f && f.len.toFixed(3)} s, kind ${f && f.kind}`);
+}
+
+async function testFromPlan() {
+    const bpm = 128, beat = 60 / bpm, src = clicks(40, bpm, 0.5, 0.05), T0 = 1.0;
+    const at = b => T0 + 16 * beat + b * beat;     // beat 0 of the transition 16 beats after T0
+    const plans = [
+        { name: 'scratch', at_beat: -2, beats: 2, pattern: ['baby', 'chirp'], deck: 'in', sample: { at: 0.5, len: 0.2 }, level: 0.7 },
+        { name: 'loop_roll', at_beat: -16, drop_beat: 0, deck: 'out', src_at: 0.5, src_beat: beat },
+        { name: 'vocal_chop', at_beat: -4, beats: 2, pattern: 'stutter', deck: 'in', hook: { start: 0.5, end: 1.5, bpm } },
+        { name: 'acapella', at_beat: 0, bars: 2, deck: 'out', hook: { start: 0.5, end: 0.5 + 4 * beat, bpm } },
+        { name: 'nope', at_beat: 0 },
+    ];
+    const out = await renderOn(16, async ctx => plans.map(p => T.fromPlan(ctx, ctx.destination, p, at, src, null, bpm, {})));
+    const hs = out.handles;
+    ok(hs[0] && Math.abs(hs[0].start - at(-2)) < 1 / SR, 'plan scratch: starts on its beat');
+    ok(hs[1] && Math.abs(hs[1].drop - at(0)) < 1 / SR, 'plan loop roll: drops on beat 0');
+    ok(hs[2] && Math.abs(hs[2].start - at(-4)) < 1 / SR, 'plan vocal chop: starts on its beat');
+    ok(hs[3] && Math.abs(hs[3].start - at(0)) < 1 / SR, 'plan acapella: starts on its beat');
+    ok(hs[4] === null, 'plan: an unknown trick is skipped');
+    ok(allFinite(out.L), 'plan: all tricks together finite');
+}
+
+// ── 5. perform(): every trick by name on a deck with its insert ──
+/** Render `seconds` of a deck playing `src` from file second p0 at context time t0
+ *  through an insert; build(ctx, deck) schedules tricks and returns handles. */
+async function withDeck(seconds, src, build, p0 = 0, t0 = 0, dc = false) {
+    const ctx = new OfflineAudioContext(2, Math.round(seconds * SR), SR);
+    const ins = T.createInsert(ctx);
+    if (dc) { ins.hp.type = 'lowshelf'; ins.hp.gain.value = 0; }    // a ramp source is nearly DC: let it through
+    const b = ctx.createBuffer(2, src.channels[0].length, SR);
+    b.copyToChannel(src.channels[0], 0); b.copyToChannel(src.channels[1] || src.channels[0], 1);
+    const node = ctx.createBufferSource(); node.buffer = b; node.connect(ins.input); node.start(t0, p0);
+    ins.output.connect(ctx.destination);
+    const deck = { insert: ins, src, bpm: 120, sourceTimeAt: t => (t >= t0 ? p0 + (t - t0) : NaN) };
+    const handles = await build(ctx, deck);
+    const buf = await ctx.startRendering();
+    return { L: buf.getChannelData(0), R: buf.getChannelData(1), handles };
+}
+const rmsAt = (x, a, b) => { let e = 0; const i = Math.round(a * SR), j = Math.round(b * SR); for (let k = i; k < j; k++) e += x[k] * x[k]; return Math.sqrt(e / Math.max(1, j - i)); };
+const sine = (hz, seconds, amp = 0.5) => { const n = Math.round(seconds * SR), L = new Float32Array(n); for (let k = 0; k < n; k++) L[k] = amp * Math.sin(2 * Math.PI * hz * k / SR); return { channels: [L, L.slice()], sampleRate: SR }; };
+const dB = x => 20 * Math.log10(Math.max(1e-9, x));
+const zcHz = (x, a, b) => { let zc = 0, f = -1, l = -1; const i = Math.round(a * SR), j = Math.round(b * SR); for (let k = i + 1; k < j; k++) if ((x[k - 1] < 0) !== (x[k] < 0)) { const z = k - 1 + x[k - 1] / (x[k - 1] - x[k]); if (f < 0) f = z; l = z; zc++; } return zc > 3 ? (zc - 1) / 2 / ((l - f) / SR) : 0; };
+
+async function testInsertAndKnobs() {
+    const beat = 0.5;
+    // idle insert: the deck unchanged
+    let r = await withDeck(2, sine(1000, 3), async () => []);
+    ok(Math.abs(dB(rmsAt(r.L, 0.5, 1.5)) - dB(0.5 / Math.SQRT2)) < 0.05, `insert idle: unchanged (${dB(rmsAt(r.L, 0.5, 1.5)).toFixed(2)} dB)`);
+    // gater on 16ths, half open, from 1.0 s for 2 beats
+    r = await withDeck(3, sine(1000, 4), async (ctx, d) => [T.perform(ctx, 'gater', d, 1.0, { beats: 2, step: 0.25 })]);
+    let open = 0, shut = 0;
+    for (let i = 0; i < 8; i++) { const a = 1.0 + i * 0.125; open += rmsAt(r.L, a + 0.01, a + 0.055); shut += rmsAt(r.L, a + 0.0645, a + 0.122); }
+    ok(open / 8 > 0.3 && shut / 8 < 0.01 && rmsAt(r.L, 2.05, 2.5) > 0.3, `gater: open ${(open / 8).toFixed(3)}, shut ${(shut / 8).toExponential(1)}, back after`);
+    // the first gate closing on its grid sample (1.0625 s): half level within 1 ms
+    const kc = Math.round(1.0625 * SR);
+    let env = 0; for (let k = kc - 130; k < kc - 70; k++) env = Math.max(env, Math.abs(r.L[k]));
+    let after = 0; for (let k = kc + 10; k < kc + 60; k++) after = Math.max(after, Math.abs(r.L[k]));
+    ok(env > 0.45 && after < 0.01, `gater: closes on its 16th (before ${env.toFixed(3)}, after ${after.toExponential(1)})`);
+    // bass kill: 60 Hz gone for the span, back on the 1
+    r = await withDeck(4, sine(60, 5), async (ctx, d) => [T.perform(ctx, 'bass_kill', d, 1.0, { beats: 4 })]);
+    const kill = dB(rmsAt(r.L, 1.3, 2.9)) - dB(rmsAt(r.L, 0.3, 0.9)), back = dB(rmsAt(r.L, 3.2, 3.8)) - dB(rmsAt(r.L, 0.3, 0.9));
+    ok(kill < -25 && Math.abs(back) < 0.5, `bass kill: ${kill.toFixed(1)} dB in the span, ${back.toFixed(2)} dB after`);
+    // filter dip: 5 kHz down at the middle, back after
+    r = await withDeck(4, sine(5000, 5), async (ctx, d) => [T.perform(ctx, 'filter_dip', d, 1.0, { beats: 4 })]);
+    const dip = dB(rmsAt(r.L, 1.9, 2.1)) - dB(rmsAt(r.L, 0.3, 0.9)), dipBack = dB(rmsAt(r.L, 3.3, 3.8)) - dB(rmsAt(r.L, 0.3, 0.9));
+    ok(dip < -20 && Math.abs(dipBack) < 0.5, `filter dip: ${dip.toFixed(1)} dB at the bottom, ${dipBack.toFixed(2)} dB after`);
+    // flanger: changes the sound during, idle after
+    r = await withDeck(6, sine(3000, 7), async (ctx, d) => [T.perform(ctx, 'flanger', d, 1.0, { beats: 6, sweepBeats: 2 })]);
+    const lv = []; for (let a = 1.2; a < 3.9; a += 0.005) lv.push(dB(rmsAt(r.L, a, a + 0.005)));
+    const swing = Math.max(...lv) - Math.min(...lv), flBack = dB(rmsAt(r.L, 4.5, 5.5)) - dB(rmsAt(r.L, 0.3, 0.9));
+    ok(allFinite(r.L) && swing > 3 && Math.abs(flBack) < 0.5, `flanger: comb sweep ${swing.toFixed(1)} dB during, ${flBack.toFixed(2)} dB after`);
+    log(`knobs: gater open/shut ${(open / 8).toFixed(3)}/${(shut / 8).toExponential(1)}, bass kill ${kill.toFixed(1)} dB, filter dip ${dip.toFixed(1)} dB, flanger swing ${swing.toFixed(1)} dB`);
+}
+
+async function testSends() {
+    // a click at 1.0 s: the echo throw opens for half a beat there, echoes every 3/4 beat
+    const src = clicks(6, 120, 1.0); src.channels.forEach(c => { for (let k = Math.round(1.1 * SR); k < c.length; k++) c[k] = 0; });
+    let r = await withDeck(5, src, async (ctx, d) => [T.perform(ctx, 'echo_throw', d, 1.0, { beats: 0.5, delayBeats: 0.75, feedback: 0.5, hp: 20 })]);
+    const peaks = [1, 2, 3].map(i => { const a = 1.0 + i * 0.375; let m = 0; for (let k = Math.round((a - 0.003) * SR); k < Math.round((a + 0.01) * SR); k++) m = Math.max(m, Math.abs(r.L[k])); return m; });
+    const firstEcho = onsets(r.L.subarray(Math.round(1.2 * SR)), 0.05, 200)[0] / SR + 1.2;
+    ok(Math.abs(firstEcho - 1.375) < 0.001 && peaks[0] > 0.2 && peaks[1] < peaks[0] && peaks[2] < peaks[1],
+       `echo throw: first echo at ${ms(firstEcho - 1.0)} ms (3/4 beat = 375), repeats ${peaks.map(x => x.toFixed(2)).join(' > ')}`);
+    ok(rmsAt(r.L, 3.6, 4.0) < 1e-3, 'echo throw: the tail fades out');
+    // ping-pong: first echo left, second right
+    r = await withDeck(4, src, async (ctx, d) => [T.perform(ctx, 'ping_pong', d, 1.0, { beats: 0.5, delayBeats: 0.5, feedback: 0.5, hp: 20 })]);
+    const pk = (x, a) => { let m = 0; for (let k = Math.round((a - 0.003) * SR); k < Math.round((a + 0.01) * SR); k++) m = Math.max(m, Math.abs(x[k])); return m; };
+    ok(pk(r.L, 1.25) > 5 * pk(r.R, 1.25) && pk(r.R, 1.5) > 5 * pk(r.L, 1.5), `ping-pong: left ${pk(r.L, 1.25).toFixed(2)}/${pk(r.R, 1.25).toFixed(3)}, then right ${pk(r.R, 1.5).toFixed(2)}/${pk(r.L, 1.5).toFixed(3)}`);
+    // ramp delay over 2 beats on a sine: wet cut on the drop
+    r = await withDeck(4, sine(800, 5), async (ctx, d) => {
+        const h = T.perform(ctx, 'ramp_delay', d, 1.0, { beats: 2, hp: 20 });
+        d.insert.gate.gain.setValueAtTime(1, 1.9); d.insert.gate.gain.linearRampToValueAtTime(0, 1.95);   // the deck silent from the drop on
+        return [h];
+    });
+    ok(rmsAt(r.L, 1.5, 1.9) > 0.2 && rmsAt(r.L, 2.01, 2.5) < 1e-3, `ramp delay: wet during (${rmsAt(r.L, 1.5, 1.9).toFixed(3)}), cut on the drop (${rmsAt(r.L, 2.01, 2.5).toExponential(1)})`);
+}
+
+async function testRenderedPerform() {
+    const beat = 0.5;
+    // noise riser of 8 beats ending on a drop between samples
+    const drop = 5.0 + 0.3 / SR;
+    let r = await withDeck(6, sine(100, 7, 0), async (ctx, d) => [T.perform(ctx, 'noise_riser', d, 1.0, { beats: 8, drop })]);
+    const kd = Math.round(drop * SR);
+    let after = 0; for (let k = kd; k < kd + 2000; k++) after = Math.max(after, Math.abs(r.L[k]));
+    const early = rmsAt(r.L, 1.2, 1.8), late = rmsAt(r.L, 4.5, 4.95);
+    ok(after === 0 && late > 5 * early && allFinite(r.L), `noise riser: rises ${dB(late / early).toFixed(1)} dB, silent from the drop sample`);
+    // slicer on clicks: one click per 8th slot, the deck ducked
+    const src = clicks(10, 120, 0);
+    r = await withDeck(5, src, async (ctx, d) => [T.perform(ctx, 'slicer', d, 2.0, { order: 'masher' })], 0, 0);
+    const got = onsets(r.L.subarray(Math.round(2.0 * SR), Math.round(4.0 * SR)), 0.2, 300).map(k => k / SR + 2.0);
+    // masher [0,0,2,2,4,4,6,7]: slices 0, 2, 4, 6 hold a click (beats), 7 does not; slot starts with a click: 0,1,2,3,4,5,6
+    const want = [0, 1, 2, 3, 4, 5, 6].map(i => 2.0 + i * 0.25);
+    const worst = Math.max(...want.map(w => Math.min(...got.map(g => Math.abs(g - w)))));
+    ok(got.length === 7 && worst < 0.001, `slicer masher: ${got.length} hits on the 8th grid, worst ${ms(worst)} ms`);
+    // censor: the ramp runs backwards for a beat
+    const rs = rampSine(10);
+    r = await withDeck(4, rs, async (ctx, d) => [T.perform(ctx, 'censor', d, 2.0, { beats: 1 })], 1.0, 0, true);
+    const a0 = r.L[Math.round(2.05 * SR)], a1 = r.L[Math.round(2.45 * SR)];
+    ok(a1 < a0 && Math.abs((a0 - a1) / RAMP - 0.4) < 0.01, `censor: backwards at 1x (${((a0 - a1) / RAMP).toFixed(3)} s in 0.4 s)`);
+    ok(Math.abs(r.L[Math.round(2.6 * SR)] / RAMP - 3.6) < 0.01, 'censor: the deck is back where it would be (slip)');
+    // vinyl start: ends where the deck is, slow at first
+    r = await withDeck(4, rs, async (ctx, d) => [T.perform(ctx, 'vinyl_start', d, 2.0, { beats: 1 })], 1.0, 0, true);
+    // from 3.25 s at standstill; at 0.4 of 0.5 s it has covered 0.153 s; it ends on the deck's 3.5 s
+    const vEnd = r.L[Math.round(2.495 * SR)] / RAMP, vMid = r.L[Math.round(2.4 * SR)] / RAMP, vAfter = r.L[Math.round(2.6 * SR)] / RAMP;
+    ok(Math.abs(vMid - 3.403) < 0.005 && Math.abs(vEnd - 3.495) < 0.01 && Math.abs(vAfter - 3.6) < 0.005,
+       `vinyl start: ${vMid.toFixed(3)} at 0.4 s (3.403: slow start), lands on ${vEnd.toFixed(3)} (deck 3.495), deck after ${vAfter.toFixed(3)}`);
+    // rewind: backwards fast, silent at the end, restartAt given
+    r = await withDeck(4, rs, async (ctx, d) => [T.perform(ctx, 'rewind', d, 2.0, { beats: 2 })], 1.0, 0, true);
+    const w0 = r.L[Math.round(2.2 * SR)], w1 = r.L[Math.round(2.5 * SR)], hR = r.handles[0];
+    ok(w1 < w0 && (w0 - w1) / RAMP > 0.3 && rmsAt(r.L, 2.9, 2.99) < 1e-3 && Math.abs(hR.restartAt - 3.0) < 1e-4,
+       `rewind: ${((w0 - w1) / RAMP / 0.3).toFixed(1)}x backwards mid-spin, silent at the end, restart at ${hR.restartAt.toFixed(3)}`);
+    // pitch roll on a 1 kHz sine: the last repeats sound near 2 kHz
+    r = await withDeck(4, sine(1000, 5), async (ctx, d) => [T.perform(ctx, 'pitch_roll', d, 1.0, { bars: 1, hpTo: 0, liftDb: 0 })], 0, 0);
+    const hzEarly = zcHz(r.L, 1.02, 1.2), hzLate = zcHz(r.L, 2.88, 2.935);
+    ok(Math.abs(hzEarly - 1000) < 60 && hzLate > 1750, `pitch roll: ${hzEarly.toFixed(0)} Hz -> ${hzLate.toFixed(0)} Hz into the drop`);
+    // loop roll by name: drop on its sample, deck back on the drop
+    const dropT = 3.0;
+    r = await withDeck(5, clicks(10, 120, 0), async (ctx, d) => [T.perform(ctx, 'loop_roll', d, 1.0, { bars: 1, drop: dropT, hpTo: 0, liftDb: 0 })], 0, 0);
+    const dk = onsets(r.L.subarray(Math.round((dropT - 0.002) * SR), Math.round((dropT + 0.1) * SR)), 0.2, 100);
+    const dErr = dk.length ? Math.abs((dk[0] + Math.round((dropT - 0.002) * SR)) / SR - dropT) : 1;
+    ok(dErr < 0.001 && r.handles[0].drop === Math.round(dropT * SR) / SR, `perform loop_roll: the deck's kick on the drop within ${ms(dErr)} ms`);
+    // word cut and scratch fill on the deck's own audio, finite, ducking the deck
+    // stabs (noise bursts with a 70 ms body) on every beat: something to scratch and cut up
+    const stabs = { channels: [new Float32Array(10 * SR)], sampleRate: SR };
+    { let st = 7; const x = stabs.channels[0]; for (let b = 0; b < 19; b++) for (let k = 0; k < 0.2 * SR; k++) { st = (st * 1103515245 + 12345) >>> 0; x[Math.round(b * 0.5 * SR) + k] += 0.5 * (st / 2147483648 - 1) * Math.exp(-k / SR / 0.07); } }
+    stabs.channels.push(stabs.channels[0]);
+    r = await withDeck(5, stabs, async (ctx, d) => [
+        T.perform(ctx, 'word_cut', d, 1.0, {}), T.perform(ctx, 'scratch_fill', d, 3.0, { beats: 2 })], 0, 0);
+    ok(r.handles.every(h => h && h.end > h.start) && allFinite(r.L), 'word cut + scratch fill: played, finite');
+    // unknown name
+    r = await withDeck(1, sine(100, 2), async (ctx, d) => [T.perform(ctx, 'nope', d, 0.5, {})]);
+    ok(r.handles[0] === null && T.TRICK_NAMES.length === 19, 'perform: an unknown name gives null');
+    log(`perform: riser +${dB(late / early).toFixed(1)} dB, slicer worst ${ms(worst)} ms, vinyl start lands ${vEnd.toFixed(3)}, pitch roll ${hzLate.toFixed(0)} Hz, roll drop ${ms(dErr)} ms`);
+}
+
+/** The engine entry: planned transition tricks (at_beat) and in-track accents (at, a file second). */
+async function testPerformPlanned() {
+    const src = clicks(20, 120, 0);
+    const r = await withDeck(8, src, async (ctx, d) => {
+        d.contextTimeAt = f => f - 0 + 0;                    // the deck plays file second f at context time f
+        const at = b => 4.0 + b * 0.5;                       // the transition's beat 0 at 4.0 s
+        return [
+            T.performPlanned(ctx, { name: 'loop_roll', at_beat: -4, beats: 4, drop_beat: 0, deck: 'out', bpm: 120, hp_to: 0 }, d, at, {}),
+            T.performPlanned(ctx, { name: 'echo_throw', at: 5.0, beats: 0.5, land: 5.25, bpm: 120, delayBeats: 0.75 }, d, null, {}),
+            T.performPlanned(ctx, { name: 'gater', at: 6.0, beats: 2, land: 7.0, bpm: 120, step: 0.25 }, d, null, {}),
+            T.performPlanned(ctx, { name: 'scratch', at_beat: 4, beats: 2, pattern: [['baby', 1], ['chirp', 1]], sample: { at: 1.0, len: 0.2 }, bpm: 120 }, d, at, {}),
+            T.performPlanned(ctx, { name: 'nope', at: 1.0 }, d, null, {}),
+        ];
+    });
+    const [roll, echo, gate, scr, none] = r.handles;
+    ok(roll && Math.abs(roll.drop - 4.0) < 1 / SR && Math.abs(roll.start - 2.0) < 1 / SR, 'planned loop roll: from beat -4 onto beat 0');
+    ok(echo && Math.abs(echo.start - 5.0) < 1e-9 && gate && Math.abs(gate.end - 7.0) < 1e-9, 'planned accents: on their file seconds');
+    ok(scr && Math.abs(scr.start - 6.0) < 1 / SR && scr.pattern.names.join() === 'baby,chirp', 'planned scratch: on its beat with its routine');
+    ok(none === null && allFinite(r.L), 'planned: unknown skipped, all finite');
+}
+
+(async () => {
+    const t0 = performance.now();
+    try {
+        testScratchMaths();
+        testScratchRender();
+        await testScratchClock();
+        await testLoopRoll();
+        await testRollClicks();
+        await testChops();
+        await testAcapella();
+        testFinder();
+        await testFromPlan();
+        await testInsertAndKnobs();
+        await testSends();
+        await testRenderedPerform();
+        await testPerformPlanned();
+    } catch (e) {
+        fails.push('exception: ' + e.message + ' ' + (e.stack || '').split('\n').slice(1, 5).join(' <- '));
+    }
+    log(`${checks} checks in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    document.getElementById('log').textContent = logs.join('\n');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join('; ')}` : `PASS ${checks} checks`) + ' | ' + logs.join(' | ');
+})();
+</script>
+</body>
+</html>
