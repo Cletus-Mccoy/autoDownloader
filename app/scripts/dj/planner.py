@@ -1290,6 +1290,89 @@ def loop_ok(track, start, bars, loop_bars, play_from=None):
     return len(region) == loop_bars and sum(region) / loop_bars >= LOOP_GROOVE
 
 
+# Entry rules from the audit (app/tests/audit): the engine needs a run-up before a
+# beat-matched entry, and the mix must not end before the incoming reaches its groove.
+RUNUP_SECONDS = 5.0      # the engine's PREROLL (4 s) plus 1 s of file before a beat-matched entry
+BASSLESS = 0.45          # outgoing bar energy under this over the swap window: an outro without kick or bass
+
+
+def _downbeat_list(track):
+    downs = track.get("downbeats")
+    if downs is None and track.get("downbeats_json"):
+        try:
+            downs = track["downbeats"] = json.loads(track["downbeats_json"])
+        except (TypeError, ValueError):
+            downs = track["downbeats"] = []
+    return [float(d) for d in downs or []]
+
+
+def _downbeat_at_or_after(track, t):
+    """The first downbeat at or after `t` (the analysed ones, else the bar grid from mix_in)."""
+    downs = _downbeat_list(track)
+    i = bisect.bisect_left(downs, t - 1e-6)
+    if i < len(downs):
+        return downs[i]
+    bar, mix_in = float(track.get("bar_seconds") or 0.0), float(track.get("mix_in") or 0.0)
+    if bar <= 0:
+        return t
+    return mix_in + max(0, math.ceil((t - mix_in) / bar - 1e-6)) * bar
+
+
+def groove_time(track):
+    """Where the incoming reaches its groove: the first bar whose next 4 bars reach
+    CUT_GROOVE of the loud level (as groove_entry). None without bar energy."""
+    energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
+    if not energy or bar <= 0:
+        return None
+    mix_in = float(track.get("mix_in") or 0.0)
+    for k in range(len(energy)):
+        part = energy[k:k + 4]
+        if part and sum(part) / len(part) >= CUT_GROOVE:
+            return mix_in + k * bar
+    return None
+
+
+def _window_level(track, start, bars):
+    """Mean bar energy of `track` over `bars` bars from `start` (1.0 without bar energy)."""
+    energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
+    if not energy or bar <= 0:
+        return 1.0
+    k = max(0, int(round((start - float(track.get("mix_in") or 0.0)) / bar)))
+    part = energy[k:k + max(1, int(bars))]
+    return sum(part) / len(part) if part else 1.0
+
+
+def runup_entry(track, entry):
+    """A beat-matched entry at least RUNUP_SECONDS into the file: `entry` itself when
+    it is, else the first downbeat from there, or the first phrase from there when
+    it comes within 4 bars of that downbeat; `entry` when neither is in the intro.
+    The mix length stays what the earliest entry allowed: the incoming then reaches
+    its groove a few bars before the mix ends, which is the usual drop under the
+    outgoing's last bars."""
+    if entry >= RUNUP_SECONDS - 1e-6:
+        return entry
+    bar = float(track.get("bar_seconds") or 2.0)
+    down = _downbeat_at_or_after(track, RUNUP_SECONDS)
+    phrase = next((float(p) for p in sorted(track.get("phrases") or []) if float(p) >= RUNUP_SECONDS - 1e-6), None)
+    pick = phrase if phrase is not None and phrase - down <= 4 * bar + 1e-6 else down
+    intro = max(float(track.get("intro_end") or 0.0), entry + 16 * bar)
+    return pick if pick <= intro + 1e-6 else entry
+
+
+def groove_entry_for(track, entry, size, in_bar):
+    """An entry no earlier than `entry` such that the mix (`size` bars) does not end
+    before the incoming reaches its groove: else the outgoing has left while the
+    incoming is still in its quiet intro (a level hole). The first phrase (else
+    downbeat) from groove - size bars on, never past the groove itself."""
+    g = groove_time(track)
+    if g is None or entry + size * in_bar >= g - 0.01:
+        return entry
+    ideal = g - size * in_bar
+    phrases = [float(p) for p in track.get("phrases") or [] if ideal - 1e-6 <= float(p) <= g + 1e-6]
+    later = phrases[0] if phrases else _downbeat_at_or_after(track, ideal)
+    return later if later <= g + 1e-6 else entry
+
+
 RULE_STEP = 0.15         # what each place down the rulebook's order costs in the ranking
 LEARNER_WEIGHT = 0.6     # a learner technique score (-1..1) counts this much ...
 LEARNER_CLEAR = 0.2      # ... and only from this size on: weaker evidence leaves the rulebook's order alone
@@ -1399,6 +1482,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         if tech in LOOPS:
             for entry in entries:
                 size = fit(bars, room_from(entry))
+                entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar)
                 if not grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
                     continue
                 fitting = [s for s in starts if (end - s) / bar >= size - 0.01]
@@ -1411,6 +1495,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             continue
         for entry in entries:
             size = fit(bars, room_from(entry))
+            entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar)
             fitting = [s for s in starts if (end - s) / bar >= size - 0.01] or starts[-1:]
             start = next((s for s in fitting if grid_regular(out, s - LEAD_BARS * bar, s + size * bar)), None)
             if start is not None and grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
@@ -1455,6 +1540,16 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                     allowed.remove((tech, bars))
                 allowed.insert(0, (tech, bars))
                 break
+    # a bass swap out of an outro without kick or bass leaves bars with no bass at all:
+    # a blend of the same length goes first then, and the swap itself comes early
+    bassless = set()
+    for key in [k for k in allowed if k[0] == "bass_swap"]:
+        if _window_level(out, placed[key][0], key[1]) < BASSLESS:
+            bassless.add(key)
+            blend = ("blend", key[1])
+            if blend in allowed and allowed.index(blend) > allowed.index(key):
+                allowed.remove(blend)
+                allowed.insert(allowed.index(key), blend)
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
                "key_ok": key_ok, "phase": phase or "?", "style": style,
                "energy_step": round(step, 2)}
@@ -1475,6 +1570,8 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     if loop_bars:
         result["loop_bars"] = int(loop_bars)
     fx = rulebook.fx_for(technique)
+    if (technique, bars) in bassless:
+        fx = {"swap_at": 0.25}              # bring the incoming low in after a quarter, not halfway
     if technique == "segue":
         # in time, not on the grid: a crossfade over the outgoing fade-out, or a gap
         if out_full:

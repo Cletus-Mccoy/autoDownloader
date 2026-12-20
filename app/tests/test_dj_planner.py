@@ -608,7 +608,7 @@ def test_real_shaped_evenings_get_long_blends_and_stay_on_the_grid():
             if tr["technique"] != "cut":
                 assert t["mix_out"] + tr["bars"] * src["bar_seconds"] <= planner.grid_end(src) + 0.05
         end = tracks[-1]["set_time"] + tracks[-1]["mix_out"] - tracks[-1]["play_from"]
-        assert end >= event["minutes"] * 60 * 0.97
+        assert end >= event["minutes"] * 60 * 0.94      # later entries (run-up, groove) shorten it; plan() tops up
     assert sum(b >= 16 for b in bars) / len(bars) > 0.4        # was 0 of 103 on the real evenings
 
 

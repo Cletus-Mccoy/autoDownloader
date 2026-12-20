@@ -383,3 +383,50 @@ def test_new_club_styles_have_their_feel():
     assert rulebook.moves("reggae", Situation(gap=9, direct=9)) == [("cut", 1)]
     assert ("spinback", 1, 0.2) in rulebook.accents("reggae", Situation())
     assert all(bars <= 8 for _, bars in rulebook.moves("funk_soul", Situation()))
+
+
+
+# ── entry rules from the audit ──────────────────────────────────────────
+def _intro_track(track_id, intro_bars=32, bpm=124.0, quiet=0.2, **extra):
+    bar = 240 / bpm
+    n = 200
+    energy = [quiet] * intro_bars + [1.0] * (n - intro_bars)
+    base = dict(mix_in=0.5, intro_end=0.5 + intro_bars * bar, duration=0.5 + n * bar, last_beat=0.5 + n * bar,
+                bar_energy=energy, phrases=[0.5 + 8 * k * bar for k in range(25)],
+                downbeats=[0.5 + k * bar for k in range(n)])
+    return _t(track_id, bpm=bpm, **{**base, **extra})
+
+
+def test_a_beat_matched_entry_leaves_the_engine_a_run_up():
+    out = _intro_track(1, intro_bars=16, duration=800.0, mix_out=300.0, last_beat=790.0)
+    inc = _intro_track(2, bpm=124.5, camelot="9A", intro_bars=40, quiet=0.7)        # intro already grooving
+    t = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
+    assert t["technique"] in planner.BEAT_MATCHED
+    assert t["play_from"] >= planner.RUNUP_SECONDS
+    bar = 240 / 124.5
+    assert planner.runup_entry(inc, 0.5) == pytest.approx(0.5 + 3 * bar)          # the first downbeat from 5 s
+    near = {**inc, "phrases": [0.5, 0.5 + 6 * bar]}
+    assert planner.runup_entry(near, 0.5) == pytest.approx(0.5 + 6 * bar)         # a phrase 3 bars later: the phrase
+    assert planner.runup_entry(inc, 7.0) == 7.0
+
+
+def test_the_mix_does_not_end_before_the_incoming_grooves():
+    out = _intro_track(1, intro_bars=16, duration=800.0, mix_out=300.0, last_beat=790.0)
+    inc = _intro_track(2, bpm=124.5, camelot="9A", intro_bars=40)                  # 40 quiet bars, then the groove
+    t = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
+    groove = planner.groove_time(inc)
+    assert t["technique"] in planner.BEAT_MATCHED
+    assert t["play_from"] + t["bars"] * inc["bar_seconds"] >= groove - 0.01
+    assert t["play_from"] <= groove
+
+
+def test_a_bass_swap_out_of_a_bassless_outro_comes_early_or_becomes_a_blend():
+    bar = 240 / 124
+    energy = [0.3] * 16 + [1.0] * 104 + [0.3] * 80                        # from bar 120 no kick, no bass
+    out = _t(1, duration=800.0, mix_out=0.5 + 120 * bar, last_beat=790.0, bar_energy=energy,
+             phrases=[0.5 + 8 * k * bar for k in range(25)])
+    inc = _intro_track(2, bpm=124.5, camelot="9A", intro_bars=40, quiet=0.7)
+    t = planner.choose_transition(out, inc, Loves("bass_swap", 0.9), explore_allowed=False, rng=Rng(0.99))
+    assert t["technique"] != "bass_swap" or t["fx"] == {"swap_at": 0.25}
+    plain = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
+    assert plain["technique"] != "bass_swap" or plain.get("fx") == {"swap_at": 0.25}
