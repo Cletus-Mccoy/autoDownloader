@@ -600,11 +600,15 @@ function techniqueCurves(technique, bars, tempo, fx) {
         inn.fader = [[0, 0, 'step'], [mid, 1, 'eqp']];
         inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
         out.low = [[mid, KILL_DB, 'step']];
-        // After the swap the outgoing track does not just fade: its highs and mids
-        // step back on the EQ first, then it leaves over the last quarter.
-        out.high = [[mid, 0, 'hold'], [Math.max(mid + 1, B - q), KILL_DB, 'lin']];
-        out.mid = [[mid, 0, 'hold'], [B, -12, 'lin']];
-        out.fader = [[Math.max(mid, B - q), 1, 'hold'], [B, 0, 'eqp']];
+        // After the swap the outgoing track leaves so you do not hear it go: its
+        // highs and mids sink on the EQ over the whole second half, a lowpass
+        // rolls it off over the last bars, and its fader falls equal-power from
+        // the swap to the end, never a step in loudness (only cut, chop and the
+        // echo and FX techniques may be heard on purpose).
+        out.high = [[mid, 0, 'hold'], [B, KILL_DB, 'lin']];
+        out.mid = [[mid, 0, 'hold'], [B, -18, 'lin']];
+        out.lp = [[Math.max(mid, B - Math.max(2, q)), LP_OFF, 'hold'], [B, 700, 'exp']];
+        out.fader = [[mid, 1, 'hold'], [B, 0, 'eqp']];
         break;
     case 'filter':
         // The outgoing track thins out under a rising highpass while the

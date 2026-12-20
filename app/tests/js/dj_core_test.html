@@ -352,6 +352,9 @@ function lockChecks(name, r) {
     near(v(bs, 'in', 'fader', 8), 1, 1e-9, 'bass swap: incoming full at the middle');
     near(v(bs, 'out', 'fader', 8), 1, 1e-9, 'bass swap: outgoing full at the middle');
     near(v(bs, 'out', 'fader', 16), 0, 1e-9, 'bass swap: outgoing gone at the end');
+    ok(v(bs, 'out', 'fader', 12) > 0.69 && v(bs, 'out', 'fader', 12) < 0.72, 'bass swap: outgoing falls equal-power over the whole second half (no late cut)');
+    ok(v(bs, 'out', 'high', 12) < -10 && v(bs, 'out', 'high', 12) > -16, 'bass swap: outgoing highs sink gradually after the swap');
+    near(v(bs, 'out', 'lp', 16), 700, 1e-6, 'bass swap: outgoing rolled off by a lowpass at the end');
     ok(v(bs, 'in', 'fader', 4) > 0.69 && v(bs, 'in', 'fader', 4) < 0.72, 'equal power: sin(45°) halfway up');
     ok(C.hasStepAt(bs.in.low, 8, 0) && !C.hasStepAt(bs.in.low, 4, 0), 'step detection');
 
