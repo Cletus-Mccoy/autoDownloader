@@ -568,7 +568,7 @@ function play(ctx, dest, r, opts) {
  * fades out by t1 itself. Leaves `level` (default 1) after t1. */
 function duck(param, t0, t1, level) {
     const lv = level == null ? 1 : level;
-    param.setValueAtTime(lv, t0 - GATE_RAMP);
+    param.setValueAtTime(lv, Math.max(0, t0 - GATE_RAMP));
     param.linearRampToValueAtTime(0, t0);
     param.setValueAtTime(0, t1 - GATE_RAMP);
     param.linearRampToValueAtTime(lv, t1);
@@ -616,14 +616,14 @@ function renderSlicer(src, srcAt, srcBeatSec, when, beatSec, sr, opts) {
 
 /** A white-noise riser of `beats` beats ending on the drop: noise through a
  * band-pass sweeping up (opts.from 300 Hz -> opts.to 9 kHz), rising in level
- * (opts.level, default 0.18) and cut on the drop sample. Seeded noise.
+ * (opts.level, default 0.12) and cut on the drop sample. Seeded noise.
  * Returns {channels, sampleRate, start, end}. */
 function renderNoiseRiser(when, beats, beatSec, sr, opts) {
     const o = opts || {}, k0 = sampleOf(when, sr), kEnd = sampleOf(when + beats * beatSec, sr), n = Math.max(1, kEnd - k0);
     const L = new Float32Array(n), R = new Float32Array(n);
     let st = 0x9e3779b9 >>> 0;
     const rnd = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return st / 2147483648 - 1; };
-    const level = o.level == null ? 0.18 : o.level, f0 = o.from || 300, f1 = o.to || 9000;
+    const level = o.level == null ? 0.12 : o.level, f0 = o.from || 300, f1 = o.to || 9000;
     // state-variable band-pass, swept per sample (no node automation needed: exact and offline-safe)
     const bp = [{ lp: 0, bp: 0 }, { lp: 0, bp: 0 }], q = 1 / (o.q || 2.5), edge = Math.max(4, Math.round(EDGE * sr));
     for (let k = 0; k < n; k++) {
@@ -815,7 +815,7 @@ function perform(ctx, name, deck, when, params) {
     case 'noise_riser': {
         const beats = span(p.beats, 16), drop = p.drop != null ? p.drop : when + beats * beatSec;
         const r = renderNoiseRiser(drop - beats * beatSec, beats, beatSec, sr, p);
-        return done(play(ctx, p.dest || ctx.destination, r, {}));
+        return done(play(ctx, dest, r, {}));
     }
     // ── the insert's knobs ──
     case 'gater': {                // trance gate: the deck chopped on 8ths or 16ths
