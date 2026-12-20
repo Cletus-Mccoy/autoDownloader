@@ -124,6 +124,8 @@ async function mix(keyLock, holes = false, keyLockFrom = 0) {
         .filter(e => Math.abs(e) < 0.2);                 // a kick at the window edge has no partner
     const abs = errs.map(Math.abs).sort((x, y) => x - y);
     const median = abs[Math.floor(abs.length / 2)], p80 = abs[Math.floor(abs.length * 0.8)];
+    { const gaps = []; for (let i = 1; i < recT.length; i++) if (recT[i] - recT[i - 1] > 2.5 / ctx.sampleRate && recT[i] > ts.t && recT[i - 1] < te.t) gaps.push(`${(recT[i - 1] - ts.t).toFixed(3)}+${((recT[i] - recT[i - 1]) * 1000).toFixed(0)}ms`);
+      log(`${tag}: recorder gaps in the mix: ${gaps.length ? gaps.join(' ') : 'none'}; kicks out at ${oa.map(t => (t - ts.t).toFixed(2)).join(',')}`); }
     log(`${tag}: kicks in the mix: out ${oa.length}, in ${ob.length}; offset median ${(median * 1000).toFixed(1)} ms, 80% under ${(p80 * 1000).toFixed(1)} ms, all ${errs.map(e => Math.round(e * 1000)).join(',')}`);
     ok(ob.length >= 12 && oa.length >= 12, `both decks play through the mix (${oa.length}/${ob.length})`);
     const mean = errs.reduce((a, b) => a + b, 0) / errs.length;
