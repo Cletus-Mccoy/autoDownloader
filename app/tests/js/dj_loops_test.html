@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ loops test (real time)</title>
+<!-- The real engine mixes two made-up kick tracks (124 and 120 bpm) at 122 bpm
+     with a loop technique. Track A's kicks stop one bar before the mix (its
+     grid still lists every beat), so every kick heard from deck A during the
+     mix can only come from the loop the engine recorded and cut. Each deck is
+     tapped before its fader (after trim, where the loop joins), and deck A
+     also after its lowpass (through a 1 kHz highpass) for loop_bass.
+     A's kicks carry an amplitude signature (it repeats every 7 beats), so a
+     loop of 16 beats shows as kicks that repeat their loudness 16 beats on.
+     Cases: loop_blend, loop_bass, loop_blend with key lock, a skip that drops
+     an armed loop, and a loop that cannot be armed. About two and a half
+     minutes. Run with run_page.py (test_dj_view.py does). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const C = window.DJCore;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const ms = x => (x * 1000).toFixed(1);
+const sleep = t => new Promise(r => setTimeout(r, t));
+
+/** A WAV with kicks (110 Hz, 80 ms) on the beats `amp(i)` gives a level for
+ * (0 = no kick), and a steady tone `pad` (int16 units) at `padHz` under it. */
+function kickTrack(bpm, firstBeat, seconds, amp, pad = 0, padHz = 3000, sr = 22050) {
+    const n = Math.floor(seconds * sr), data = new Float32Array(n);
+    const beats = [];
+    for (let k = 0; pad && k < n; k++) data[k] = pad * Math.sin(k / sr * 2 * Math.PI * padHz);
+    for (let b = firstBeat, i = 0; b < seconds - 0.1; b += 60 / bpm, i++) {
+        beats.push(b);
+        const a = amp(i);
+        if (!a) continue;
+        const s0 = Math.round(b * sr);
+        for (let k = 0; k < sr * 0.08 && s0 + k < n; k++) data[s0 + k] += a * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02));
+    }
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    const pcm = new Int16Array(buf, 44);
+    for (let k = 0; k < n; k++) pcm[k] = Math.max(-32767, Math.min(32767, Math.round(data[k])));
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+
+/** Onsets in one recorded channel: [time, peak in the next 20 ms]. */
+function onsets(rec, c, from, to, thr = 0.15, gap = 0.08) {
+    const s = rec.ch[c], times = rec.t, out = [];
+    let last = -1;
+    const peakN = Math.round(0.02 * rec.sr);
+    for (let i = rec.at(from), j = rec.at(to); i < j; i++) {
+        const v = Math.abs(s[i]);
+        if (v > thr && times[i] - last > gap) {
+            let p = 0; for (let k = i; k < Math.min(s.length, i + peakN); k++) p = Math.max(p, Math.abs(s[k]));
+            out.push([times[i], p]);
+        }
+        if (v > thr) last = times[i];
+    }
+    return out;
+}
+
+/** A 3-channel recorder on the context: chunks, flattened on demand. */
+function recorder(ctx, nodes) {
+    const merger = ctx.createChannelMerger(nodes.length), proc = ctx.createScriptProcessor(1024, nodes.length, nodes.length), sink = ctx.createGain();
+    sink.gain.value = 0;
+    nodes.forEach((nd, i) => nd.connect(merger, 0, i));
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const chunks = [];
+    proc.onaudioprocess = e => {
+        chunks.push({ t0: e.playbackTime, ch: nodes.map((_, i) => e.inputBuffer.getChannelData(i).slice()) });
+    };
+    return {
+        stop() { proc.onaudioprocess = null; },
+        get() {
+            const len = chunks.reduce((s, c) => s + c.ch[0].length, 0), sr = ctx.sampleRate;
+            const ch = nodes.map(() => new Float32Array(len)), t = new Float64Array(len);
+            // Times by sample count: a chunk's playbackTime jitters by a render quantum (~3 ms),
+            // which would show up as kick jitter. Resync only on a real gap (a dropped chunk).
+            let o = 0, tt = chunks.length ? chunks[0].t0 : 0;
+            for (const c of chunks) {
+                const m = c.ch[0].length;
+                if (Math.abs(c.t0 - tt) > 0.01) tt = c.t0;
+                for (let i = 0; i < nodes.length; i++) ch[i].set(c.ch[i], o);
+                for (let k = 0; k < m; k++) t[o + k] = tt + k / sr;
+                o += m; tt += m / sr;
+            }
+            const at = x => { let lo = 0, hi = len; while (lo < hi) { const mid = (lo + hi) >> 1; if (t[mid] < x) lo = mid + 1; else hi = mid; } return lo; };
+            const rms = (c, from, to) => { let s2 = 0, k = 0; for (let i = at(from), j = at(to); i < j; i++) { s2 += ch[c][i] * ch[c][i]; k++; } return Math.sqrt(s2 / Math.max(1, k)); };
+            return { ch, t, at, rms, sr };
+        },
+    };
+}
+
+/** Nearest-partner offsets of `b`'s onsets against `a`'s (seconds, a - b). */
+function offsets(a, b) {
+    return b.map(([t]) => a.reduce((best, [x]) => (Math.abs(x - t) < Math.abs(best) ? x - t : best), Infinity)).filter(e => Math.abs(e) < 0.2);
+}
+
+const TEMPO = 122, BAR = 240 / TEMPO;
+const SILENT_FROM = 24;         // A's kicks stop at beat 24 = downbeat 6 = one bar before its mix at downbeat 7
+const ampA = i => (i >= SILENT_FROM ? 0 : 14000 + 2000 * (i % 7));
+
+/** One mix with a loop technique. `mode`: 'normal', 'skip' (Skip once the loop
+ *  is armed, before its downbeat), 'noarm' (the tempo changes inside the loop's bars). */
+async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 'normal', bFrom = 2 }) {
+    const tag = `${technique} ${bars}/${loopBars}${keyLock ? ' key lock' : ''}${mode !== 'normal' ? ' ' + mode : ''}`;
+    const A = kickTrack(124, 0.3, 45, ampA, 2000, 3000), B = kickTrack(120, 0.5, 45, i => (i % 4 === 0 ? 30000 : 18000));
+    const grid = (t, bpm) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 45, replay_gain: -3 });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const plan = { plan_id: 'loops', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[7] + 0.01,
+          transition: { bars, technique, tempo: TEMPO, loop_bars: loopBars } },
+        { track_id: 2, bpm: 120, play_from: gB.downbeats[bFrom], mix_out: gB.downbeats[bFrom + 18], transition: null },
+    ] };
+    const events = [];
+    let atStart = null;
+    const engine = new window.DJEngine({
+        emit: (type, f) => {
+            events.push(Object.assign({ type, t: engine.ctx.currentTime }, f));
+            if (type === 'transition_start') atStart = { state: engine.tw.loop && engine.tw.loop.state, loop: engine.tw.loop, technique: engine.tw.technique };
+        },
+        onState: () => {}, keyLock,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx, dA = engine.decks[0], dB = engine.decks[1];
+    // deck A's lowpass output through a 1 kHz highpass (twice): only A's 3 kHz pad is left
+    const hp1 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' }), hp2 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' });
+    hp1.frequency.value = 1000; hp2.frequency.value = 1000;
+    dA.lp.connect(hp1).connect(hp2);
+    const rec = recorder(ctx, [dA.trim, dB.trim, hp2]);
+    await engine.start(plan);
+    const t0 = performance.now();
+    let skipped = null, forced = false, srcGainMid = null, ended = false;
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 60000) {
+        await sleep(20);
+        const tw = engine.tw;
+        if (!tw) continue;
+        const posA = engine.cur.pos(ctx.currentTime);
+        if (mode === 'skip' && !skipped && tw.loop && tw.loop.state === 'on') {
+            const lp = tw.loop;
+            lp.node.addEventListener('ended', () => { ended = true; });
+            skipped = { lp, at: ctx.currentTime, accepted: engine.skip(), loopT0: lp.t0 };
+            skipped.tw = engine.tw;
+        }
+        if (mode === 'noarm' && !forced && tw.loop && posA > tw.loop.regionStart + 0.5) {
+            engine.cur.rateSince = ctx.currentTime;          // as if the tempo moved inside the loop's bars
+            forced = true;
+        }
+        if (engine.inTransition && srcGainMid == null && tw.barAt(posA) > bars / 2 - 0.5) srcGainMid = dA.srcGain.gain.value;
+    }
+    await sleep(500);
+    rec.stop();
+    const R = rec.get();
+    const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '')).join(' ');
+    log(`${tag}: events: ${types}`);
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: transition started and ended (${types})`);
+    const LR = engine.lastRescue;
+    if (LR) log(`${tag}: rescued (${LR.why}) at bar ${LR.bar.toFixed(2)}, phase error ${ms(LR.error)} ms`);
+    ok(!events.some(e => e.type === 'error') && !LR, `${tag}: no error, no rescue`);
+    if (!(ts && te)) { engine.stop(); await ctx.close(); return; }
+    const srcAfter = dA.srcGain.gain.value;
+    // the recorder's times run a buffer or two (~45 ms) after the context clock: keep 0.1 s from each edge
+    const kA = onsets(R, 0, ts.t + 0.1, te.t - 0.1), kB = onsets(R, 1, ts.t + 0.1, te.t - 0.1);
+    const wall = te.t - ts.t;
+    log(`${tag}: mix took ${wall.toFixed(3)} s (${bars} bars at ${TEMPO} = ${(bars * BAR).toFixed(3)} s); kicks in the mix: A ${kA.length}, B ${kB.length}`);
+
+    if (mode === 'skip') {
+        const S = skipped;
+        ok(S && S.accepted, `${tag}: skip accepted while the loop was armed`);
+        if (!S) { engine.stop(); await ctx.close(); return; }
+        log(`${tag}: skipped ${(S.loopT0 - S.at).toFixed(2)} s before the loop's downbeat; new window ${S.tw && S.tw.technique}, loop ${S.tw && S.tw.loop ? 'yes' : 'none'}`);
+        ok(S.loopT0 - S.at > 0.2, `${tag}: the skip came before the loop's downbeat (${(S.loopT0 - S.at).toFixed(2)} s)`);
+        ok(S.lp.state === 'done', `${tag}: the armed loop is dropped (${S.lp.state})`);
+        ok(S.tw && S.tw.technique === 'blend' && !S.tw.loop, `${tag}: the skip plays the loop's base technique without a loop (${S.tw && S.tw.technique})`);
+        ok(ended, `${tag}: the loop's source node stopped (ended fired)`);
+        ok(Math.abs(srcAfter - 1) < 1e-3 && Math.abs(srcGainMid - 1) < 1e-3, `${tag}: deck A's own sound stays up (mid-mix ${srcGainMid}, after ${srcAfter})`);
+        const after = onsets(R, 0, S.at + 0.05, te.t + 0.3);
+        log(`${tag}: kicks from deck A after the skip: ${after.length}`);
+        ok(after.length === 0, `${tag}: no kicks from deck A after the skip, its track is silent there (${after.length})`);
+        ok(ts.t > S.loopT0 + 1, `${tag}: no mix at the old mix point (mix ${(ts.t - S.at).toFixed(2)} s after the skip)`);
+        ok(engine.lastTransition && engine.lastTransition.looped === false, `${tag}: lastTransition.looped false`);
+        ok(ts.technique === 'blend' && kB.length >= 4 * 8 - 3, `${tag}: the skip mix ran with deck B playing (${ts.technique}, ${kB.length} kicks)`);
+        engine.stop(); await ctx.close(); return;
+    }
+    if (mode === 'noarm') {
+        log(`${tag}: loop at the mix start: ${atStart && atStart.state} (${atStart && atStart.loop && atStart.loop.why})`);
+        ok(forced, `${tag}: tempo change forced inside the loop's bars`);
+        ok(atStart && atStart.state === 'off', `${tag}: the loop is not armed (${atStart && atStart.state})`);
+        ok(engine.lastTransition && engine.lastTransition.looped === false && engine.lastTransition.technique === technique, `${tag}: the mix completes, not looped`);
+        ok(kA.length === 0, `${tag}: no kicks from deck A in the mix: its silent track plays, no loop (${kA.length})`);
+        ok(Math.abs(srcGainMid - 1) < 1e-3 && Math.abs(srcAfter - 1) < 1e-3, `${tag}: deck A's own sound stays up (mid ${srcGainMid}, after ${srcAfter})`);
+        ok(Math.abs(wall - bars * BAR) < 0.15, `${tag}: mix is ${bars} bars at ${TEMPO} (${wall.toFixed(3)} s)`);
+        engine.stop(); await ctx.close(); return;
+    }
+
+    // ── a mix over a loop ──
+    const L = atStart && atStart.loop;
+    log(`${tag}: loop at the mix start: ${atStart && atStart.state}${atStart && atStart.loop && atStart.loop.why ? ' (' + atStart.loop.why + ')' : ''}; shift found by loopShift ${L && L.shift != null ? ms(L.shift) + ' ms' : 'n/a'}`);
+    ok(atStart && atStart.state === 'on', `${tag}: loop armed at the mix start (${atStart && atStart.state})`);
+    ok(Math.abs(wall - bars * BAR) < 0.15, `${tag}: mix is ${bars} bars at ${TEMPO} (${wall.toFixed(3)} s)`);
+    const want = bars * 4 - 3;
+    ok(kA.length >= want, `${tag}: deck A has kicks through the mix though its track is silent (${kA.length} >= ${want})`);
+    ok(kB.length >= want, `${tag}: deck B plays through the mix (${kB.length})`);
+    const errs = offsets(kA, kB), abs = errs.map(Math.abs).sort((x, y) => x - y);
+    const median = abs[Math.floor(abs.length / 2)], p80 = abs[Math.floor(abs.length * 0.8)], worst = abs[abs.length - 1];
+    const mean = errs.reduce((a, b) => a + b, 0) / Math.max(1, errs.length);
+    log(`${tag}: loop kicks vs deck B: median ${ms(median)} ms, mean ${ms(mean)} ms, 80% ${ms(p80)} ms, worst ${ms(worst)} ms; all ${errs.map(e => Math.round(e * 1000)).join(',')}`);
+    if (keyLock) {
+        ok(median < 0.02, `${tag}: loop kicks on deck B's: median ${ms(median)} ms`);
+        ok(Math.abs(mean) < 0.015, `${tag}: no lasting offset (mean ${ms(mean)} ms)`);
+        ok(p80 < 0.035, `${tag}: 80% within 35 ms (${ms(p80)} ms)`);
+    } else {
+        ok(median < 0.003, `${tag}: loop kicks on deck B's: median ${ms(median)} ms`);
+        ok(worst < 0.008, `${tag}: worst kick ${ms(worst)} ms`);
+    }
+    // loop period: each kick and the kick loopBars bars later (same buffer samples), and they repeat their loudness
+    const P = loopBars * BAR, pairs = [];
+    for (const [t, p] of kA) {
+        const m = kA.find(([x]) => Math.abs(x - (t + P)) < 0.03);
+        if (m) pairs.push([m[0] - t, m[1] / p]);
+    }
+    // The loop against A's own beat: a line through A's own kicks in the looped bars (steady tempo
+    // there), carried on into the mix. The loop must continue that beat, whatever deck B does.
+    const own = onsets(R, 0, ts.t - (loopBars + 1) * BAR + 0.25, ts.t - 0.3);
+    const beatW = 60 / TEMPO, idx = own.map(([t]) => Math.round((t - own[0][0]) / beatW));
+    const mx = idx.reduce((a, b) => a + b, 0) / idx.length, my = own.reduce((a, [t]) => a + t, 0) / own.length;
+    const slope = idx.reduce((a, x, i) => a + (x - mx) * (own[i][0] - my), 0) / idx.reduce((a, x) => a + (x - mx) ** 2, 0);
+    const resid = kA.map(([t]) => { const k = Math.round((t - my) / slope + mx); return t - (my + (k - mx) * slope); });
+    const rAbs = resid.map(Math.abs).sort((x, y) => x - y), rMed = rAbs[rAbs.length >> 1], rWorst = rAbs[rAbs.length - 1];
+    log(`${tag}: A's own kicks before the loop: ${own.length}, beat ${ms(slope)} ms (${TEMPO} bpm = ${ms(beatW)}); loop kicks off A's own beat: median ${ms(rMed)} ms, worst ${ms(rWorst)} ms, mean ${ms(resid.reduce((a, b) => a + b, 0) / resid.length)} ms`);
+    ok(own.length >= 4 * loopBars - 1 && Math.abs(slope - beatW) < 0.0005, `${tag}: A's own kicks before the loop at ${TEMPO} bpm (${own.length}, ${ms(slope)} ms)`);
+    if (!keyLock) {
+        ok(rMed < 0.001, `${tag}: the loop goes on on A's own beat: median ${ms(rMed)} ms`);
+        ok(rWorst < 0.002, `${tag}: the loop goes on on A's own beat: worst ${ms(rWorst)} ms`);
+    }
+    const period = pairs.reduce((s, x) => s + x[0], 0) / Math.max(1, pairs.length);
+    const loud = pairs.map(x => Math.abs(x[1] - 1));
+    log(`${tag}: loop period ${period.toFixed(4)} s over ${pairs.length} pairs (${loopBars} bars at ${TEMPO} = ${P.toFixed(4)} s), loudness repeat worst ${(Math.max(...loud) * 100).toFixed(1)}%`);
+    ok(pairs.length >= 4 * (bars - loopBars) - 3, `${tag}: kicks a loop apart (${pairs.length} pairs)`);
+    ok(Math.abs(period - P) < 0.002, `${tag}: loop period is ${loopBars} bars at ${TEMPO} (${period.toFixed(4)} vs ${P.toFixed(4)} s)`);
+    if (!keyLock) ok(Math.max(...loud) < 0.05, `${tag}: kicks a loop apart are the same kick (loudness within ${(Math.max(...loud) * 100).toFixed(1)}%)`);
+    ok(srcGainMid != null && srcGainMid < 1e-3, `${tag}: deck A's track is silent under its loop (srcGain ${srcGainMid})`);
+    ok(te && engine.lastTransition && engine.lastTransition.looped === true, `${tag}: transition_end came, lastTransition.looped`);
+    ok(Math.abs(srcAfter - 1) < 1e-3, `${tag}: deck A's srcGain back to 1 after the mix (${srcAfter})`);
+    ok(L && L.state === 'done', `${tag}: loop taken off after the mix (${L && L.state})`);
+    // the 3 kHz pad in A's post-lowpass signal: the bar before the mix (track, filter open) vs the mix
+    const before = R.rms(2, ts.t - BAR + 0.1, ts.t - 0.1);
+    const during = R.rms(2, ts.t + 1.25 * BAR, ts.t + 3.75 * BAR);
+    const drop = 20 * Math.log10(before / Math.max(1e-9, during));
+    log(`${tag}: A's highs (>1 kHz, after its lowpass): bar before ${before.toFixed(4)}, bars 1.25-3.75 ${during.toFixed(5)}, drop ${drop.toFixed(1)} dB`);
+    if (technique === 'loop_bass') ok(drop > 20, `${tag}: highs gone after the first bar (${drop.toFixed(1)} dB down)`);
+    else ok(Math.abs(drop) < 3, `${tag}: the loop carries the whole sound, highs too (${drop.toFixed(1)} dB)`);
+    engine.stop();
+    await ctx.close();
+}
+
+/** loopShift on made-up audio: kicks `lag` samples after the grid say where they are. */
+function shiftUnits() {
+    const shift = window.DJEngine.loopShift;
+    ok(typeof shift === 'function', 'loopShift exported for tests');
+    if (typeof shift !== 'function') return;
+    const sr = 48000, n = sr * 4, beatN = Math.round(sr * 60 / 122), margin = 4352;
+    for (const lag of [0, 960, -1440, 2400]) {
+        const l = new Float32Array(n + 2 * margin), r = new Float32Array(n + 2 * margin), beats = [];
+        for (let b = 0; b < n; b += beatN) {
+            beats.push(b + margin);
+            const s0 = b + margin + lag;
+            for (let k = 0; k < sr * 0.08 && s0 + k < l.length; k++) if (s0 + k >= 0) { l[s0 + k] = r[s0 + k] = 0.5 * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02)); }
+        }
+        const s = shift(l, r, beats, Math.round(0.08 * sr));
+        log(`loopShift: kicks ${ms(lag / sr)} ms late -> shift ${ms(s / sr)} ms`);
+        // a small constant bias does no harm: the cut and the loop's start move by the same shift
+        ok(Math.abs(s - lag) <= 0.003 * sr, `loopShift finds a ${ms(lag / sr)} ms lag within 3 ms (${ms(s / sr)} ms)`);
+    }
+    ok(shift(new Float32Array(sr), new Float32Array(sr), [1000, 20000], 3000) === 0, 'loopShift: no kicks, no shift');
+}
+
+async function main() {
+    shiftUnits();
+    await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4 });
+    await loopMix({ technique: 'loop_bass', bars: 8, loopBars: 4 });
+    await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4, keyLock: true });
+    // B starts 8 bars into its file here: a skip while B already pre-rolls moves the mix ~2 bars on and re-aims B that far back; from
+    // play_from 2 bars in, that target lies before the file start (a separate preroll limit, not the loop's).
+    await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4, mode: 'skip', bFrom: 4 });
+    await loopMix({ technique: 'loop_blend', bars: 4, loopBars: 4, mode: 'noarm' });
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>

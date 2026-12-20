@@ -71,11 +71,8 @@ el('dj-stop').addEventListener('click', () => { engine.stop(); msg('Stopped.'); 
 el('dj-skip').addEventListener('click', () => { if (!engine.skip()) msg('Already mixing, or nothing to skip to yet.'); });
 
 function feedback(verdict) {
-    const s = lastState;
     // During a mix the verdict is about this mix, otherwise about the last one.
-    const tr = s && (s.inTransition && s.window
-        ? { track_id: s.queue[s.idx].track_id, next_track_id: (s.queue[s.idx + 1] || {}).track_id, technique: s.window.technique, bars: s.window.bars }
-        : s.lastTransition);
+    const tr = transitionNow();
     if (!tr) { msg('No transition yet to rate.'); return; }
     sendEvent('feedback', { track_id: tr.track_id, next_track_id: tr.next_track_id, value: verdict, technique: tr.technique, bars: tr.bars });
     msg(verdict === 'good' ? 'Noted: good transition.' : 'Noted: not this one.');
@@ -93,8 +90,51 @@ el('dj-volume').addEventListener('input', () => {
     volTimer = setTimeout(() => sendEvent('volume', { track_id: lastState && lastState.current && lastState.current.track_id, value: v }), 1500);
 });
 
+// The text box: a nudge (re-plans the rest of the set) or a note about one transition.
+const PLACEHOLDER = {
+    nudge: 'Nudge the DJ: more energy, no vocals for a bit…',
+    note: 'What do you think of this transition? Too long, muddy bass, great drop…',
+};
+let textMode = 'nudge';
+document.querySelectorAll('[data-text-mode]').forEach(b => b.addEventListener('click', () => {
+    textMode = b.dataset.textMode;
+    document.querySelectorAll('[data-text-mode]').forEach(x => {
+        const on = x.dataset.textMode === textMode;
+        x.classList.toggle('bg-indigo-700', on); x.classList.toggle('bg-gray-900', !on);
+        x.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    el('dj-nudge').placeholder = PLACEHOLDER[textMode];
+    el('dj-nudge').focus();
+}));
+
+/** The transition a verdict or note is about: the mix running now, else the last one. */
+function transitionNow() {
+    const s = lastState;
+    if (!s) return null;
+    if (s.inTransition && s.window) {
+        return { track_id: s.queue[s.idx].track_id, next_track_id: (s.queue[s.idx + 1] || {}).track_id,
+                 technique: s.window.technique, bars: s.window.bars, position: s.position };
+    }
+    return s.lastTransition;
+}
+
+function sendNote(text) {
+    const tr = transitionNow();
+    if (!tr) { msg('No transition yet to comment on.'); return false; }
+    sendEvent('note', { track_id: tr.track_id, next_track_id: tr.next_track_id, technique: tr.technique, bars: tr.bars,
+                        position: tr.position, value: text });
+    const q = lastState.queue || [], name = id => { const t = q.find(x => x.track_id === id); return t ? (t.title || 'track ' + id) : 'track ' + id; };
+    msg(`Noted for ${name(tr.track_id)} → ${name(tr.next_track_id)}: “${text}”`);
+    return true;
+}
+
 el('dj-nudge-form').addEventListener('submit', async e => {
     e.preventDefault();
+    if (textMode === 'note') {
+        const text = el('dj-nudge').value.trim();
+        if (text && sendNote(text)) el('dj-nudge').value = '';
+        return;
+    }
     const nudge = el('dj-nudge').value.trim();
     if (!nudge || engine.mode !== 'playing') return;
     sendEvent('nudge', { track_id: lastState && lastState.current && lastState.current.track_id, value: nudge });

@@ -986,3 +986,157 @@ def test_a_short_track_plays_to_its_outro():
     t = {"mix_in": 0.0, "mix_out": 130.0, "intro_end": 16.0, "bar_seconds": 2.0,
          "phrases": [float(b * 2) for b in range(0, 72, 8)], "bar_energy": [1.0] * 72}
     assert planner.mix_points(t, {"energy": 1.0}) == (0.0, 130.0)
+
+
+# ── loops: the outgoing's last groove bars looped under the mix ──────────
+BAR = 240 / 124
+
+
+def _grooving(breakdown_bar=120, energy=None, **extra):
+    """200 bars at 124 BPM: 16-bar quiet intro, full groove after, phrases every 8
+    bars, mixed out at bar 120, grid to bar 170; a 16-bar breakdown from
+    `breakdown_bar` (None: no breakdown)."""
+    if energy is None:
+        energy = [0.3] * 16 + [1.0] * 184
+        if breakdown_bar:
+            energy[breakdown_bar:breakdown_bar + 16] = [0.4] * 16
+    phrases = [0.5 + i * 8 * BAR for i in range(25)]
+    return _t(1, duration=0.5 + 176 * BAR, mix_out=phrases[15], last_beat=0.5 + 170 * BAR,
+              phrases=phrases, bar_energy=energy, **extra)
+
+
+def _intro_in(bpm=124.5, camelot="9A", intro_bars=40, **extra):
+    return _t(2, bpm=bpm, camelot=camelot, intro_end=0.5 + intro_bars * 240 / bpm, **extra)
+
+
+class LoopFan(planner.NeutralLearner):
+    """Picks a loop technique whenever one is offered."""
+    def technique_score(self, technique, context=None):
+        return 5.0 if technique in planner.LOOPS else 0.0
+
+
+def test_a_breakdown_at_the_mix_start_gets_a_loop_blend():
+    out = _grooving()
+    t = planner.choose_transition(out, _intro_in(), explore_allowed=False)
+    assert t["technique"] == "loop_blend" and t["loop_bars"] == 8
+    assert t["start"] == round(out["mix_out"], 3) and t["bars"] == 32
+    assert t["tempo"] == 124.0                                    # beat matched: the outgoing tempo
+    assert t["start"] + t["bars"] * BAR <= out["last_beat"] + 0.01
+
+
+def test_without_a_breakdown_the_usual_mix_leads_and_loop_bass_is_offered():
+    out = _grooving(breakdown_bar=None)
+    plain = planner.choose_transition(out, _intro_in(), explore_allowed=False, rng=_NoLead())
+    assert plain["technique"] in ("blend", "bass_swap") and "loop_bars" not in plain
+    looped = planner.choose_transition(out, _intro_in(), LoopFan(), explore_allowed=False)
+    assert looped["technique"] in planner.LOOPS and looped["loop_bars"] in (4, 8)
+    assert looped["technique"] == "loop_bass" or looped["bars"] >= 16
+
+
+def test_loop_bass_comes_right_after_the_leader_when_the_intro_is_long_enough():
+    seen = []
+
+    class Recorder(planner.NeutralLearner):
+        def technique_score(self, technique, context=None):
+            seen.append(technique)
+            return 0.0
+    planner.choose_transition(_grooving(breakdown_bar=None), _intro_in(intro_bars=16), Recorder(), rng=_NoLead(),
+                              explore_allowed=False)
+    assert seen.index("loop_bass") == 1
+    seen.clear()
+    planner.choose_transition(_grooving(breakdown_bar=None), _intro_in(intro_bars=4), Recorder(), rng=_NoLead(),
+                              explore_allowed=False)
+    assert "loop_bass" not in seen[:2] and seen[-1] in planner.LOOPS
+
+
+def test_no_loop_on_an_irregular_grid_before_the_mix():
+    out = _with_grid(_grooving())
+    clean = planner.choose_transition(out, _intro_in(), LoopFan(), explore_allowed=False)
+    assert clean["technique"] in planner.LOOPS
+    # extra beats 10-12 bars before every start: outside a blend's LEAD_BARS, inside the loop's glide
+    extras = [p - k * BAR for p in out["phrases"] for k in (10, 11, 12)]
+    shaky = _with_grid(_grooving(), extras=[e for e in extras if e > 1])
+    t = planner.choose_transition(shaky, _intro_in(), LoopFan(), explore_allowed=False)
+    assert t["technique"] not in planner.LOOPS and "loop_bars" not in t
+
+
+def test_no_loop_when_the_groove_is_too_quiet():
+    quiet = _grooving(energy=[0.3] * 16 + [0.55] * 184)
+    t = planner.choose_transition(quiet, _intro_in(), LoopFan(), explore_allowed=False)
+    assert t["technique"] not in planner.LOOPS
+    no_energy = {k: v for k, v in _grooving().items() if k != "bar_energy"}
+    assert planner.choose_transition(no_energy, _intro_in(), LoopFan(), explore_allowed=False)["technique"] \
+        not in planner.LOOPS
+
+
+def test_a_short_groove_before_the_start_gets_a_four_bar_loop():
+    energy = [0.3] * 16 + [1.0] * 184
+    energy[111:115] = [0.0] * 4                 # the 8-bar region (111-118) is half silent, the last 4 are groove
+    energy[120:136] = [0.4] * 16
+    t = planner.choose_transition(_grooving(energy=energy), _intro_in(), explore_allowed=False)
+    assert t["technique"] == "loop_blend" and t["loop_bars"] == 4
+
+
+def test_a_loop_needs_the_outgoing_played_through_the_glide():
+    out = _grooving()
+    start = out["mix_out"]
+    assert planner.loop_ok(out, start, 32, 8, play_from=start - 13 * BAR)
+    assert not planner.loop_ok(out, start, 32, 8, play_from=start - 12 * BAR)
+    assert planner.loop_ok(out, start, 32, 4, play_from=start - 9 * BAR)
+    assert not planner.loop_ok(out, start, 32, 4, play_from=start - 8 * BAR)
+
+
+def test_no_loop_across_a_tempo_gap_or_a_key_clash():
+    out = _grooving()
+    for inc in (_intro_in(bpm=128.5), _intro_in(camelot="2B"), _intro_in(bpm=124.5, conf=0.4)):
+        t = planner.choose_transition(out, inc, LoopFan(), explore_allowed=False)
+        assert t["technique"] not in planner.LOOPS and "loop_bars" not in t
+
+
+def test_real_shaped_evenings_use_loops_only_where_they_can_be_built():
+    rng = random.Random(3)
+    pool = []
+    for t in _real_pool():
+        n = int(t["duration"] / t["bar_seconds"]) + 1
+        intro = int(round((t["intro_end"] - t["mix_in"]) / t["bar_seconds"]))
+        energy = [0.3] * intro + [rng.uniform(0.75, 1.05) for _ in range(n - intro)]
+        for b in range(intro + 32, n - 16, 8):
+            if rng.random() < 0.15:                                   # a breakdown now and then
+                energy[b:b + 16] = [0.35] * 16
+        pool.append({**t, "bar_energy": energy})
+    by_id = {t["track_id"]: t for t in pool}
+    techniques = []
+    for text in ("2 hours house party, start chill, peak at midnight", "90 min techno, build up hard"):
+        _, tracks = _evening(pool, text)
+        for a, b in zip(tracks, tracks[1:]):
+            tr, out = a["transition"], by_id[a["track_id"]]
+            techniques.append(tr["technique"])
+            assert ("loop_bars" in tr) == (tr["technique"] in planner.LOOPS)
+            if tr["technique"] in planner.LOOPS:
+                assert planner.loop_ok(out, a["mix_out"], tr["bars"], tr["loop_bars"], a["play_from"])
+                assert a["mix_out"] + tr["bars"] * out["bar_seconds"] <= planner.grid_end(out) + 0.05
+    assert any(t in planner.LOOPS for t in techniques)
+    assert sum(t in planner.LOOPS for t in techniques) / len(techniques) < 0.6    # one option, not the only one
+
+
+
+class _NoLead:
+    """An rng whose draws never let loop_bass lead (its share is a random 25%)."""
+    def random(self):
+        return 0.99
+
+    def choice(self, seq):
+        return seq[0]
+
+
+class _Lead(_NoLead):
+    def random(self):
+        return 0.0
+
+
+def test_loop_bass_leads_a_share_of_the_time_when_no_breakdown_asks_for_the_loop_blend():
+    out, inc = _grooving(breakdown_bar=None), _intro_in(intro_bars=16)
+    led = planner.choose_transition(out, inc, explore_allowed=False, rng=_Lead())
+    assert led["technique"] == "loop_bass" and led["loop_bars"] in (4, 8)
+    not_led = planner.choose_transition(out, inc, explore_allowed=False, rng=_NoLead())
+    assert not_led["technique"] != "loop_bass"

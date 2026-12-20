@@ -127,6 +127,29 @@ def test_dj_engine_mixes_in_a_browser(chrome):
     assert result.startswith("PASS"), result
 
 
+def test_dj_loops_in_a_browser(chrome):
+    """Loop techniques in the real engine: the outgoing track goes silent a bar
+    before the mix, so every kick deck A plays in the mix comes from the loop
+    it recorded. The loop is armed, its kicks sit on the incoming deck's, its
+    period is loop_bars bars at the transition tempo, loop_bass filters it to
+    its bass, a skip drops an armed loop, and a loop that cannot be armed falls
+    back to the plain technique. About two and a half minutes."""
+    result = _run_page(chrome, "dj_loops_test.html", 240)
+    assert result.startswith("PASS"), result
+
+
+def test_loop_techniques_have_a_base_and_a_recorder():
+    core, engine = _asset("dj_core.js"), _asset("dj_engine.js")
+    assert "const LOOP_BASE = { loop_blend: 'blend', loop_bass: 'bass_swap' };" in core
+    assert "case 'loop_bass':" in core and "case 'loop_blend':" in core
+    assert "loop_blend: 'blend over a loop'" in core and "loop_bass: 'bass loop'" in core
+    # every way out of a window takes its loop off, so the deck gets its own sound back
+    for call in ("this.dropLoop(tw, t);", "if (old && !this.inTransition) this.dropLoop(old);"):
+        assert call in engine
+    assert engine.count("this.dropLoop(this.tw)") >= 4
+    assert "registerProcessor('dj-recorder', DJRecorder);" in engine and "createScriptProcessor(2048, 2, 2)" in engine
+
+
 def test_dj_visuals_in_a_browser(chrome):
     """The visuals window open and drawing during a real mix on Upgraded:
     the beats still line up as tightly as without it (key lock off limits),

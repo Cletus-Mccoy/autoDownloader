@@ -163,6 +163,32 @@ def test_self_check_without_anything_known_is_none():
     assert check_transition({}, {}) is None
 
 
+def test_loop_techniques_are_valid_events_and_judged_as_their_base_mix():
+    for name in ("loop_blend", "loop_bass"):
+        event, error = validate_event({"type": "transition_start", "track_id": 1, "next_track_id": 2,
+                                       "technique": name, "bars": 16}, now=NOW)
+        assert error is None and event["technique"] == name
+    _, error = validate_event({"type": "transition_start", "track_id": 1, "next_track_id": 2,
+                               "technique": "loop_echo"}, now=NOW)
+    assert error and "loop_blend" in error
+    a = _analysis(quiet_ends=False)
+    b = _analysis(camelot="9A", quiet_ends=False)
+    assert check_transition(a, b, "loop_blend", 16) == check_transition(a, b, "blend", 16)
+    assert check_transition(a, b, "loop_bass", 16) == check_transition(a, b, "bass_swap", 16)
+    assert check_transition(a, b, "loop_bass", 16)["score"] > check_transition(a, b, "loop_blend", 16)["score"]
+
+
+def test_a_liked_loop_mix_scores_its_own_technique(tmp_path):
+    _, learner = _setup(tmp_path)
+    learner.add_events([_ev(plan_id="p-1", type="transition_start", track_id=1, next_track_id=2,
+                            technique="loop_bass", bars=16, at=NOW - 300),
+                        _ev(plan_id="p-1", type="transition_end", track_id=1, next_track_id=2, at=NOW - 270),
+                        _ev(plan_id="p-1", type="feedback", track_id=1, next_track_id=2, value="good",
+                            technique="loop_bass", at=NOW - 260)])
+    assert learner.technique_score("loop_bass") > 0
+    assert learner.technique_score("loop_blend") == 0.0
+
+
 # ── learner ──────────────────────────────────────────────────────────────
 def _setup(tmp_path):
     path = str(tmp_path / "dj" / "dj.db")
@@ -582,3 +608,109 @@ def test_events_api_caps_ids_and_the_real_body_length(client, monkeypatch, tmp_p
     res = client.post("/api/dj/events", input_stream=io.BytesIO(small), content_type="application/json",
                       environ_overrides=chunked)
     assert res.status_code == 200 and res.get_json()["stored"] == 1
+
+
+# ── notes: what you wrote about a transition ─────────────────────────────
+from dj.learning import parse_note   # noqa: E402
+
+
+@pytest.mark.parametrize("text, sign, tags", [
+    ("great mix, so smooth", 1, []),
+    ("that was a train wreck", -1, []),
+    ("muddy and messy", -1, []),
+    ("not bad at all", 1, []),
+    ("not good", -1, []),
+    ("no clash, nice", 1, []),
+    ("too long", -1, ["too_long"]),
+    ("way too long but smooth", 0, ["too_long"]),
+    ("not too long, perfect", 1, []),
+    ("basses clashing", -1, ["bass_clash"]),
+    ("the vocals clash", -1, ["vocal_clash"]),
+    ("keys sound off", -1, ["key_clash"]),
+    ("energy dropped", -1, ["energy_drop"]),
+    ("what a great drop!", 1, ["great_drop"]),
+    ("came in too early", -1, ["too_early"]),
+    ("goed", 1, []), ("mooi gedaan", 1, []), ("slecht", -1, []), ("lelijk", -1, []),
+    ("niet goed", -1, []), ("niet slecht", 1, []),
+    ("te lang", -1, ["too_long"]), ("te kort", -1, ["too_short"]),
+    ("te vroeg", -1, ["too_early"]), ("te laat", -1, ["too_late"]),
+])
+def test_parse_note_reads_words_negations_and_tags(text, sign, tags):
+    verdict, found = parse_note(text)
+    assert verdict is not None and (verdict > 0 if sign > 0 else verdict < 0 if sign < 0 else verdict == 0), verdict
+    assert found == tags
+
+
+def test_parse_note_without_an_opinion():
+    assert parse_note("the second track was the remix") == (None, [])
+    assert parse_note("") == (None, []) and parse_note(None) == (None, [])
+    assert parse_note("no, it was great")[0] > 0          # a clause ends the negation
+
+
+def test_note_events_are_validated():
+    raw = {"type": "note", "track_id": 1, "next_track_id": 2, "technique": "loop_bass", "bars": 16,
+           "position": 210.5, "value": "  " + "y" * 400}
+    event, error = validate_event(raw, now=NOW)
+    assert error is None and event["value"] == "y" * 300 and learning.MAX_TEXT == 300
+    for bad in ({**raw, "next_track_id": None}, {**raw, "track_id": None}, {**raw, "value": "   "},
+                {**raw, "value": 3}, {k: v for k, v in raw.items() if k != "value"}):
+        assert validate_event(bad, now=NOW)[1]
+
+
+def _note(text, at=NOW - 200, a=1, b=2, technique="blend"):
+    return _ev(plan_id="p-1", type="note", track_id=a, next_track_id=b, technique=technique, bars=16,
+               value=text, at=at)
+
+
+def test_a_note_with_a_verdict_counts_like_feedback_and_one_without_only_stores(tmp_path):
+    _, liked = _setup(tmp_path / "liked")
+    liked.add_events([_note("really smooth, loved it")])
+    _, said = _setup(tmp_path / "said")
+    said.add_events([_ev(plan_id="p-1", type="feedback", track_id=1, next_track_id=2, value="good", at=NOW - 200)])
+    assert 0 < liked.pair_score(1, 2) < said.pair_score(1, 2)          # weight 0.8 of a good press
+    assert liked.technique_score("blend") > 0
+    _, hated = _setup(tmp_path / "hated")
+    hated.add_events([_note("niet goed, te lang")])
+    assert hated.pair_score(1, 2) < 0
+    _, plain = _setup(tmp_path / "plain")
+    ids = plain.add_events([_note("the remix of the second one")])
+    assert ids and plain.pair_score(1, 2) == 0.0 and plain.technique_score("blend") == 0.0
+    assert plain.notes()[0]["text"] == "the remix of the second one"
+
+
+def test_note_tags_reach_the_summary_from_three_of_a_kind(tmp_path):
+    _, learner = _setup(tmp_path)
+    learner.add_events([_note("too long", at=NOW - 300 + i, technique="bass_swap") for i in range(2)])
+    assert not any("too long" in s for s in learner.summary(now=NOW)["sentences"])
+    learner.add_events([_note("te lang!", at=NOW - 100, technique="bass_swap"),
+                        _note("way too long", at=NOW - 90, technique="bass_swap")])
+    summary = learner.summary(now=NOW)
+    assert "You found 4 bass swaps too long." in summary["sentences"]
+    assert summary["note_tags"][0] == {"technique": "bass_swap", "tag": "too_long", "count": 4,
+                                       "sentence": "You found 4 bass swaps too long."}
+
+
+def test_notes_api_lists_newest_first_with_titles(client, monkeypatch, tmp_path):
+    import app as flask_module
+    monkeypatch.setattr(flask_module, "DATA_DIR", str(tmp_path))
+    lib = tmp_path / "library.db"
+    with sqlite3.connect(lib) as c:
+        c.execute("CREATE TABLE tracks (id INTEGER PRIMARY KEY, title TEXT, artist TEXT)")
+        c.executemany("INSERT INTO tracks VALUES (?, ?, ?)", [(1, "One", "A"), (2, "Two", "B")])
+    monkeypatch.setitem(flask_module.app.config, "get_library", lambda: type("L", (), {"db_path": str(lib)})())
+    assert client.get("/api/dj/notes").get_json() == {"notes": []}
+    sent = [{"type": "note", "plan_id": "p-1", "track_id": 1, "next_track_id": 2, "technique": "loop_blend",
+             "bars": 32, "position": 200.0, "value": "great loop"},
+            {"type": "note", "plan_id": "p-1", "track_id": 2, "next_track_id": 9, "technique": "cut",
+             "bars": 1, "value": "te vroeg"}]      # arrival order
+    assert client.post("/api/dj/events", json=sent).status_code == 200
+    notes = client.get("/api/dj/notes").get_json()["notes"]
+    assert [n["text"] for n in notes] == ["te vroeg", "great loop"]
+    first, second = notes
+    assert first["tags"] == ["too_early"] and first["verdict"] < 0 and first["next_title"] is None
+    assert second["title"] == "One" and second["artist"] == "A" and second["next_title"] == "Two"
+    assert second["technique"] == "loop_blend" and second["bars"] == 32 and second["position"] == 200.0
+    assert second["verdict"] > 0 and second["plan_id"] == "p-1"
+    assert len(client.get("/api/dj/notes?limit=1").get_json()["notes"]) == 1
+    assert client.get("/api/dj/notes?limit=x").status_code == 400
+    assert client.post("/api/dj/notes").status_code == 405

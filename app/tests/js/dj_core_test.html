@@ -85,6 +85,8 @@ function grid(bpm, start, n, phase = 0, extra = {}) {
     ok(C.skipTransition({ bars: 32, technique: 'bass_swap' }).bars === 8, 'skip shortens to 8 bars');
     ok(C.skipTransition({ bars: 1, technique: 'cut' }).bars === 1, 'skip keeps a cut');
     ok(C.skipTransition({ bars: 1, technique: 'blend' }).bars === 4, 'skip at least 4 bars');
+    ok(C.skipTransition({ bars: 16, technique: 'loop_blend', loop_bars: 8 }).technique === 'blend', 'skip: a loop blend becomes a blend');
+    ok(C.skipTransition({ bars: 16, technique: 'loop_bass', loop_bars: 8 }).technique === 'bass_swap' && C.skipTransition({ bars: 16, technique: 'loop_bass' }).bars === 8, 'skip: a bass loop becomes a bass swap, 8 bars');
     near(C.outgoingRate(10, 1, 20, 30, 0.98), 1, 1e-12, 'before the glide: own tempo');
     near(C.outgoingRate(25, 1, 20, 30, 0.98), 0.99, 1e-12, 'halfway through the glide');
     near(C.outgoingRate(31, 1, 20, 30, 0.98), 0.98, 1e-12, 'after the glide: transition tempo');
@@ -151,6 +153,21 @@ function grid(bpm, start, n, phase = 0, extra = {}) {
     const Bi = C.normalizeGrid({ bpm: 120, beats: B.beats.map((b, i) => i > 30 ? b + (i - 30) * 0.005 : b), downbeats: B.downbeats.map(d => d), bar_seconds: 2 }, null);
     const tw3 = C.transitionWindow(outT, A, inT, Bi);
     near(tw3.baseIn(tw3.startOut + 10), tw3.rateOut * 0.505 / (60 / 124), 1e-6, 'base rate follows a wandering grid');
+    // Loop techniques: the loop_bars bars that end a bar before the mix, the glide done before them.
+    const outL = Object.assign({}, outT, { transition: { bars: 16, technique: 'loop_blend', tempo: 122, loop_bars: 8 } });
+    const twL = C.transitionWindow(outL, A, inT, B);
+    ok(twL.loop && twL.loop.bars === 8, 'loop blend: a loop of 8 bars');
+    near(twL.loop.regionStart, A.downbeats[71], 1e-9, 'loop starts 9 bars before the mix');
+    near(twL.loop.regionEnd, A.downbeats[79], 1e-9, 'loop ends a bar before the mix');
+    near(twL.loop.startAt, A.downbeats[72], 1e-9, 'the mix downbeat plays the loop from its bar 1 (9 bars on, mod 8)');
+    const beatBefore = C.posAtPhase(A.beats, C.beatPhase(A.beats, A.downbeats[71]) - 1);
+    near(twL.glideEnd, beatBefore, 1e-9, 'tempo glide ends a beat before the loop starts (its last per-beat step lands before the loop)');
+    near(twL.glideStart, C.barsFrom(A.downbeats, beatBefore, -4), 1e-9, 'and runs over the 4 bars before that');
+    ok(JSON.stringify(twL.curves) === JSON.stringify(C.techniqueCurves('blend', 16, 122)), 'loop blend: blend curves');
+    ok(!C.transitionWindow(outT, A, inT, B).loop && tw.glideEnd === tw.startOut, 'no loop technique: no loop, glide to the mix');
+    ok(!C.transitionWindow(Object.assign({}, outT, { transition: { bars: 16, technique: 'loop_bass', tempo: 122, loop_bars: 5 } }), A, inT, B).loop, 'odd loop_bars: no loop');
+    const lb = C.techniqueCurves('loop_bass', 8, 122);
+    ok(lb.out.lp.length === 2 && lb.out.lp[1][0] === 1 && lb.out.lp[1][1] === 180 && lb.out.fader[0][0] === 4 && lb.in.low[1][0] === 4, 'loop bass: lowpass to 180 Hz over bar 1, basses swap on bar 4');
 })();
 
 // ── the phase lock, simulated: does the control law converge? ─────────────

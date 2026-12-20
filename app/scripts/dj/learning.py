@@ -94,10 +94,12 @@ CREATE TABLE IF NOT EXISTS dj_state (
 # "error": a track the player could not play (broken stream). Stored for the
 # counts, never scored: it says nothing about the listener's taste.
 EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
-               "feedback", "volume", "replay", "nudge", "replan", "error")
-TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
+               "feedback", "volume", "replay", "nudge", "replan", "error", "note")
+TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass")
+# a loop technique is judged as the mix it is built on
+LOOP_BASE = {"loop_blend": "blend", "loop_bass": "bass_swap"}
 MAX_BATCH = 200                 # events per POST
-MAX_TEXT = 200                  # characters of a nudge / value text
+MAX_TEXT = 300                  # characters of a nudge / note / value text
 MAX_PLAN_ID = 64
 MAX_ID = 2 ** 31 - 1            # track ids are sqlite rowids; bigger is junk (and an OverflowError past 2**63)
 MAX_LIVE_EVENTS = 300           # events since the last build that a request adds on top of the stored scores
@@ -113,6 +115,8 @@ PLAN_KEEP_DAYS = 30             # planned but never played: the nightly job dele
 EXPLORE_BONUS = 1.5             # good evidence on an explored transition weighs more: it gets promoted
 
 W_SAID = 3.0
+W_NOTE = 0.8 * W_SAID           # a written note with a clear verdict: almost a good/bad press
+NOTE_TAG_MIN = 3                # notes with the same tag and technique before the summary mentions it
 W_SELF_CHECK = 1.0
 
 _WORD = re.compile(r"[a-z0-9]+")
@@ -154,7 +158,7 @@ def validate_event(raw, now=None):
         event[field] = value
     if kind not in ("nudge", "replan") and event["track_id"] is None:
         return None, f"{kind} needs a track_id"
-    if kind.startswith("transition") and event["next_track_id"] is None:
+    if (kind.startswith("transition") or kind == "note") and event["next_track_id"] is None:
         return None, f"{kind} needs a next_track_id"
 
     position = raw.get("position")
@@ -180,6 +184,10 @@ def validate_event(raw, now=None):
     elif kind == "volume":
         if _num(value, 0, 1) is None:
             return None, "volume value must be a level 0..1"
+    elif kind == "note":
+        if not isinstance(value, str) or not value.strip():
+            return None, "a note needs its text as value"
+        value = value.strip()[:MAX_TEXT]
     elif value is not None:
         if isinstance(value, str):
             value = value.strip()[:MAX_TEXT]
@@ -190,6 +198,87 @@ def validate_event(raw, now=None):
     at = _num(raw.get("at"), 1.5e9, now + 86400) if raw.get("at") is not None else None
     event["at"] = at if at is not None else now     # a broken client clock falls back to arrival time
     return event, None
+
+
+# ── notes: what the listener wrote about a transition ───────────────────
+# Plain word rules, English first, then Dutch. A sentiment word right after a
+# negation ("not bad", "niet goed", "no clash") flips; clauses end at punctuation.
+NOTE_POSITIVE = {"great", "nice", "good", "love", "loved", "lovely", "smooth", "perfect", "fire", "amazing",
+                 "awesome", "beautiful", "sick", "clean", "tight",
+                 "goed", "mooi", "lekker", "prima", "strak", "vet", "geweldig", "top"}
+NOTE_NEGATIVE = {"bad", "awful", "terrible", "horrible", "muddy", "clash", "clashed", "clashes", "clashing",
+                 "messy", "off", "wrong", "hate", "hated", "ugly", "rough", "trainwreck",
+                 "slecht", "lelijk", "rommelig", "vals", "fout"}
+NOTE_NEGATIONS = {"not", "no", "never", "hardly", "without", "niet", "geen", "nooit"}
+NOTE_TAGS = ("too_long", "too_short", "too_early", "too_late", "bass_clash", "vocal_clash", "key_clash",
+             "energy_drop", "great_drop")
+_TOO = {"long": "too_long", "lang": "too_long", "short": "too_short", "kort": "too_short",
+        "early": "too_early", "soon": "too_early", "vroeg": "too_early", "late": "too_late", "laat": "too_late"}
+_CLASHY = {"clash", "clashed", "clashes", "clashing", "muddy", "fight", "fighting", "double", "messy",
+           "botsen", "botst", "dubbel"}
+_BASS = {"bass", "basses", "bassline", "basslines", "bas", "baslijn", "kick", "kicks"}
+_VOCAL = {"vocal", "vocals", "voice", "voices", "singing", "singer", "lyrics", "zang", "stem", "stemmen"}
+_DROPPY = {"drop", "dropped", "drops", "dip", "dipped", "died", "dies", "lost", "down", "zakt", "weg"}
+_NOTE_TOKEN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?")
+
+
+def _negated(tokens, i, window=2):
+    return any(t in NOTE_NEGATIONS or t.endswith("n't") for t in tokens[max(0, i - window):i])
+
+
+def parse_note(text):
+    """(verdict -1..1 or None, tags) from a note about a transition.
+
+    The verdict is (positive - negative) / (positive + negative) over the sentiment
+    words (a "too long" / "te laat" style complaint counts as a negative word);
+    None when the note says neither. Tags name the problem (NOTE_TAGS)."""
+    if not isinstance(text, str):
+        return None, []
+    pos = neg = 0
+    tags = []
+
+    def tag(name):
+        if name not in tags:
+            tags.append(name)
+    for clause in re.split(r"[.,;:!?\n]+", text.lower().replace("\u2019", "'")):
+        tokens = _NOTE_TOKEN.findall(clause)
+        words = set(tokens)
+        joined = " ".join(tokens)
+        positive_here = False
+        for i, t in enumerate(tokens):
+            if t in ("too", "te") and i + 1 < len(tokens) and tokens[i + 1] in _TOO:
+                if not _negated(tokens, i):
+                    tag(_TOO[tokens[i + 1]])
+                    neg += 1
+                continue
+            if t == "wreck" and i and tokens[i - 1] == "train":
+                t = "trainwreck"
+            good, bad = t in NOTE_POSITIVE, t in NOTE_NEGATIVE
+            if not (good or bad):
+                continue
+            if _negated(tokens, i):
+                good, bad = bad, good
+            pos += good
+            neg += bad
+            positive_here = positive_here or good
+        clashing = bool(words & _CLASHY) and not any(
+            t in _CLASHY and _negated(tokens, i) for i, t in enumerate(tokens))
+        if clashing and words & _BASS:
+            tag("bass_clash")
+        if clashing and words & _VOCAL:
+            tag("vocal_clash")
+        if ("key" in words or "keys" in words or "toonsoort" in words) and (clashing or words & {"off", "wrong", "fout"}) \
+                or "off key" in joined or "out of key" in joined or "vals" in words:
+            tag("key_clash")
+        if ("energy" in words or "energie" in words or "vibe" in words) and words & _DROPPY:
+            tag("energy_drop")
+            if not words & (NOTE_NEGATIVE | NOTE_POSITIVE):
+                neg += 1
+        elif words & {"drop", "drops"} and positive_here:
+            tag("great_drop")
+    if not pos and not neg:
+        return None, tags
+    return round((pos - neg) / (pos + neg), 3), tags
 
 
 # ── scoring helpers (shared with the planner) ───────────────────────────
@@ -273,9 +362,10 @@ def check_transition(a, b, technique=None, bars=None, mix_out=None, play_from=No
     Parts, each -1..1: tempo gap, Camelot fit, loudness jump (replay gain), whether
     the mix points sat on phrases/downbeats, and how much of the overlap had both
     tracks at full energy. A cut needs neither matching tempo nor key and has no
-    overlap, so those parts count less or not at all there.
+    overlap, so those parts count less or not at all there. A loop technique is
+    weighed as the mix it is built on (LOOP_BASE).
     """
-    technique = technique or "blend"
+    technique = LOOP_BASE.get(technique, technique or "blend")
     bars = bars or 16
     mix_out = mix_out if mix_out is not None else a.get("mix_out")
     play_from = play_from if play_from is not None else (b.get("mix_in") or 0.0)
@@ -539,6 +629,8 @@ class Learner(NeutralLearner):
             rows = [dict(r) for r in c.execute("SELECT * FROM dj_scores")]
             checks = c.execute("SELECT COUNT(*), AVG(score) FROM dj_checks").fetchone()
             run = c.execute("SELECT at, changes FROM dj_learn_runs ORDER BY id DESC LIMIT 1").fetchone()
+            note_rows = c.execute("SELECT technique, value FROM dj_events WHERE type='note' "
+                                  "ORDER BY id DESC LIMIT 1000").fetchall()
             built_at = self._state(c, "built_at")
 
         def scored(kind, min_count=1):
@@ -580,6 +672,10 @@ class Learner(NeutralLearner):
         for s, r in techniques[:2]:
             if s > 0.15:
                 sentences.append(f"{_technique_text(r['key'])} works well ({_why_text(json.loads(r['why']))}).")
+        note_tags = _note_tags(note_rows)
+        for item in note_tags:
+            if item["count"] >= NOTE_TAG_MIN:
+                sentences.append(item["sentence"])
         promoted = [pair_item(s, r) for s, r in pairs if r["explore"] and s > 0.2]
         if promoted:
             sentences.append(f"{len(promoted)} experiment(s) paid off and now get picked on their own.")
@@ -591,6 +687,7 @@ class Learner(NeutralLearner):
             "techniques": [{"technique": r["key"], "label": _technique_text(r["key"]), "score": round(s, 3),
                             "count": r["count"]} for s, r in techniques[:limit]],
             "promoted": promoted[:limit],
+            "note_tags": note_tags,
             "self_check": {"checked": checks[0], "average": round(checks[1], 3) if checks[1] is not None else None},
             "changes": json.loads(run["changes"]) if run else [],
             "last_nightly": run["at"] if run else None,
@@ -598,6 +695,23 @@ class Learner(NeutralLearner):
             "sentences": sentences,
         }
 
+
+    def notes(self, limit=100):
+        """The newest notes first, each with its parsed verdict and tags. Reads only."""
+        with self._conn() as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT id, at, plan_id, track_id, next_track_id, technique, bars, position, value "
+                "FROM dj_events WHERE type='note' ORDER BY at DESC, id DESC LIMIT ?", (int(limit),))]
+        out = []
+        for r in rows:
+            try:
+                text = json.loads(r.pop("value")) if r.get("value") is not None else ""
+            except (TypeError, ValueError):
+                text = ""
+            text = text if isinstance(text, str) else str(text)
+            verdict, tags = parse_note(text)
+            out.append({**r, "text": text, "verdict": verdict, "tags": tags})
+        return out
 
     def _plans_naming(self, track_ids, max_plans=50):
         """The newest plans (at most max_plans) whose events mention any of track_ids."""
@@ -702,6 +816,31 @@ def _label(track_id, names):
 def _why_text(why):
     top = sorted(why.items(), key=lambda kv: -kv[1])[:3]
     return ", ".join(f"{reason} x{n}" if n > 1 else reason for reason, n in top) or "no details"
+
+
+_TECHNIQUE_PLURAL = {"blend": "blends", "bass_swap": "bass swaps", "filter": "filter mixes", "echo_out": "echo outs",
+                     "cut": "cuts", "loop_blend": "loop blends", "loop_bass": "bass loops"}
+_TAG_TEXT = {"too_long": "too long", "too_short": "too short", "too_early": "too early", "too_late": "too late",
+             "bass_clash": "with clashing basses", "vocal_clash": "with clashing vocals", "key_clash": "off key",
+             "energy_drop": "losing the energy", "great_drop": "with a great drop"}
+
+
+def _note_tags(rows):
+    """[{technique, tag, count, sentence}] from note rows (technique, stored value), most first."""
+    counts = defaultdict(int)
+    for r in rows:
+        try:
+            text = json.loads(r["value"]) if r["value"] is not None else ""
+        except (TypeError, ValueError):
+            continue
+        for name in parse_note(text)[1]:
+            counts[(r["technique"], name)] += 1
+    items = []
+    for (technique, name), n in sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0]))):
+        what = _TECHNIQUE_PLURAL.get(technique, "mixes")
+        items.append({"technique": technique, "tag": name, "count": n,
+                      "sentence": f"You found {n} {what} {_TAG_TEXT[name]}."})
+    return items
 
 
 def _technique_text(key):
@@ -916,6 +1055,11 @@ class _Builder:
                     self.transition_evidence(plan, t, e["next_track_id"], v, W_SAID, at, reason, e)
                 else:
                     self.track_evidence(plan, t, v, W_SAID, at, reason)
+            elif kind == "note":
+                verdict, _ = parse_note(e["value"])
+                if verdict is not None and e["next_track_id"] is not None:
+                    reason = "your note: good" if verdict > 0 else "your note: bad" if verdict < 0 else "your note: so-so"
+                    self.transition_evidence(plan, t, e["next_track_id"], verdict, W_NOTE, at, reason, e)
             elif kind == "volume":
                 new = float(e["value"])
                 if level is not None and abs(new - level) >= 0.05:

@@ -54,6 +54,10 @@
       </div>
 
       <form id="dj-nudge-form" class="flex gap-2">
+        <div class="flex rounded-lg overflow-hidden border border-gray-700 text-xs flex-shrink-0" role="radiogroup" aria-label="What the text is for">
+          <button type="button" data-text-mode="nudge" role="radio" aria-checked="true" class="px-2 bg-indigo-700" title="Change the rest of the set">Nudge</button>
+          <button type="button" data-text-mode="note" role="radio" aria-checked="false" class="px-2 bg-gray-900" title="Tell the DJ what you think of the transition playing now (or the last one)">This transition</button>
+        </div>
         <input id="dj-nudge" type="text" maxlength="300" placeholder="Nudge the DJ: more energy, no vocals for a bit…"
                class="flex-1 bg-gray-900 border border-gray-700 rounded-lg px-3 py-1.5 text-sm placeholder-gray-500 focus:outline-none focus:border-indigo-500">
         <button type="submit" class="px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-600 text-sm font-semibold">Send</button>

@@ -24,8 +24,10 @@ mixable set out.
    blend may start on an earlier phrase). A beat-matched mix also needs regular
    beats over the whole mix in both tracks (no extra beats, at most one hole):
    else the incoming starts on a clean later phrase of its intro, or the mix is
-   an echo out or a cut. The learner can tip the choice, and now and then
-   explores a different technique on purpose.
+   an echo out or a cut. A loop technique (loop_blend, loop_bass) loops the
+   outgoing's last groove bars before the mix and mixes over the loop; it leads
+   when the outgoing drops into a breakdown at the mix start. The learner can
+   tip the choice, and now and then explores a different technique on purpose.
 
 The output format is the contract the DJ view plays (see /api/dj/plan).
 """
@@ -64,7 +66,7 @@ EARLY_BARS = 32                    # a mix may start up to this many bars before
 PREF_WEIGHT = 0.6                  # at most this much fit score from what earlier, similar evenings liked
 LEARNED_LENGTHS = (8, 16, 32, 64)  # bar sizes a learned overlap length snaps to
 VOCALS = ("any", "less", "more")      # read and kept, not acted on: no vocal analysis yet (event "unsupported")
-TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut")
+TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass")
 
 PLANS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS dj_plans (
@@ -1138,7 +1140,39 @@ def entry_points(track):
     return [play_from] + later
 
 
-BEAT_MATCHED = ("blend", "bass_swap", "filter")
+# Loop techniques: the outgoing's last `loop_bars` bars before the mix (ending one bar
+# before it) are looped, beat exact, and the mix runs over that loop (loop_blend: blend
+# curves) or over its bass only, swapped for the incoming bass halfway (loop_bass).
+LOOPS = ("loop_blend", "loop_bass")
+BEAT_MATCHED = ("blend", "bass_swap", "filter") + LOOPS
+LOOP_BARS = (8, 4)          # loop lengths tried, longest first
+LOOP_GLIDE_BARS = 4         # the engine ends its tempo glide this many bars before the loop region
+LOOP_GROOVE = 0.6           # the loop region's mean bar energy (1.0 = the track's loud level) must reach this
+LOOP_BASS_INTRO_BARS = 8    # an incoming intro this long makes loop_bass a strong option
+LOOP_BASS_SHARE = 0.25      # how often a fitting loop_bass leads when no breakdown asks for loop_blend
+
+
+def loop_ok(track, start, bars, loop_bars, play_from=None):
+    """True when a `loop_bars` loop for a mix of `bars` starting at `start` can be
+    built from `track` (the outgoing): it has played since the tempo glide before
+    the region, its grid is regular from LEAD_BARS before the glide to the mix end,
+    and the region (the loop_bars bars ending one bar before `start`) is groove,
+    not a quiet part. The room after `start` is the caller's check, as for blend."""
+    bar = float(track.get("bar_seconds") or 0.0)
+    mix_in = float(track.get("mix_in") or 0.0)
+    play_from = mix_in if play_from is None else float(play_from)
+    if bar <= 0:
+        return False
+    lead = loop_bars + 1 + LOOP_GLIDE_BARS
+    if start - lead * bar < play_from - 1e-6:
+        return False
+    if not grid_regular(track, start - (lead + LEAD_BARS) * bar, start + bars * bar):
+        return False
+    energy = track.get("bar_energy") or []
+    k = int(round((start - mix_in) / bar))
+    first = k - loop_bars - 1
+    region = energy[first:k - 1] if first >= 0 else []
+    return len(region) == loop_bars and sum(region) / loop_bars >= LOOP_GROOVE
 
 
 def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
@@ -1156,6 +1190,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     listener), exploration last (a small share of on-purpose experiments).
     A beat-matched technique is only offered where both grids are regular over
     the whole mix plus LEAD_BARS (grid_regular); otherwise echo out or cut.
+    The loop techniques (LOOPS) also need loop_ok; their result carries `loop_bars`.
     """
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
@@ -1186,7 +1221,8 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     elif not key_ok:
         allowed = [("filter", 16), ("echo_out", 4), ("cut", 1)]
     elif gap <= 3:
-        allowed = [("bass_swap", 32), ("blend", 32), ("filter", 16), ("bass_swap", 16)]
+        allowed = [("bass_swap", 32), ("blend", 32), ("filter", 16), ("bass_swap", 16),
+                   ("loop_blend", 32), ("loop_bass", 16)]       # moved up below when the music asks for them
         if room_from(entry_points(inc)[0]) >= 64 and conf >= CONFIDENT:
             allowed.insert(0, ("blend", 64))
     else:
@@ -1203,7 +1239,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     median = learned.get("median_bars") if isinstance(learned, dict) and learned.get("level") else None
     if isinstance(median, (int, float)) and median > 0 and key_ok and gap <= 6:
         size = min(LEARNED_LENGTHS, key=lambda b: abs(math.log2(b) - math.log2(max(median, 1))))
-        allowed = [(tech, size if tech in ("blend", "bass_swap") else bars) for tech, bars in allowed]
+        allowed = [(tech, size if tech in ("blend", "bass_swap", "loop_blend") else bars) for tech, bars in allowed]
 
     # where each option can run: the latest start that leaves the grid room for the
     # whole mix, the earliest entry; a beat-matched one only on regular beats
@@ -1212,21 +1248,48 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     for tech, bars in allowed:
         if tech not in BEAT_MATCHED:
             start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
-            placed.setdefault((tech, bars), (start, entries[0]))
+            placed.setdefault((tech, bars), (start, entries[0], None))
+            continue
+        if tech in LOOPS:
+            for entry in entries:
+                size = fit(bars, room_from(entry))
+                if not grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
+                    continue
+                fitting = [s for s in starts if (end - s) / bar >= size - 0.01]
+                # the latest start first (the planned mix point), then the longest loop there
+                found = next(((s, lb) for s in fitting for lb in LOOP_BARS
+                              if loop_ok(out, s, size, lb, play_from)), None)
+                if found:
+                    placed.setdefault((tech, size), (found[0], entry, found[1]))
+                    break
             continue
         for entry in entries:
             size = fit(bars, room_from(entry))
             fitting = [s for s in starts if (end - s) / bar >= size - 0.01] or starts[-1:]
             start = next((s for s in fitting if grid_regular(out, s - LEAD_BARS * bar, s + size * bar)), None)
             if start is not None and grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
-                placed.setdefault((tech, size), (start, entry))
+                placed.setdefault((tech, size), (start, entry, None))
                 break
     if not any(tech in BEAT_MATCHED for tech, _ in placed):
         # irregular beats in one of the windows: a mix that needs no shared grid
         for tech, bars in (("echo_out", 4), ("cut", 1)):
             start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
-            placed.setdefault((tech, bars), (start, entries[0]))
+            placed.setdefault((tech, bars), (start, entries[0], None))
     allowed = list(placed)
+    # loop_blend leads when the outgoing drops into a breakdown at the mix start (a blend
+    # over a breakdown is weak, over the groove loop strong); loop_bass comes right after
+    # the leader when the incoming has an intro of LOOP_BASS_INTRO_BARS to lay the bass loop under
+    loop_blend = next((k for k in allowed if k[0] == "loop_blend"), None)
+    if loop_blend and _breakdown_after(out, placed[loop_blend][0]):
+        allowed.remove(loop_blend)
+        allowed.insert(0, loop_blend)
+    loop_bass = next((k for k in allowed if k[0] == "loop_bass"), None)
+    if loop_bass and (intro_end - placed[loop_bass][1]) / in_bar >= LOOP_BASS_INTRO_BARS - 0.01:
+        allowed.remove(loop_bass)
+        # A DJ does not do the same move every time: where no breakdown asks for the
+        # loop blend, the bass loop leads now and then (LOOP_BASS_SHARE), else it is second.
+        lead = allowed[0][0] != "loop_blend" and rng.random() < LOOP_BASS_SHARE
+        allowed.insert(0 if lead else min(1, len(allowed)), loop_bass)
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
                "key_ok": key_ok, "phase": phase or "?",
                "energy_step": round(inc.get("energy01", 0.5) - out.get("energy01", 0.5), 2)}
@@ -1237,13 +1300,16 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     if explore_allowed and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
         technique, bars = rng.choice(ranked[1:])
         explore = True
-    start, entry = placed[(technique, bars)]
+    start, entry, loop_bars = placed[(technique, bars)]
     # beat-matched techniques run both decks at the outgoing tempo; echo and cut need
     # no shared grid, so the incoming plays at its own tempo
     tempo = out["bpm"] if technique in BEAT_MATCHED else inc["bpm"]
-    return {"bars": int(bars), "technique": technique, "tempo": round(float(tempo), 2),
-            "key_ok": bool(key_ok), "explore": explore, "start": round(float(start), 3),
-            "play_from": round(float(entry), 3)}
+    result = {"bars": int(bars), "technique": technique, "tempo": round(float(tempo), 2),
+              "key_ok": bool(key_ok), "explore": explore, "start": round(float(start), 3),
+              "play_from": round(float(entry), 3)}
+    if loop_bars:
+        result["loop_bars"] = int(loop_bars)
+    return result
 
 
 def _reasons(prev, track, phase, transition_in):

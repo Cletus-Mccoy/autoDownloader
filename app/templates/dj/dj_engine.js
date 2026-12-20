@@ -11,6 +11,13 @@
  * playbackRate nudges (seeks only while it is still silent), and schedules
  * every knob change on the AudioContext clock a little ahead, one beat-grid
  * point at a time. The maths lives in dj_core.js.
+ *
+ * Loops: each deck's raw sound is recorded into a ring of the last
+ * RING_SECONDS. A loop technique cuts its bars out of that ring on the beat
+ * grid (fine-aligned on the kicks it hears), and on the mix downbeat an
+ * AudioBufferSource takes over from the track, sample-exact and looping, into
+ * the same deck chain, so the technique's knobs shape the loop. The track
+ * keeps playing silently underneath as the clock the incoming deck locks to.
  */
 (function (root) {
 'use strict';
@@ -25,6 +32,55 @@ const PRELOAD_AHEAD = 90;      // seconds before the mix the next track's analys
 const RESCUE_ERR = 0.07;       // a phase error above this for more than a bar (after the first) is a train wreck
 const RESCUE_FADE = 0.3;       // seconds a rescue takes to bring one deck down and the other up
 const RESCUE_LEAD = 1.5;       // at least this many seconds from a rescue to its cut (fade, re-aim, echo)
+const RING_SECONDS = 40;       // how much of each deck's sound the loop recorder keeps
+const LOOP_FADE = 0.004;       // seconds the track and its loop cross over on the mix downbeat
+const LOOP_ALIGN = 0.08;       // the loop's cut may move this far (s) to sit on the kicks it recorded
+
+/** Records a deck's raw sound into a ring buffer, sample frames numbered on the
+ * AudioContext clock (frame = ctx time x sample rate). AudioWorklet where the
+ * browser has it, else a ScriptProcessor. */
+const RECORDER_JS = `class DJRecorder extends AudioWorkletProcessor {
+  constructor(){ super(); this.n = 0; this.l = new Float32Array(2048); this.r = new Float32Array(2048); }
+  process(inputs){
+    const i = inputs[0];
+    if (i && i.length){
+      const l = i[0], r = i[1] || i[0];
+      if (this.n === 0) this.f0 = currentFrame;
+      this.l.set(l, this.n); this.r.set(r, this.n); this.n += l.length;
+      if (this.n >= 2048){
+        this.port.postMessage({ frame: this.f0, l: this.l, r: this.r }, [this.l.buffer, this.r.buffer]);
+        this.l = new Float32Array(2048); this.r = new Float32Array(2048); this.n = 0;
+      }
+    } else if (this.n){ this.n = 0; }
+    return true;
+  }
+}
+registerProcessor('dj-recorder', DJRecorder);`;
+
+class Ring {
+    constructor(sr) {
+        this.sr = sr; this.cap = Math.round(sr * RING_SECONDS);
+        this.l = new Float32Array(this.cap); this.r = new Float32Array(this.cap);
+        this.end = 0;              // frame number after the newest sample
+        this.start = 0;            // oldest frame held
+    }
+    write(frame, l, r) {
+        const n = l.length;
+        if (frame !== this.end) {
+            if (frame < this.end || frame - this.end > this.cap) { this.start = frame; }   // jump: start over
+            else { for (let f = this.end; f < frame; f++) { this.l[f % this.cap] = 0; this.r[f % this.cap] = 0; } }   // a short gap is silence
+        }
+        for (let k = 0; k < n; k++) { const j = (frame + k) % this.cap; this.l[j] = l[k]; this.r[j] = r[k]; }
+        this.end = frame + n;
+        this.start = Math.max(this.start, this.end - this.cap);
+    }
+    has(from, to) { return from >= this.start && to <= this.end; }
+    read(from, n) {
+        const l = new Float32Array(n), r = new Float32Array(n);
+        for (let k = 0; k < n; k++) { const j = (from + k) % this.cap; l[k] = this.l[j]; r[k] = this.r[j]; }
+        return { l, r };
+    }
+}
 
 /** A tick source that keeps running in a background tab (timers there are
  * throttled to once a second; a worker's are not). Falls back to setInterval. */
@@ -43,6 +99,30 @@ function makeTicker(fn) {
     }
 }
 
+/** How many samples to move a loop's cut so the recorded kicks fit the grid's
+ * beats best: onset strength (rise in short-time energy, 256-sample hops)
+ * summed at the expected beat frames, over shifts up to +-maxShift. Zero when
+ * nothing stands out (no clear kicks). */
+function loopShift(l, r, beats, maxShift) {
+    const hop = 128, win = 256, n = Math.floor((l.length - win) / hop);
+    if (n < 4 || !beats.length) return 0;
+    const env = new Float32Array(n);
+    let prev = 0;
+    for (let i = 0; i < n; i++) {
+        let e = 0; const o = i * hop;
+        for (let k = 0; k < win; k++) { const v = l[o + k] + r[o + k]; e += v * v; }
+        env[i] = Math.max(0, e - prev); prev = e;
+    }
+    let best = 0, bestScore = -1, sum = 0, count = 0;
+    for (let s = -maxShift; s <= maxShift; s += hop / 2) {
+        let score = 0;
+        for (const b of beats) { const i = Math.round((b + s) / hop); if (i >= 0 && i < n) score += env[i]; }
+        sum += score; count++;
+        if (score > bestScore) { bestScore = score; best = s; }
+    }
+    return bestScore > 1.5 * (sum / Math.max(1, count)) ? Math.round(best) : 0;
+}
+
 class Deck {
     constructor(ctx, master, name, keyLock = true) {
         this.name = name;
@@ -54,7 +134,8 @@ class Deck {
         // decks run at different rates; keyLock false (vinyl style, pitch
         // follows tempo) keeps hits sample-tight. See dj_engine_test.html.
         el.preservesPitch = keyLock; el.mozPreservesPitch = keyLock; el.webkitPreservesPitch = keyLock;
-        const src = ctx.createMediaElementSource(el);
+        const src = this.src = ctx.createMediaElementSource(el);
+        this.srcGain = ctx.createGain();          // the track itself; down while its loop plays
         this.trim = ctx.createGain();
         this.low = Object.assign(ctx.createBiquadFilter(), { type: 'lowshelf' }); this.low.frequency.value = 200;
         this.mid = Object.assign(ctx.createBiquadFilter(), { type: 'peaking' }); this.mid.frequency.value = 1000; this.mid.Q.value = 0.8;
@@ -66,7 +147,7 @@ class Deck {
         this.delay = ctx.createDelay(4);
         this.feedback = ctx.createGain();
         this.echoReturn = ctx.createGain(); this.echoReturn.gain.value = 0.8;
-        src.connect(this.trim).connect(this.low).connect(this.mid).connect(this.high).connect(this.hp).connect(this.lp).connect(this.fader).connect(master);
+        src.connect(this.srcGain).connect(this.trim).connect(this.low).connect(this.mid).connect(this.high).connect(this.hp).connect(this.lp).connect(this.fader).connect(master);
         this.lp.connect(this.echoSend).connect(this.delay).connect(this.feedback).connect(this.delay);
         this.delay.connect(this.echoReturn).connect(master);
         this.params = { fader: this.fader.gain, low: this.low.gain, mid: this.mid.gain, high: this.high.gain,
@@ -74,13 +155,14 @@ class Deck {
         this.tracker = new C.PosTracker();
         this.clear();
         el.addEventListener('playing', () => { this.settleUntil = ctx.currentTime + SETTLE; this.tracker.reset(ctx.currentTime, el.currentTime, this.rate); });
-        el.addEventListener('seeked', () => { this.settleUntil = ctx.currentTime + SETTLE; this.tracker.reset(ctx.currentTime, el.currentTime, this.rate); });
+        el.addEventListener('seeked', () => { this.rateSince = ctx.currentTime; this.settleUntil = ctx.currentTime + SETTLE; this.tracker.reset(ctx.currentTime, el.currentTime, this.rate); });
     }
 
     clear() {
         if (this.offReady) { this.offReady(); this.offReady = null; }   // the last track's load must not report into the next one
         this.entry = null; this.grid = null; this.started = false; this.ready = null; this.failed = false;
         this.seeks = 0; this.lastBeat = null; this.lastLock = null; this.settleUntil = Infinity; this.rate = 1; this.drift = null;
+        this.rateSince = 0;
     }
 
     /** Load a plan entry (track + its grid) without playing it. */
@@ -114,7 +196,7 @@ class Deck {
         r = C.clampRate(r);
         if (Math.abs(r - this.rate) < 1e-5) return;
         this.el.playbackRate = r;
-        this.rate = r;
+        this.rate = r; this.rateSince = t;
         this.tracker.setRate(t, r);
     }
 
@@ -170,8 +252,40 @@ class DJEngine {
                 d.el.addEventListener('ended', () => this.onDeckEnded(d));
             }
             this.cur = this.decks[0]; this.nxt = this.decks[1];
+            this.startRecorders();
         }
         if (this.ctx.state !== 'running') this.ctx.resume();
+    }
+
+    /** A ring recorder on each deck's raw sound, for loops. Best effort: without
+     * one, loop techniques play without their loop. */
+    startRecorders() {
+        const ctx = this.ctx;
+        const sink = ctx.createGain(); sink.gain.value = 0; sink.connect(ctx.destination);
+        const attach = (d, node) => { d.src.connect(node); node.connect(sink); d.recorder = node; };
+        for (const d of this.decks) d.ring = new Ring(ctx.sampleRate);
+        const fallback = () => {
+            if (!ctx.createScriptProcessor) return;
+            for (const d of this.decks) {
+                if (d.recorder) continue;
+                const sp = ctx.createScriptProcessor(2048, 2, 2);
+                sp.onaudioprocess = e => {
+                    const b = e.inputBuffer;
+                    d.ring.write(Math.round(e.playbackTime * ctx.sampleRate), b.getChannelData(0), b.numberOfChannels > 1 ? b.getChannelData(1) : b.getChannelData(0));
+                };
+                attach(d, sp);
+            }
+        };
+        if (!ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return fallback();
+        const url = URL.createObjectURL(new Blob([RECORDER_JS], { type: 'text/javascript' }));
+        ctx.audioWorklet.addModule(url).then(() => {
+            URL.revokeObjectURL(url);
+            for (const d of this.decks) {
+                const node = new AudioWorkletNode(ctx, 'dj-recorder', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+                node.port.onmessage = e => d.ring.write(e.data.frame, e.data.l, e.data.r);
+                attach(d, node);
+            }
+        }).catch(() => { URL.revokeObjectURL(url); fallback(); });
     }
 
     setKeyLock(on) {
@@ -196,6 +310,7 @@ class DJEngine {
     stop(quiet) {
         if (this.ticker) { this.ticker.stop(); this.ticker = null; }
         if (this.mode === 'playing' && !quiet && this.cur.entry) this.emit('track_end', { track_id: this.cur.entry.track_id, position: this.cur.el.currentTime });
+        if (this.tw) this.dropLoop(this.tw);
         if (this.decks) for (const d of this.decks) { d.stop(); d.clear(); }
         this.tw = null; this.inTransition = false; this.pendingQueue = null; this.nxtReady = false; this.preloadToken = null;
         this.mode = 'idle'; this.paused = false;
@@ -283,6 +398,7 @@ class DJEngine {
         if (tw.startOut < minPos) tw = C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, Object.assign(o, { startOut: C.skipPoint(cur.grid, minPos) }));
         tw.glideStart = Math.max(tw.glideStart, posA);
         const old = this.tw;
+        if (old && !this.inTransition) this.dropLoop(old);
         if (old && old.scheduled > 0 && !this.inTransition) {
             // The old window already put knob changes on the clock: drop them, or
             // they still play out at the old mix point.
@@ -314,7 +430,7 @@ class DJEngine {
             if (cur.drift) base = C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, posA) - cur.drift.bar, cur.drift.bars);
             if (tw) {
                 const glideBase = cur.drift ? C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, tw.glideStart) - cur.drift.bar, cur.drift.bars) : 1;
-                base = posA > tw.glideStart ? C.outgoingRate(posA, glideBase, tw.glideStart, tw.startOut, tw.rateOut) : base;
+                base = posA > tw.glideStart ? C.outgoingRate(posA, glideBase, tw.glideStart, tw.glideEnd || tw.startOut, tw.rateOut) : base;
             }
             cur.setRate(base, t);
         }
@@ -338,6 +454,7 @@ class DJEngine {
         }
         if (nxt.started) this.lock(t, posA);
         this.schedule(t, posA);
+        if (tw.loop && !tw.loop.state && !this.inTransition && posA >= tw.loop.regionEnd + 0.2 * cur.rate) this.armLoop(t, posA);
 
         if (!tw.startedEvent && posA >= tw.startOut - 0.01) {
             tw.startedEvent = true; this.inTransition = true;
@@ -530,7 +647,9 @@ class DJEngine {
         const posB = inn.pos(t);
         this.emit('transition_end', { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, position: posB });
         this.emit('track_end', { track_id: out.entry.track_id, position: out.pos(t) });
-        this.lastTransition = { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, rescued: !!tw.rescue };
+        this.lastTransition = { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, rescued: !!tw.rescue,
+                                looped: !!(tw.loop && tw.loop.state === 'on') };
+        this.dropLoop(tw, t);
         out.stop();
         // Its echo tail keeps ringing through the delay; let the feedback die out.
         out.feedback.gain.setTargetAtTime(0, t + 4 * tw.curves.echoDelay, 0.5);
@@ -545,6 +664,65 @@ class DJEngine {
         if (this.pendingQueue) { const q = this.pendingQueue; this.pendingQueue = null; this.applyQueue(q); }
         else this.preloadNext();
         this.state(true);
+    }
+
+    // ── loops ─────────────────────────────────────────────────────────────
+    /** Cut the loop out of the outgoing deck's recording and put it on the
+     * clock for the mix downbeat. Gives up (state 'off': the technique plays
+     * without its loop) when the bars were not recorded whole at one tempo or
+     * the downbeat is too close to schedule. */
+    armLoop(t, posA) {
+        const tw = this.tw, cur = this.cur, lp = tw.loop, ctx = this.ctx, sr = ctx.sampleRate;
+        const rate = cur.rate;
+        const at = pos => t + (pos - posA) / rate;            // ctx time the deck is (was) at `pos`
+        const t0 = at(tw.startOut);
+        lp.state = 'off';
+        if (!cur.ring || t0 - t < 0.05) { lp.why = cur.ring ? 'too late' : 'no recorder'; return; }
+        if (Math.abs(rate - tw.rateOut) > 1e-4 || cur.rateSince > at(lp.regionStart) - 0.01) { lp.why = `tempo (rate ${rate.toFixed(5)} vs ${tw.rateOut.toFixed(5)}, steady since ${(cur.rateSince - at(lp.regionStart)).toFixed(3)} s from the loop start)`; return; }   // not one steady tempo
+        const n = Math.round((lp.regionEnd - lp.regionStart) / rate * sr);
+        const margin = Math.round(LOOP_ALIGN * sr) + 512;
+        const f0 = Math.round(at(lp.regionStart) * sr);
+        if (!cur.ring.has(f0 - margin, f0 + n + margin) || n < sr) { lp.why = `not recorded (ring ${cur.ring.start}-${cur.ring.end}, need ${f0 - margin}-${f0 + n + margin})`; return; }
+        const raw = cur.ring.read(f0 - margin, n + 2 * margin);
+        // Fine alignment: the deck's clock and what reached the graph can sit a
+        // few ms apart; slide the cut to where the recorded kicks fit the grid best.
+        const beats = cur.grid.beats.filter(b => b >= lp.regionStart - 1e-3 && b < lp.regionEnd - 1e-3)
+            .map(b => Math.round((b - lp.regionStart) / rate * sr) + margin);
+        const shift = loopShift(raw.l, raw.r, beats, Math.round(LOOP_ALIGN * sr));
+        const from = margin + shift, fadeN = Math.min(256, from);
+        const buf = ctx.createBuffer(2, n, sr);
+        const L = buf.getChannelData(0), R = buf.getChannelData(1);
+        L.set(raw.l.subarray(from, from + n)); R.set(raw.r.subarray(from, from + n));
+        // The end flows into the start: cross the last samples with the ones just before the cut.
+        for (let k = 0; k < fadeN; k++) {
+            const w = (k + 1) / (fadeN + 1), j = n - fadeN + k, pre = from - fadeN + k;
+            L[j] = L[j] * (1 - w) + raw.l[pre] * w; R[j] = R[j] * (1 - w) + raw.r[pre] * w;
+        }
+        // The track's own downbeat is heard `shift` after the clock says: so is the loop's.
+        const ta = t0 + shift / sr;
+        if (ta - LOOP_FADE - ctx.currentTime < 0.01) { lp.why = 'too late'; return; }
+        const node = ctx.createBufferSource();
+        node.buffer = buf; node.loop = true; node.loopStart = 0; node.loopEnd = n / sr;
+        const gain = ctx.createGain(); gain.gain.value = 0;
+        node.connect(gain).connect(cur.trim);
+        const offset = ((lp.startAt - lp.regionStart) / rate) % (n / sr);
+        node.start(ta - LOOP_FADE, Math.max(0, offset - LOOP_FADE));
+        gain.gain.setValueAtTime(0, ta - LOOP_FADE); gain.gain.linearRampToValueAtTime(1, ta + LOOP_FADE);
+        cur.srcGain.gain.cancelScheduledValues(t);
+        cur.srcGain.gain.setValueAtTime(1, ta - LOOP_FADE); cur.srcGain.gain.linearRampToValueAtTime(0, ta + LOOP_FADE);
+        Object.assign(lp, { state: 'on', node, gain, deck: cur, t0: ta, shift: shift / sr });
+    }
+
+    /** Take a loop off (mix over, re-planned, stopped, error) and give the deck its own sound back. */
+    dropLoop(tw, when) {
+        const lp = tw && tw.loop;
+        if (!lp || lp.state !== 'on') { if (lp) lp.state = lp.state || 'off'; return; }
+        const t = Math.max(when || 0, this.ctx.currentTime);
+        lp.state = 'done';
+        try { lp.node.stop(t + 0.01); } catch (e) { /* already stopped */ }
+        setTimeout(() => { try { lp.node.disconnect(); lp.gain.disconnect(); } catch (e) { /* gone */ } }, 1000);
+        const g = lp.deck.srcGain.gain;
+        g.cancelScheduledValues(t); g.setValueAtTime(1, t + 0.01);
     }
 
     // ── user actions ──────────────────────────────────────────────────────
@@ -578,6 +756,7 @@ class DJEngine {
             this.planWindow();
         } else {
             // the current deck may hold knob changes of the dropped window
+            if (this.tw) this.dropLoop(this.tw);
             if (this.tw && this.tw.scheduled > 0) this.cur.setKnobs(C.initialValues(this.tw.curves, 'out'), this.ctx.currentTime);
             this.nxt.stop(); this.nxt.clear(); this.nxtReady = false; this.tw = null; this.preloadToken = null;
             this.preloadNext();
@@ -591,6 +770,7 @@ class DJEngine {
     onDeckError(d, entry) {
         if (this.mode !== 'playing' || !entry || d.entry !== entry) return;
         if (d === this.nxt && d.entry) {
+            this.dropLoop(this.tw);
             if (this.inTransition) {
                 // The incoming stream broke mid-mix: bring the outgoing deck back up.
                 this.cur.setKnobs(C.DEFAULTS, this.ctx.currentTime);
@@ -610,6 +790,7 @@ class DJEngine {
     async dropCurrent(bad) {
         if (!bad || this.cur.entry !== bad) return;
         this.emit('error', { track_id: bad.track_id, value: 'stream failed' });
+        if (this.tw) this.dropLoop(this.tw);
         this.cur.stop(); this.cur.clear();
         this.queue.splice(this.idx, 1);
         const entry = this.queue[this.idx];
@@ -626,6 +807,7 @@ class DJEngine {
         const next = this.queue[this.idx + 1];
         if (!next) return this.finishSet();
         const nd = this.nxt;
+        if (this.tw) this.dropLoop(this.tw);
         this.idx++;
         const d2 = this.cur; this.cur = nd; this.nxt = d2; d2.stop(); d2.clear();
         this.tw = null; this.inTransition = false; this.nxtReady = false; this.preloadToken = null;
@@ -680,6 +862,7 @@ class DJEngine {
             mode: this.mode, paused: this.paused, planId: this.planId, plan: this.plan, queue: this.queue, idx: this.idx,
             current: cur && cur.entry, grid: cur && cur.grid, position: posA, rate: cur ? cur.rate : 1,
             inTransition: this.inTransition, window: tw ? { technique: tw.technique, bars: tw.bars, tempo: tw.tempo,
+                loop: tw.loop ? { bars: tw.loop.bars, on: tw.loop.state === 'on' } : null,
                 startOut: tw.startOut, toMix: (tw.startOut - posA) / (cur.rate || 1) } : null,
             phaseError: this.inTransition ? this.lastPhaseError : null, lastTransition: this.lastTransition,
         });
@@ -687,4 +870,5 @@ class DJEngine {
 }
 
 root.DJEngine = DJEngine;
+DJEngine.loopShift = loopShift;     // for the loops test page
 })(typeof window !== 'undefined' ? window : globalThis);

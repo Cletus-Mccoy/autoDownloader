@@ -14,6 +14,8 @@
 'use strict';
 
 const BEATS_PER_BAR = 4;
+/** Loop techniques and what they are without their loop (skip, or no recorder). */
+const LOOP_BASE = { loop_blend: 'blend', loop_bass: 'bass_swap' };
 const KILL_DB = -26;           // a "killed" EQ band: low enough to vanish under the other deck
 const HP_OFF = 10;             // highpass this low lets everything through
 const LP_OFF = 22000;          // lowpass this high lets everything through
@@ -317,7 +319,9 @@ function repairTransition(planned, aBpm, bBpm) {
 /** A short version of the planned transition for the Skip button: 4-8 bars, a cut stays a cut. */
 function skipTransition(planned) {
     const p = Object.assign({ bars: 8, technique: 'blend' }, planned || {});
-    return Object.assign({}, p, { bars: p.technique === 'cut' ? 1 : clamp(Math.round(p.bars), 4, 8) });
+    // a loop needs its bars recorded at a steady tempo before the mix: a skip has no time for that
+    const technique = LOOP_BASE[p.technique] || p.technique;
+    return Object.assign({}, p, { technique, bars: technique === 'cut' ? 1 : clamp(Math.round(p.bars), 4, 8) });
 }
 
 /** Rate of the outgoing deck before its mix: its own tempo (1.0, or still
@@ -407,10 +411,24 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
         points.push({ pos, bar });
     }
     const curves = techniqueCurves(tr.technique, bars, tr.tempo);
+    // A loop technique loops the `loop_bars` bars that end one bar before the mix
+    // (the engine records the deck and needs that bar to have the audio in hand),
+    // played on from where the track would be on the mix downbeat. The tempo glide
+    // ends before those bars, so they are recorded at the transition tempo.
+    let loop = null;
+    const loopBars = Math.round(tr.loop_bars || 0);
+    if (LOOP_BASE[tr.technique] && (loopBars === 4 || loopBars === 8 || loopBars === 2)) {
+        const regionStart = barsFrom(outGrid.downbeats, startOut, -(loopBars + 1));
+        const regionEnd = barsFrom(outGrid.downbeats, startOut, -1);
+        loop = { bars: loopBars, regionStart, regionEnd, startAt: barsFrom(outGrid.downbeats, regionStart, 1) };
+    }
+    // The glide changes the rate once per beat, on the tick after each beat: ending
+    // it a beat before the loop's bars puts its last step before them, not on their first beat.
+    const glideEnd = loop ? posAtPhase(outGrid.beats, beatPhase(outGrid.beats, loop.regionStart) - 1) : startOut;
     const mapIn = outPos => posAtPhase(inGrid.beats, inPh0 + (beatPhase(outGrid.beats, outPos) - outPh0));
     return {
         technique: tr.technique, bars, tempo: tr.tempo, rateOut, rateIn, transition: tr,
-        startOut, endOut, startIn, glideStart: barsFrom(outGrid.downbeats, startOut, -4),
+        startOut, endOut, startIn, glideStart: barsFrom(outGrid.downbeats, glideEnd, -4), glideEnd, loop,
         endIn: posAtPhase(inGrid.beats, inPh0 + (outPh1 - outPh0)),
         points, curves, firstAudibleBar: firstAudible(curves.in.fader),
         durationWall: (endOut - startOut) / rateOut,
@@ -478,6 +496,16 @@ function techniqueCurves(technique, bars, tempo) {
         inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
         break;
     }
+    case 'loop_bass':
+        // The outgoing deck's loop, narrowed to its bass over the first bar,
+        // carries the low end under the incoming track's mids and highs; on the
+        // middle downbeat the basses swap and the loop is gone.
+        out.lp = [[0, LP_OFF, 'step'], [1, 180, 'exp']];
+        out.fader = [[mid, 0, 'step']];
+        inn.fader = [[0, 0, 'step'], [q, 1, 'lin']];
+        inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
+        break;
+    case 'loop_blend':      // the blend, over a loop of the outgoing groove (the engine adds the loop)
     case 'blend':
     default:
         // A long equal-power crossfade, the bass handed over gradually.
@@ -573,7 +601,8 @@ function energyPoints(tracks, width, height) {
 }
 const setLength = tracks => Math.max(1, ...tracks.map(t => (t.set_time || 0) + Math.max(30, (t.mix_out || 0) - (t.play_from || 0))));
 
-const TECHNIQUE_NAMES = { blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut' };
+const TECHNIQUE_NAMES = { blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut',
+                         loop_blend: 'blend over a loop', loop_bass: 'bass loop' };
 const describeTransition = tr => tr ? `${tr.bars} bar${tr.bars === 1 ? '' : 's'} · ${TECHNIQUE_NAMES[tr.technique] || tr.technique}${tr.tempo ? ' · ' + Math.round(tr.tempo) + ' bpm' : ''}` : '';
 
 /** One event for POST /api/dj/events (only the fields the contract names). */
@@ -593,6 +622,6 @@ root.DJCore = {
     LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
-    describeTransition, eventPayload,
+    describeTransition, eventPayload, LOOP_BASE,
 };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -1,6 +1,7 @@
 """Resident DJ endpoints: what the nightly analysis found, set plans, and what the DJ learns from your sets."""
 
 import json
+import sqlite3
 
 from flask import Blueprint, abort, current_app, jsonify, request
 
@@ -128,3 +129,52 @@ def learned():
     """A short summary for the "what I learned" panel, in plain sentences. Reads only:
     rebuilding is the nightly job's (dj_learn.py)."""
     return jsonify(_events_learner().summary())
+
+
+MAX_NOTES = 500
+
+
+def _track_names(ids):
+    """{track_id: (title, artist)} from the player's library, read-only; {} when it cannot be read."""
+    ids = sorted({i for i in ids if isinstance(i, int)})
+    if not ids:
+        return {}
+    try:
+        path = current_app.config["get_library"]().db_path
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            names = {}
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                for r in conn.execute(f"SELECT id, title, artist FROM tracks WHERE id IN "
+                                      f"({', '.join('?' * len(chunk))})", chunk):
+                    names[r[0]] = (r[1], r[2])
+            return names
+        finally:
+            conn.close()
+    except (sqlite3.Error, AttributeError, KeyError, TypeError):
+        return {}
+
+
+@bp.route("/api/dj/notes")
+def notes():
+    """Your notes about transitions, newest first (?limit=1..500, default 100), with the
+    tracks' titles, the technique and what the learner read in them. Reads only."""
+    raw = request.args.get("limit", "100")
+    try:
+        limit = int(raw)
+    except ValueError:
+        return jsonify({"error": "limit must be a number"}), 400
+    limit = max(1, min(MAX_NOTES, limit))
+    rows = _events_learner().notes(limit)
+    names = _track_names([r[k] for r in rows for k in ("track_id", "next_track_id")])
+    out = []
+    for r in rows:
+        title, artist = names.get(r["track_id"], (None, None))
+        next_title, next_artist = names.get(r["next_track_id"], (None, None))
+        out.append({"id": r["id"], "at": r["at"], "plan_id": r["plan_id"],
+                    "track_id": r["track_id"], "title": title, "artist": artist,
+                    "next_track_id": r["next_track_id"], "next_title": next_title, "next_artist": next_artist,
+                    "technique": r["technique"], "bars": r["bars"], "position": r["position"],
+                    "text": r["text"], "verdict": r["verdict"], "tags": r["tags"]})
+    return jsonify({"notes": out})
