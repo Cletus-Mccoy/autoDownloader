@@ -430,6 +430,20 @@ def health(rec, T0=None, T1=None):
 
 
 # ── one transition ─────────────────────────────────────────────────────────
+RT_SLIP_MS = 50.0     # the audio clock may fall this far behind the wall clock over a run
+
+
+def realtime(m):
+    """Real-time health of the page's audio: clock slip (ms) and the browser's underruns during the run."""
+    rt = m.get("realtime") or {}
+    p0, p1 = rt.get("playout_start") or {}, rt.get("playout_end") or {}
+    under = None
+    if p0 and p1 and p1.get("underrunDuration") is not None:
+        under = round((p1["underrunDuration"] - (p0.get("underrunDuration") or 0)) * 1000, 1)
+    return {"clock_slip_ms": rt.get("clock_slip_ms"), "underrun_ms": under, "decks": rt.get("decks"),
+            "ok": (rt.get("clock_slip_ms") is None or rt["clock_slip_ms"] <= RT_SLIP_MS) and (under is None or under <= RT_SLIP_MS)}
+
+
 def analyze_one(base):
     rec = Rec(base)
     m = rec.meta
@@ -440,7 +454,8 @@ def analyze_one(base):
            "from": f"{A.get('artist', '')} - {A.get('title', '')}"[:70], "to": f"{B.get('artist', '')} - {B.get('title', '')}"[:70],
            "from_id": A["track_id"], "to_id": B["track_id"], "bpm": [A.get("bpm"), B.get("bpm")],
            "key": [A.get("camelot"), B.get("camelot")], "planned": plan, "errors": m.get("errors", []),
-           "page_errors": m.get("page_errors", []), "wall_seconds": m.get("wall_seconds")}
+           "page_errors": m.get("page_errors", []), "wall_seconds": m.get("wall_seconds"),
+           "realtime": realtime(m)}
     ev = {e["type"]: e for e in reversed(m["events"])}          # first of each type
     start = next((e for e in m["events"] if e["type"] == "transition_start"), None)
     end = next((e for e in m["events"] if e["type"] == "transition_end"), None)
@@ -821,7 +836,12 @@ def analyze_dir(rec_dir, label=""):
     return {"label": label, "transitions": out, "failed": failed, "by_technique": summary, "selftest": selftest,
             "overall": {"n": len(scored), "score_mean": round(statistics.mean(r["score"] for r in scored), 1) if scored else None,
                         "beatmatched_share": round(len(matched) / len(scored), 2) if scored else None,
-                        "unreliable": sum(1 for r in scored if r.get("health"))}}
+                        "unreliable": sum(1 for r in scored if r.get("health")),
+                        "realtime": {"runs": sum(1 for r in out if (r.get("realtime") or {}).get("clock_slip_ms") is not None),
+                                     "not_real_time": sum(1 for r in out if not (r.get("realtime") or {}).get("ok", True)),
+                                     "worst_clock_slip_ms": max([r["realtime"]["clock_slip_ms"] for r in out if (r.get("realtime") or {}).get("clock_slip_ms") is not None], default=None),
+                                     "worst_underrun_ms": max([r["realtime"]["underrun_ms"] for r in out if (r.get("realtime") or {}).get("underrun_ms") is not None], default=None),
+                                     "decks": next((r["realtime"]["decks"] for r in out if (r.get("realtime") or {}).get("decks")), None)}}}
 
 
 def markdown(rep):
@@ -834,6 +854,11 @@ def markdown(rep):
     L.append(f"Transitions: {ov['n']} (failed to record: {len(rep['failed'])}), mean score **{ov['score_mean']}**, "
              f"beat-matched techniques {int((ov['beatmatched_share'] or 0) * 100)}% (blend/bass_swap/filter/loop/chop), "
              f"play time {run.get('play_seconds', '?')} s, runs with a health warning: {ov['unreliable']}")
+    rt = ov.get("realtime") or {}
+    if rt.get("runs"):
+        L.append("")
+        L.append(f"Real time ({', '.join(rt.get('decks') or [])} decks): worst audio-clock slip {rt['worst_clock_slip_ms']} ms, "
+                 f"worst underrun {rt['worst_underrun_ms']} ms, runs over {RT_SLIP_MS:g} ms: {rt['not_real_time']} of {rt['runs']}")
     L.append("")
     L.append("## Per technique")
     L.append("")
