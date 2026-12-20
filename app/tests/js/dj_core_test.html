@@ -398,6 +398,154 @@ function lockChecks(name, r) {
     ok(ev0.every(e => e.type === 'set'), 'first point sets every knob');
 })();
 
+// ── segue: full songs, no beat grid ──────────────────────────────────────
+(() => {
+    ok(C.TECHNIQUES.indexOf('segue') >= 0 && C.TECHNIQUE_NAMES.segue && C.describeTransition({ bars: 0, technique: 'segue', tempo: 90 }).indexOf(C.TECHNIQUE_NAMES.segue) >= 0, 'segue: known, has a name');
+    const r0 = C.repairTransition({ bars: 0, technique: 'segue', tempo: 70 }, 70, 140);
+    ok(r0.technique === 'segue' && r0.bars === 0, `segue: bars 0 stays a gap (${JSON.stringify(r0)})`);
+    ok(C.repairTransition({ bars: 99, technique: 'segue', tempo: 70 }, 70, 140).bars === 32, 'segue: at most 32 bars');
+    ok(C.repairTransition({ bars: 4, technique: 'segue', tempo: 70 }, 70, 172).technique === 'segue', 'segue: no shared tempo needed');
+    const sk = C.skipTransition({ bars: 0, technique: 'segue', fx: { gap_seconds: 2 } });
+    ok(sk.technique === 'segue' && sk.bars === 1 && sk.fx.overlap_seconds === 3 && sk.fx.gap_seconds === 2, `segue: a skip is a 3 s crossfade (${JSON.stringify(sk)})`);
+    const A = grid(96, 0.4, 400), B = grid(72, 1.2, 300);       // A: 250.4 s long
+    const outT = { track_id: 1, mix_out: 231.37, transition: { technique: 'segue', bars: 0, tempo: 72 } }, inT = { track_id: 2, play_from: 0.77 };
+    const g = C.transitionWindow(outT, A, inT, B);
+    ok(g.technique === 'segue' && g.rateOut === 1 && g.rateIn === 1 && g.points.length === 0 && !g.loop, 'segue gap: no grid points, both at rate 1');
+    near(g.startOut, 231.37, 1e-9, 'segue gap: starts at mix_out as planned (not snapped to a downbeat)');
+    near(g.startIn, 0.77, 1e-9, 'segue gap: incoming from play_from (not snapped)');
+    near(g.gap, C.SEGUE_GAP, 1e-9, 'segue gap: default gap');
+    near(g.overlap, 0, 1e-9, 'segue gap: no overlap');
+    near(g.endOut, A.duration, 1e-9, 'segue gap: the outgoing plays to its end');
+    const x = C.transitionWindow(Object.assign({}, outT, { transition: { technique: 'segue', bars: 4, tempo: 72 } }), A, inT, B);
+    near(x.overlap, 4 * A.barSeconds, 1e-9, 'segue crossfade: overlap = bars of the outgoing');
+    near(x.endOut, 231.37 + 4 * A.barSeconds, 1e-9, 'segue crossfade: ends overlap seconds after mix_out');
+    const y = C.transitionWindow(Object.assign({}, outT, { transition: { technique: 'segue', bars: 2, tempo: 72, fx: { overlap_seconds: 6, gap_seconds: 0.5 } } }), A, inT, B);
+    near(y.overlap, 6, 1e-9, 'segue: fx.overlap_seconds wins');
+    near(y.gap, 0.5, 1e-9, 'segue: fx.gap_seconds');
+    const late = C.transitionWindow(Object.assign({}, outT, { mix_out: 999 }), A, inT, B);
+    near(late.startOut, A.duration, 1e-9, 'segue: mix_out past the end = the end');
+    const sc = C.segueCurves(101);
+    let worst = 0;
+    for (let i = 0; i < 101; i++) worst = Math.max(worst, Math.abs(sc.out[i] ** 2 + sc.in[i] ** 2 - 1));
+    ok(sc.out[0] === 1 && sc.in[0] === 0 && Math.abs(sc.out[100]) < 1e-12 && Math.abs(sc.in[100] - 1) < 1e-12, 'segue curves: from out to in');
+    near(worst, 0, 1e-6, 'segue curves: equal power all through');
+    const c = C.techniqueCurves('segue', 1, 90);
+    ok(!c.fx && ['low', 'mid', 'high', 'hp', 'lp', 'echo'].every(p => c.in[p].length === 0 && c.out[p].length === 0), 'segue: no EQ, filter or echo moves');
+})();
+
+// ── FX techniques: registry, curves, timing ──────────────────────────────
+(() => {
+    const v = (c, deck, p, bar) => C.valueAt(c[deck][p], bar, C.DEFAULTS[p]);
+    const unk = C.repairTransition({ bars: 8, technique: 'laser_zap', tempo: 122 }, 124, 120);
+    ok(unk.technique === 'cut' && unk.bars === 1 && unk.tempo === 122, `unknown technique plays as a cut (${JSON.stringify(unk)})`);
+    for (const t of C.FX_TECHNIQUES) {
+        ok(C.TECHNIQUE_NAMES[t] && C.describeTransition({ bars: 1, technique: t, tempo: 120 }).indexOf(C.TECHNIQUE_NAMES[t]) > 0, `${t}: has a name`);
+        const far = C.repairTransition({ bars: 2, technique: t, tempo: 100, fx: { delay_beats: 0.5 } }, 128, 100);
+        ok(far.technique === t && far.tempo === 100 && far.fx.delay_beats === 0.5, `${t}: no shared grid needed, stays an FX at the incoming tempo (${far.technique} ${far.tempo})`);
+        ok(C.repairTransition({ bars: 32, technique: t, tempo: 120 }, 120, 120).bars === 8, `${t}: at most 8 bars`);
+        ok(C.skipTransition({ bars: 4, technique: t }).technique === t && C.skipTransition({ bars: 4, technique: t }).bars === 2 && C.skipTransition({ bars: 1, technique: t }).bars === 1, `${t}: a skip keeps the FX, 1-2 bars`);
+        for (const B of [1, 2, 4]) {
+            const c = C.techniqueCurves(t, B, 125);
+            ok(c.fx && c.fx.kind === t && c.fx.dropBeat === 4 * B && c.fx.startBeat >= 0 && c.fx.startBeat < 4 * B, `${t} ${B}: effect from beat ${c.fx && c.fx.startBeat} to the drop`);
+            near(v(c, 'in', 'fader', B - 0.01), 0, 1e-9, `${t} ${B}: incoming silent before the drop`);
+            near(v(c, 'in', 'fader', B), 1, 1e-9, `${t} ${B}: incoming full on the drop downbeat`);
+            near(v(c, 'out', 'fader', B), 0, 1e-9, `${t} ${B}: outgoing dry gone on the drop`);
+            ok(C.firstAudible(c.in.fader) === B, `${t} ${B}: first audible bar is the drop`);
+            ok(c.edge === C.FX_EDGE, `${t} ${B}: steps get a short ramp`);
+        }
+    }
+    const et = C.techniqueCurves('echo_throw', 1, 128).fx;
+    ok(et.delayBeats === 0.75 && et.feedback === 0.55 && et.beats === 1 && et.tailBeats === 3, `echo throw defaults (${JSON.stringify(et)})`);
+    const et2 = C.techniqueCurves('echo_throw', 1, 128, { delay_beats: 9, feedback: 2, junk: 1 }).fx;
+    ok(et2.delayBeats === 2 && et2.feedback === 0.8, 'echo throw settings kept in safe ranges');
+    ok(C.techniqueCurves('brake', 1, 128).fx.beats === 2 && C.techniqueCurves('spinback', 1, 128).fx.beats === 1, 'brake 2 beats, spinback 1 beat by default');
+    ok(C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 1 }).fx.beats === 1 && C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 7 }).fx.beats === 2, 'scratch: 1 or 2 beats');
+    const sc = C.techniqueCurves('scratch_in', 2, 100);
+    near(v(sc, 'out', 'low', 1.49), 0, 1e-9, 'scratch: outgoing bass until the scratch');
+    near(v(sc, 'out', 'low', 1.5), C.KILL_DB, 1e-9, 'scratch: outgoing bass out under the scratch');
+    const rw = C.techniqueCurves('reverb_wash', 2, 120);
+    near(v(rw, 'out', 'fader', 1), 1, 1e-9, 'reverb wash: dry full until the wash');
+    near(v(rw, 'out', 'fader', 1.5), Math.cos(Math.PI / 4), 1e-9, 'reverb wash: dry fades equal power over a bar');
+    ok(rw.fx.decay === 3.5 && rw.fx.beats === 4, 'reverb wash: 3.5 s decay, 1 bar wash');
+    // a step on an FX: a 3 ms ramp ending on the beat, never a jump
+    const evs = C.automationEvents(C.techniqueCurves('brake', 1, 120), { bar: 1 }, 4).filter(e => e.param === 'fader');
+    ok(evs.length === 4 && evs.every(e => e.type === 'lin') && evs.filter(e => e.dt === -C.FX_EDGE - C.FX_EDGE_LEAD).length === 2 && evs.filter(e => e.dt === -C.FX_EDGE_LEAD).length === 2,
+       `FX fader steps are short ramps done just before the beat (${JSON.stringify(evs)})`);
+    // the drop: the incoming track is at its play_from on the last downbeat
+    const A = grid(126, 0.3, 600), Bg = grid(118, 0.7, 600);
+    const outT = { mix_out: A.downbeats[60], transition: { technique: 'spinback', bars: 2, tempo: 118 } }, inT = { play_from: Bg.downbeats[16] };
+    const tw = C.transitionWindow(outT, A, inT, Bg, {});
+    near(tw.endIn, Bg.downbeats[16], 1e-6, 'FX: the incoming drops at its play_from');
+    near(tw.startIn, Bg.downbeats[14], 1e-6, 'FX: and runs muted from 2 bars before');
+    near(tw.posAtBeat(8), A.downbeats[62], 1e-6, 'FX: beat 8 of the window is the drop downbeat');
+    const twCut = C.transitionWindow(Object.assign({}, outT, { transition: { technique: 'cut', bars: 1, tempo: 118 } }), A, inT, Bg, {});
+    near(twCut.startIn, Bg.downbeats[16], 1e-6, 'cut: still enters at its play_from on bar 0');
+})();
+
+// ── FX sound: resampler, turntable motion, scratch, reverb ───────────────
+(() => {
+    const sr = 48000, n = sr, sine = (hz, k) => Math.sin(2 * Math.PI * hz * k / sr);
+    const buf = Float32Array.from({ length: n }, (_, k) => sine(440, k));
+    let err1 = 0;
+    for (let k = 1000; k < 2000; k++) err1 = Math.max(err1, Math.abs(C.fxRead(buf, n, k + 0.37, 1) - sine(440, k + 0.37)));
+    ok(err1 < 1e-4, `fxRead at real speed is exact on a 440 Hz sine (${err1.toExponential(2)})`);
+    let err3 = 0;
+    for (let k = 1000; k < 2000; k++) err3 = Math.max(err3, Math.abs(C.fxRead(buf, n, k + 0.37, -3) - sine(440, k + 0.37)));
+    ok(err3 < 0.02, `fxRead at 3x keeps a low tone (${err3.toFixed(4)})`);
+    const hi = Float32Array.from({ length: n }, (_, k) => sine(12000, k));
+    let e2 = 0; for (let k = 1000; k < 3000; k++) { const x = C.fxRead(hi, n, 1000 + (k - 1000) * 3, 3); e2 += x * x; }
+    const rmsHi = Math.sqrt(e2 / 2000);
+    ok(rmsHi < 0.05, `fxRead at 3x drops what would alias (12 kHz -> ${rmsHi.toFixed(4)} rms, plain would be 0.71)`);
+    ok(C.fxRead(buf, n, 5, 1) === C.fxRead(buf, n, 5 + n, 1), 'fxRead wraps around the ring');
+    // the source is copied into the worklet: it must stand on its own
+    ok(!/\bC\.|clamp\(|DJCore/.test(C.fxRead.toString()), 'fxRead uses no outside names');
+
+    const br = C.fxProgram('brake', 0.9);
+    let mono = true; for (let k = 1; k < br.rate.length; k++) if (br.rate[k] > br.rate[k - 1] + 1e-9) mono = false;
+    ok(Math.abs(br.rate[0] - 1) < 1e-9 && Math.abs(br.rate[br.rate.length - 1]) < 1e-9 && mono, 'brake: rate falls steadily from 1 to 0');
+    ok(br.gain[br.gain.length - 1] === 0 && br.lp[0] > 17000 && br.lp[br.lp.length - 1] < 400, 'brake: quieter and duller as it stops, silent at the end');
+    const sp = C.fxProgram('spinback', 0.4, { peak: 3.5 });
+    let kMin = 0; for (let k = 0; k < sp.rate.length; k++) if (sp.rate[k] < sp.rate[kMin]) kMin = k;
+    let jump = 0; for (let k = 1; k < sp.rate.length; k++) jump = Math.max(jump, Math.abs(sp.rate[k] - sp.rate[k - 1]));
+    let after = true; for (let k = kMin + 1; k < sp.rate.length; k++) if (sp.rate[k] < sp.rate[k - 1] - 1e-9) after = false;
+    ok(sp.rate[0] === 1 && Math.abs(sp.rate[kMin] + 3.5) < 1e-6 && kMin * sp.step <= 0.061, `spinback: forward to 3.5x backwards in ${(kMin * sp.step * 1000).toFixed(0)} ms`);
+    ok(after && Math.abs(sp.rate[sp.rate.length - 1]) < 1e-6, 'spinback: then slows steadily to a stop');
+    ok(jump < 0.4, `spinback: the speed never jumps (largest step per ms ${jump.toFixed(3)})`);
+    let back = 0; for (let k = 1; k < sp.rate.length; k++) back -= sp.rate[k] * sp.step;
+    ok(back > 0.4 && back < 1.2, `spinback reads ${back.toFixed(2)} s of audio backwards`);
+
+    for (const beats of [1, 2]) {
+        const bs = 60 / 98, p = C.scratchPattern(bs, beats);
+        near(p.dur, beats * bs, 1e-9, `scratch ${beats}: lasts ${beats} beat(s)`);
+        let maxJ = 0, signs = 0, last = 0, maxPos = 0, minPos = 0;
+        for (let t = 0; t < p.dur; t += 0.0005) {
+            const a = C.scratchAt(p, t), b = C.scratchAt(p, t + 0.0005);
+            maxJ = Math.max(maxJ, Math.abs(b.rate - a.rate));
+            if (Math.abs(a.rate) > 0.2 && Math.sign(a.rate) !== last) { signs++; last = Math.sign(a.rate); }
+            maxPos = Math.max(maxPos, a.pos); minPos = Math.min(minPos, a.pos);
+        }
+        const end = C.scratchAt(p, p.dur - 1e-6), start = C.scratchAt(p, 0);
+        ok(Math.abs(start.pos) < 1e-9 && Math.abs(end.pos) < 1e-4 && end.gate === 0, `scratch ${beats}: starts and ends on the cue, fader shut at the end`);
+        ok(signs >= (beats === 2 ? 10 : 6), `scratch ${beats}: back and forth (${signs} direction changes)`);
+        ok(maxJ < 0.08, `scratch ${beats}: smooth hand (largest speed change per 0.5 ms ${maxJ.toFixed(3)})`);
+        ok(minPos >= 0 && maxPos <= 0.21, `scratch ${beats}: stays within ${maxPos.toFixed(3)} s after the cue`);
+        const src = Float32Array.from({ length: sr }, (_, k) => 0.5 * sine(200, k) * Math.exp(-((k - 2400) / sr) * 4));
+        const out = C.renderScratch(src, src, sr, 2400, p);
+        let pk = 0, bad = false; for (const x of out.L) { if (!Number.isFinite(x)) bad = true; pk = Math.max(pk, Math.abs(x)); }
+        ok(!bad && pk > 0.2 && pk < 0.6, `scratch ${beats}: rendered, finite, peak ${pk.toFixed(3)}`);
+    }
+
+    const [l, r] = C.reverbImpulse(sr, 3.5, 7);
+    const en = x => x.reduce((a, b) => a + b * b, 0);
+    near(en(l), 1, 1e-3, 'reverb: unit energy left'); near(en(r), 1, 1e-3, 'reverb: unit energy right');
+    const seg = (x, a, b) => Math.sqrt(en(x.subarray(Math.round(a * sr), Math.round(b * sr))) / ((b - a) * sr));
+    const drop = 20 * Math.log10(seg(l, 0.1, 0.3) / seg(l, 2.9, 3.1));
+    ok(drop > 40 && drop < 75, `reverb: tail ${drop.toFixed(1)} dB down after 3 s`);
+    let lr = 0; for (let k = 0; k < l.length; k++) lr += l[k] * r[k];
+    ok(Math.abs(lr) < 0.1, `reverb: left and right uncorrelated (${lr.toFixed(3)})`);
+    ok(C.reverbImpulse(sr, 3.5, 7)[0][5000] === l[5000], 'reverb: seeded, the same room every time');
+})();
+
 // ── display and events ───────────────────────────────────────────────────
 (() => {
     const pts = C.energyPoints([{ set_time: 0, energy: 0, mix_out: 100, play_from: 0 }, { set_time: 100, energy: 1, mix_out: 100, play_from: 0 }], 200, 50);

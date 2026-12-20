@@ -57,7 +57,8 @@ el('dj-form').addEventListener('submit', async e => {
         if (planMinutes) body.minutes = planMinutes;
         const plan = await requestPlan(body);
         planId = plan.plan_id;
-        msg(`${plan.tracks.length} tracks planned${plan.event && plan.event.source ? ' (' + plan.event.source + ')' : ''}. Loading…`);
+        const notes = plan.event && Array.isArray(plan.event.notes) ? plan.event.notes.filter(n => typeof n === 'string') : [];
+        msg(`${plan.tracks.length} tracks planned${plan.event && plan.event.source ? ' (' + plan.event.source + ')' : ''}.${notes.length ? ' ' + notes.join(' ') : ''} Loading…`);
         await engine.start(plan);
         msg('');
     } catch (err) {
@@ -200,7 +201,11 @@ function render(s) {
     const live = s.mode !== 'idle' || (s.queue && s.queue.length);
     el('dj-live').classList.toggle('hidden', !live);
     el('dj-stop').classList.toggle('hidden', s.mode !== 'playing');
-    if (s.plan && s.plan.event) el('dj-event').textContent = s.plan.event.title || '';
+    if (s.plan && s.plan.event) {
+        // the planner's notes (a genre the library lacks, a set that ends early) stay visible next to the title
+        const notes = Array.isArray(s.plan.event.notes) ? s.plan.event.notes.filter(n => typeof n === 'string') : [];
+        el('dj-event').textContent = (s.plan.event.title || '') + (notes.length ? ' · ' + notes.join(' ') : '');
+    }
     const t = s.current;
     if (t) {
         el('dj-title').textContent = t.title || `Track ${t.track_id}`;

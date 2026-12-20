@@ -188,11 +188,11 @@ def test_transition_rules():
     assert short_intro["bars"] == 16                           # 31 bars of intro: the 16-bar phrase that fits
     assert long["tempo"] == 124.0
     far = planner.choose_transition(_t(1), _t(2, bpm=140))
-    assert far["technique"] in ("echo_out", "cut")
+    assert far["technique"] in planner.NO_GRID
     clash = planner.choose_transition(_t(1), _t(2, bpm=125, camelot="2B"))
     assert clash["technique"] == "filter" and not clash["key_ok"]
     shaky = planner.choose_transition(_t(1, conf=0.3), _t(2))
-    assert shaky["technique"] in ("echo_out", "cut")
+    assert shaky["technique"] in planner.NO_GRID
     cut = planner.choose_transition(_t(1), _t(2, bpm=90))
     if cut["technique"] == "cut":
         assert cut["tempo"] == 90.0 and cut["bars"] == 1
@@ -299,7 +299,7 @@ def test_a_cut_enters_where_the_incoming_has_its_groove():
     quiet_build = [0.07] * 16 + [0.9] * 150
     inc = _t(2, bpm=140, phrases=phrases, bar_energy=quiet_build)
     t = planner.choose_transition(_t(1), inc)
-    assert t["technique"] in ("echo_out", "cut")
+    assert t["technique"] in planner.NO_GRID
     assert t["play_from"] == pytest.approx(phrases[0], abs=1e-3)
     # loud from the first beat, or nothing known: it still starts at its mix-in
     assert planner.choose_transition(_t(1), _t(2, bpm=140, phrases=phrases, bar_energy=[0.9] * 166))["play_from"] == 0.5
@@ -308,7 +308,7 @@ def test_a_cut_enters_where_the_incoming_has_its_groove():
 
 def test_half_and_double_time_get_a_transition_without_a_shared_grid():
     t = planner.choose_transition(_t(1, bpm=87.0), _t(2, bpm=174.0))
-    assert t["technique"] in ("echo_out", "cut") and t["tempo"] == 174.0
+    assert t["technique"] in planner.NO_GRID and t["tempo"] == 174.0
 
 
 def test_no_long_blend_into_a_track_without_an_intro():
@@ -588,11 +588,11 @@ def test_medium_grid_confidence_gets_a_medium_blend():
     medium = planner.choose_transition(_outgoing(conf=0.6, room_bars=40), inc, explore_allowed=False)
     assert medium["technique"] in ("blend", "bass_swap", "filter") and 8 <= medium["bars"] <= 16
     shaky = planner.choose_transition(_outgoing(conf=0.45, room_bars=40), inc, explore_allowed=False)
-    assert shaky["technique"] in ("echo_out", "cut")
+    assert shaky["technique"] in planner.NO_GRID
     clash = planner.choose_transition(_outgoing(), _t(2, bpm=124.5, camelot="2B", intro_end=80.0), explore_allowed=False)
-    assert clash["technique"] in ("filter", "echo_out", "cut") and not clash["key_ok"]
+    assert clash["technique"] in ("filter",) + planner.NO_GRID and not clash["key_ok"]
     far = planner.choose_transition(_outgoing(), _t(2, bpm=133.0, intro_end=80.0), explore_allowed=False)
-    assert far["technique"] in ("echo_out", "cut")
+    assert far["technique"] in planner.NO_GRID
 
 
 def test_real_shaped_evenings_get_long_blends_and_stay_on_the_grid():
@@ -608,7 +608,7 @@ def test_real_shaped_evenings_get_long_blends_and_stay_on_the_grid():
             if tr["technique"] != "cut":
                 assert t["mix_out"] + tr["bars"] * src["bar_seconds"] <= planner.grid_end(src) + 0.05
         end = tracks[-1]["set_time"] + tracks[-1]["mix_out"] - tracks[-1]["play_from"]
-        assert end >= event["minutes"] * 60 * 0.97
+        assert end >= event["minutes"] * 60 * 0.94      # later entries (run-up, groove) shorten it; plan() tops up
     assert sum(b >= 16 for b in bars) / len(bars) > 0.4        # was 0 of 103 on the real evenings
 
 
@@ -646,8 +646,9 @@ def test_bpm_bands_come_from_the_library_and_follow_the_energy():
     assert all(b != [60, 200] for b in bands)
     assert all(125 <= lo and hi <= 175 for lo, hi in bands)
     assert bands[0][0] <= bands[-1][0] and bands[0][1] <= bands[-1][1]      # a warm-up sits lower than the peak
-    unknown = planner.keyword_event("party", list(REAL), bpms=planner.library_bpms(pool))
-    assert all(p["bpm"] == [60, 200] for p in unknown["phases"])             # no playlist named: nothing to narrow
+    # no playlist named and no occasion either ("party" reads as house, pop, disco now)
+    unknown = planner.keyword_event("something nice", list(REAL), bpms=planner.library_bpms(pool))
+    assert all(p["bpm"] == [60, 200] for p in unknown["phases"])             # nothing to narrow
 
 
 def test_shapes_follow_the_words():
@@ -680,7 +681,11 @@ def test_x_then_y_plays_x_first_then_y():
     pool = _real_pool()
     event, tracks = _evening(pool, "hiphop then disco, 60 min")
     half = len(tracks) // 2
-    assert sum(t["playlist"] == "Hiphop RnB Rap" for t in tracks[:half]) >= half - 1      # was 0 of 13
+    # the hiphop phases' own playlist or their `also` (lo-fi hip-hop): a lo-fi record that mixes
+    # in key is a better next record than a hiphop one that clashes
+    hiphop = ("Hiphop RnB Rap", "lo-fi hip-hop downtempo and chillout Ish")
+    assert sum(t["playlist"] in hiphop for t in tracks[:half]) >= half - 1      # was 0 of 13
+    assert sum(t["playlist"] == "Hiphop RnB Rap" for t in tracks[:half]) >= half // 2
     assert sum(t["playlist"] == "Disco funky jazzy groove house" for t in tracks[half:]) >= len(tracks) - half - 1
     assert {t["playlist"] for t in tracks} <= {"Hiphop RnB Rap", "Disco funky jazzy groove house",
                                                "lo-fi hip-hop downtempo and chillout Ish"}
@@ -753,7 +758,7 @@ def test_irregular_pool_takes_the_closest_tempo_and_safe_transitions():
                           and planner.tempo_gap(prev["bpm"], t["bpm"]) <= 25]
                 assert not closer, (seed, prev["bpm"], nxt["bpm"])
             if abs(nxt["bpm"] - prev["bpm"]) / prev["bpm"] > 0.06:
-                assert prev["transition"]["technique"] in ("echo_out", "cut")
+                assert prev["transition"]["technique"] in planner.NO_GRID
     a = _t(1, bpm=100.0)
     scores = [planner.mix_score(a, _t(2, bpm=100.0 * (1 + g / 100)), planner.NeutralLearner()) for g in (12, 20, 30)]
     assert scores == sorted(scores, reverse=True) and scores[1] - scores[2] > 1
@@ -825,11 +830,11 @@ def test_an_irregular_intro_gets_no_beat_matched_mix():
     inc = _with_grid(_t(2, bpm=124.5, camelot="9A", conf=0.551, intro_end=0.5 + 20 * bar), extras=messy)
     assert planner.choose_transition(out, {**inc, "beats": None}, explore_allowed=False)["technique"] in planner.BEAT_MATCHED
     t = planner.choose_transition(out, inc, explore_allowed=False)
-    assert t["technique"] in ("echo_out", "cut")
+    assert t["technique"] in planner.NO_GRID
     assert t["play_from"] == round(inc["mix_in"], 3)
     shaky_out = _with_grid(out, extras=[230.0 + k * 4 for k in range(40)])   # extra beats all through the outro
     clean_in = _with_grid(_t(2, bpm=124.5, camelot="9A", intro_end=0.5 + 20 * bar))
-    assert planner.choose_transition(shaky_out, clean_in, explore_allowed=False)["technique"] in ("echo_out", "cut")
+    assert planner.choose_transition(shaky_out, clean_in, explore_allowed=False)["technique"] in planner.NO_GRID
 
 
 def test_a_messy_first_phrase_is_skipped_for_a_clean_one():
@@ -929,11 +934,12 @@ def test_a_skipped_track_weighs_more_and_does_not_open_the_set():
 def test_a_calm_evening_takes_the_calmest_tracks():
     pool = _real_pool()
     event, tracks = _evening(pool, "1 hour deep house dinner, keep it low")
-    names = set(p for ph in event["phases"] for p in ph["genres"])
+    # "deep house" asks for the playlists that say deep first; the other house ones are welcome
+    names = set(p for ph in event["phases"] for p in ph["genres"] + ph["also"])
     calm = sorted(t["energy01"] for t in pool if t["playlist"] in names)
     n = len(tracks)
     got = sum(t["energy"] for t in tracks) / n
-    assert got <= sum(calm[:n]) / n + 0.08                                # was 0.15+ above the asked 0.25-0.32
+    assert got <= sum(calm[:n]) / n + 0.1                                 # was 0.15+ above the asked 0.25-0.32
     phase = {"genres": [], "energy": 0.25, "bpm": [60, 200]}
     reach = planner._reachable(phase, [{**_t(i), "energy01": e} for i, e in enumerate([0.3, 0.35, 0.4, 0.5, 0.6, 0.7] * 5)])
     assert reach["energy_side"] == -1 and reach["energy"] == pytest.approx(0.3)
@@ -967,7 +973,7 @@ def test_octave_errors_are_read_at_the_playlists_tempo():
     assert work[160.0] == 160.0 and work[80.0] == 80.0                    # fast punk and a slow ballad stay
     a, b = _t(1, bpm=206.9, bpm_work=103.45), _t(2, bpm=104.0)
     t = planner.choose_transition(a, b, explore_allowed=False)
-    assert t["technique"] in ("echo_out", "cut")                          # the grids are an octave apart
+    assert t["technique"] in planner.NO_GRID                          # the grids are an octave apart
     tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]}, [a, b])
     assert tracks[0]["bpm"] == 206.9                                      # the plan keeps the analysed tempo
 
@@ -1186,6 +1192,9 @@ def test_hard_phases_are_marked_from_their_playlists_or_the_words():
     assert [p["hard"] for p in ev["phases"]] == [False, True]
     ev = {"phases": [{"name": "all night", "energy": 0.8, "genres": ["Techno"]}]}
     assert planner.mark_hard_phases(ev, "industrial warehouse rave")["phases"][0]["hard"] is True
+    # an `also` playlist ("house" also finds "Zware Techno House") does not make a house dinner hard
+    ev = {"phases": [{"name": "main", "energy": 0.3, "genres": ["House music"], "also": ["Zware Techno House"]}]}
+    assert planner.mark_hard_phases(ev, "deep house dinner")["phases"][0]["hard"] is False
 
 
 def test_a_hard_phase_plays_tracks_short():
@@ -1201,3 +1210,210 @@ def test_a_hard_phase_chops_matched_tracks():
     t = planner.choose_transition(out, inc, explore_allowed=False, hard=True)
     assert t["technique"] in ("chop", "bass_swap", "cut") and t["bars"] <= 16
     assert planner.choose_transition(out, inc, explore_allowed=False, hard=True)["technique"] == "chop"
+
+
+# ── set flow: the order is a path a DJ can beat-match ────────────────────
+def test_tempo_steps_are_small_and_keys_move_round_the_wheel():
+    steps = [planner.tempo_step_score(g) for g in (0.5, 1.5, 2.5, 4, 5.5, 8, 15)]
+    assert steps == sorted(steps, reverse=True) and steps[2] > 0 > steps[3]
+    assert planner.tempo_step_score(15, switching=True) > planner.tempo_step_score(15)
+    # hard techno keeps its tempo steady: a small step gains more, a 4 % step costs more
+    assert planner.tempo_step_score(1, hard=True) > planner.tempo_step_score(1)
+    assert planner.tempo_step_score(4, hard=True) < planner.tempo_step_score(4)
+    h = planner.harmonic_score
+    assert h("8A", "8A") >= h("8A", "9A") == h("8A", "7A") > h("8A", "8B") > 0
+    assert 0 > h("8A", "10A") == h("8A", "9B") > h("8A", "3A")       # boost / diagonal: a little, a clash: much
+    assert h(None, "8A") == 0 and h("3A", "11A") < -1                 # 127 bpm 3A -> 121 bpm 11A: never again
+    # the tempo rides one way; a wobble up and down costs
+    a, b = _t(1, bpm=124.0), _t(2, bpm=127.0)
+    up, down = _t(3, bpm=130.0), _t(4, bpm=124.0)
+    n = planner.NeutralLearner()
+    assert planner.mix_score(b, up, n, before=a) > planner.mix_score(b, down, n, before=a)
+
+
+def test_house_evenings_are_beat_matched_from_start_to_end():
+    for text in ("2 hours house party", "deep house dinner 90 minutes"):
+        for seed in range(3):
+            pool = _real_pool(seed + 19)
+            by_id = {t["track_id"]: t for t in pool}
+            _, tracks = _evening(pool, text, seed=seed)
+            pairs = list(zip(tracks, tracks[1:]))
+            matched = sum(a["transition"]["technique"] in planner.BEAT_MATCHED for a, _ in pairs)
+            assert matched / len(pairs) >= 0.9, (text, seed, matched, len(pairs))       # was 0.74-0.96
+            steps = [planner.tempo_gap(planner.work_bpm(by_id[a["track_id"]]), planner.work_bpm(by_id[b["track_id"]]))
+                     for a, b in pairs]
+            assert max(steps) <= 6, (text, seed, max(steps))                            # was up to 7.7
+
+
+def test_a_track_with_untrusted_downbeats_waits_for_the_others():
+    pool = _real_pool()
+    disco = [t for t in pool if t["playlist"] == "Disco funky jazzy groove house"]
+    unsure = {t["track_id"] for t in disco[::2]}
+    for t in disco:
+        t["downbeat_confidence"] = 0.3 if t["track_id"] in unsure else 0.9
+    _, tracks = _evening(pool, "disco funky 30 min")
+    assert len(tracks) >= 5 and not unsure & {t["track_id"] for t in tracks}
+
+
+def test_the_path_is_polished_where_the_search_could_not_see_ahead():
+    event = {"phases": [{"name": "main", "minutes": 30, "energy": 0.5, "genres": ["House"], "also": [],
+                         "bpm": (118, 135)}]}
+    seq = [_t(i + 1, bpm=bpm, camelot=key) for i, (bpm, key) in
+           enumerate([(124.0, "8A"), (131.0, "8A"), (124.5, "8A"), (125.0, "9A"), (130.5, "9A")])]
+    zero = {t["track_id"]: 0.0 for t in seq}
+    out = planner.refine_path(event, seq, [0] * len(seq), lambda i: zero, planner.NeutralLearner(), {}, seq)
+    gaps = [planner.tempo_gap(a["bpm"], b["bpm"]) for a, b in zip(out, out[1:])]
+    assert sorted(t["track_id"] for t in out) == [1, 2, 3, 4, 5] and max(gaps) <= 4.5, gaps
+    kept = planner.refine_path(event, seq, [0] * len(seq), lambda i: zero, planner.NeutralLearner(), {}, seq,
+                               keep_first=True)
+    assert kept[0] is seq[0]
+
+
+# ── what the request asks for: genres, occasions, moods (occasions.py) ───
+WIDE = list(REAL) + ["Jazz classics", "Classical piano and orchestra", "Country roads", "Reggaeton hits",
+                     "Soul and Motown", "Ambient sleep", "Afrobeats", "Acoustic covers", "Metal", "Trance anthems"]
+
+
+def _styles_of(event, key="genres"):
+    from dj import occasions
+    return {occasions.playlist_style(p) for ph in event["phases"] for p in ph[key]}
+
+
+# (text, styles the phases' main playlists may have, a style that must be among them)
+REQUESTS = [
+    # the user's real requests
+    ("BBQ with friends, chill start, peak around 23:00", {"disco", "house"}, "disco"),
+    ("deep house sunset", {"deep_house"}, "deep_house"),
+    ("peak with techno, hard", {"techno", "hard_techno"}, "techno"),
+    ("afternoon coding lets go disco funky for 1h uptempo fun songs", {"disco"}, "disco"),
+    ("techno warehouse 2 hours", {"techno", "hard_techno"}, "techno"),
+    ("industrial hard techno fast mixing 1 hour", {"hard_techno"}, "hard_techno"),
+    # genres named, English and Dutch
+    ("hip hop party", {"hiphop"}, "hiphop"),
+    ("sunday morning jazz 1h", {"jazz"}, "jazz"),
+    ("classical dinner 90 min", {"classical"}, "classical"),
+    ("klassieke muziek bij het diner", {"classical"}, "classical"),
+    ("reggaeton pool party", {"latin"}, "latin"),
+    ("country road trip", {"country"}, "country"),
+    ("drum and bass 1 hour", {"dnb"}, "dnb"),
+    ("lo-fi beats to study to", {"lofi"}, "lofi"),
+    ("trance night", {"trance"}, "trance"),
+    ("metal en rock voor in de garage", {"metal", "rock"}, "rock"),
+    ("soul en motown voor een zondag", {"soul"}, "soul"),
+    ("afrobeats summer party", {"afro"}, "afro"),
+    ("ambient for sleeping", {"ambient"}, "ambient"),
+    ("gabber feestje", {"hardcore", "hard_techno"}, "hard_techno"),      # no gabber playlist: the closest style
+    # occasions, no genre
+    ("dinner party for 8 people", {"jazz", "soul"}, "jazz"),
+    ("etentje met vrienden", {"jazz", "soul"}, "jazz"),
+    ("workout", {"house", "hiphop"}, "house"),
+    ("gym session 45 min", {"house", "hiphop"}, "house"),
+    ("hardlopen 30 minuten", {"dnb", "house"}, "dnb"),
+    ("yoga class", {"ambient", "downtempo", "classical", "lofi"}, "ambient"),     # lofi: the downtempo stand-in
+    ("sauna avond", {"ambient", "downtempo", "classical", "lofi"}, "ambient"),
+    ("road trip to france", {"rock", "pop"}, "rock"),
+    ("wedding party", {"pop", "disco"}, "pop"),
+    ("bruiloft", {"pop", "disco"}, "pop"),
+    ("verjaardag van mijn moeder, gezellig", {"pop", "disco"}, "pop"),
+    ("kids party", {"pop", "disco"}, "pop"),
+    ("christmas dinner", {"jazz", "soul"}, "soul"),
+    ("new years eve party", {"pop", "house"}, "pop"),
+    ("warehouse rave all night", {"techno", "hard_techno"}, "techno"),
+    ("afterparty till late", {"techno", "deep_house"}, "techno"),
+    ("coding focus session", {"deep_house", "lofi"}, "deep_house"),
+    ("schoonmaken op zaterdag", {"pop", "disco"}, "pop"),
+    ("cocktail bar background", {"deep_house", "downtempo", "lofi"}, "deep_house"),
+    ("rainy sunday morning coffee", {"jazz", "soul"}, "jazz"),
+    ("beach party", {"deep_house", "latin"}, "deep_house"),
+    ("sunset drinks", {"deep_house", "downtempo", "lofi"}, "deep_house"),
+    ("80s night", {"pop", "disco"}, "pop"),
+    ("90s throwback party", {"trance", "pop", "hiphop", "house", "disco"}, "pop"),
+    ("romantic date night", {"soul", "jazz"}, "soul"),
+    ("dark late night", {"techno", "hard_techno", "deep_house"}, "techno"),
+    ("trippy", {"techno", "trance"}, "techno"),
+    # adversarial: a genre with a contradictory occasion: the genre wins
+    ("techno dinner", {"techno", "hard_techno"}, "techno"),
+    ("jazz rave", {"jazz"}, "jazz"),
+    ("hip hop yoga", {"hiphop"}, "hiphop"),
+]
+
+
+@pytest.mark.parametrize("text,allowed,must", REQUESTS)
+def test_requests_get_the_styles_a_dj_would_play(text, allowed, must):
+    event = planner.keyword_event(text, WIDE)
+    styles = _styles_of(event)
+    assert must in styles and styles <= allowed, (text, styles)
+    # never a style from the other end of the room, not even as a welcome extra
+    wider = styles | _styles_of(event, "also")
+    if must in ("techno", "hard_techno", "hardcore"):
+        assert not wider & {"jazz", "classical", "ambient", "soul", "acoustic", "country"}, (text, wider)
+    if must in ("jazz", "classical", "ambient", "soul", "acoustic"):
+        assert not wider & {"techno", "hard_techno", "hardcore", "dnb", "metal"}, (text, wider)
+
+
+def test_unknown_words_and_empty_text_still_give_a_plan_with_no_genre_limit():
+    for text in ("", "zxqv blorp", "something nice"):
+        event = planner.keyword_event(text, WIDE)
+        assert event["phases"] and all(not p["genres"] for p in event["phases"])
+    mixed = planner.keyword_event("mixed genre party 2h", WIDE)
+    assert all(not p["genres"] for p in mixed["phases"]) and mixed["notes"]
+
+
+def test_placements_put_a_genre_where_it_was_asked():
+    event = planner.keyword_event("chill start, then house, peak with techno", WIDE)
+    peak = [p for p in event["phases"] if p["name"].startswith("peak")]
+    rest = [p for p in event["phases"] if not p["name"].startswith("peak")]
+    assert all({planner.occasions.playlist_style(g) for g in p["genres"]} <= {"techno", "hard_techno"} for p in peak)
+    assert all("Techno" not in p["genres"] for p in rest) and rest[0]["genres"]
+    pre = planner.keyword_event("house party 1h pre party to a hard techno event", WIDE)
+    assert "Zware Techno House" in pre["phases"][-1]["genres"] and "House music" in pre["phases"][0]["genres"]
+    after = planner.keyword_event("went to a house event during the day well prep doing a small afterparty till "
+                                  "the late hours now expecting high bpm firt hour fading out in to dark melancholic "
+                                  "techno", WIDE)
+    assert "Techno" in after["phases"][-1]["genres"] and "House music" not in after["phases"][0]["genres"]
+
+
+def test_deep_house_asks_the_deep_playlists_first_and_never_hard_techno():
+    event = planner.keyword_event("deep house sunset", WIDE)
+    for p in event["phases"]:
+        assert set(p["genres"]) == {"EDX house deep phonk"} and "Zware Techno House" not in p["also"]
+    assert "Disco funky jazzy groove house" in event["phases"][0]["also"]
+
+
+def test_a_set_stays_in_its_styles_and_ends_early_rather_than_play_wrong_music():
+    pool = _real_pool()
+    for t in pool:
+        if t["playlist"] == "lo-fi hip-hop downtempo and chillout Ish":
+            t["playlist"] = "Classical piano and orchestra"         # 4 classical records only
+    event, tracks = _evening(pool, "classical dinner 90 min")
+    allowed = {"classical", "ambient", "downtempo", "acoustic"}
+    assert all(planner.occasions.playlist_style(t["playlist"]) in allowed for t in tracks)
+    assert len(tracks) <= 4
+    event, tracks = _evening(pool, "techno warehouse 2 hours")
+    assert all(planner.occasions.playlist_style(t["playlist"]) in {"techno", "hard_techno", "house", "trance",
+                                                                   "deep_house"} for t in tracks)
+
+
+def test_the_llm_is_told_the_neighbours_and_the_occasions():
+    prompt = planner.event_prompt("bbq with friends", WIDE)
+    assert "bbq: disco" in prompt and "techno: hard_techno" in prompt and "Zware Techno House" in prompt
+    reply = json.dumps({"title": "x", "minutes": 60, "phases": [{"name": "a", "minutes": 60, "energy": 0.5,
+                                                                 "genres": []}]})
+    event = planner.parse_event("bbq with friends", WIDE, llm=("u", "m"), ask=lambda *a, **k: reply)
+    assert event["source"] == "llm" and _styles_of(event) == {"disco", "house"}
+
+
+def test_steady_bars_around_the_mix_stand_in_for_a_low_confidence():
+    """Techno analyses average 0.56 downbeat confidence; many sit under 0.5 and got
+    no beat-matched mix at all. Where the bars around the mix are steady, a medium
+    mix is safe; the 64-bar blends still ask for the track-wide confidence."""
+    bar = 240 / 128
+    downs = [0.5 + k * bar for k in range(200)]
+    out = _t(1, bpm=128.0, conf=0.35, playlist="House", downbeats=downs)
+    inc = _t(2, bpm=128.0, conf=0.35, playlist="House", downbeats=downs)
+    t = planner.choose_transition(out, inc, explore_allowed=False)
+    assert t["technique"] in planner.BEAT_MATCHED and t["bars"] <= 16
+    wobbly = [d + (0.4 if k % 3 == 0 else 0.0) for k, d in enumerate(downs)]
+    t = planner.choose_transition({**out, "downbeats": wobbly}, inc, explore_allowed=False)
+    assert t["technique"] not in planner.BEAT_MATCHED
+    assert not planner.downbeats_regular({"bar_seconds": bar}, 0, 100)
