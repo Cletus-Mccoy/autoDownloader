@@ -74,6 +74,89 @@ def test_downbeat_indices_and_regularity():
     assert downbeat_indices(beats, [])[1] == 0.0
 
 
+# ── beat repair and regular 4/4 bars ────────────────────────────────────
+def test_repair_drops_made_up_beats_and_fills_missed_ones():
+    clean = list(_beats(64))
+    messy = clean[:10] + [clean[10] + 0.12] + clean[10:30] + clean[31:]     # a hi-hat beat in, a beat missed
+    fixed = analysis.repair_beats(sorted(messy))
+    assert len(fixed) == len(clean)
+    assert np.allclose(fixed, clean, atol=0.01)
+    assert analysis.repair_beats(clean) == pytest.approx(clean)
+
+
+def _downbeat_steps(idx):
+    return set(np.diff(idx).tolist())
+
+
+def test_noisy_model_downbeats_become_every_fourth_beat():
+    beats = _beats(256)
+    rng = np.random.default_rng(1)
+    true = list(range(2, 256, 4))
+    noise = sorted(set(rng.choice(256, 40, replace=False).tolist()))
+    model = sorted(set([i for i in true if rng.random() < 0.7] + noise))  # 30% missed, 40 made up
+    idx, trust = analysis.regular_downbeat_indices(beats, beats[model])
+    assert list(idx) == true
+    assert _downbeat_steps(idx) == {4}
+    assert 0.5 < trust < 0.9
+    assert downbeat_indices(beats, beats[model])[1] < 0.5                 # the old measure: untrusted
+
+
+def test_the_real_messy_techno_pattern():
+    # Model downbeats (beat indices) of a real techno track (1311, confidence 0.28): runs of
+    # clean bars, runs on every second beat, and a few strays.
+    model = [1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 58, 61, 62, 65, 66, 69, 70, 74, 78, 82, 86, 90,
+             94, 98, 102, 106, 110, 114, 118, 119, 122, 123, 126, 127, 131, 135, 137, 138, 139, 141, 143, 144, 145,
+             148, 149, 152, 153, 157, 161, 165, 169, 173, 177, 181, 185, 189, 193, 197, 201, 205, 207, 209, 211, 213,
+             215, 217, 219, 221, 223, 225, 227, 229, 231, 233, 237, 245, 248, 249, 252, 256, 257, 260, 264, 268, 272,
+             276, 277, 280, 281, 284, 285, 288, 289, 290, 292, 293, 296, 297, 300, 301, 304, 305, 308, 309, 312, 313]
+    beats = _beats(320)
+    idx, trust = analysis.regular_downbeat_indices(beats, beats[model])
+    _, old = downbeat_indices(beats, beats[model])
+    assert old < 0.5 and trust > 0.6
+    steps = np.diff(idx)
+    assert np.mean(steps == 4) > 0.95                                     # bars, not 3.1 beats per downbeat
+    changes = [k for k in range(1, len(steps)) if steps[k] != 4]
+    assert all(b - a >= analysis.SEGMENT_BARS - 1 for a, b in zip(changes, changes[1:]))
+
+
+def test_a_real_phase_shift_is_followed_but_not_more_than_every_8_bars():
+    beats = _beats(256)
+    model = list(range(0, 128, 4)) + list(range(129, 256, 4))             # a beat dropped in a breakdown at 128
+    idx, trust = analysis.regular_downbeat_indices(beats, beats[model])
+    assert list(idx[:32]) == list(range(0, 128, 4)) and list(idx[-31:]) == list(range(133, 256, 4))
+    assert trust == 1.0
+    blip = list(range(0, 256, 4))
+    blip[20:22] = [81, 85]                                                # two odd downbeats: noise, not a shift
+    idx, _ = analysis.regular_downbeat_indices(beats, beats[blip])
+    assert list(idx) == list(range(0, 256, 4))
+
+
+def test_energy_lifts_decide_when_the_model_has_no_downbeats():
+    beats, _, energy = _track(phase=3, n_bars=64, intro=16, outro=8)
+    idx, trust = analysis.regular_downbeat_indices(beats, [], energy)
+    assert idx[0] % 4 == 3 and trust == 0.0
+
+
+def test_a_waltz_keeps_the_model_bars():
+    beats = _beats(240)
+    model = beats[0::3]
+    idx, regular = analysis.regular_downbeat_indices(beats, model)
+    assert _downbeat_steps(idx) == {3}
+    assert regular < 0.5                     # not trusted for mixing with 4/4 tracks (the old measure)
+
+
+def test_build_grid_repairs_and_regularises_a_messy_grid():
+    beats, downbeats, energy = _track(phase=1, n_bars=96, intro=16, outro=16)
+    model = np.concatenate([downbeats[:40], beats[162:200:2], downbeats[50:]])   # 19 bars of a lost model
+    split = np.sort(np.append(beats, beats[100] + 0.1))                   # and one split beat
+    energy_split = np.insert(energy, 101, energy[100])
+    grid = build_grid(split, model, energy_split, float(beats[-1] + 0.5))
+    assert len(grid["beats"]) == len(beats)
+    assert grid["downbeats"] == [round(float(b), 3) for b in beats[1::4]]
+    assert grid["intro_end"] == round(float(beats[1 + 16 * 4]), 3)
+    assert grid["downbeat_confidence"] > 0.8
+
+
 def test_phrase_offset_follows_the_8_bar_changes():
     for offset in (0, 3, 5):
         levels = np.array([1.0 + 0.5 * (((b - offset) // 8) % 2) for b in range(64)])
