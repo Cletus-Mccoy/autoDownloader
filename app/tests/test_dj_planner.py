@@ -1466,3 +1466,22 @@ def test_exploration_skips_key_clashes_and_stays_near_the_rule():
     assert seen and len(seen) <= planner.EXPLORE_NEAR and (rule["technique"], rule["bars"]) not in seen
     clash = _t(2, bpm=125, camelot="2B")
     assert not any(planner.choose_transition(out, clash, Fancy(), rng=random.Random(s))["explore"] for s in range(20))
+
+
+def test_current_only_pool_leaves_out_older_analyses(tmp_path, monkeypatch):
+    """DJ_POOL_CURRENT_ONLY: tracks analysed by an older ANALYSIS_VERSION stay out of the pool
+    (Rainer 2026-12-21: only suggest music analysed by the latest version); off by default."""
+    lib, store_path = _make_library(tmp_path)
+    everyone = {t["track_id"] for t in planner.load_pool(lib, store_path, current_only=False)}
+    assert len(everyone) > 2
+    old = sorted(everyone)[:2]
+    conn = sqlite3.connect(store_path)
+    conn.execute("UPDATE analysis SET version = ?", (planner.ANALYSIS_VERSION,))
+    conn.executemany("UPDATE analysis SET version = ? WHERE track_id = ?",
+                     [(planner.ANALYSIS_VERSION - 1, i) for i in old])
+    conn.commit()
+    conn.close()
+    monkeypatch.delenv("DJ_POOL_CURRENT_ONLY", raising=False)
+    assert {t["track_id"] for t in planner.load_pool(lib, store_path)} == everyone
+    monkeypatch.setenv("DJ_POOL_CURRENT_ONLY", "on")
+    assert {t["track_id"] for t in planner.load_pool(lib, store_path)} == everyone - set(old)

@@ -52,7 +52,7 @@ from . import critic
 from . import occasions
 from . import rulebook
 from . import tricks as dj_tricks
-from .analysis import camelot_compatible
+from .analysis import ANALYSIS_VERSION, camelot_compatible
 
 DEFAULT_MINUTES = 60
 MAX_MINUTES = 8 * 60
@@ -786,8 +786,13 @@ def apply_nudge(event, nudge, playlists, bpms=None):
 
 
 # ── the pool ─────────────────────────────────────────────────────────────
-def load_pool(library_db, store_path):
-    """Analysed tracks joined with the player's index: title, artist, folder playlist, mix points."""
+def load_pool(library_db, store_path, current_only=None):
+    """Analysed tracks joined with the player's index: title, artist, folder playlist, mix points.
+    With current_only (default: DJ_POOL_CURRENT_ONLY=on) only tracks analysed by the current
+    ANALYSIS_VERSION: no set mixes on an older grid while the nightly step catches up. Off by
+    default, because right after a version bump that pool is nearly empty."""
+    if current_only is None:
+        current_only = os.getenv("DJ_POOL_CURRENT_ONLY", "off").strip().lower() in ("on", "true", "1", "yes")
     lib = sqlite3.connect(f"file:{library_db}?mode=ro", uri=True)
     lib.row_factory = sqlite3.Row
     try:
@@ -810,7 +815,8 @@ def load_pool(library_db, store_path):
             "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence, "
             "json_extract(data, '$.beats[#-1]') AS last_beat, json_extract(data, '$.beats') AS beats_json, "
             "json_extract(data, '$.downbeats[#-1]') AS last_downbeat, json_extract(data, '$.downbeats') AS downbeats_json "
-            "FROM analysis").fetchall()
+            "FROM analysis" + (" WHERE version >= ?" if current_only else ""),
+            (ANALYSIS_VERSION,) if current_only else ()).fetchall()
     finally:
         dj.close()
     pool = []
