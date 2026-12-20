@@ -680,7 +680,11 @@ def test_x_then_y_plays_x_first_then_y():
     pool = _real_pool()
     event, tracks = _evening(pool, "hiphop then disco, 60 min")
     half = len(tracks) // 2
-    assert sum(t["playlist"] == "Hiphop RnB Rap" for t in tracks[:half]) >= half - 1      # was 0 of 13
+    # the hiphop phases' own playlist or their `also` (lo-fi hip-hop): a lo-fi record that mixes
+    # in key is a better next record than a hiphop one that clashes
+    hiphop = ("Hiphop RnB Rap", "lo-fi hip-hop downtempo and chillout Ish")
+    assert sum(t["playlist"] in hiphop for t in tracks[:half]) >= half - 1      # was 0 of 13
+    assert sum(t["playlist"] == "Hiphop RnB Rap" for t in tracks[:half]) >= half // 2
     assert sum(t["playlist"] == "Disco funky jazzy groove house" for t in tracks[half:]) >= len(tracks) - half - 1
     assert {t["playlist"] for t in tracks} <= {"Hiphop RnB Rap", "Disco funky jazzy groove house",
                                                "lo-fi hip-hop downtempo and chillout Ish"}
@@ -1223,3 +1227,27 @@ def test_tempo_steps_are_small_and_keys_move_round_the_wheel():
     up, down = _t(3, bpm=130.0), _t(4, bpm=124.0)
     n = planner.NeutralLearner()
     assert planner.mix_score(b, up, n, before=a) > planner.mix_score(b, down, n, before=a)
+
+
+def test_house_evenings_are_beat_matched_from_start_to_end():
+    for text in ("2 hours house party", "deep house dinner 90 minutes"):
+        for seed in range(3):
+            pool = _real_pool(seed + 19)
+            by_id = {t["track_id"]: t for t in pool}
+            _, tracks = _evening(pool, text, seed=seed)
+            pairs = list(zip(tracks, tracks[1:]))
+            matched = sum(a["transition"]["technique"] in planner.BEAT_MATCHED for a, _ in pairs)
+            assert matched / len(pairs) >= 0.9, (text, seed, matched, len(pairs))       # was 0.74-0.96
+            steps = [planner.tempo_gap(planner.work_bpm(by_id[a["track_id"]]), planner.work_bpm(by_id[b["track_id"]]))
+                     for a, b in pairs]
+            assert max(steps) <= 6, (text, seed, max(steps))                            # was up to 7.7
+
+
+def test_a_track_with_untrusted_downbeats_waits_for_the_others():
+    pool = _real_pool()
+    disco = [t for t in pool if t["playlist"] == "Disco funky jazzy groove house"]
+    unsure = {t["track_id"] for t in disco[::2]}
+    for t in disco:
+        t["downbeat_confidence"] = 0.3 if t["track_id"] in unsure else 0.9
+    _, tracks = _evening(pool, "disco funky 30 min")
+    assert len(tracks) >= 5 and not unsure & {t["track_id"] for t in tracks}

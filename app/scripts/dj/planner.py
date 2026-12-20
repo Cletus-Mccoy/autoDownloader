@@ -12,13 +12,17 @@ mixable set out.
    playlists), an energy score 0..1 ranked across the library, mix points, a
    working tempo (an octave error of the analysis read at its playlist's
    tempo) and, judged lazily where a mix would run, how regular the beats are.
-3. **Order:** a small beam search over the phases: each step scores the
-   candidates on phase fit (playlist, energy, BPM), how well they mix with the
-   previous track (tempo gap, Camelot key), what the learner knows (pair and
-   track scores; skips weigh more than plays, and a skipped track does not
-   open the set), and variety (no artist twice in a row of six). A phase stays
-   in its playlists while any are left. The peak's hottest tracks are kept for
-   the peak; liked pairs are put back in order.
+3. **Order:** the set is planned as a path, the way a DJ does: a small beam
+   search over the phases scores the candidates on phase fit (playlist,
+   energy, BPM, a tempo that rides with the phases), how they follow the
+   previous track (tempo steps of 1-3 %, harmonic Camelot moves, no tempo
+   wobble), whether the transition can be beat-matched (choose_transition is
+   asked for the best candidates), what the learner knows (pair and track
+   scores; skips weigh more than plays, and a skipped track does not open the
+   set), and variety (no artist twice in a row of six). A phase stays in its
+   playlists while any are left (a close genre may step in where none of them
+   mixes any more). The peak's hottest tracks are kept for the peak. Liked
+   pairs are put back in order.
 4. **Transitions:** length and technique per pair from tempo gap, key, grid
    confidence and the room the outro/intro leave (to the last beat; a long
    blend may start on an earlier phrase). A beat-matched mix also needs regular
@@ -1042,6 +1046,56 @@ def mix_score(prev, track, learner, switching=False, before=None, hard=False):
     return score
 
 
+UNSURE_GRID = 1.0     # a track whose downbeats are not trusted is never beat-matched, in or out:
+                      # it waits until the beat-matchable ones of its phase are used up
+PAIR_CHECK = 10       # this many best candidates per step are asked how the transition would go
+UNMATCHED = 1.5       # what a pair costs when the transition cannot be beat-matched (echo out or cut)
+
+
+def _points(cache, track, phase):
+    """mix_points(track, phase), remembered in `cache` for one search (the search
+    asks for the same track and phase thousands of times)."""
+    key = ("points", track["track_id"], phase.get("energy"), bool(phase.get("hard")))
+    if key not in cache:
+        cache[key] = mix_points(track, phase)
+    return cache[key]
+
+
+def _seconds(cache, track, phase):
+    """playable_seconds(track, phase) through _points."""
+    play_from, mix_out = _points(cache, track, phase)
+    return max(1.0, mix_out - play_from)
+
+
+def _pair_technique(cache, prev, track, phase):
+    """The technique choose_transition picks for prev -> track in `phase` (no
+    learner, no experiment), cached per pair and phase: the ground truth of
+    whether the pair can be beat-matched."""
+    key = (prev["track_id"], track["track_id"], phase.get("name"), bool(phase.get("hard")))
+    if key not in cache:
+        play_from, mix_out = _points(cache, prev, phase)
+        try:
+            cache[key] = choose_transition(prev, track, NeutralLearner(), random.Random(0), explore_allowed=False,
+                                           phase=phase.get("name"), mix_out=mix_out, play_from=play_from,
+                                           hard=bool(phase.get("hard")))["technique"]
+        except Exception:
+            cache[key] = "cut"
+    return cache[key]
+
+
+def _related_genre(track, wanted):
+    """True when the track's playlist is of a genre the wanted playlists' genres
+    are close to (RELATED: disco house at a disco night)."""
+    genre = playlist_genre(track.get("playlist") or "")
+    if not genre:
+        return False
+    for name in wanted:
+        own = playlist_genre(name)
+        if own and (genre == own or genre in RELATED.get(own, ())):
+            return True
+    return False
+
+
 def _phase_pool(phase, candidates):
     names = set(phase["genres"]) | set(phase.get("also") or ())
     inside = [t for t in candidates if t["playlist"] in names]
@@ -1122,29 +1176,44 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             saving = index < peak and phase["energy"] < event["phases"][peak]["energy"] - 0.1
             base[index] = {t["track_id"]: fit_score(t, phase, prefs) + learned_weight(learned[t["track_id"]])
                            + noise[t["track_id"]] - (RESERVE if saving and t["track_id"] in reserved else 0.0)
+                           - (UNSURE_GRID if (t.get("downbeat_confidence") or 0) < SOME_CONFIDENCE else 0.0)
                            for t in candidates}
         return base[index]
 
     first = [start] if start else []
-    beams = [(0.0, first, start_seconds + (playable_seconds(start, phase_at(event, start_seconds)) if start else 0.0))]
+    start_phase = _phase_index(event, start_seconds)
+    beams = [(0.0, first, start_seconds + (playable_seconds(start, event["phases"][start_phase]) if start else 0.0),
+              start_phase)]
     finished = []
+    pairs = {}          # (prev, track, phase) -> the technique the transition would use
     while beams:
         grown = []
-        for score, seq, elapsed in beams:
+        for score, seq, elapsed, last_index in beams:
             if elapsed >= target or len(seq) > 200:
-                finished.append((score, seq, elapsed))
+                finished.append((score, seq, elapsed, last_index))
                 continue
             index = _phase_index(event, elapsed)
+            phase = event["phases"][index]
             own = own_scores(index)
-            wanted = set(event["phases"][index]["genres"]) | set(event["phases"][index].get("also") or ())
-            switching = bool(seq and wanted and seq[-1]["playlist"] not in wanted)
+            wanted = set(phase["genres"]) | set(phase.get("also") or ())
+            # a change of genre on purpose ('hiphop then disco'); a record of a close genre
+            # borrowed while the phase's own ran out (below) is no change of genre
+            switching = bool(seq and wanted and seq[-1]["playlist"] not in wanted
+                             and not _related_genre(seq[-1], wanted))
             used = {t["track_id"] for t in seq}
             recent = {t["artist"] for t in seq[-ARTIST_GAP:]}
             free = [t for t in candidates
                     if t["track_id"] not in used and not (t["artist"] and t["artist"] in recent)]
             # the phase's own playlists while any are left: a big tempo jump inside the
-            # genre (echo or cut) beats a track from a genre nobody asked for
+            # genre (echo or cut) beats a track from a genre nobody asked for. But when
+            # nothing left inside can be mixed in from here (over 6 %), a record of a
+            # close genre (RELATED) that can, may compete: its own fit pays for that.
             inside = [t for t in free if t["playlist"] in wanted]
+            if inside and seq and not switching:
+                prev_bpm = work_bpm(seq[-1])
+                if not any(tempo_gap(prev_bpm, work_bpm(t)) <= 6 for t in inside):
+                    inside += [t for t in free if t["playlist"] not in wanted and _related_genre(t, wanted)
+                               and tempo_gap(prev_bpm, work_bpm(t)) <= 6]
             if inside:
                 free = inside
             # a track the listener keeps skipping does not open the set
@@ -1152,18 +1221,27 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                 liked = [t for t in free if learned[t["track_id"]] > DISLIKED]
                 if len(liked) >= OPENING_SLOTS:
                     free = liked
+            hard = bool(phase.get("hard"))
+            before = seq[-2] if len(seq) >= 2 else None
             options = []
             for t in free:
                 s = own[t["track_id"]]
                 if seq:
-                    s += mix_score(seq[-1], t, learner, switching)
+                    s += mix_score(seq[-1], t, learner, switching, before, hard)
                 options.append((s, t))
             if not options:
-                finished.append((score, seq, elapsed))
+                finished.append((score, seq, elapsed, last_index))
                 continue
             options.sort(key=lambda o: o[0], reverse=True)
+            if seq:
+                # the best candidates are asked how the transition would really go: a
+                # pair that cannot be beat-matched loses against one that can
+                prev_phase = event["phases"][last_index]
+                checked = [(s - (0.0 if _pair_technique(pairs, seq[-1], t, prev_phase) in BEAT_MATCHED
+                                 else UNMATCHED), t) for s, t in options[:PAIR_CHECK]]
+                options = sorted(checked, key=lambda o: o[0], reverse=True) + options[PAIR_CHECK:]
             for s, t in options[:EXPAND]:
-                grown.append((score + s, seq + [t], elapsed + playable_seconds(t, event["phases"][index])))
+                grown.append((score + s, seq + [t], elapsed + _seconds(pairs, t, phase), index))
         # judge beams by average step score so longer sequences are not favoured just for length
         grown.sort(key=lambda b: b[0] / max(1, len(b[1])), reverse=True)
         beams = grown[:BEAM_WIDTH]
