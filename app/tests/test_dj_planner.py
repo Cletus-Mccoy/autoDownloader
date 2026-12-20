@@ -680,13 +680,17 @@ def test_x_then_y_plays_x_first_then_y():
 
     pool = _real_pool()
     event, tracks = _evening(pool, "hiphop then disco, 60 min")
-    half = len(tracks) // 2
+    # split by time, not by count: hip hop tracks play shorter (rulebook.PLAY_SCALE), so the
+    # hip hop half holds more of them
+    first = [t for t in tracks if t["set_time"] < 30 * 60]
+    second = [t for t in tracks if t["set_time"] >= 30 * 60]
+    half = len(first)
     # the hiphop phases' own playlist or their `also` (lo-fi hip-hop): a lo-fi record that mixes
     # in key is a better next record than a hiphop one that clashes
     hiphop = ("Hiphop RnB Rap", "lo-fi hip-hop downtempo and chillout Ish")
-    assert sum(t["playlist"] in hiphop for t in tracks[:half]) >= half - 1      # was 0 of 13
-    assert sum(t["playlist"] == "Hiphop RnB Rap" for t in tracks[:half]) >= half // 2
-    assert sum(t["playlist"] == "Disco funky jazzy groove house" for t in tracks[half:]) >= len(tracks) - half - 1
+    assert sum(t["playlist"] in hiphop for t in first) >= half - 1      # was 0 of 13
+    assert sum(t["playlist"] == "Hiphop RnB Rap" for t in first) >= half // 2
+    assert sum(t["playlist"] == "Disco funky jazzy groove house" for t in second) >= len(second) - 1
     assert {t["playlist"] for t in tracks} <= {"Hiphop RnB Rap", "Disco funky jazzy groove house",
                                                "lo-fi hip-hop downtempo and chillout Ish"}
 

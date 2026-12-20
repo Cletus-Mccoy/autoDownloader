@@ -224,7 +224,7 @@ def test_a_tempo_jump_gets_an_echo_throw_not_a_bare_cut():
 def test_hip_hop_scratches_now_and_then_and_cuts_into_other_tempos():
     out, inc = _t(1, bpm=92.0, playlist="Hiphop RnB Rap"), _t(2, bpm=93.0, camelot="9A", playlist="Hiphop RnB Rap")
     plain = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
-    assert plain["technique"] == "bass_swap" and plain["bars"] == 8
+    assert plain["technique"] == "blend" and plain["bars"] == 4      # short, on the one (no rapper over rapper)
     accent = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.0))
     assert accent["technique"] == "scratch_in" and accent["tempo"] == 93.0 and "fx" in accent
     calm = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.0), phase_energy=0.2)
@@ -426,10 +426,12 @@ def test_a_bass_swap_out_of_a_bassless_outro_comes_early_or_becomes_a_blend():
     out = _t(1, duration=800.0, mix_out=0.5 + 120 * bar, last_beat=790.0, bar_energy=energy,
              phrases=[0.5 + 8 * k * bar for k in range(25)])
     inc = _intro_track(2, bpm=124.5, camelot="9A", intro_bars=40, quiet=0.7)
-    t = planner.choose_transition(out, inc, Loves("bass_swap", 0.9), explore_allowed=False, rng=Rng(0.99))
-    assert t["technique"] != "bass_swap" or t["fx"] == {"swap_at": 0.25}
-    plain = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
-    assert plain["technique"] != "bass_swap" or plain.get("fx") == {"swap_at": 0.25}
+    # the floor is never without bass: the swap comes early, or the critic moved the
+    # whole swap before the outro (it then ends where the outro starts)
+    for t in (planner.choose_transition(out, inc, Loves("bass_swap", 0.9), explore_allowed=False, rng=Rng(0.99)),
+              planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))):
+        grooving = planner._window_level(out, t["start"], t["bars"]) >= planner.BASSLESS
+        assert t["technique"] != "bass_swap" or t.get("fx") == {"swap_at": 0.25} or grooving
 
 
 def test_bar_energy_lookup_follows_uneven_downbeats():
