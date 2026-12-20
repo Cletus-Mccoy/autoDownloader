@@ -44,6 +44,8 @@ const AUDIO_MAX = 0.04;        // the audio-based phase correction stays within 
 const AUDIO_DEAD = 0.004;      // a heard offset below this is left alone (key lock off sits at 0-3 ms)
 const AUDIO_GAIN = 0.7;        // share of a heard offset one correction step takes
 const AUDIO_STEP_MAX = 0.006;  // the largest correction step (s) once the incoming deck can be heard
+const LAG_STEP = 0.5;          // seconds between two measurements of how late the outgoing deck's beats sound
+const LAG_MAX = 0.03;          // knob changes move at most this far (s) to land on the heard beat
 const AUDIO_BARS = 4;          // bars into the mix after which the correction holds still
 const MOVE_ENTRY_BARS = 8;      // a re-plan during the pre-roll moves the running incoming deck's entry at most this many bars
 
@@ -179,6 +181,36 @@ function heardOffset(a, b, beats, maxShift) {
     return { shift: near.reduce((x, y) => x + y, 0) / near.length, votes: votes.length, median: med };
 }
 
+/** Where the kicks start in a recording against the frames `beats` say: per
+ * beat the strongest onset within +-maxShift, then back from it to the first
+ * sample above a quarter of that kick's peak and twice what plays under it
+ * (the attack, not the energy rise).
+ * Returns the samples each beat's kick starts after its frame (one vote per
+ * beat with a clear kick), or null for fewer than 3. */
+function kickStarts(rec, beats, maxShift) {
+    const E = onsetEnvelope(rec.l, rec.r), hop = E.hop, n = E.env.length, w = Math.ceil(maxShift / hop);
+    const sorted = Array.from(E.env).sort((x, y) => x - y), typical = sorted[Math.floor(sorted.length * 0.9)] || 0;
+    const votes = [];
+    for (const f of beats) {
+        const c = Math.round(f / hop);
+        if (c - w < 1 || c + w >= n) continue;
+        let bi = -1, bv = 0;
+        for (let i = c - w; i <= c + w; i++) if (E.env[i] > bv) { bv = E.env[i]; bi = i; }
+        if (bi < 0 || !(bv > 1e-9) || bv < 3 * typical) continue;
+        // the rise peaks when the 256-sample window's newest part holds the attack: look from a window before to a window after
+        const lo = Math.max(0, bi * hop - 256), hi = Math.min(rec.l.length, bi * hop + 512);
+        let pk = 0, floor = 0;
+        for (let k = lo; k < hi; k++) pk = Math.max(pk, Math.abs(rec.l[k] + rec.r[k]));
+        for (let k = Math.max(0, lo - 256); k < lo; k++) floor = Math.max(floor, Math.abs(rec.l[k] + rec.r[k]));   // what plays under it
+        const thr = Math.max(0.25 * pk, 2 * floor);
+        if (thr >= pk) continue;
+        let k = lo;
+        while (k < hi && Math.abs(rec.l[k] + rec.r[k]) < thr) k++;
+        votes.push(k - f);
+    }
+    return votes.length >= 3 ? votes : null;
+}
+
 class Deck {
     constructor(ctx, master, name, keyLock = true) {
         this.name = name;
@@ -220,6 +252,7 @@ class Deck {
         this.seeks = 0; this.lastBeat = null; this.lastLock = null; this.settleUntil = Infinity; this.rate = 1; this.drift = null;
         this.rateSince = 0;
         this.hist = [];            // [ctx time, smoothed position] of the last seconds, to find its beats in the recording
+        this.lag = 0; this.lagN = 0; this.lagNext = 0;   // s its beats sound after its clock says (knob changes follow)
     }
 
     /** Note where the deck is (once settled), to find its beats in its recording. */
@@ -239,6 +272,29 @@ class Deck {
         while (h[i][1] < pos) i++;
         const [t0, p0] = h[i - 1], [t1, p1] = h[i];
         return t0 + (pos - p0) * (t1 - t0) / (p1 - p0);
+    }
+
+    /** How late this deck's beats sound after its clock puts them (the media
+     * pipeline, ~5-10 ms): its kicks in its recording against its beats, a
+     * trimmed mean per measurement, smoothed. Knob changes timed on its clock
+     * add it, so a cut or chop swaps on the heard beat. */
+    measureLag(t, sr) {
+        const h = this.hist;
+        if (!this.ring || !this.grid || h.length < 2 || t < this.lagNext) return;
+        this.lagNext = t + LAG_STEP;
+        const search = Math.round(HEAR_SEARCH * sr), last = h[h.length - 1][0];
+        const f0 = Math.max(this.ring.start, Math.round(Math.max(h[0][0], last - HEAR_WINDOW) * sr) - search);
+        const f1 = Math.min(this.ring.end, Math.round(last * sr) + search);
+        if (f1 - f0 < 0.8 * sr) return;
+        const beats = [];
+        for (const b of this.grid.beats) { const tb = this.timeAt(b); if (Number.isFinite(tb)) beats.push(Math.round(tb * sr) - f0); }
+        const v = kickStarts(this.ring.read(f0, f1 - f0), beats, search);
+        if (!v) return;
+        v.sort((x, y) => x - y);
+        const med = v[v.length >> 1], near = v.filter(x => Math.abs(x - med) <= 0.01 * sr);
+        const x = C.clamp(near.reduce((a, b) => a + b, 0) / near.length / sr, -LAG_MAX, LAG_MAX);
+        this.lag = this.lagN ? this.lag + 0.3 * (x - this.lag) : x;
+        this.lagN++;
     }
 
     /** Load a plan entry (track + its grid) without playing it. */
@@ -516,6 +572,7 @@ class DJEngine {
         const posA = cur.pos(t);
         if (cur.el.paused || !cur.started) { this.state(); return; }
         cur.remember(t);
+        cur.measureLag(t, this.ctx.sampleRate);
 
         // Tempo of the outgoing deck, changed once per beat: drift back to its
         // own tempo after the last mix, then glide into the next mix's tempo.
@@ -562,7 +619,9 @@ class DJEngine {
             this.played.push(nxt.entry.track_id);
             this.emit('track_start', { track_id: nxt.entry.track_id, position: nxt.pos(t) });
         }
-        if (this.inTransition && (tw.rescue ? t >= tw.rescue.cutAt + 0.02 : posA >= tw.endOut - 0.005)) this.finishTransition(t);
+        // the mix ends on its last beat as heard (knob changes follow the deck's lag too)
+        const heardEnd = tw.endOut - 0.005 + (cur.lagN >= 3 ? cur.lag * cur.rate : 0);
+        if (this.inTransition && (tw.rescue ? t >= tw.rescue.cutAt + 0.02 : posA >= heardEnd)) this.finishTransition(t);
         this.state();
     }
 
@@ -790,7 +849,7 @@ class DJEngine {
         const decks = { out: cur, in: nxt };
         while (tw.scheduled < tw.points.length) {
             const p = tw.points[tw.scheduled];
-            const at = t + (p.pos - posA) / cur.rate
+            const at = t + (p.pos - posA) / cur.rate + (cur.lagN >= 3 ? cur.lag : 0);   // on the beat as it sounds
             if (at > t + LOOKAHEAD) break;
             const when = Math.max(at, t + 0.005);           // a missed point (busy tab) happens now
             for (const ev of C.automationEvents(tw.curves, p, tw.scheduled)) {
@@ -1038,4 +1097,5 @@ class DJEngine {
 root.DJEngine = DJEngine;
 DJEngine.loopShift = loopShift;     // for the loops test page
 DJEngine.heardOffset = heardOffset;
+DJEngine.kickStarts = kickStarts;
 })(typeof window !== 'undefined' ? window : globalThis);

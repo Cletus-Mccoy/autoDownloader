@@ -8,7 +8,7 @@
      fader, so the silent incoming deck is heard too, and the click onsets of
      both decks are compared during the mix: that is the beat alignment as it
      comes out of the audio graph, not the engine's own estimate.
-     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream, Skip while the incoming deck pre-rolls,
+     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream, Skip while the incoming deck pre-rolls, an 8-bar chop,
      then two mixes whose grid breaks halfway (the safety net takes over): about two minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
@@ -282,6 +282,93 @@ async function skipDuringPreroll() {
     await ctx.close();
 }
 
+/** Chop (fast mixing for hard techno): 8 bars, key lock off. The faders swap
+ *  hard, a bar each for the first half, half a bar each after. Each deck is
+ *  recorded after its fader with a quiet tone under its kicks, so a fader
+ *  edge shows as the tone starting or stopping: every edge must land on a
+ *  kick of the outgoing deck (its beat), the two decks must never sound at
+ *  once, and the incoming deck keeps the last downbeat. */
+async function chopMix() {
+    const tag = 'chop';
+    const A = clickTrack(124, 0.3, 50, 22050, 2500, 330), B = clickTrack(120, 0.5, 50, 22050, 2500, 523);
+    const grid = (t, bpm) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 50, replay_gain: -3 });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const plan = { plan_id: 'test7', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[5], transition: { bars: 8, technique: 'chop', tempo: 122 } },
+        { track_id: 2, bpm: 120, play_from: gB.downbeats[2], mix_out: gB.downbeats[20], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx;
+    // A after its fader, B after its fader, A before its fader (its kicks = the beat)
+    const merger = ctx.createChannelMerger(3), proc = ctx.createScriptProcessor(1024, 3, 3), sink = ctx.createGain();
+    sink.gain.value = 0;
+    engine.decks[0].fader.connect(merger, 0, 0); engine.decks[1].fader.connect(merger, 0, 1); engine.decks[0].trim.connect(merger, 0, 2);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const chunks = [];
+    proc.onaudioprocess = e => chunks.push({ t0: e.playbackTime, ch: [0, 1, 2].map(c => e.inputBuffer.getChannelData(c).slice()) });
+    await engine.start(plan);
+    const t0 = performance.now();
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 40000) await new Promise(r => setTimeout(r, 50));
+    await new Promise(r => setTimeout(r, 1000));
+    proc.onaudioprocess = null;
+    const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '') + (e.value ? '=' + e.value : '')).join(' ');
+    log(`${tag}: events: ${types}`);
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te && ts.technique === 'chop' && ts.bars === 8, `${tag}: an 8-bar chop ran (${types})`);
+    ok(!events.some(e => e.type === 'error') && !engine.lastRescue, `${tag}: no rescue`);
+    if (!(ts && te)) { engine.stop(); await ctx.close(); return; }
+    // flatten, times by sample count (resync on a real gap)
+    const sr = ctx.sampleRate, len = chunks.reduce((n, c) => n + c.ch[0].length, 0);
+    const ch = [0, 1, 2].map(() => new Float32Array(len)), tt = new Float64Array(len);
+    let o = 0, clk = chunks[0].t0;
+    for (const c of chunks) {
+        if (Math.abs(c.t0 - clk) > 0.01) clk = c.t0;
+        for (let i = 0; i < 3; i++) ch[i].set(c.ch[i], o);
+        for (let k = 0; k < c.ch[0].length; k++) tt[o + k] = clk + k / sr;
+        o += c.ch[0].length; clk += c.ch[0].length / sr;
+    }
+    // fader edges: the tone (or a kick) starts after a gap of over 5 ms, or stops before one
+    const edges = c => {
+        const out = []; let last = -1;
+        for (let i = 0; i < len; i++) {
+            if (Math.abs(ch[c][i]) <= 0.01) continue;
+            if (last < 0 || tt[i] - tt[last] > 0.005) { if (last >= 0) out.push(['off', tt[last]]); out.push(['on', tt[i]]); }
+            last = i;
+        }
+        if (last >= 0 && tt[len - 1] - tt[last] > 0.005) out.push(['off', tt[last]]);
+        return out;
+    };
+    const from = ts.t - 0.3, to = te.t + 0.3;            // the recorder runs a buffer or two off the context clock
+    const eA = edges(0).filter(([, t]) => t > from && t < to), eB = edges(1).filter(([, t]) => t > from && t < to);
+    const kicks = onsets(ch[2], tt).filter(t => t > from - 0.5 && t < to + 0.5);
+    const near = t => kicks.reduce((b, k) => (Math.abs(k - t) < Math.abs(b) ? k - t : b), Infinity);
+    const offs = eA.concat(eB).map(([, t]) => near(t)), worst = Math.max(...offs.map(Math.abs));
+    log(`${tag}: fader edges A ${eA.length}, B ${eB.length}; edge to the nearest outgoing kick worst ${(worst * 1000).toFixed(1)} ms, each (ms, A then B) ${offs.map(x => (x * 1000).toFixed(1)).join(',')}; B ${eB.map(([k, t]) => k + '@' + (t - ts.t).toFixed(2)).join(' ')}`);
+    // 8 bars: B on at 0, off 1, on 2, off 3, on 4, then every half bar: 13 edges
+    ok(eB.length >= 12 && eA.length >= 12, `${tag}: the faders swap (A ${eA.length}, B ${eB.length} edges)`);
+    ok(worst < 0.005, `${tag}: every swap lands on the beat (worst ${(worst * 1000).toFixed(1)} ms off a kick)`);
+    // never both at once: time both decks sound in the mix
+    let both = 0;
+    const onAt = (c, i, w) => { for (let k = Math.max(0, i - w); k <= Math.min(len - 1, i + w); k++) if (Math.abs(ch[c][k]) > 0.01) return true; return false; };
+    const w = Math.round(0.0016 * sr);                  // just over half a period of the lower tone: bridges its zero crossings
+    for (let i = 0; i < len; i += 8) if (tt[i] > ts.t && tt[i] < te.t - 0.01 && onAt(0, i, w) && onAt(1, i, w)) both += 8 / sr;
+    log(`${tag}: both decks sounding in the mix: ${(both * 1000).toFixed(1)} ms`);
+    // each of the 13 swaps counts ~3 ms (the bridging window either side): a fader left up would add half a bar or more
+    ok(both < 0.06, `${tag}: the faders are never both up (${(both * 1000).toFixed(1)} ms together, swaps included)`);
+    const lastB = eB[eB.length - 1], lastA = eA[eA.length - 1];
+    ok(lastB && lastB[0] === 'on' && lastA && lastA[0] === 'off' && lastB[1] >= lastA[1] - 0.005, `${tag}: the incoming deck keeps the last downbeat`);
+    ok(engine.cur.entry.track_id === 2 && Math.abs(engine.cur.params.fader.value - 1) < 1e-3, `${tag}: the set goes on with the incoming track at full level`);
+    engine.stop();
+    await ctx.close();
+}
+
 /** A new window (here: the mix moved later) must drop the knob changes the old
  *  one already put on the clock: a cut 1.5 s ahead must not fire anyway. */
 async function replanDropsScheduledKnobs() {
@@ -433,6 +520,7 @@ async function main() {
     await mix(false, true);
     await skipAndBroken();
     await skipDuringPreroll();
+    await chopMix();
     await replanDropsScheduledKnobs();
     await pauseHoldsTheSet();
     await rescueMix('early');

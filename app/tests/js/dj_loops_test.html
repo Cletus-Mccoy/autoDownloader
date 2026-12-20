@@ -312,6 +312,17 @@ function shiftUnits() {
     const quiet = new Float32Array(n), loud = new Float32Array(n), bt = [];
     for (let f = search; f < n - search; f += beatN) { bt.push(f); kick(loud, f, 0.5); }
     ok(ho({ l: loud, r: loud }, { l: quiet, r: quiet }, bt, search) === null, 'heardOffset: no kicks on one deck, no answer');
+    // kickStarts (how late a deck's beats sound, so knob changes land on the heard beat): the attack, to a millisecond
+    const ks = window.DJEngine.kickStarts;
+    ok(typeof ks === 'function', 'kickStarts exported for tests');
+    if (typeof ks !== 'function') return;
+    for (const lag of [0, 0.007, -0.004]) {
+        const len = n + 2 * search, a = new Float32Array(len), beats = [];
+        for (let f = search, i = 0; f < len - search; f += beatN, i++) { beats.push(f); kick(a, f + Math.round(lag * sr), i % 4 ? 0.3 : 0.6); }
+        const v = ks({ l: a, r: a }, beats, search), mean = v ? v.reduce((x, y) => x + y, 0) / v.length / sr : NaN;
+        log(`kickStarts: kicks ${ms(lag)} ms late -> ${v ? ms(mean) + ' ms over ' + v.length + ' beats' : 'null'}`);
+        ok(v && Math.abs(mean - lag) <= 0.001, `kickStarts finds kicks ${ms(lag)} ms late within 1 ms (${v ? ms(mean) : 'null'})`);
+    }
 }
 
 async function main() {
