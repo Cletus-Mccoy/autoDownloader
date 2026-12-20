@@ -124,11 +124,12 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
         { track_id: 2, bpm: 120, play_from: gB.downbeats[bFrom], mix_out: gB.downbeats[bFrom + 18], transition: null },
     ] };
     const events = [];
-    let atStart = null;
+    let atStart = null, atEnd = null;
     const engine = new window.DJEngine({
         emit: (type, f) => {
             events.push(Object.assign({ type, t: engine.ctx.currentTime }, f));
-            if (type === 'transition_start') atStart = { state: engine.tw.loop && engine.tw.loop.state, loop: engine.tw.loop, technique: engine.tw.technique };
+            if (type === 'transition_start') atStart = { state: engine.tw.loop && engine.tw.loop.state, loop: engine.tw.loop, technique: engine.tw.technique, audio: engine.audioOffset, corr: engine.tw.audioCorr };
+            if (type === 'transition_end') atEnd = { audio: engine.audioOffset, corr: engine.tw.audioCorr };
         },
         onState: () => {}, keyLock,
         loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
@@ -219,6 +220,8 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
     const median = abs[Math.floor(abs.length / 2)], p80 = abs[Math.floor(abs.length * 0.8)], worst = abs[abs.length - 1];
     const mean = errs.reduce((a, b) => a + b, 0) / Math.max(1, errs.length);
     log(`${tag}: loop kicks vs deck B: median ${ms(median)} ms, mean ${ms(mean)} ms, 80% ${ms(p80)} ms, worst ${ms(worst)} ms; all ${errs.map(e => Math.round(e * 1000)).join(',')}`);
+    const f = x => (x == null ? 'n/a' : ms(x) + ' ms');
+    log(`${tag}: engine's audio offset at the mix start ${f(atStart && atStart.audio)} (correction ${f(atStart && atStart.corr)}), at the end ${f(atEnd && atEnd.audio)} (correction ${f(atEnd && atEnd.corr)})`);
     if (keyLock) {
         ok(median < 0.02, `${tag}: loop kicks on deck B's: median ${ms(median)} ms`);
         ok(Math.abs(mean) < 0.015, `${tag}: no lasting offset (mean ${ms(mean)} ms)`);
@@ -287,6 +290,28 @@ function shiftUnits() {
         ok(Math.abs(s - lag) <= 0.003 * sr, `loopShift finds a ${ms(lag / sr)} ms lag within 3 ms (${ms(s / sr)} ms)`);
     }
     ok(shift(new Float32Array(sr), new Float32Array(sr), [1000, 20000], 3000) === 0, 'loopShift: no kicks, no shift');
+    // heardOffset (the engine's audio-based phase correction): deck B's kicks `lag` after deck A's, single hits
+    // moved up to +-12 ms like the stretch does, one stray hit 60 ms off; the answer is the lag, null without kicks on B
+    const ho = window.DJEngine.heardOffset;
+    ok(typeof ho === 'function', 'heardOffset exported for tests');
+    if (typeof ho !== 'function') return;
+    const search = Math.round(0.12 * sr), kick = (buf, s0, amp) => { for (let k = 0; k < sr * 0.08 && s0 + k < buf.length; k++) if (s0 + k >= 0) buf[s0 + k] += amp * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02)); };
+    const jitter = [0, 0.012, -0.012, 0, 0.006, -0.006, 0.06, 0];
+    for (const lag of [0, 0.015, -0.01, 0.03]) {
+        const len = n + 2 * search, a = new Float32Array(len), b = new Float32Array(len), beats = [];
+        let i = 0;
+        for (let f = search; f < len - search; f += beatN, i++) {
+            beats.push(f);
+            kick(a, f, i % 4 ? 0.3 : 0.6);
+            kick(b, f + Math.round((lag + jitter[i % jitter.length]) * sr), i % 4 ? 0.3 : 0.6);
+        }
+        const m = ho({ l: a, r: a }, { l: b, r: b }, beats, search);
+        log(`heardOffset: B ${ms(lag)} ms late -> ${m ? ms(m.shift / sr) + ' ms from ' + m.votes + ' beats' : 'null'}`);
+        ok(m && Math.abs(m.shift / sr - lag) <= 0.003, `heardOffset finds a ${ms(lag)} ms lag within 3 ms (${m ? ms(m.shift / sr) : 'null'})`);
+    }
+    const quiet = new Float32Array(n), loud = new Float32Array(n), bt = [];
+    for (let f = search; f < n - search; f += beatN) { bt.push(f); kick(loud, f, 0.5); }
+    ok(ho({ l: loud, r: loud }, { l: quiet, r: quiet }, bt, search) === null, 'heardOffset: no kicks on one deck, no answer');
 }
 
 async function main() {

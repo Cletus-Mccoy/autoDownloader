@@ -96,10 +96,11 @@ async function mix(keyLock, holes = false) {
         for (let i = 0; i < a.length; i++) { rec[0].push(a[i]); rec[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
     };
     await engine.start(plan);
-    const t0 = performance.now(), rates = [];
+    const t0 = performance.now(), rates = [], audio = [];
     while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 30000) {
         await new Promise(r => setTimeout(r, 50));
         if (engine.inTransition) rates.push(engine.nxt.rate);
+        if (engine.tw && engine.nxt.started) audio.push([engine.inTransition, engine.audioOffset, engine.tw.audioCorr, engine.cur.pos(ctx.currentTime), engine.lastPhaseError, engine.nxt.rate, ctx.currentTime]);
     }
     await new Promise(r => setTimeout(r, 500));
     const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '')).join(' ');
@@ -138,6 +139,14 @@ async function mix(keyLock, holes = false) {
     log(`${tag}: tempo during the mix: out ${tempo(oa).toFixed(2)}, in ${tempo(ob).toFixed(2)} bpm (planned 122)`);
     ok(Math.abs(tempo(oa) - 122) < 1, `outgoing deck at 122 bpm (${tempo(oa).toFixed(2)})`);
     ok(Math.abs(tempo(ob) - 122) < 1, `incoming deck at 122 bpm (${tempo(ob).toFixed(2)})`);
+    // the engine's audio-based correction (heard offset between the decks' kicks, from its own recordings)
+    const atMix = audio.find(a => a[0]) || [], last = audio[audio.length - 1] || [];
+    const f = x => (x == null ? 'n/a' : (x * 1000).toFixed(1) + ' ms');
+    // a trace, every ~0.25 s from the pre-roll: s to the mix, offset, correction (ms), lock error (ms), incoming rate vs 122/120 (%)
+    const trace = [];
+    for (const a of audio) if (!trace.length || a[6] - trace[trace.length - 1][6] >= 0.25) trace.push(a);
+    log(`${tag}: trace ` + trace.map(a => `${(a[6] - ts.t).toFixed(2)}:${a[1] == null ? '-' : (a[1] * 1000).toFixed(1)}/${(a[2] * 1000).toFixed(1)}/${a[4] == null ? '-' : (a[4] * 1000).toFixed(1)}/${((a[5] / (122 / 120) - 1) * 100).toFixed(2)}`).join(' '));
+    log(`${tag}: engine's audio offset at the mix start ${f(atMix[1])} (correction ${f(atMix[2])}), at the end ${f(last[1])} (correction ${f(last[2])}), mean offset heard here ${(mean * 1000).toFixed(1)} ms`);
     const pl = engine.phaseLog.map(p => Math.abs(p[1]));
     log(`engine's own phase estimate: worst ${(Math.max(...pl) * 1000).toFixed(1)} ms over ${pl.length} ticks`);
     // The incoming rate stays near 122/120 (no frozen or wobbling rate), sampled during the mix.
