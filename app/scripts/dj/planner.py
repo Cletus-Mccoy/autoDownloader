@@ -927,8 +927,8 @@ def energy_weight(target):
 
 def fit_score(track, phase, prefs=None):
     """How well a track suits a phase on its own: playlist (`also` playlists count
-    a little), energy, BPM range, plus a bounded nudge from earlier evenings like
-    this one (pref_score)."""
+    a little), energy, BPM range and a pull to its middle (TEMPO_PULL), plus a
+    bounded nudge from earlier evenings like this one (pref_score)."""
     score = pref_score(track, prefs)
     if phase["genres"]:
         score += 1.0 if track["playlist"] in phase["genres"] else \
@@ -944,31 +944,95 @@ def fit_score(track, phase, prefs=None):
     bpm = work_bpm(track)
     if not (lo <= bpm <= hi or lo <= bpm * 2 <= hi or lo <= bpm / 2 <= hi):
         score -= 0.8
+    # the tempo rides with the phases (the bands sit at the phase's energy): a pull to
+    # the band's middle, so a set walks its tempo up into the peak instead of drifting
+    if hi > lo and bpm:
+        centre = (lo + hi) / 2
+        score -= TEMPO_PULL * min(abs(bpm * k - centre) / centre * 100 for k in (0.5, 1.0, 2.0))
     return score
+
+
+TEMPO_PULL = 0.03     # fit lost per % a track's tempo is away from the middle of the phase's band
 
 
 PAIR_BONUS = 2.0      # a clearly liked a -> b (learner pair score ~0.5) is worth about +1 when b follows a
 
+# How a DJ picks the next record (the set as a path, not a list of good tracks):
+# - tempo moves in small steps: up to ~2-3 % a record, riding the tempo up or
+#   down over several records; a jump past 6 % cannot be beat-matched at all.
+# - harmonic moves: same key, one step round the Camelot wheel, or the relative
+#   major/minor; a whole step up (+2) costs a little, so it stays a rare energy lift;
+#   anything else clashes.
+# - the next record is one the transition can beat-match (choose_transition is
+#   asked for the best candidates: it is what the transition will really be).
+# (tempo step %, score), linear in between
+TEMPO_STEPS = ((0.0, 0.9), (1.0, 0.8), (2.0, 0.6), (3.0, 0.35), (4.5, -0.3), (6.0, -0.9))
+HARD_STEADY = 1.5     # a hard phase keeps the tempo steady: a step up to this % gains, ...
+HARD_SHIFT = 3.0      # ... one over this costs extra (hard techno moves its tempo in small steps)
+ZIGZAG = 1.5          # two steps of at least this % in opposite directions: the tempo wobbles
+ZIGZAG_COST = 0.35
 
-def mix_score(prev, track, learner, switching=False):
-    """How well `track` follows `prev`: tempo, key, grid confidence, what the learner
-    has seen of exactly this order (prev -> track; the reverse is another pair).
-    Big tempo jumps cost more the bigger they are, so a closer track wins; except
-    where the set changes genre on purpose (`switching`: 'hiphop then disco'),
-    where the jump is the change and a detour through a third genre is worse."""
+
+def tempo_step_score(gap, switching=False, hard=False):
+    """What a tempo step of `gap` % between two records is worth: small steps
+    gain, a step past 3 % costs, past 6 % (no beat match possible) much more,
+    growing with the gap; except where the set changes genre on purpose
+    (`switching`: 'hiphop then disco'), where the jump is the change."""
+    score = None
+    for (g0, s0), (g1, s1) in zip(TEMPO_STEPS, TEMPO_STEPS[1:]):
+        if gap <= g1:
+            score = s0 + (s1 - s0) * (max(gap, g0) - g0) / (g1 - g0)
+            break
+    if score is None:       # past 6 %: no beat match possible, a step down
+        score = -1.0 if switching else -1.5 - 0.08 * (gap - 6) - (4.0 if gap > 25 else 0.0)
+    if hard:
+        score += 0.2 if gap <= HARD_STEADY else -0.3 if gap > HARD_SHIFT else 0.0
+    return score
+
+
+def harmonic_score(a, b):
+    """Camelot move from key `a` to key `b`: same key, +-1 on the wheel and the
+    relative major/minor gain; a diagonal move (+-1 and the other letter) and
+    the whole step (+2, the 'energy boost') cost a little (the transition treats
+    them as a clash and blends less); anything else is a clash. Unknown keys: 0."""
+    if not a or not b:
+        return 0.0
+    try:
+        na, la, nb, lb = int(a[:-1]), a[-1], int(b[:-1]), b[-1]
+    except (TypeError, ValueError):
+        return 0.0
+    step = (nb - na) % 12
+    if step == 0:
+        return 0.45 if la == lb else 0.35
+    if step in (1, 11):
+        return 0.4 if la == lb else -0.2
+    if step == 2 and la == lb:
+        return -0.2
+    return -1.2
+
+
+def _signed_step(a, b):
+    """Signed tempo step a -> b in % at the octave tempo_gap mixes them at."""
+    ta, tb = work_bpm(a), work_bpm(b)
+    if not ta or not tb:
+        return 0.0
+    tb = min((tb * k for k in (0.5, 1.0, 2.0)), key=lambda x: abs(x - ta))
+    return (tb - ta) / ta * 100
+
+
+def mix_score(prev, track, learner, switching=False, before=None, hard=False):
+    """How well `track` follows `prev`: tempo step (tempo_step_score), key move
+    (harmonic_score), grid confidence, what the learner has seen of exactly
+    this order (prev -> track; the reverse is another pair). `before` (the
+    record before `prev`): the tempo should ride one way for a while, not
+    wobble up and down. `hard`: a hard phase keeps the tempo steady."""
     gap = tempo_gap(work_bpm(prev), work_bpm(track))
-    if gap <= 3:
-        score = 0.6
-    elif gap <= 6:
-        score = 0.2
-    elif gap <= 10:
-        score = -0.4
-    elif switching:
-        score = -1.0
-    else:
-        score = -1.0 - 0.06 * (gap - 10) - (4.0 if gap > 25 else 0.0)
-    if prev.get("camelot") and track.get("camelot"):
-        score += 0.4 if camelot_compatible(prev["camelot"], track["camelot"]) else -0.2
+    score = tempo_step_score(gap, switching, hard)
+    score += harmonic_score(prev.get("camelot"), track.get("camelot"))
+    if before is not None:
+        last, step = _signed_step(before, prev), _signed_step(prev, track)
+        if abs(last) >= ZIGZAG and abs(step) >= ZIGZAG and last * step < 0:
+            score -= ZIGZAG_COST
     pair = _call(learner, "pair_score", prev["track_id"], track["track_id"])
     score += PAIR_BONUS * pair if pair > 0 else pair
     conf = min(prev.get("downbeat_confidence") or 0, track.get("downbeat_confidence") or 0)
@@ -1003,7 +1067,7 @@ def _reachable(phase, candidates):
     return {**phase, "energy": min(max(asked, lo), hi), "energy_side": side, "energy_weight": energy_weight(asked)}
 
 
-RESERVE = 0.6         # what an earlier, calmer phase pays for taking one of the peak's hottest tracks
+RESERVE = 1.5         # what an earlier, calmer phase pays for taking one of the peak's hottest tracks
 LIKED_WEIGHT = 0.5    # a learned track score counts this much when positive ...
 DISLIKED_WEIGHT = 1.25  # ... and this much when negative: three early skips must move a track
 DISLIKED = -0.5       # a track scored this low (or lower) does not open the set ...

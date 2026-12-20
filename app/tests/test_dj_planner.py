@@ -1204,3 +1204,22 @@ def test_a_hard_phase_chops_matched_tracks():
     t = planner.choose_transition(out, inc, explore_allowed=False, hard=True)
     assert t["technique"] in ("chop", "bass_swap", "cut") and t["bars"] <= 16
     assert planner.choose_transition(out, inc, explore_allowed=False, hard=True)["technique"] == "chop"
+
+
+# ── set flow: the order is a path a DJ can beat-match ────────────────────
+def test_tempo_steps_are_small_and_keys_move_round_the_wheel():
+    steps = [planner.tempo_step_score(g) for g in (0.5, 1.5, 2.5, 4, 5.5, 8, 15)]
+    assert steps == sorted(steps, reverse=True) and steps[2] > 0 > steps[3]
+    assert planner.tempo_step_score(15, switching=True) > planner.tempo_step_score(15)
+    # hard techno keeps its tempo steady: a small step gains more, a 4 % step costs more
+    assert planner.tempo_step_score(1, hard=True) > planner.tempo_step_score(1)
+    assert planner.tempo_step_score(4, hard=True) < planner.tempo_step_score(4)
+    h = planner.harmonic_score
+    assert h("8A", "8A") >= h("8A", "9A") == h("8A", "7A") > h("8A", "8B") > 0
+    assert 0 > h("8A", "10A") == h("8A", "9B") > h("8A", "3A")       # boost / diagonal: a little, a clash: much
+    assert h(None, "8A") == 0 and h("3A", "11A") < -1                 # 127 bpm 3A -> 121 bpm 11A: never again
+    # the tempo rides one way; a wobble up and down costs
+    a, b = _t(1, bpm=124.0), _t(2, bpm=127.0)
+    up, down = _t(3, bpm=130.0), _t(4, bpm=124.0)
+    n = planner.NeutralLearner()
+    assert planner.mix_score(b, up, n, before=a) > planner.mix_score(b, down, n, before=a)
