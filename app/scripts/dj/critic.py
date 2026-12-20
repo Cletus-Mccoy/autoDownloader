@@ -59,6 +59,10 @@ PHRASE_NEAR = 0.1           # ... one bar or half a phrase off
 VOCAL_BAR = 0.15            # per bar of vocal over vocal past the first (vocal styles)
 VOCAL_MAX = 0.75
 VOCAL_STYLES = ("hiphop", "pop", "funk_soul", "reggae", "latin_club", "afro")
+PHRASE_32 = 0.05            # the mix starts on the outgoing's 32-bar count
+PHRASE_16 = 0.03            # ... on its 16-bar count
+STRETCH_GAP = 5.0           # beat-matched over a tempo gap past this %:
+STRETCH = 0.2               # ... costs this much
 UNEVEN_BARS = 0.3           # per deck with uneven bars around the mix
 
 EQ_MOVES = ("bass_swap", "loop_bass", "filter", "chop")     # one bassline at a time
@@ -245,6 +249,20 @@ def critique(out, inc, technique, bars, start, entry, swap_at=0.5, style=None):
         else:
             score += DROP_ON_ONE + SECTION_END
             notes.append("breakdown into breakdown: no beat to match")
+    # a start on the outgoing's 16/32-bar count (from its first drop), where DJs place cues
+    if overlap and technique not in BREAKDOWN_MOVES and so["rises"]:
+        count = (ko - so["rises"][0]) % 32
+        if count == 0:
+            score += PHRASE_32
+            notes.append("starts on the outgoing's 32-bar count")
+        elif count == 16:
+            score += PHRASE_16
+    # a beat-matched mix over a tempo gap past 5%: the stretch is heard (real DJs rarely do it)
+    if technique not in rulebook.NO_GRID and out.get("bpm") and inc.get("bpm"):
+        gap = abs(float(inc["bpm"]) - float(out["bpm"])) / float(out["bpm"]) * 100
+        if gap > STRETCH_GAP:
+            score -= STRETCH
+            notes.append(f"tempo stretched {gap:.1f}% under the mix")
     # phrasing: the sections of both decks around the mix fall on the mix's 8-bar grid
     if overlap and technique not in BREAKDOWN_MOVES:
         for name, marks, k0, lo, hi in (

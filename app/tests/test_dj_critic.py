@@ -169,3 +169,32 @@ def test_hip_hop_tracks_play_their_best_part_not_the_whole_song():
     techno = _track(1, e, bpm=90.0, playlist="Techno", mix_out=190 * 240 / 90, intro_end=8 * 240 / 90)
     assert planner.mix_points(hiphop, {"energy": 0.8})[1] < planner.mix_points(techno, {"energy": 0.8})[1]
     assert rulebook.moves("hiphop", rulebook.Situation())[0] == ("blend", 4)
+
+
+def test_a_stretched_beat_match_is_faulted_and_32_bar_starts_preferred():
+    out, inc = _track(1, _techno_out()), _track(2, _with_intro(8), bpm=136.0)
+    _, notes = critic.critique(out, inc, "bass_swap", 8, 176 * BAR, 0.0)
+    assert any("stretched" in n for n in notes)
+    _, notes = critic.critique(out, _track(2, _with_intro(8)), "bass_swap", 8, 112 * BAR, 0.0)
+    assert any("32-bar count" in n for n in notes)            # bar 112 = 3 x 32 after the drop at 16
+
+
+def test_never_the_same_move_three_times_in_a_row():
+    out = _track(1, _techno_out((144, 160)))
+    inc = _track(2, _with_intro(16), camelot="9A")
+    first = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.0), mix_out=144 * BAR,
+                                      play_from=0.0)
+    assert first["technique"] == "drop_in"
+    third = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.0), mix_out=144 * BAR,
+                                      play_from=0.0, recent=("drop_in", "drop_in"))
+    assert third["technique"] != "drop_in"
+
+
+def test_the_order_search_pays_for_what_the_critic_still_faults():
+    cache = {}
+    out, inc = _track(1, _techno_out()), _track(2, _with_intro(16), camelot="9A")
+    phase = {"name": "peak", "energy": 0.8}
+    technique, verdict = planner._pair_choice(cache, out, inc, phase)
+    cost = planner._pair_cost(cache, out, inc, phase)
+    assert cost == (0.0 if technique in planner.SMOOTH else planner.UNMATCHED) \
+        + planner.PAIR_CRITIC * max(0.0, -verdict)

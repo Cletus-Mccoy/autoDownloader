@@ -148,7 +148,7 @@ DEFAULT_SEGUE = (4.0, 1.0)
 
 # A club style whose tracks a DJ plays shorter than the phase's play target: hip hop
 # DJs play a track's best verse and hook (1-2 minutes at a party), not the whole song.
-PLAY_SCALE = {"hiphop": 0.6}
+PLAY_SCALE = {"hiphop": 0.45}
 
 
 def play_scale(style):
