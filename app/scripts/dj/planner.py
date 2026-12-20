@@ -818,6 +818,8 @@ def load_pool(library_db, store_path):
         if (r["mix_out"] or 0) - (r["mix_in"] or 0) < MIN_MIX_SECONDS:
             continue        # skits and intros: nothing to mix
         playlist = m["playlist"] or (m["relpath"].split("/")[0] if "/" in m["relpath"] else "")
+        if rulebook.is_dj_mix(m["title"], playlist, r["duration"], m["relpath"]):
+            continue        # a recorded DJ set or mixtape: never one "track" in a set
         track = {**dict(r), "title": m["title"], "artist": m["artist"], "playlist": playlist}
         track["phrases"] = json.loads(r["phrases"]) if r["phrases"] else []
         track["bar_energy"] = json.loads(track.pop("bar_energy_json")) if r["bar_energy_json"] else []

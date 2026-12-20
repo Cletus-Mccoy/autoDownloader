@@ -254,6 +254,32 @@ def same_work(title_a, title_b):
     return bool(a) and len(a) >= 6 and a == b
 
 
+# ── whole DJ sets are not tracks ────────────────────────────────────────
+# A recorded DJ set or mixtape in the library (the folder "Setjes in de mix": a 2-hour
+# Awakenings set, a Thunderdome megamix, a 13-minute live set) must never be played
+# as one "track" inside a set. Left out of the pool by length, or by a name that says
+# it is a mix. "Original Mix" / "Extended Mix" are tracks: the words below never match them.
+MAX_POOL_TRACK_SECONDS = 20 * 60
+MIX_PLAYLIST_WORDS = ("setjes", "sets", "dj sets", "live sets", "liveset", "livesets", "mixes", "dj mixes",
+                      "mixtape", "mixtapes", "podcast", "podcasts", "radio show", "radio shows")
+MIX_TITLE_WORDS = ("liveset", "live set", "dj set", "djset", "mixtape", "megamix", "continuous mix", "mixed by",
+                   "mix by", "full set", "boiler room", "essential mix", "podcast", "radio show", "playlist")
+
+
+def is_dj_mix(title=None, playlist=None, duration=None, relpath=None):
+    """True for a recorded DJ set or mixtape: longer than MAX_POOL_TRACK_SECONDS, in a
+    playlist (or folder) named like a set collection, or titled like a set."""
+    if duration and float(duration) > MAX_POOL_TRACK_SECONDS:
+        return True
+    folder = str(relpath or "").split("/")[0] if "/" in str(relpath or "") else ""
+    for name in (playlist, folder):
+        text = _words(name)
+        if any(f" {w} " in text for w in MIX_PLAYLIST_WORDS):
+            return True
+    text = _words(title) + _words(str(relpath or "").rsplit("/", 1)[-1].rsplit(".", 1)[0])
+    return any(f" {w} " in text for w in MIX_TITLE_WORDS)
+
+
 def _words(name):
     text = str(name or "").lower().replace("_", " ")
     text = re.sub(r"hip[\s-]*hop", "hiphop", text)

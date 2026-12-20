@@ -450,3 +450,17 @@ def test_bar_energy_lookup_follows_uneven_downbeats():
     # without downbeats, or with a count that does not match, the bar grid is used
     plain = {"bar_seconds": bar, "mix_in": 0.0, "bar_energy": energy}
     assert rulebook.bar_index(plain, 60.0) == 30
+
+
+def test_recorded_sets_are_not_tracks():
+    """Rainer's set folder (2026-12-20) and the usual set names; real tracks with "mix" stay."""
+    assert rulebook.is_dj_mix(duration=rulebook.MAX_POOL_TRACK_SECONDS + 1)
+    assert rulebook.is_dj_mix("NA - Thunderdome_2017_25_years_mix_by_DJ_Promo", "Setjes in de mix", 3300)
+    assert rulebook.is_dj_mix("NA - Birthday_Mixtape", None, 600)
+    assert rulebook.is_dj_mix("NA - House_Rally_Playlist", None, 600)
+    assert rulebook.is_dj_mix("Brutalismus 3000 - GOODBYE SALO REWORKED LIVESET", None, 773)
+    assert rulebook.is_dj_mix("x", None, 300, relpath="Setjes_in_de_mix/x.mp3")
+    for title in ("Chained to a Dead Camel (Original Mix)", "Samba De Bochum Extended Mix", "Set It Off",
+                  "Live Forever", "Mixed Emotions", "Club Mix"):
+        assert not rulebook.is_dj_mix(title, "Techno", 480), title
+    assert not rulebook.is_dj_mix("Song", "Set rock", 240)
