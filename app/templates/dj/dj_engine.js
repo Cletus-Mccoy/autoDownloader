@@ -967,11 +967,19 @@ class DJEngine {
         }
     }
 
+    /** The incoming deck's rate at the mix tempo as the transition ends (no
+     * lock nudge in it); its current rate when the window cannot say. */
+    mixRate(t) {
+        const tw = this.tw, inn = this.nxt, posA = this.cur.pos(t);
+        const r = tw && tw.baseIn && Number.isFinite(posA) ? tw.baseIn(posA) : NaN;
+        return Number.isFinite(r) && r > 0.5 && r < 2 ? r : inn.rate;
+    }
+
     /** The outgoing deck is done: stop it, the incoming one becomes the
      * current deck and starts drifting back to its own tempo. */
     finishTransition(t) {
         const out = this.cur, inn = this.nxt, tw = this.tw;
-        const posB = inn.pos(t);
+        const posB = inn.pos(t), mixRate = this.mixRate(t);
         this.emit('transition_end', { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, position: posB });
         this.emit('track_end', { track_id: out.entry.track_id, position: out.pos(t) });
         this.lastTransition = { track_id: out.entry.track_id, next_track_id: inn.entry.track_id, technique: tw.technique, bars: tw.bars, rescued: !!tw.rescue,
@@ -982,7 +990,10 @@ class DJEngine {
         out.feedback.gain.setTargetAtTime(0, t + 4 * tw.curves.echoDelay, 0.5);
         out.setKnobs({ fader: 0 }, t + 0.01);
         inn.setKnobs(C.DEFAULTS, t + 0.01);
-        inn.drift = { from: inn.rate, bar: C.beatPhase(inn.grid.downbeats, posB), bars: C.driftBarsFor(inn.rate) };
+        // drift back from the mix tempo, not from the lock's last nudge: a catch-up still running at the
+        // end (an FX drop, a cut) would otherwise carry on for the whole drift, beats ever earlier
+        inn.setRate(mixRate, t);
+        inn.drift = { from: mixRate, bar: C.beatPhase(inn.grid.downbeats, posB), bars: C.driftBarsFor(mixRate) };
         inn.lastBeat = null;
         this.cur = inn; this.nxt = out;
         out.clear();
