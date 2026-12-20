@@ -112,7 +112,7 @@ function scenesLibrary() {
     if (!D) return;
     ok(D.SCENES.length === 16, `16 scenes (${D.SCENES.length})`);
     ok(D.SCENES.some(s => s.soft) && D.SCENES.some(s => !s.soft), 'scenes are both soft (Flow) and hard (Upgraded only)');
-    ok(D.TRANSITIONS.length === 10 && D.TRANSITIONS[0] === 'Crossfade', `10 transitions, the first a crossfade (${D.TRANSITIONS.join(',')})`);
+    ok(D.TRANSITIONS.length === 21 && D.TRANSITIONS[0] === 'Crossfade', `21 transitions, the first a crossfade (${D.TRANSITIONS.join(',')})`);
     log(`scenes: ${D.SCENES.map(s => s.name + (s.soft ? '*' : '')).join(', ')} (* = soft)`);
 }
 
@@ -164,7 +164,7 @@ async function mixWithVisuals() {
         const tw = performance.now(), failed = vis.glx.warmAll();
         log(`warmAll: ${vis.glx.scenes.length} scenes compiled in ${(performance.now() - tw).toFixed(0)} ms, failed: [${failed.join(', ')}]`);
         ok(Array.isArray(failed) && failed.length === 0, `every scene shader compiles (failed: ${failed.join(', ')})`);
-        ok(vis.glx.scenes.length === 16 && vis.glx.transitions.length === 10, 'the renderer has 16 scenes and 10 transitions');
+        ok(vis.glx.scenes.length === 16 && vis.glx.transitions.length === 21, 'the renderer has 16 scenes and 21 transitions');
     }
 
     // What the director does: every transition it starts, and the state after each frame.

@@ -40,8 +40,11 @@ void main(){
   gl_FragColor = vec4(max(scene(p, uv), 0.0), 1.0);
 }`;
 
-/* soft: fits the calm Flow pool too. All of them play in Upgraded. */
-const SCENES = [
+/* soft: fits the calm Flow pool too. All of them play in Upgraded.
+ * energy (0..1, optional): the energy a scene suits best; the director leans on it.
+ * Scene packs (dj_scenes_*.js, loaded before this file) add more through
+ * window.DJScenePacks: arrays of the same { name, soft, energy, code } objects. */
+const BUILTIN = [
 { name: 'Plasma', soft: true, code: `
 vec3 scene(vec2 p, vec2 uv){
   float t = u_time*u_speed*(0.15 + 0.6*u_energy);
@@ -297,8 +300,12 @@ vec3 scene(vec2 p, vec2 uv){
   return c*(0.7 + 0.5*u_pulse);
 }` },
 ];
+const SCENES = BUILTIN.concat(...((root.DJScenePacks || []).map(p => (Array.isArray(p) ? p : (p && p.scenes) || []))))
+    .filter((s, i, all) => s && s.name && s.code && all.findIndex(x => x.name === s.name) === i);
 
-const TRANSITIONS = ['Crossfade', 'Dissolve', 'Clock wipe', 'Iris', 'Swirl', 'Pixel glitch', 'Zoom punch', 'Shutter', 'Ripple', 'Kaleido fold'];
+// Index 0 must stay the crossfade (Flow uses only that one); the order matches u_type in COMPOSITE.
+const TRANSITIONS = ['Crossfade', 'Dissolve', 'Clock wipe', 'Iris', 'Swirl', 'Pixel glitch', 'Zoom punch', 'Shutter', 'Ripple', 'Kaleido fold',
+    'Smear warp', 'Burn', 'Displace morph', 'Tile flip', 'Doorway', 'Liquid drip', 'Static burst', 'RGB slide', 'Spiral wipe', 'Zoom blur', 'Beat steps'];
 
 const COMPOSITE = `
 #ifdef GL_FRAGMENT_PRECISION_HIGH
@@ -308,47 +315,195 @@ precision mediump float;
 #endif
 uniform sampler2D u_a, u_b, u_prev;
 uniform vec2 u_res;
-uniform float u_prog, u_type, u_fb, u_zoom, u_rot, u_chroma, u_flash, u_time, u_seed, u_glitch, u_mirror;
+uniform float u_prog, u_type, u_fb, u_zoom, u_rot, u_chroma, u_flash, u_time, u_seed, u_glitch, u_mirror, u_beat, u_pulse;
+uniform float u_quad, u_kal, u_kaln, u_hue, u_huerot, u_bloom, u_vhs, u_edge, u_poster, u_grain, u_vig;
 mat2 rot(float a){ float c = cos(a), s = sin(a); return mat2(c, -s, s, c); }
 float hash(vec2 p){ p = fract(p*vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x*p.y); }
 float noise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f*f*(3.0 - 2.0*f);
   return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), f.x), f.y); }
 vec3 A(vec2 uv){ return texture2D(u_a, uv).rgb; }
 vec3 B(vec2 uv){ return texture2D(u_b, uv).rgb; }
+float luma(vec3 c){ return dot(c, vec3(0.299, 0.587, 0.114)); }
 vec2 aspect(){ return vec2(u_res.x/u_res.y, 1.0); }
+// TTYPE (0..20) is set per compiled program (#define in front), so a frame only runs its own transition.
 vec3 trans(vec2 uv){
   float t = u_prog;
   if (t <= 0.0) return A(uv);
   if (t >= 1.0) return B(uv);
   vec2 c = (uv - 0.5)*aspect();
-  if (u_type < 0.5) return mix(A(uv), B(uv), t);
-  if (u_type < 1.5){ float n = noise(uv*9.0 + u_seed*40.0)*0.7 + noise(uv*31.0)*0.3; return mix(A(uv), B(uv), smoothstep(t - 0.08, t + 0.08, 1.0 - n)); }
-  if (u_type < 2.5){ float a = fract(atan(c.y, c.x)/6.2831853 + 0.25 + u_seed); return mix(A(uv), B(uv), smoothstep(t + 0.01, t - 0.01, a)); }
-  if (u_type < 3.5){ float r = length(c); return mix(A(uv), B(uv), smoothstep(t*1.1 + 0.01, t*1.1 - 0.01, r)); }
-  if (u_type < 4.5){ float s = sin(t*3.1415927); vec2 ca = rot(t*6.0*(1.0 - length(c)))*c, cb = rot(-(1.0 - t)*6.0*(1.0 - length(c)))*c;
+#if TTYPE == 0
+  { return mix(A(uv), B(uv), t); }
+#elif TTYPE == 1
+  { float n = noise(uv*9.0 + u_seed*40.0)*0.7 + noise(uv*31.0)*0.3; return mix(A(uv), B(uv), smoothstep(t - 0.08, t + 0.08, 1.0 - n)); }
+#elif TTYPE == 2
+  { float a = fract(atan(c.y, c.x)/6.2831853 + 0.25 + u_seed); return mix(A(uv), B(uv), smoothstep(t + 0.01, t - 0.01, a)); }
+#elif TTYPE == 3
+  { float r = length(c); return mix(A(uv), B(uv), smoothstep(t*1.1 + 0.01, t*1.1 - 0.01, r)); }
+#elif TTYPE == 4
+  { float s = sin(t*3.1415927); vec2 ca = rot(t*6.0*(1.0 - length(c)))*c, cb = rot(-(1.0 - t)*6.0*(1.0 - length(c)))*c;
     vec2 ua = ca/aspect() + 0.5, ub = cb/aspect() + 0.5; return mix(A(mix(uv, ua, s)), B(mix(uv, ub, s)), t); }
-  if (u_type < 5.5){ float s = sin(t*3.1415927); float cells = mix(400.0, 18.0, s); vec2 q = (floor(uv*cells*aspect()) + 0.5)/(cells*aspect());
+#elif TTYPE == 5
+  { float s = sin(t*3.1415927); float cells = mix(400.0, 18.0, s); vec2 q = (floor(uv*cells*aspect()) + 0.5)/(cells*aspect());
     float row = hash(vec2(floor(uv.y*40.0), floor(t*20.0))); q.x += (row - 0.5)*0.15*s*step(0.7, row);
     return mix(A(q), B(q), step(hash(floor(q*30.0) + u_seed), t)); }
-  if (u_type < 6.5){ vec2 za = (uv - 0.5)/(1.0 + t*2.5) + 0.5, zb = (uv - 0.5)/(0.4 + 0.6*t) + 0.5; return mix(A(za), B(zb), smoothstep(0.35, 0.65, t)); }
-  if (u_type < 7.5){ float k = floor(uv.y*14.0); float dir = mod(k, 2.0) < 1.0 ? uv.x : 1.0 - uv.x; return mix(A(uv), B(uv), step(dir, t*1.25 - 0.12*hash(vec2(k, u_seed)))); }
-  if (u_type < 8.5){ float s = sin(t*3.1415927); float r = length(c); vec2 off = c/(r + 1e-4)*sin(r*45.0 - t*25.0)*0.025*s; return mix(A(uv + off), B(uv + off), t); }
-  float s = sin(t*3.1415927); float n = 6.0; float a = atan(c.y, c.x), r = length(c);
+#elif TTYPE == 6
+  { vec2 za = (uv - 0.5)/(1.0 + t*2.5) + 0.5, zb = (uv - 0.5)/(0.4 + 0.6*t) + 0.5; return mix(A(za), B(zb), smoothstep(0.35, 0.65, t)); }
+#elif TTYPE == 7
+  { float k = floor(uv.y*14.0); float dir = mod(k, 2.0) < 1.0 ? uv.x : 1.0 - uv.x; return mix(A(uv), B(uv), step(dir, t*1.25 - 0.12*hash(vec2(k, u_seed)))); }
+#elif TTYPE == 8
+  { float s = sin(t*3.1415927); float r = length(c); vec2 off = c/(r + 1e-4)*sin(r*45.0 - t*25.0)*0.025*s; return mix(A(uv + off), B(uv + off), t); }
+#elif TTYPE == 9
+  { float s = sin(t*3.1415927); float n = 6.0; float a = atan(c.y, c.x), r = length(c);
   a = mod(a, 6.2831853/n); a = abs(a - 3.1415927/n); vec2 k = r*vec2(cos(a), sin(a))/aspect() + 0.5;
-  vec2 q = mix(uv, k, s); return mix(A(q), B(q), smoothstep(0.3, 0.7, t));
+  vec2 q = mix(uv, k, s); return mix(A(q), B(q), smoothstep(0.3, 0.7, t)); }
+#elif TTYPE == 10
+  { // Smear warp: a front sweeps across, both pictures stretched along it
+    float s = sin(t*3.1415927);
+    float ang = floor(u_seed*4.0)*1.5707963 + 0.35;
+    vec2 dir = vec2(cos(ang), sin(ang)), per = vec2(-dir.y, dir.x);
+    float x = dot(c, dir)/0.9 + 0.5, front = t*1.5 - 0.25 + 0.08*(noise(vec2(dot(c, per)*14.0, u_seed*20.0)) - 0.5);
+    float m = smoothstep(front + 0.12, front - 0.12, x);
+    vec2 da = dir/aspect()*0.22*smoothstep(front + 0.45, front, x)*s, db = dir/aspect()*0.22*smoothstep(front - 0.45, front, x)*s;
+    return mix(A(uv - da), B(uv + db), m); }
+#elif TTYPE == 11
+  { // Burn: the old picture chars away along a glowing edge
+    float s = sin(t*3.1415927);
+    float n = noise(uv*5.0*aspect() + u_seed*30.0)*0.65 + noise(uv*17.0*aspect())*0.35;
+    float e = t*1.2 - 0.1, d = n - e;
+    vec3 col = mix(B(uv), A(uv)*smoothstep(0.0, 0.08, d), step(0.0, d));
+    float g = exp(-abs(d)*38.0)*s;
+    return col + (vec3(1.6, 0.55, 0.12)*g + vec3(1.0, 0.9, 0.6)*exp(-abs(d)*120.0)*s)*1.2; }
+#elif TTYPE == 12
+  { // Displace morph: each picture's light pushes the other one around
+    float s = sin(t*3.1415927);
+    float la = luma(A(uv)), lb = luma(B(uv));
+    vec2 oa = vec2(la - 0.4, lb - 0.4)*0.16*t, ob = vec2(lb - 0.4, la - 0.4)*0.16*(1.0 - t);
+    return mix(A(uv + oa*vec2(1.0, -1.0)), B(uv - ob), smoothstep(0.25, 0.75, t + 0.25*(lb - la))); }
+#elif TTYPE == 13
+  { // Tile flip: tiles turn over in a wave
+    float s = sin(t*3.1415927);
+    vec2 g = uv*vec2(10.0*u_res.x/u_res.y, 10.0); vec2 cell = floor(g), f = fract(g) - 0.5;
+    float wave = (cell.x + cell.y)/(10.0*u_res.x/u_res.y + 10.0);
+    if (u_seed > 0.5) wave = length(cell - vec2(5.0*u_res.x/u_res.y, 5.0))/9.0;
+    float ph = clamp(t*1.7 - wave*0.7 + 0.05*hash(cell + u_seed), 0.0, 1.0);
+    float w = abs(cos(ph*3.1415927));
+    vec3 back = mix(A(uv), B(uv), ph)*0.22*(1.0 - w);   // a dim glimpse behind a tile that stands on its edge
+    if (abs(f.x) > 0.5*w + 0.02) return back;
+    vec2 q = (cell + 0.5 + vec2(f.x/max(w, 0.04), f.y))/vec2(10.0*u_res.x/u_res.y, 10.0);
+    vec3 col = ph < 0.5 ? A(q) : B(q);
+    return mix(back, col*(0.5 + 0.5*w), smoothstep(0.5*w + 0.02, 0.5*w - 0.02, abs(f.x)))
+      + vec3(0.6, 0.7, 1.0)*exp(-abs(abs(f.x) - 0.5*w)*120.0)*(1.0 - w)*0.6; }
+#elif TTYPE == 14
+  { // Doorway: the old picture splits from the centre and slides away
+    float s = sin(t*3.1415927);
+    float open = t*t*(3.0 - 2.0*t)*0.52;
+    float x = u_seed < 0.5 ? uv.x - 0.5 : uv.y - 0.5;
+    vec2 sh = u_seed < 0.5 ? vec2(open*sign(x), 0.0) : vec2(0.0, open*sign(x));
+    vec2 zb = (uv - 0.5)/(0.82 + 0.18*t) + 0.5;
+    float seam = exp(-abs(abs(x) - open)*90.0)*s;
+    vec3 col = abs(x) < open ? B(zb)*(0.6 + 0.4*t) : A(uv - sh);
+    return col + vec3(0.9, 0.95, 1.0)*seam*0.9; }
+#elif TTYPE == 15
+  { // Liquid drip: the new picture runs down from the top in drops
+    float s = sin(t*3.1415927);
+    float col1 = noise(vec2(uv.x*9.0, u_seed*17.0))*0.55 + noise(vec2(uv.x*31.0, u_seed*5.0))*0.25;
+    float h = t*1.55 - col1*0.6;
+    float edge = (1.0 - uv.y) - h;
+    float m = smoothstep(0.012, -0.012, edge);
+    vec2 wob = vec2(0.0, 0.03*s*smoothstep(0.15, 0.0, abs(edge)));
+    vec3 col = mix(A(uv), B(uv + wob), m);
+    return col + vec3(0.7, 0.85, 1.0)*exp(-abs(edge + 0.012)*160.0)*s*0.8; }
+#elif TTYPE == 16
+  { // Static burst: snow and rolling bars at the cut
+    float s = sin(t*3.1415927);
+    float k = s*s; float row = floor(uv.y*u_res.y*0.5);
+    float j = (hash(vec2(row, floor(u_time*30.0))) - 0.5)*0.06*k;
+    vec3 col = mix(A(uv + vec2(j, 0.0)), B(uv + vec2(j, 0.0)), smoothstep(0.45, 0.55, t));
+    float snow = hash(floor(uv*u_res*0.5) + fract(u_time*13.7)*91.0);
+    float bars = 0.6 + 0.4*sin(uv.y*18.0 - u_time*14.0);
+    return mix(col, vec3(snow)*bars*0.9, smoothstep(0.15, 0.9, k)*0.85); }
+#elif TTYPE == 17
+  { // RGB slide: the new picture slides in, its colours a little apart
+    float s = sin(t*3.1415927);
+    float dir = u_seed < 0.5 ? 1.0 : -1.0;
+    float x = dir > 0.0 ? uv.x : 1.0 - uv.x;
+    vec3 pos = clamp(vec3(t*1.15, t*1.15 - 0.07, t*1.15 - 0.14), 0.0, 1.0);
+    pos = pos*pos*(3.0 - 2.0*pos);
+    vec3 o = vec3(0.0);
+    vec3 pa = A(uv + vec2(dir*0.3*t, 0.0));
+    o.r = x < pos.r ? B(uv + vec2(dir*(1.0 - pos.r)*0.25, 0.0)).r : pa.r;
+    o.g = x < pos.g ? B(uv + vec2(dir*(1.0 - pos.g)*0.25, 0.0)).g : pa.g;
+    o.b = x < pos.b ? B(uv + vec2(dir*(1.0 - pos.b)*0.25, 0.0)).b : pa.b;
+    return o; }
+#elif TTYPE == 18
+  { // Spiral wipe
+    float s = sin(t*3.1415927);
+    float a = fract(atan(c.y, c.x)/6.2831853 + u_seed), r = length(c)/0.95;
+    float v = (a + 3.0*r)/4.0;
+    return mix(A(uv), B(uv), smoothstep(t + 0.015, t - 0.015, v*1.0 - 0.05)); }
+#elif TTYPE == 19
+  { // Zoom blur: rushes into the centre and out the other side
+    float s = sin(t*3.1415927);
+    vec2 d = (uv - 0.5); vec3 a = vec3(0.0), b = vec3(0.0);
+    for (int i = 0; i < 6; i++){ float k = float(i)/6.0; a += A(0.5 + d*(1.0 - 0.35*s*k)); b += B(0.5 + d*(1.0 - 0.35*s*k)); }
+    return mix(a/6.0, b/6.0, smoothstep(0.35, 0.65, t))*(1.0 + 0.4*s); }
+#else
+  { float s = sin(t*3.1415927);
+// Beat steps: four strips flip one per quarter of the change (on the beat), each with a flash
+  float q4 = t*4.0, st = floor(q4), fr = smoothstep(0.0, 0.22, fract(q4));
+  float axis = u_seed < 0.5 ? uv.x : uv.y;
+  float k = floor(axis*4.0);
+  float rank = mod(k*(u_seed < 0.25 || u_seed > 0.75 ? 1.0 : 3.0) + floor(u_seed*8.0), 4.0);
+  float on = step(rank, st - 1.0) + step(abs(rank - st), 0.5)*fr;
+  float flash = step(abs(rank - st), 0.5)*(1.0 - fr)*0.5 + 0.15*u_pulse*step(abs(rank - st), 0.5);
+  return mix(A(uv), B(uv), clamp(on, 0.0, 1.0)) + flash; }
+#endif
 }
+vec3 hueRot(vec3 c, float a){ vec3 k = vec3(0.57735); float co = cos(a);
+  return c*co + cross(k, c)*sin(a) + k*dot(k, c)*(1.0 - co); }
+// bloom and edge glow sample the scenes 8 times each, so they are compiled in only when in use (POST_BLOOM, POST_EDGE)
+vec3 mixAB(vec2 uv){ return u_prog <= 0.0 ? A(uv) : mix(A(uv), B(uv), clamp(u_prog, 0.0, 1.0)); }
 void main(){
   vec2 uv = gl_FragCoord.xy/u_res;
   if (u_mirror > 0.5) uv.x = 0.5 - abs(uv.x - 0.5);
+  // geometric post: mirror quad and kaleidoscope
+  if (u_quad > 0.0) uv = mix(uv, 0.25 + abs(uv - 0.5), u_quad);
+  if (u_kal > 0.0){ vec2 c = (uv - 0.5)*aspect(); float seg = 6.2831853/max(u_kaln, 2.0);
+    float a = mod(atan(c.y, c.x) + u_time*0.08, seg); a = abs(a - 0.5*seg); float r = length(c);
+    uv = mix(uv, r*vec2(cos(a), sin(a))/aspect() + 0.5, u_kal); }
+  if (u_vhs > 0.0){ float roll = fract(u_time*0.13);
+    uv.x += u_vhs*(0.003*sin(uv.y*40.0 + u_time*5.0) + 0.04*exp(-abs(uv.y - roll)*60.0)*(hash(vec2(floor(uv.y*90.0), floor(u_time*20.0))) - 0.5)); }
   if (u_glitch > 0.0){ float row = hash(vec2(floor(uv.y*60.0), floor(u_time*24.0))); uv.x += (row - 0.5)*0.08*u_glitch*step(0.85, row); }
-  vec2 d = (uv - 0.5)*u_chroma;
+  vec2 d = (uv - 0.5)*u_chroma + vec2(0.006*u_vhs, 0.0);
   vec3 col = vec3(trans(uv + d).r, trans(uv).g, trans(uv - d).b);
   vec2 pc = rot(u_rot)*((uv - 0.5)*aspect())/u_zoom;
   vec3 prev = texture2D(u_prev, pc/aspect() + 0.5).rgb;
   col = max(col, max(prev*u_fb - 0.025, 0.0));      // trails fade to black, no haze
   col += u_flash;
   vec2 v = (uv - 0.5)*aspect();
-  col *= 1.0 - 0.3*dot(v, v);
+  // colour post
+  if (u_hue > 0.0) col = mix(col, max(hueRot(col, u_huerot), 0.0), u_hue);
+#if POST_BLOOM
+  if (u_bloom > 0.0){ vec3 g = vec3(0.0); vec2 px = 1.0/aspect();
+    for (int i = 0; i < 8; i++){ float a = float(i)*0.785398 + 0.3; float r = mod(float(i), 2.0) < 0.5 ? 0.018 : 0.04;
+      g += max(mixAB(uv + vec2(cos(a), sin(a))*r*px) - 0.5, 0.0); }
+    col += g*0.22*u_bloom; }
+#endif
+#if POST_EDGE
+  if (u_edge > 0.0){ vec2 e = 1.5/u_res;
+    float gx = luma(mixAB(uv + vec2(e.x, 0.0))) - luma(mixAB(uv - vec2(e.x, 0.0)));
+    float gy = luma(mixAB(uv + vec2(0.0, e.y))) - luma(mixAB(uv - vec2(0.0, e.y)));
+    float ed = smoothstep(0.03, 0.25, length(vec2(gx, gy)));
+    vec3 tint = normalize(col + 0.08)*1.7;
+    col = col*(1.0 - 0.55*u_edge) + tint*ed*u_edge; }
+#endif
+  if (u_poster > 0.0){ vec3 p = floor(col*5.0 + 0.5)/5.0; col = mix(col, p, u_poster); }
+  if (u_vhs > 0.0){ float sl = 0.5 + 0.5*sin(gl_FragCoord.y*3.1415927);
+    col = mix(col, vec3(luma(col))*vec3(1.05, 0.95, 1.1), 0.18*u_vhs)*(1.0 - 0.28*u_vhs*sl);
+    col += (hash(gl_FragCoord.xy*0.5 + fract(u_time*9.0)*50.0) - 0.5)*0.05*u_vhs; }
+  if (u_grain > 0.0){ float g = hash(gl_FragCoord.xy + fract(u_time*7.13)*113.0) - 0.5; col += g*0.13*u_grain*(0.4 + luma(col)); }
+  float vig = 0.3 + u_vig*(0.5 + 0.9*u_pulse);
+  col *= max(1.0 - vig*dot(v, v), 0.0);
   gl_FragColor = vec4(col, 1.0);
 }`;
 const COPY = `precision mediump float; uniform sampler2D u_src; uniform vec2 u_res;
@@ -376,11 +531,38 @@ function createRenderer(canvas) {
         return { prog, u };
     };
     const SCENE_U = ['res', 'time', 'beat', 'pulse', 'bar', 'bass', 'mid', 'high', 'level', 'energy', 'hue', 'minor', 'seed', 'speed', 'spec', 'wave'];
-    let comp, copy;
+    let copy;
+    // Composite programs: one per transition (bloom/edge as cheap runtime switches) and four for the time between
+    // changes (crossfade code, bloom and edge compiled in only when used). All are compiled and drawn once in the
+    // background over the first seconds (warmStep), so a first change never stalls a frame; warmAll does it at once.
+    const COMP_U = ['a', 'b', 'prev', 'res', 'prog', 'type', 'fb', 'zoom', 'rot', 'chroma', 'flash', 'time', 'seed', 'glitch', 'mirror', 'beat', 'pulse',
+        'quad', 'kal', 'kaln', 'hue', 'huerot', 'bloom', 'vhs', 'edge', 'poster', 'grain', 'vig'];
+    const comps = {};
+    const compFor = (type, bloom, edge) => {
+        const key = type + ':' + (bloom ? 1 : 0) + (edge ? 1 : 0);
+        if (comps[key] !== undefined) return comps[key];
+        try { comps[key] = program(`#define TTYPE ${type}\n#define POST_BLOOM ${bloom ? 1 : 0}\n#define POST_EDGE ${edge ? 1 : 0}\n` + COMPOSITE, COMP_U); }
+        catch (e) {
+            comps[key] = null; failed.push('transition ' + TRANSITIONS[type] + (bloom ? '+bloom' : '') + (edge ? '+edge' : ''));
+            if (root.console) console.warn('DJ visuals: transition', TRANSITIONS[type], 'off:', e.message || e);
+        }
+        return comps[key];
+    };
+    const compKeys = [[0, false, false], [0, true, false], [0, false, true], [0, true, true]].concat(TRANSITIONS.map((t, i) => [i, true, true]));
+    let warmed = 1, frameNo = 0;
+    const warmStep = () => {             // compile + one 1x1 draw (some drivers finish compiling at the first draw)
+        if (warmed >= compKeys.length || !fbos) return;
+        const c = compFor(...compKeys[warmed++]);
+        if (!c) return;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbos.b.f); gl.viewport(0, 0, 1, 1); gl.useProgram(c.prog);
+        gl.uniform2f(c.u.res, w, h); gl.uniform1f(c.u.prog, 0.5); gl.uniform1f(c.u.zoom, 1);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);   // leave the canvas bound for readPixels
+    };
     const scenes = [];
     const failed = [];
     try {
-        comp = program(COMPOSITE, ['a', 'b', 'prev', 'res', 'prog', 'type', 'fb', 'zoom', 'rot', 'chroma', 'flash', 'time', 'seed', 'glitch', 'mirror']);
+        comps['0:00'] = program('#define TTYPE 0\n#define POST_BLOOM 0\n#define POST_EDGE 0\n' + COMPOSITE, COMP_U);
         copy = program(COPY, ['src', 'res']);
     } catch (e) {
         if (root.console) console.warn('DJ visuals: WebGL off,', e.message || e);
@@ -439,8 +621,9 @@ function createRenderer(canvas) {
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
     return {
-        gl, scenes: SCENES.map((s, i) => ({ index: i, name: s.name, soft: s.soft })), transitions: TRANSITIONS.slice(), failed,
-        /** f: { a, seedA, b, seedB, prog, trans, transSeed, fx: { fb, zoom, rot, chroma, flash, glitch, mirror }, music, spec, wave } */
+        gl, scenes: SCENES.map((s, i) => ({ index: i, name: s.name, soft: !!s.soft, energy: s.energy == null ? 0.5 : s.energy })), transitions: TRANSITIONS.slice(), failed,
+        /** f: { a, seedA, b, seedB, prog, trans, transSeed, fx: { fb, zoom, rot, chroma, flash, glitch, mirror,
+         *  quad, kal, kalN, hue, hueRot, bloom, vhs, edge, poster, grain, vig (optional post effects) }, music, spec, wave } */
         render(f) {
             ensure();
             const m = f.music;
@@ -454,8 +637,10 @@ function createRenderer(canvas) {
             const prev = flip ? fbos.p1 : fbos.p0, out = flip ? fbos.p0 : fbos.p1;
             flip = !flip;
             gl.bindFramebuffer(gl.FRAMEBUFFER, out.f); gl.viewport(0, 0, w, h);
+            const fx = f.fx, bl = (fx.bloom || 0) > 0, ed = (fx.edge || 0) > 0;
+            const comp = (inTrans ? compFor(f.trans | 0, true, true) : compFor(0, bl, ed)) || comps['0:00'];
             gl.useProgram(comp.prog);
-            const u = comp.u, fx = f.fx;
+            const u = comp.u;
             gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, fbos.a.t); gl.uniform1i(u.a, 0);
             gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, inTrans ? fbos.b.t : fbos.a.t); gl.uniform1i(u.b, 1);
             gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, prev.t); gl.uniform1i(u.prev, 2);
@@ -464,17 +649,24 @@ function createRenderer(canvas) {
             gl.uniform1f(u.fb, fx.fb); gl.uniform1f(u.zoom, fx.zoom); gl.uniform1f(u.rot, fx.rot); gl.uniform1f(u.chroma, fx.chroma);
             gl.uniform1f(u.flash, fx.flash); gl.uniform1f(u.time, m.time); gl.uniform1f(u.seed, f.transSeed || 0);
             gl.uniform1f(u.glitch, fx.glitch || 0); gl.uniform1f(u.mirror, fx.mirror ? 1 : 0);
+            gl.uniform1f(u.beat, m.beat || 0); gl.uniform1f(u.pulse, m.pulse || 0);
+            // post effects (Upgraded; Flow only a whisper of grain or bloom), each 0..1, eased by the director
+            gl.uniform1f(u.quad, fx.quad || 0); gl.uniform1f(u.kal, fx.kal || 0); gl.uniform1f(u.kaln, fx.kalN || 6);
+            gl.uniform1f(u.hue, fx.hue || 0); gl.uniform1f(u.huerot, fx.hueRot || 0); gl.uniform1f(u.bloom, fx.bloom || 0);
+            gl.uniform1f(u.vhs, fx.vhs || 0); gl.uniform1f(u.edge, fx.edge || 0); gl.uniform1f(u.poster, fx.poster || 0);
+            gl.uniform1f(u.grain, fx.grain || 0); gl.uniform1f(u.vig, fx.vig || 0);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
             gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, canvas.width, canvas.height);
             gl.useProgram(copy.prog);
             gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, out.t); gl.uniform1i(copy.u.src, 0);
             gl.uniform2f(copy.u.res, canvas.width, canvas.height);
             gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            if (++frameNo > 20 && frameNo % 4 === 0) warmStep();
         },
         /** Compile every scene now (tests, and to report the ones a GPU refuses). */
-        warmAll() { SCENES.forEach((s, i) => sceneProgram(i)); return failed.slice(); },
+        warmAll() { SCENES.forEach((s, i) => sceneProgram(i)); ensure(); while (warmed < compKeys.length) warmStep(); return failed.slice(); },
     };
 }
 
-root.DJScenes = { createRenderer, SCENES: SCENES.map(s => ({ name: s.name, soft: s.soft })), TRANSITIONS: TRANSITIONS.slice() };
+root.DJScenes = { createRenderer, HEADER, MAIN, SCENES: SCENES.map(s => ({ name: s.name, soft: !!s.soft, energy: s.energy == null ? 0.5 : s.energy })), TRANSITIONS: TRANSITIONS.slice() };
 })(typeof window !== 'undefined' ? window : globalThis);
