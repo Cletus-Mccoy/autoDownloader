@@ -50,6 +50,13 @@ const AUDIO_STEP_MAX = 0.006;  // the largest correction step (s) once the incom
 const LAG_STEP = 0.5;          // seconds between two measurements of how late the outgoing deck's beats sound
 const LAG_MAX = 0.03;          // knob changes move at most this far (s) to land on the heard beat
 const STEP_RAMP = 0.003;      // seconds every knob step takes (a jump clicks)
+const HEAD_NEAR = PREROLL + 1; // an entry this close (s) to its file start begins from a decoded head, sample-exact
+const HEAD_SECONDS = 20;       // seconds past the entry the head holds (it hands over to the track well before)
+const HEAD_BYTES = 4 << 20;    // the first bytes fetched for the head (a whole file only when they do not decode)
+const HEAD_WAIT = 0.25;        // the head is put on the clock at most this far (s) ahead
+const SOLO_MAX = 8;            // seconds the head plays on after a short mix at most before it hands over anyway
+const HEAD_AGREE = 0.002;      // the head hands over once the track sounds within this (s) of it
+const HEAD_FADE = 0.01;        // seconds the head and the track cross over
 const AUDIO_BARS = 4;          // bars into the mix after which the correction holds still
 const MOVE_ENTRY_BARS = 8;      // a re-plan during the pre-roll moves the running incoming deck's entry at most this many bars
 
@@ -334,6 +341,42 @@ class Deck {
         this.rateSince = 0;
         this.hist = [];            // [ctx time, smoothed position] of the last seconds, to find its beats in the recording
         this.lag = 0; this.lagN = 0; this.lagNext = 0;   // s its beats sound after its clock says (knob changes follow)
+        this.stopHead();
+        this.headLoad = null; this.headBuffer = null;   // the decoded first seconds (see prepareHead)
+    }
+
+    // ── the head: a sample-exact start at the file start ──────────────────
+    /** Decode the first seconds of the track (a range of its bytes; the whole
+     * file when that does not decode), for an entry too close to the file
+     * start to pre-roll the track itself. Best effort: null when it fails. */
+    prepareHead(url, seconds) {
+        const ctx = this.ctx;
+        const decode = buf => new Promise((ok, bad) => { try { ctx.decodeAudioData(buf, ok, bad); } catch (e) { bad(e); } });
+        const trim = b => {
+            const n = Math.min(b.length, Math.round(seconds * b.sampleRate));
+            if (n === b.length) return b;
+            const out = ctx.createBuffer(b.numberOfChannels, n, b.sampleRate);
+            for (let c = 0; c < b.numberOfChannels; c++) out.copyToChannel(b.getChannelData(c).subarray(0, n), c);
+            return out;
+        };
+        this.headLoad = fetch(url, { headers: { Range: `bytes=0-${HEAD_BYTES - 1}` } })
+            .then(r => r.arrayBuffer()).then(decode)
+            .catch(() => fetch(url).then(r => r.arrayBuffer()).then(decode))
+            .then(trim, () => null);
+        this.headLoad.catch(() => {});
+        return this.headLoad;
+    }
+
+    stopHead(when) {
+        const h = this.head;
+        if (!h) return;
+        this.head = null;
+        const t = Math.max(when || 0, this.ctx.currentTime);
+        try { h.node.stop(t + HEAD_FADE + 0.01); } catch (e) { /* not started */ }
+        setTimeout(() => { try { h.node.disconnect(); h.gain.disconnect(); } catch (e) { /* gone */ } }, 1000);
+        this.srcGain.gain.cancelScheduledValues(t);
+        this.srcGain.gain.setValueAtTime(this.srcGain.gain.value, t);
+        this.srcGain.gain.linearRampToValueAtTime(1, t + HEAD_FADE);
     }
 
     setKeyLock(on) {
@@ -429,7 +472,7 @@ class Deck {
         }
     }
 
-    stop() { this.el.pause(); this.started = false; }
+    stop() { this.el.pause(); this.started = false; this.stopHead(); }
 }
 
 class DJEngine {
@@ -619,6 +662,11 @@ class DJEngine {
         this.nxt.setKnobs({ fader: 0 }, this.ctx.currentTime);
         this.nxt.ready.then(() => { if (token === this.preloadToken) this.nxtReady = true; }, () => {});
         this.planWindow();
+        if (this.tw && this.tw.startIn < HEAD_NEAR) {
+            const d = this.nxt;
+            d.prepareHead(d.el.src, this.tw.startIn + HEAD_SECONDS)
+                .then(b => { if (d.entry === entry) d.headBuffer = b; });
+        }
     }
 
     /** The transition from the current track into the next one. Moves the mix
@@ -675,11 +723,12 @@ class DJEngine {
         if (cur.el.paused || !cur.started) { this.state(); return; }
         cur.remember(t);
         cur.measureLag(t, this.ctx.sampleRate);
+        if (cur.head) this.headSolo(t);
 
         // Tempo of the outgoing deck, changed once per beat: drift back to its
         // own tempo after the last mix, then glide into the next mix's tempo.
         const beat = Math.floor(C.beatPhase(cur.grid.beats, posA));
-        if (!this.inTransition && beat !== cur.lastBeat) {
+        if (!this.inTransition && beat !== cur.lastBeat && !(cur.head && cur.head.solo)) {
             cur.lastBeat = beat;
             let base = 1;
             if (cur.drift) base = C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, posA) - cur.drift.bar, cur.drift.bars);
@@ -705,10 +754,12 @@ class DJEngine {
                 this.planWindow();
                 return;
             }
+            this.startHead(t, posA);
             this.startIncoming(t, posA);
         }
+        if (nxt.head) this.headLock(t, posA);
         if (nxt.started) {
-            this.audioCorrection(t, posA);
+            if (nxt.head) this.headCorrection(t); else this.audioCorrection(t, posA);
             this.lock(t, posA);
         }
         this.schedule(t, posA);
@@ -745,6 +796,194 @@ class DJEngine {
         nxt.started = true; nxt.seeks = 0; nxt.lastBeat = null; nxt.lastLock = null;
         const entry = nxt.entry;
         nxt.el.play().catch(() => this.onDeckError(nxt, entry));
+    }
+
+    /** Where the head must be at context time `t`: the incoming position the
+     * phase map gives for the outgoing deck's beat as it sounds (its clock
+     * minus its measured lag), moved by the incoming track's own offset
+     * between its grid and its kicks (measured on the head), so its kicks
+     * land on the outgoing deck's kicks. */
+    headTarget(t, posA) {
+        const cur = this.cur, h = this.nxt.head;
+        return this.tw.targetIn(posA - (cur.lagN >= 3 ? cur.lag : 0) * cur.rate) + h.gridOffset;
+    }
+
+    /** An entry near the file start: no pre-roll is possible, the track's
+     * first beat is the mix downbeat. Play its decoded head from an
+     * AudioBufferSource started at the exact context time instead (its
+     * position is then known to the sample), with the track itself running
+     * muted underneath to lock on it; headCorrection lines the track up with
+     * the head, and handOver crosses to it. */
+    startHead(t, posA) {
+        const nxt = this.nxt, tw = this.tw, ctx = this.ctx;
+        const buf = nxt.headBuffer;
+        if (nxt.head || !buf || tw.startIn >= HEAD_NEAR) return;
+        const sr = buf.sampleRate, rate = tw.baseIn(posA);
+        if (this.keyLockFor(rate)) return;               // the head changes pitch with its rate: a key-locked track would jump at the hand-over
+        // the incoming track's own grid-to-kick offset, from the head's sound (once per buffer)
+        if (nxt.headGridFor !== buf) {
+            nxt.headGridFor = buf;
+            const beats = nxt.grid.beats.filter(b => b > 0.15 && b < buf.duration - 0.15).map(b => Math.round(b * sr));
+            const v = kickStarts({ l: buf.getChannelData(0), r: buf.numberOfChannels > 1 ? buf.getChannelData(1) : buf.getChannelData(0) }, beats, Math.round(HEAR_SEARCH * sr));
+            let gridOffset = 0;
+            if (v) { v.sort((x, y) => x - y); const med = v[v.length >> 1], near = v.filter(x => Math.abs(x - med) <= 0.01 * sr); gridOffset = C.clamp(near.reduce((a, b) => a + b, 0) / near.length / sr, -0.06, 0.06); }
+            nxt.headGridOffset = gridOffset;
+        }
+        const gridOffset = nxt.headGridOffset;
+        const lead = 0.08;
+        let when = t + lead, offset = 0;
+        nxt.head = { gridOffset };                     // headTarget reads it
+        const tgt = this.headTarget(t, posA + lead * this.cur.rate);
+        // the outgoing deck may still be gliding: start the head close to its time, not seconds ahead on a guessed rate
+        if (tgt < 0 && -tgt / rate > HEAD_WAIT) { nxt.head = null; return; }
+        if (tgt < 0) when += -tgt / rate; else offset = tgt;
+        if (offset >= buf.duration - 1) { nxt.head = null; return; }
+        const node = ctx.createBufferSource(), gain = ctx.createGain();
+        node.buffer = buf; node.playbackRate.value = rate;
+        node.connect(gain).connect(nxt.trim);
+        node.start(when, offset);
+        // the track runs muted until the hand-over (the recorder still hears it: it is before srcGain)
+        nxt.srcGain.gain.cancelScheduledValues(t); nxt.srcGain.gain.setValueAtTime(0, t);
+        Object.assign(nxt.head, { node, gain, buffer: buf, start: when, log: [[when, offset, rate]], state: 'on', lastLock: null });
+        this.headInfo = { gridOffset, target: tgt, when: when - t, offset, rate, lag: this.cur.lag, lagN: this.cur.lagN, errs: [] };
+    }
+
+    /** The head's position at context time `t` (exact: it moves only at the rates set). */
+    headPos(t, d = this.nxt) {
+        const log = d.head.log;
+        let i = log.length - 1;
+        while (i > 0 && log[i][0] > t) i--;
+        const [t0, p0, r] = log[i];
+        return t < log[0][0] ? NaN : p0 + r * (t - t0);
+    }
+
+    /** The context time the head played (plays) track position `pos`. */
+    headTimeOf(pos, d = this.nxt) {
+        const log = d.head.log;
+        let i = log.length - 1;
+        while (i > 0 && log[i][1] > pos) i--;
+        const [t0, p0, r] = log[i];
+        return t0 + (pos - p0) / r;
+    }
+
+    /** Set the head's rate from `at` on (logged: its position stays exact). */
+    headRate(d, r, at) {
+        const h = d.head, last = h.log[h.log.length - 1];
+        if (Math.abs(r - last[2]) < 1e-6) return;
+        const pos = this.headPos(at, d);
+        h.node.playbackRate.setValueAtTime(r, at);
+        h.log.push([at, pos, r]);
+        if (h.log.length > 400) h.log.splice(1, 1);
+    }
+
+    /** Keep the head on its target with the lock's small rate nudges. */
+    headLock(t, posA) {
+        const h = this.nxt.head, tw = this.tw;
+        if (!h || h.state !== 'on' || t < h.start) return;
+        if (h.lastLock != null && t - h.lastLock < C.LOCK_STEP - 1e-3) return;
+        h.lastLock = t;
+        const at = t + 0.03, pos = this.headPos(at), err = pos - this.headTarget(at, posA + 0.03 * this.cur.rate);
+        const last = h.log[h.log.length - 1], beatWall = C.beatLength(this.nxt.grid.beats, pos) / Math.max(0.5, last[2]);
+        if (this.headInfo && this.headInfo.errs.length < 12) this.headInfo.errs.push(err);
+        this.headRate(this.nxt, C.lockRate(last[2], tw.baseIn(posA), err, beatWall), at);
+        if (pos > h.buffer.duration - 0.5) this.handOver(t);        // the head runs out: hand over now
+    }
+
+    /** The head's sound over ring frames f0..f0+len, as it went out. */
+    headSound(f0, len, d = this.nxt) {
+        const h = d.head, b = h.buffer, sr = this.ctx.sampleRate, bs = b.sampleRate;
+        const L = b.getChannelData(0), R = b.numberOfChannels > 1 ? b.getChannelData(1) : L;
+        const l = new Float32Array(len), r = new Float32Array(len);
+        for (let k = 0; k < len; k++) {
+            const p = this.headPos((f0 + k) / sr, d) * bs;
+            if (!(p >= 0) || p >= b.length - 1) continue;
+            const i = Math.floor(p), f = p - i;
+            l[k] = L[i] + f * (L[i + 1] - L[i]); r[k] = R[i] + f * (R[i + 1] - R[i]);
+        }
+        return { l, r };
+    }
+
+    /** How much later (s) the muted track sounds than the head over the
+     * context stretch from..t. Null when the stretch is too short, nothing
+     * correlates, or the track's lock still moved it there (`errLog`, [time,
+     * s]: a moving deck smears the offset). */
+    headVsTrack(d, from, t, errLog) {
+        const h = d.head, sr = this.ctx.sampleRate, search = Math.round(HEAR_SEARCH * sr);
+        const f0 = Math.max(d.ring.start, Math.round(from * sr) - search), f1 = Math.min(d.ring.end, Math.round(t * sr));
+        if (f1 - f0 < 0.8 * sr) return null;
+        const beats = [];
+        for (const b of d.grid.beats) {
+            const fb = Math.round(this.headTimeOf(b, d) * sr) - f0;   // the head's beats, as frames
+            if (fb > 0 && fb < f1 - f0) beats.push(fb);
+        }
+        const m = heardOffset(this.headSound(f0, f1 - f0, d), d.ring.read(f0, f1 - f0), beats, search, sr);
+        if (!m) return null;
+        return steadyErr(errLog, (f0 + search) / sr, f1 / sr) == null ? null : m.shift / sr;
+    }
+
+    /** While the head plays in the mix, line the muted track up with it (the
+     * offset goes into the lock target); once they agree within HEAD_AGREE,
+     * the hand-over. A mix that ends first carries the head on (headSolo). */
+    headCorrection(t) {
+        const tw = this.tw, nxt = this.nxt, h = nxt.head;
+        if (tw.audioCorr == null) tw.audioCorr = 0;
+        if (!h || h.state !== 'on' || t < nxt.settleUntil || t < (tw.hearNext || 0) || !nxt.ring) return;
+        tw.hearNext = t + HEAR_STEP;
+        const from = Math.max(nxt.settleUntil, h.start, t - HEAR_WINDOW, tw.audioStepAt != null ? tw.audioStepAt + HEAR_SETTLE : -Infinity);
+        const off = this.headVsTrack(nxt, from, t, tw.errLog);
+        if (off == null) return;
+        this.headOffset = off;
+        if (Math.abs(off) < HEAD_AGREE) return this.handOver(t);
+        tw.audioCorr = C.clamp(tw.audioCorr + AUDIO_GAIN * off * nxt.rate, -0.1, 0.1);
+        tw.audioStepAt = t;
+    }
+
+    /** The mix ended with the head still on (a short mix): the head plays on
+     * at the mix tempo and the track, still muted, locks on the head itself
+     * until they agree (headSolo); the drift back waits for the hand-over. */
+    startSolo(t, d, rate) {
+        const h = d.head;
+        this.headRate(d, rate, t + 0.03);
+        h.solo = { rate, corr: d.pos(t + 0.03) - this.headPos(t + 0.03, d), from: t, next: t + HEAR_STEP, lockAt: null, stepAt: null, errLog: [] };
+    }
+
+    headSolo(t) {
+        const d = this.cur, h = d.head;
+        if (!h || h.state !== 'on' || !h.solo) return;
+        const S = h.solo, at = t + 0.03, hp = this.headPos(at, d);
+        if (hp > h.buffer.duration - 0.5 || t - S.from > SOLO_MAX) return this.handOver(t, d);
+        if (S.lockAt == null || t - S.lockAt >= C.LOCK_STEP - 1e-3) {
+            S.lockAt = t;
+            const err = d.pos(at) - (hp + S.corr), beatWall = C.beatLength(d.grid.beats, hp) / S.rate;
+            S.errLog.push([t, err]);
+            while (S.errLog.length && S.errLog[0][0] < t - 2 * HEAR_WINDOW) S.errLog.shift();
+            d.setRate(C.lockRate(d.rate, S.rate, err, beatWall), t);
+        }
+        if (t < S.next || !d.ring) return;
+        S.next = t + HEAR_STEP;
+        const off = this.headVsTrack(d, Math.max(S.from, t - HEAR_WINDOW, S.stepAt != null ? S.stepAt + HEAR_SETTLE : -Infinity), t, S.errLog);
+        if (off == null) return;
+        this.headOffset = off;
+        if (Math.abs(off) < HEAD_AGREE) return this.handOver(t, d);
+        S.corr += AUDIO_GAIN * off * d.rate;
+        S.stepAt = t;
+    }
+
+    /** Cross from the head to the track (it is lined up with it by now). */
+    handOver(t, d = this.nxt) {
+        const h = d.head;
+        if (!h || h.state !== 'on') return;
+        h.state = 'done';
+        const at = t + 0.03;
+        h.gain.gain.setValueAtTime(1, at); h.gain.gain.linearRampToValueAtTime(0, at + HEAD_FADE);
+        d.stopHead(at);                                  // the track's own sound comes up over the same fade
+        this.handedOver = { at, offset: this.headOffset, solo: !!h.solo };
+        if (h.solo && d.drift) {
+            // the drift back to the track's own tempo starts now, from the tempo it held under the head
+            d.setRate(h.solo.rate, t);
+            d.drift = { from: h.solo.rate, bar: C.beatPhase(d.grid.downbeats, d.pos(t)), bars: d.drift.bars };
+            d.lastBeat = null;
+        }
     }
 
     /** A deck's sound over ring frames f0..f0+len as it went out: the ring,
@@ -828,9 +1067,9 @@ class DJEngine {
             if (this.wrecked(t, posA, posB, err)) return this.rescue(t, posA);
         }
         const silentFor = (tw.startOut - posA) / this.cur.rate + tw.firstAudibleBar * tw.durationWall / tw.bars;
-        // a seek only where nobody hears it: before the fader opens
-        const muted = nxt.params.fader.value < 1e-3;
-        if (Math.abs(err) > SEEK_ERR && silentFor > 1.0 && muted && nxt.seeks < 3) {
+        // a seek only where nobody hears it: before the fader opens, or under the head (the track is muted there)
+        const muted = nxt.params.fader.value < 1e-3 || (nxt.head && nxt.head.state === 'on');
+        if (Math.abs(err) > SEEK_ERR && (silentFor > 1.0 || (nxt.head && nxt.head.state === 'on')) && muted && nxt.seeks < 3) {
             nxt.seeks++;
             nxt.el.currentTime = tw.targetIn(posA + 0.05 * this.cur.rate) + tw.audioCorr;
             return;
@@ -880,6 +1119,7 @@ class DJEngine {
      * stores it, never scores it), and the set goes on. */
     rescue(t, posA) {
         const tw = this.tw, cur = this.cur, nxt = this.nxt;
+        nxt.stopHead(t);                                  // the rescue re-aims the track itself
         const keepOut = cur.params.fader.value >= nxt.params.fader.value;
         const fadeEnd = t + RESCUE_FADE;
         const hold = ap => { if (ap.cancelAndHoldAtTime) ap.cancelAndHoldAtTime(t); else { const v = ap.value; ap.cancelScheduledValues(t); ap.setValueAtTime(v, t); } };
@@ -1015,6 +1255,7 @@ class DJEngine {
         // end (an FX drop, a cut) would otherwise carry on for the whole drift, beats ever earlier
         inn.setRate(mixRate, t);
         inn.drift = { from: mixRate, bar: C.beatPhase(inn.grid.downbeats, posB), bars: C.driftBarsFor(mixRate) };
+        if (inn.head && inn.head.state === 'on') this.startSolo(t, inn, mixRate);   // a short mix ended before the head handed over
         inn.lastBeat = null;
         this.cur = inn; this.nxt = out;
         out.clear();
