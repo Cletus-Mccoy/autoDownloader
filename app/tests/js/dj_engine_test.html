@@ -247,7 +247,7 @@ async function skipDuringPreroll() {
     ok(ts && te, `${tag}: the mix ran (${types})`);
     if (!(skip && ts && te)) { engine.stop(); await ctx.close(); return; }
     const S = skip, N = S.tw;
-    log(`${tag}: skip ${(S.oldStartOut - dA.grid.downbeats[0]).toFixed(2)} s mix point -> ${(N.startOut - dA.grid.downbeats[0]).toFixed(2)} s; incoming entry ${S.oldStartIn.toFixed(2)} -> ${N.startIn.toFixed(2)} s, it was at ${S.posB.toFixed(2)} s`);
+    log(`${tag}: skip ${(S.oldStartOut - gA.downbeats[0]).toFixed(2)} s mix point -> ${(N.startOut - gA.downbeats[0]).toFixed(2)} s; incoming entry ${S.oldStartIn.toFixed(2)} -> ${N.startIn.toFixed(2)} s, it was at ${S.posB.toFixed(2)} s`);
     const LR = engine.lastRescue;
     if (LR) log(`${tag}: rescued (${LR.why}) at bar ${LR.bar.toFixed(2)}, phase error ${(LR.error * 1000).toFixed(0)} ms`);
     ok(!events.some(e => e.type === 'error') && !LR, `${tag}: no rescue`);
