@@ -29,6 +29,9 @@ async function loadGrid(entry) {
 }
 
 const engine = new window.DJEngine({ emit: sendEvent, onState: render, loadGrid });
+// The visuals window: optional, it only reads the engine (see dj_visual.js).
+const visual = window.DJVisual ? window.DJVisual.attach(engine) : null;
+el('dj-visuals').addEventListener('click', () => { if (visual) visual.toggle(); });
 
 async function requestPlan(body) {
     const r = await fetch('/api/dj/plan', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, body: JSON.stringify(body) });
@@ -152,6 +155,7 @@ async function showLearned() {
 function render(s) {
     if (lastState && lastState.mode === 'playing' && s.mode !== 'playing') showLearned();
     lastState = s;
+    if (visual) visual.update(s);
     routeMediaKeys(s.mode === 'playing');
     const live = s.mode !== 'idle' || (s.queue && s.queue.length);
     el('dj-live').classList.toggle('hidden', !live);

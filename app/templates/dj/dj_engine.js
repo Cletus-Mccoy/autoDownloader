@@ -157,6 +157,11 @@ class DJEngine {
             const comp = ctx.createDynamicsCompressor();
             comp.threshold.value = -10; comp.knee.value = 6; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.25;
             this.volume.connect(this.makeup).connect(comp).connect(ctx.destination);
+            // The visualizer listens here: a side branch off the master, read only.
+            // It changes nothing in what you hear and nothing in the mixing clock.
+            this.analyser = ctx.createAnalyser();
+            this.analyser.fftSize = 2048; this.analyser.smoothingTimeConstant = 0.72;
+            comp.connect(this.analyser);
             const keyLock = this.hooks.keyLock !== false;
             this.decks = [new Deck(ctx, this.volume, 'A', keyLock), new Deck(ctx, this.volume, 'B', keyLock)];
             if (this.hooks.streamUrl) for (const d of this.decks) d.streamUrl = this.hooks.streamUrl;   // tests feed made-up audio
@@ -634,6 +639,36 @@ class DJEngine {
     }
 
     // ── what the view shows ───────────────────────────────────────────────
+    /** What the visualizer needs for one frame, read only: where the beat and
+     * the bar are right now (from the beat grid, so the pulse lands on the real
+     * beat, not on a guess from the sound), the energy of this bar, how far a
+     * mix has come, and both tracks' keys. Null while nothing plays. */
+    visualFrame() {
+        const cur = this.cur;
+        if (!this.ctx || !cur || !cur.entry || !cur.grid) return null;
+        const t = this.ctx.currentTime, posA = cur.pos(t), g = cur.grid;
+        const beat = g.beats && g.beats.length > 1 ? C.beatPhase(g.beats, posA) : NaN;
+        const bar = g.downbeats && g.downbeats.length > 1 ? C.beatPhase(g.downbeats, posA) : NaN;
+        const be = g.bar_energy || [];
+        const energy = be.length && Number.isFinite(bar) ? be[C.clamp(Math.floor(bar), 0, be.length - 1)] : null;
+        const tw = this.tw, nxt = this.nxt;
+        let mix = 0;
+        if (this.inTransition && tw && tw.endOut > tw.startOut) mix = C.clamp((posA - tw.startOut) / (tw.endOut - tw.startOut), 0, 1);
+        let nextEnergy = null;
+        if (this.inTransition && nxt && nxt.entry && nxt.grid && (nxt.grid.bar_energy || []).length && (nxt.grid.downbeats || []).length > 1) {
+            const nb = C.beatPhase(nxt.grid.downbeats, nxt.pos(t)), ne = nxt.grid.bar_energy;
+            if (Number.isFinite(nb)) nextEnergy = ne[C.clamp(Math.floor(nb), 0, ne.length - 1)];
+        }
+        return {
+            playing: this.mode === 'playing' && !this.paused, beat, bar, energy, mix, nextEnergy,
+            bpm: (g.bpm || cur.entry.bpm || 0) * (cur.rate || 1),
+            key: g.camelot || cur.entry.camelot || null,
+            nextKey: nxt && nxt.entry ? ((nxt.grid && nxt.grid.camelot) || nxt.entry.camelot || null) : null,
+            target: cur.entry.energy == null ? null : cur.entry.energy,
+            technique: this.inTransition && tw ? tw.technique : null,
+        };
+    }
+
     state(force) {
         if (!this.hooks.onState || !this.ctx) return;
         const now = performance.now();

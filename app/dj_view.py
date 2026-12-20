@@ -9,7 +9,7 @@ from flask import Blueprint, abort, current_app, send_from_directory
 bp = Blueprint("dj_view", __name__)
 
 # Only these are served: templates/ also holds the crontab and page templates.
-ASSETS = {"dj_core.js", "dj_engine.js", "dj_view.js"}
+ASSETS = {"dj_core.js", "dj_engine.js", "dj_visual.js", "dj_view.js"}
 
 
 @bp.route("/dj/assets/<name>")

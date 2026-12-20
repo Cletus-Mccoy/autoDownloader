@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ visuals test (real time)</title>
+<!-- The real engine mixes two made-up click tracks (124 and 120 bpm, a quiet
+     track into a loud one) with a 4-bar bass swap at 122 bpm, key lock off,
+     while the visuals window is open and drawing: first pinned on "Upgraded",
+     then on "Auto". Checks that the beat alignment is as good as without the
+     visuals (same limits as dj_engine_test.html), and that the visuals read
+     the sound and the beat grid, follow the mix, and stop drawing when closed.
+     Without WebGL (some headless browsers) only Classic can run: then the page
+     checks that Flow and Upgraded are switched off. About 30 seconds. Run with
+     run_page.py (test_dj_view.py does). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_visual.js"></script>
+</head>
+<body style="margin:0;width:800px;height:600px">
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const V = window.DJVisual;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const frac = x => x - Math.floor(x);
+const hueDist = (a, b) => { const d = Math.abs(a - b) % 1; return Math.min(d, 1 - d); };
+
+/** Same kick track as dj_engine_test.html. */
+function clickTrack(bpm, firstBeat, seconds, sr = 22050) {
+    const n = Math.floor(seconds * sr), data = new Int16Array(n);
+    const beats = [];
+    for (let b = firstBeat, i = 0; b < seconds - 0.1; b += 60 / bpm, i++) {
+        beats.push(b);
+        const s0 = Math.round(b * sr), amp = i % 4 === 0 ? 30000 : 18000;
+        for (let k = 0; k < sr * 0.08; k++) data[s0 + k] += Math.round(amp * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02)));
+    }
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    new Int16Array(buf, 44).set(data);
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+
+function onsets(samples, times, thr = 0.15, gap = 0.08) {
+    const out = []; let last = -1;
+    for (let i = 0; i < samples.length; i++) {
+        if (Math.abs(samples[i]) > thr && times[i] - last > gap) { out.push(times[i]); last = times[i]; }
+        if (Math.abs(samples[i]) > thr) last = times[i];
+    }
+    return out;
+}
+
+/** Bright pixels on the classic canvas (the bars and the scope, not the dark background). */
+function brightPixels(canvas) {
+    const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+    let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (Math.max(d[i], d[i + 1], d[i + 2]) > 80) n++;
+    return n;
+}
+/** Non-black pixels in the WebGL drawing buffer (preserveDrawingBuffer is on). */
+function glPixels(glx, canvas) {
+    const gl = glx.gl, w = canvas.width, h = canvas.height, px = new Uint8Array(w * h * 4);
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    let n = 0;
+    for (let i = 0; i < px.length; i += 4) if (px[i] + px[i + 1] + px[i + 2] > 30) n++;
+    return n;
+}
+const corr = (x, y) => {
+    const n = x.length, mx = x.reduce((a, b) => a + b, 0) / n, my = y.reduce((a, b) => a + b, 0) / n;
+    let sxy = 0, sxx = 0, syy = 0;
+    for (let i = 0; i < n; i++) { sxy += (x[i] - mx) * (y[i] - my); sxx += (x[i] - mx) ** 2; syy += (y[i] - my) ** 2; }
+    return sxy / Math.sqrt(sxx * syy || 1);
+};
+
+function pureFunctions() {
+    const k8a = V.keyColour('8A'), k8b = V.keyColour('8B'), k9a = V.keyColour('9A'), none = V.keyColour('nope');
+    ok(Math.abs(k8a.hue - frac(7 / 12 + 0.55)) < 1e-9 && k8a.minor === 1, `keyColour 8A (${JSON.stringify(k8a)})`);
+    ok(k8b.hue === k8a.hue && k8b.minor === 0, 'keyColour 8B: same hue, major');
+    ok(Math.abs(hueDist(k8a.hue, k9a.hue) - 1 / 12) < 1e-9, 'keyColour: neighbours on the wheel are neighbouring hues');
+    ok(none.hue === 0.62 && none.minor === 0 && V.keyColour(null).hue === 0.62, 'keyColour: no key gives the default colour');
+    ok(V.keyColour('12b').hue === frac(11 / 12 + 0.55), 'keyColour: lower case');
+    ok(V.lookFor(0.2, 'classic') === 'classic' && V.lookFor(0.6, 'classic') === 'flow' && V.lookFor(0.9, 'classic') === 'upgraded', 'lookFor from classic');
+    ok(V.lookFor(0.48, 'classic') === 'classic' && V.lookFor(0.48, 'flow') === 'flow', 'lookFor keeps the look on the edge (classic/flow)');
+    ok(V.lookFor(0.42, 'flow') === 'flow' && V.lookFor(0.38, 'flow') === 'classic', 'lookFor: flow drops to classic only below the margin');
+    ok(V.lookFor(0.68, 'upgraded') === 'upgraded' && V.lookFor(0.6, 'upgraded') === 'flow' && V.lookFor(0.3, 'upgraded') === 'classic', 'lookFor from upgraded');
+    ok(V.lookFor(0.72, 'flow') === 'flow' && V.lookFor(0.8, 'flow') === 'upgraded', 'lookFor: flow to upgraded only above the margin');
+}
+
+async function mixWithVisuals() {
+    const tag = 'key lock off, visuals on';
+    const A = clickTrack(124, 0.3, 40), B = clickTrack(120, 0.5, 40);
+    const grid = (t, bpm, camelot, e) => {
+        const downbeats = t.beats.filter((_, i) => i % 4 === 0);
+        return { bpm, beats: t.beats, downbeats, bar_seconds: 240 / bpm, duration: 40, replay_gain: -3, camelot,
+                 bar_energy: downbeats.map((_, i) => e + (i % 2 ? 0.05 : -0.05)) };
+    };
+    const gA = grid(A, 124, '8A', 0.3), gB = grid(B, 120, '3B', 0.9);
+    const plan = { plan_id: 'test-vis', event: { title: 'test' }, tracks: [
+        { track_id: 1, title: 'A', artist: 'Kick', bpm: 124, camelot: '8A', set_time: 0, energy: 0.3, play_from: gA.downbeats[0], mix_out: gA.downbeats[5] + 0.01,
+          transition: { bars: 4, technique: 'bass_swap', tempo: 122 } },
+        { track_id: 2, title: 'B', artist: 'Kick', bpm: 120, camelot: '3B', set_time: 10, energy: 0.9, play_from: gB.downbeats[2], mix_out: gB.downbeats[14], transition: null },
+    ] };
+    const events = [];
+    let vis = null;
+    const states = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: s => { states.push(s.mode); if (vis) vis.update(s); },     // like dj_view.js render()
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        keyLock: false,
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    vis = V.attach(engine);
+    ok(V.instance === vis && V.attach(engine) === vis, 'one visualizer per page');
+    ok(!vis.isOpen, 'the window starts closed');
+    ok(engine.visualFrame() === null, 'visualFrame is null before the set');
+    engine.unlock();
+    const ctx = engine.ctx;
+    ok(engine.analyser && typeof engine.analyser.getByteFrequencyData === 'function', 'engine.analyser exists after unlock');
+    vis.open();
+    ok(vis.isOpen && !vis.win.classList.contains('hidden'), 'open() shows the window');
+    const webgl = !!vis.glx;
+    log(`WebGL: ${webgl ? 'yes (flow and upgraded run on the graphics chip)' : 'NO (fallback: classic only)'}`);
+    const btn = k => vis.win.querySelector(`[data-look="${k}"]`);
+    if (!webgl) {
+        ok(btn('flow').disabled && btn('upgraded').disabled && !btn('classic').disabled && !btn('auto').disabled, 'no WebGL: flow and upgraded buttons are disabled');
+        vis.setMode('upgraded');
+        ok(vis.mode !== 'upgraded', 'no WebGL: upgraded cannot be pinned');
+    } else {
+        ok(!btn('flow').disabled && !btn('upgraded').disabled, 'WebGL: all look buttons enabled');
+    }
+
+    // Tap each deck before its fader (as in the engine test).
+    const merger = ctx.createChannelMerger(2), proc = ctx.createScriptProcessor(1024, 2, 2), sink = ctx.createGain();
+    sink.gain.value = 0;
+    engine.decks[0].trim.connect(merger, 0, 0); engine.decks[1].trim.connect(merger, 0, 1);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const rec = [[], []], recT = [];
+    proc.onaudioprocess = e => {
+        const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.getChannelData(1);
+        for (let i = 0; i < a.length; i++) { rec[0].push(a[i]); rec[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+
+    await engine.start(plan);
+    if (webgl) vis.setMode('upgraded');
+    const t0 = performance.now(), frames0 = vis.debug.frames;
+    const freq = new Uint8Array(engine.analyser.frequencyBinCount), binHz = ctx.sampleRate / engine.analyser.fftSize;
+    const S = [];                                    // samples of what the visuals saw
+    let freqMax = 0, upW = null, glPx = null, preMix = null, autoAt = null, hueA = null, lcdMix = '', lcdPlay = '';
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 30000) {
+        await sleep(16);
+        const el = (performance.now() - t0) / 1000;
+        engine.analyser.getByteFrequencyData(freq);
+        let fm = 0, bass = 0;
+        for (let i = 0; i < freq.length; i++) fm = Math.max(fm, freq[i]);
+        for (let i = Math.floor(60 / binHz); i <= Math.ceil(180 / binHz); i++) bass += freq[i];
+        freqMax = Math.max(freqMax, fm);
+        const d = vis.debug, vf = engine.visualFrame();
+        S.push({ el, inT: engine.inTransition, playing: engine.mode === 'playing', beat: d.beat, pulse: d.pulse, fromGrid: d.fromGrid,
+                 mix: d.mix, w: Object.assign({}, vis.weights), bass, vfBeat: vf && vf.beat, ctxT: ctx.currentTime, hue: vis.hue });
+        if (webgl && autoAt === null && el > 3) {
+            upW = Object.assign({}, vis.weights);
+            glPx = glPixels(vis.glx, vis.cg);
+            vis.setMode('auto');
+            autoAt = el;
+        }
+        if (!engine.inTransition && el > 6.5 && !preMix) {
+            preMix = { w: Object.assign({}, vis.weights), bright: brightPixels(vis.c2), look: vis.look, opacity: vis.c2.style.opacity };
+        }
+        if (!engine.inTransition && hueA === null && el > 6.5) hueA = vis.hue;
+        if (engine.inTransition && /MIXING/.test(vis.lcdNext.textContent)) lcdMix = vis.lcdNext.textContent;
+        if (!lcdPlay && /BPM/.test(vis.lcdNow.textContent)) lcdPlay = vis.lcdNow.textContent;
+    }
+    await sleep(500);
+    const hueAfter = vis.hue;
+
+    // ── timing, as in dj_engine_test.html (key lock off) ──
+    const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '')).join(' ');
+    log(`${tag}: events: ${types}`);
+    ok(ctx.state === 'running', `audio context running (${ctx.state})`);
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `transition started and ended (${types})`);
+    ok(/track_start:1 .*transition_start:1 track_start:2 transition_end:1 track_end:1/.test(types), 'event order');
+    if (!(ts && te)) { engine.stop(); await ctx.close(); return; }
+    ok(!events.some(e => e.type === 'error') && !engine.lastRescue, `${tag}: a good mix is not rescued`);
+    const wall = te.t - ts.t;
+    log(`mix took ${wall.toFixed(3)} s (4 bars at 122 bpm = ${(4 * 240 / 122).toFixed(3)} s)`);
+    ok(Math.abs(wall - 4 * 240 / 122) < 0.15, `mix length is 4 bars at 122 bpm (${wall.toFixed(3)} s)`);
+    const oa = onsets(rec[0], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
+    const ob = onsets(rec[1], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
+    const errs = ob.map(t => oa.reduce((best, x) => (Math.abs(x - t) < Math.abs(best) ? x - t : best), Infinity)).filter(e => Math.abs(e) < 0.2);
+    const abs = errs.map(Math.abs).sort((x, y) => x - y);
+    const median = abs[Math.floor(abs.length / 2)], worst = abs[abs.length - 1];
+    log(`${tag}: kicks in the mix: out ${oa.length}, in ${ob.length}; offset median ${(median * 1000).toFixed(1)} ms, worst ${(worst * 1000).toFixed(1)} ms, all ${errs.map(e => Math.round(e * 1000)).join(',')}`);
+    ok(ob.length >= 12 && oa.length >= 12, `both decks play through the mix (${oa.length}/${ob.length})`);
+    ok(median < 0.003, `${tag}: incoming beats on the outgoing beats: median ${(median * 1000).toFixed(1)} ms`);
+    ok(worst < 0.006, `${tag}: worst beat ${(worst * 1000).toFixed(1)} ms`);
+    ok(engine.cur.entry.track_id === 2, 'incoming deck is now the current one');
+
+    // ── the visuals ──
+    const frames = vis.debug.frames - frames0, secs = (performance.now() - t0) / 1000;
+    log(`visuals: ${frames} frames in ${secs.toFixed(1)} s (${(frames / secs).toFixed(0)} a second); analyser peak ${freqMax}`);
+    ok(freqMax > 0, `the analyser hears the set (peak ${freqMax})`);
+    ok(frames >= 30, `the visuals drew (${frames} frames)`);
+    const play = S.filter(s => s.playing);
+    const gridShare = play.filter(s => s.fromGrid).length / Math.max(1, play.length);
+    ok(play.length > 100 && gridShare > 0.9, `the pulse comes from the beat grid while playing (${(gridShare * 100).toFixed(0)}% of ${play.length} samples)`);
+    const g = play.filter(s => s.fromGrid && Number.isFinite(s.beat));
+    const badPulse = g.filter(s => Math.abs(s.pulse - Math.exp(-frac(s.beat) * 5)) > 1e-6).length;
+    ok(g.length && badPulse === 0, `pulse = exp(-5 x beat fraction) on every frame (${badPulse} off)`);
+    const onBeat = g.filter(s => frac(s.beat) < 0.08), offBeat = g.filter(s => frac(s.beat) > 0.4 && frac(s.beat) < 0.9);
+    const mean = a => a.reduce((x, y) => x + y, 0) / Math.max(1, a.length);
+    const pOn = mean(onBeat.map(s => s.pulse)), pOff = mean(offBeat.map(s => s.pulse));
+    log(`pulse: on the beat ${pOn.toFixed(2)} (${onBeat.length} samples), between beats ${pOff.toFixed(2)} (${offBeat.length})`);
+    ok(onBeat.length >= 5 && pOn > 0.7, `pulse peaks on the beat (${pOn.toFixed(2)})`);
+    ok(offBeat.length >= 20 && pOff < 0.15, `pulse low between beats (${pOff.toFixed(2)})`);
+    // The grid's beat runs at the deck's tempo: 124 bpm before the mix.
+    const pre = S.filter(s => s.playing && !s.inT && Number.isFinite(s.vfBeat) && s.el > 1 && s.el < 6);
+    if (pre.length > 10) {
+        const bpm = 60 * (pre[pre.length - 1].vfBeat - pre[0].vfBeat) / (pre[pre.length - 1].ctxT - pre[0].ctxT);
+        log(`visualFrame beat runs at ${bpm.toFixed(2)} bpm before the mix (track A 124)`);
+        ok(Math.abs(bpm - 124) < 1.5, `visualFrame beat follows the deck (${bpm.toFixed(2)} bpm)`);
+    } else ok(false, `too few samples before the mix (${pre.length})`);
+    // What is heard and what pulses go together (the kick is on the grid's beat).
+    const cb = corr(g.map(s => s.pulse), g.map(s => s.bass));
+    log(`pulse vs heard bass: correlation ${cb.toFixed(2)}`);
+    ok(cb > 0.2, `the pulse goes with the kicks heard (correlation ${cb.toFixed(2)})`);
+    // The mix: 0 before, rises to 1 during, 0 after.
+    const before = S.filter(s => !s.inT && s.el < 6), during = S.filter(s => s.inT);
+    const mixMax = Math.max(...during.map(s => s.mix));
+    let drops = 0;
+    for (let i = 1; i < during.length; i++) if (during[i].mix < during[i - 1].mix - 1e-3) drops++;
+    log(`mix: before ${Math.max(...before.map(s => s.mix)).toFixed(2)}, during up to ${mixMax.toFixed(3)} (${during.length} samples, ${drops} steps back), after ${vis.debug.mix.toFixed(2)}`);
+    ok(before.every(s => s.mix === 0), 'mix is 0 before the transition');
+    ok(during.length > 50 && mixMax > 0.95 && drops === 0, `mix rises from 0 to 1 over the transition (max ${mixMax.toFixed(3)}, ${drops} steps back)`);
+    ok(vis.debug.mix === 0, 'mix is 0 again after the transition');
+    ok(/BPM/.test(lcdPlay) && /Kick – A/.test(lcdPlay), `LCD shows the track (${lcdPlay})`);
+    ok(/MIXING/.test(lcdMix), `LCD shows the mix (${lcdMix})`);
+    // The colour slides from A's key (8A) to B's key (3B).
+    const hA = V.keyColour('8A').hue, hB = V.keyColour('3B').hue;
+    log(`hue: track A ${hA.toFixed(3)}, before the mix ${hueA.toFixed(3)}, after ${hueAfter.toFixed(3)}, track B ${hB.toFixed(3)}`);
+    ok(hueDist(hueA, hA) < 0.05, `colour is track A's key before the mix (${hueA.toFixed(3)})`);
+    ok(hueDist(hueAfter, hB) < 0.5 * hueDist(hA, hB), `colour moved to track B's key over the mix (${hueAfter.toFixed(3)})`);
+    if (webgl) {
+        log(`pinned upgraded: weights ${JSON.stringify(upW)}, WebGL non-black pixels ${glPx}/${vis.cg.width * vis.cg.height}`);
+        ok(upW.upgraded > 0.9 && upW.classic < 0.1, `pinned upgraded takes over (${upW.upgraded.toFixed(2)})`);
+        ok(glPx > 0.05 * vis.cg.width * vis.cg.height, `the WebGL canvas draws (${glPx} non-black pixels)`);
+        ok(Number.isFinite(autoAt), 'switched to auto');
+        // During the mix Auto blends towards the look of the loud next track.
+        const late = during.filter(s => s.mix > 0.85);
+        const wl = late.length ? late[late.length - 1].w : null;
+        log(`auto during the mix: weights at mix ${late.length ? late[late.length - 1].mix.toFixed(2) : '-'}: ${JSON.stringify(wl)}; look after ${vis.look}`);
+        ok(wl && wl.classic < 0.3 && wl.flow + wl.upgraded > 0.7, `auto: the look blends to the next track's over the mix (${JSON.stringify(wl)})`);
+        ok(vis.look !== 'classic', `auto: the next track's look stays after the mix (${vis.look})`);
+    } else {
+        ok(S.every(s => s.w.classic === 1), 'no WebGL: classic all the way');
+    }
+    if (preMix) {
+        log(`before the mix (auto): look ${preMix.look}, weights ${JSON.stringify(preMix.w)}, classic opacity ${preMix.opacity}, bright 2D pixels ${preMix.bright}`);
+        ok(preMix.look === 'classic' && preMix.w.classic > 0.8, `auto: the quiet track gets classic (${preMix.look}, ${preMix.w.classic.toFixed(2)})`);
+        ok(preMix.bright > 200, `the classic canvas draws bars and scope (${preMix.bright} bright pixels)`);
+    } else ok(false, 'no sample before the mix');
+
+    // ── window: close stops the drawing, open and toggle bring it back ──
+    vis.close();
+    await sleep(100);
+    const fc = vis.debug.frames;
+    await sleep(600);
+    ok(!vis.isOpen && vis.win.classList.contains('hidden') && vis.raf === null, 'close() hides the window and stops the loop');
+    ok(vis.debug.frames === fc, `no frames while closed (${vis.debug.frames - fc})`);
+    vis.update({ mode: 'playing', current: plan.tracks[1], queue: plan.tracks, idx: 1, grid: gB, rate: 1 });
+    ok(!vis.isOpen, 'a state update does not reopen a window the listener closed');
+    vis.open();
+    await sleep(600);
+    const fo = vis.debug.frames;
+    ok(vis.isOpen && fo > fc + 5, `open() draws again (${fo - fc} frames)`);
+    vis.toggle();
+    ok(!vis.isOpen, 'toggle() closes');
+    await sleep(300);
+    const ft = vis.debug.frames;
+    await sleep(400);
+    ok(vis.debug.frames === ft, 'no frames after toggle() closed it');
+    vis.toggle();
+    await sleep(400);
+    ok(vis.isOpen && vis.debug.frames > ft, 'toggle() opens and draws again');
+    vis.win.querySelector('[data-act="min"]').click();
+    await sleep(300);
+    const fm = vis.debug.frames;
+    await sleep(400);
+    ok(vis.debug.frames === fm, 'no frames while minimised');
+    vis.win.querySelector('[data-act="min"]').click();
+    vis.win.querySelector('[data-act="close"]').click();
+    ok(!vis.isOpen, 'the × button closes');
+    engine.stop();
+    await ctx.close();
+    log(`states seen: ${[...new Set(states)].join(',')}`);
+}
+
+async function main() {
+    try { localStorage.removeItem('dj-visual-v1'); } catch (e) { /* no storage */ }
+    pureFunctions();
+    await mixWithVisuals();
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>
