@@ -16,6 +16,13 @@
 const BEATS_PER_BAR = 4;
 /** Loop techniques and what they are without their loop (skip, or no recorder). */
 const LOOP_BASE = { loop_blend: 'blend', loop_bass: 'bass_swap' };
+/** FX techniques: the outgoing track leaves through an effect (spun back,
+ * braked to a stop, thrown into an echo or a reverb) or the incoming one is
+ * scratched in, and the incoming track drops on the next downbeat. Like a
+ * cut they need no shared grid. */
+const FX_TECHNIQUES = ['spinback', 'brake', 'echo_throw', 'scratch_in', 'reverb_wash'];
+const TECHNIQUES = ['blend', 'bass_swap', 'filter', 'echo_out', 'cut', 'loop_blend', 'loop_bass', 'chop'].concat(FX_TECHNIQUES);
+const isFx = technique => FX_TECHNIQUES.indexOf(technique) >= 0;
 const KILL_DB = -26;           // a "killed" EQ band: low enough to vanish under the other deck
 const HP_OFF = 10;             // highpass this low lets everything through
 const LP_OFF = 22000;          // lowpass this high lets everything through
@@ -309,7 +316,10 @@ const clampRate = r => clamp(r, 1 - MAX_RATE_DEV, 1 + MAX_RATE_DEV);
 function repairTransition(planned, aBpm, bBpm) {
     const p = Object.assign({ bars: 16, technique: 'blend', tempo: aBpm }, planned || {});
     const fits = tempo => Math.abs(tempo / aBpm - 1) <= 0.08 && Math.abs(tempo / bBpm - 1) <= 0.08;
+    // a technique this engine does not know (a newer planner) plays as a cut
+    if (TECHNIQUES.indexOf(p.technique) < 0) return Object.assign({}, p, { technique: 'cut', bars: 1, tempo: fits(p.tempo) ? p.tempo : bBpm });
     if (p.technique === 'cut') return Object.assign({}, p, { tempo: fits(p.tempo) ? p.tempo : bBpm });
+    if (isFx(p.technique)) return Object.assign({}, p, { bars: clamp(Math.round(p.bars) || 1, 1, 8), tempo: fits(p.tempo) ? p.tempo : bBpm });
     for (const tempo of [p.tempo, aBpm, bBpm, (aBpm + bBpm) / 2]) {
         if (tempo && fits(tempo)) return Object.assign({}, p, { tempo });
     }
@@ -321,7 +331,9 @@ function skipTransition(planned) {
     const p = Object.assign({ bars: 8, technique: 'blend' }, planned || {});
     // a loop needs its bars recorded at a steady tempo before the mix: a skip has no time for that
     const technique = LOOP_BASE[p.technique] || p.technique;
-    return Object.assign({}, p, { technique, bars: technique === 'cut' ? 1 : clamp(Math.round(p.bars), 4, 8) });
+    // an FX needs one bar or two: a skip keeps it short
+    const bars = technique === 'cut' ? 1 : isFx(technique) ? clamp(Math.round(p.bars) || 1, 1, 2) : clamp(Math.round(p.bars), 4, 8);
+    return Object.assign({}, p, { technique, bars });
 }
 
 /** Rate of the outgoing deck before its mix: its own tempo (1.0, or still
@@ -401,7 +413,11 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
     const rateIn = clampRate(tr.tempo / inGrid.bpm);
     const startOut = snapToDownbeat(outGrid.downbeats, o.startOut != null ? o.startOut : outTrack.mix_out);
     const endOut = barsFrom(outGrid.downbeats, startOut, bars);
-    const startIn = snapToDownbeat(inGrid.downbeats, o.startIn != null ? o.startIn : (inTrack.play_from || 0));
+    // An FX drops the incoming track in on the last downbeat: there it must be
+    // at its play_from, so it runs (muted) from `bars` bars before that.
+    const startIn = o.startIn != null ? snapToDownbeat(inGrid.downbeats, o.startIn)
+        : isFx(tr.technique) ? barsFrom(inGrid.downbeats, snapToDownbeat(inGrid.downbeats, inTrack.play_from || 0), -bars)
+        : snapToDownbeat(inGrid.downbeats, inTrack.play_from || 0);
     const outPh0 = Math.round(beatPhase(outGrid.beats, startOut));
     const outPh1 = Math.round(beatPhase(outGrid.beats, endOut));
     const inPh0 = Math.round(beatPhase(inGrid.beats, startIn));
@@ -412,7 +428,7 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
         const bar = Math.round((beatPhase(outGrid.downbeats, pos) - bar0) * 1000) / 1000;
         points.push({ pos, bar });
     }
-    const curves = techniqueCurves(tr.technique, bars, tr.tempo);
+    const curves = techniqueCurves(tr.technique, bars, tr.tempo, tr.fx);
     // A loop technique loops the `loop_bars` bars that end one bar before the mix
     // (the engine records the deck and needs that bar to have the audio in hand),
     // played on from where the track would be on the mix downbeat. The tempo glide
@@ -442,6 +458,8 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
          * that wander, ignores single-beat jitter, holes and grid ends). */
         baseIn: outPos => rateOut * beatLength(inGrid.beats, mapIn(outPos)) / beatLength(outGrid.beats, outPos),
         barAt: outPos => beatPhase(outGrid.downbeats, outPos) - bar0,
+        /** Outgoing track position `beats` beats into the transition (FX timing). */
+        posAtBeat: beats => posAtPhase(outGrid.beats, outPh0 + beats),
     };
 }
 
@@ -455,14 +473,79 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
 const DEFAULTS = { fader: 1, low: 0, mid: 0, high: 0, hp: HP_OFF, lp: LP_OFF, echo: 0 };
 const PARAMS = Object.keys(DEFAULTS);
 
+const FX_EDGE = 0.003;          // seconds an FX technique's fader steps take, ending on the beat (no click)
+
+/** What an FX technique does besides the faders, for the engine to build:
+ * which effect, from which beat of the transition (counted from its first
+ * downbeat) to the drop on the last one, and its settings. Settings come from
+ * the plan's optional `fx` field, kept in safe ranges. Null for the others. */
+function fxSpec(technique, B, tempo, fx) {
+    const f = fx || {}, num = (v, d, lo, hi) => clamp(Number.isFinite(+v) && v !== null && v !== '' ? +v : d, lo, hi);
+    const drop = B * BEATS_PER_BAR, beat = 60 / (tempo || 120);
+    switch (technique) {
+    case 'spinback': {
+        const beats = num(f.spin_beats, 1, 0.5, 2);
+        return { kind: 'spinback', startBeat: drop - beats, dropBeat: drop, beats, peak: num(f.peak, 3.5, 2, 6),
+                 // the whoosh fills most of the time to the drop, then a breath of silence
+                 length: num(f.length, 0.85, 0.5, 1) };
+    }
+    case 'brake': {
+        const beats = num(f.brake_beats, 2, 0.5, 4);
+        return { kind: 'brake', startBeat: drop - beats, dropBeat: drop, beats };
+    }
+    case 'echo_throw': {
+        const beats = num(f.throw_beats, 1, 0.5, 4);
+        return { kind: 'echo_throw', startBeat: drop - beats, dropBeat: drop, beats,
+                 delayBeats: num(f.delay_beats, 0.75, 0.25, 2), feedback: num(f.feedback, 0.55, 0, 0.8),
+                 tailBeats: num(f.tail_beats, 3, 2, 4), wet: num(f.wet, 0.8, 0.2, 1) };
+    }
+    case 'scratch_in': {
+        const beats = num(f.scratch_beats, 2, 1, 2) >= 1.5 ? 2 : 1;
+        return { kind: 'scratch_in', startBeat: drop - beats, dropBeat: drop, beats, level: num(f.level, 0.9, 0.3, 1.2) };
+    }
+    case 'reverb_wash': {
+        const beats = Math.min(drop, num(f.wash_beats, BEATS_PER_BAR, 2, 8));
+        return { kind: 'reverb_wash', startBeat: drop - beats, dropBeat: drop, beats,
+                 decay: num(f.decay, 3.5, 1.5, 6), wet: num(f.wet, 0.7, 0.2, 1.2), beat };
+    }
+    default: return null;
+    }
+}
+
 /** Knob curves for both decks over a transition of `bars` bars. Every
  * keyframe sits on a whole bar, so changes land on downbeats. */
-function techniqueCurves(technique, bars, tempo) {
+function techniqueCurves(technique, bars, tempo, fx) {
     const B = Math.max(1, Math.round(bars));
     const mid = Math.max(1, Math.floor(B / 2));           // the swap downbeat
     const q = Math.max(1, Math.round(B / 4));
     const out = {}, inn = {};
     switch (technique) {
+    case 'spinback':
+    case 'brake':
+    case 'echo_throw':
+        // The effect (built by the engine) carries the outgoing track out; its
+        // dry sound stops on the last downbeat, where the incoming one drops in.
+        out.fader = [[B, 0, 'step']];
+        inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
+        break;
+    case 'scratch_in': {
+        // The incoming downbeat is scratched over the outgoing track's last
+        // beats; the outgoing bass steps out for them so the scratch and then
+        // the drop stand out.
+        const beats = fxSpec(technique, B, tempo, fx).beats;
+        out.low = [[B - beats / BEATS_PER_BAR, KILL_DB, 'step']];
+        out.fader = [[B, 0, 'step']];
+        inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
+        break;
+    }
+    case 'reverb_wash': {
+        // The dry outgoing track fades (equal power) while its reverb builds,
+        // the incoming one drops on the downbeat under the reverb tail.
+        const beats = fxSpec(technique, B, tempo, fx).beats;
+        out.fader = [[B - beats / BEATS_PER_BAR, 1, 'hold'], [B, 0, 'eqp']];
+        inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
+        break;
+    }
     case 'cut':
         // Both switch on the first downbeat: the incoming track sounds from
         // exactly the play_from that was aligned to it.
@@ -538,7 +621,10 @@ function techniqueCurves(technique, bars, tempo) {
         break;
     }
     const fill = c => { for (const p of PARAMS) if (!c[p]) c[p] = []; return c; };
-    return { out: fill(out), in: fill(inn), echoDelay: 60 / (tempo || 120), echoFeedback: 0.55 };
+    const curves = { out: fill(out), in: fill(inn), echoDelay: 60 / (tempo || 120), echoFeedback: 0.55 };
+    const spec = fxSpec(technique, B, tempo, fx);
+    if (spec) { curves.fx = spec; curves.edge = FX_EDGE; }
+    return curves;
 }
 
 function interp(v0, v1, f, kind) {
@@ -580,9 +666,11 @@ function firstAudible(fader) {
 /** AudioParam events for one grid point: for every knob on both decks either
  * a ramp to the point's value, or (on a step) a ramp to the value just before
  * and a jump at the same instant. The engine turns the point into a time with
- * the outgoing deck's clock. Frequencies ramp exponentially. */
+ * the outgoing deck's clock. Frequencies ramp exponentially. With
+ * `curves.edge` (FX techniques) a step is a ramp of that many seconds that
+ * ends on the point instead (`dt` on the event: seconds before the point). */
 function automationEvents(curves, point, index) {
-    const evs = [];
+    const evs = [], edge = curves.edge || 0;
     for (const deck of ['out', 'in']) {
         for (const param of PARAMS) {
             const pts = curves[deck][param], def = DEFAULTS[param];
@@ -590,6 +678,11 @@ function automationEvents(curves, point, index) {
             const ramp = (param === 'hp' || param === 'lp') ? 'exp' : 'lin';
             if (index === 0) { evs.push({ deck, param, type: 'set', value: v }); continue; }
             if (hasStepAt(pts, point.bar, def)) {
+                if (edge) {
+                    evs.push({ deck, param, type: ramp, value: valueBefore(pts, point.bar, def), dt: -edge });
+                    evs.push({ deck, param, type: ramp, value: v });
+                    continue;
+                }
                 evs.push({ deck, param, type: ramp, value: valueBefore(pts, point.bar, def) });
                 evs.push({ deck, param, type: 'set', value: v });
             } else evs.push({ deck, param, type: ramp, value: v });
@@ -604,6 +697,154 @@ function initialValues(curves, deck) {
     for (const p of PARAMS) o[p] = valueBefore(curves[deck][p], 0, DEFAULTS[p]);
     if (deck === 'in') o.fader = 0;
     return o;
+}
+
+// ── FX sound: variable-speed playback, scratch, reverb ───────────────────
+/** One sample of `buf` (a ring of `cap` samples, indexed by absolute sample
+ * number) at fractional position `pos`, played at speed `rate` (negative =
+ * backwards). Up to real speed a cubic (Hermite) interpolation; faster, a
+ * windowed sinc with its cutoff lowered by the speed, so a record spun back at
+ * 3x does not alias. Reads up to ceil(3 x speed) + 1 samples ahead of `pos`.
+ * Self-contained (no outside names): the engine copies its source into the
+ * FX AudioWorklet. */
+function fxRead(buf, cap, pos, rate) {
+    const s = Math.abs(rate), i = Math.floor(pos), f = pos - i;
+    const at = k => buf[((k % cap) + cap) % cap];
+    if (s <= 1.05) {
+        const xm = at(i - 1), x0 = at(i), x1 = at(i + 1), x2 = at(i + 2);
+        const c1 = 0.5 * (x1 - xm), c2 = xm - 2.5 * x0 + 2 * x1 - 0.5 * x2, c3 = 0.5 * (x2 - xm) + 1.5 * (x0 - x1);
+        return ((c3 * f + c2) * f + c1) * f + x0;
+    }
+    const h = Math.ceil(3 * s), w = 1 / s;
+    let acc = 0, norm = 0;
+    for (let k = 1 - h; k <= h; k++) {
+        const x = k - f, a = Math.PI * x * w;
+        const g = (a === 0 ? 1 : Math.sin(a) / a) * (0.5 + 0.5 * Math.cos(Math.PI * x / (h + 1)));
+        acc += g * at(i + k); norm += g;
+    }
+    return acc / norm;
+}
+/** How far ahead of its read position fxRead looks at `rate`. */
+const fxReadAhead = rate => (Math.abs(rate) <= 1.05 ? 3 : Math.ceil(3 * Math.abs(rate)) + 2);
+
+const FX_STEP = 0.001;         // seconds between the points of an FX program
+
+/** The turntable motion of a brake or a spinback lasting `seconds`, as three
+ * curves sampled every FX_STEP: playback rate (1 = normal, negative =
+ * backwards), output gain and a lowpass cutoff (Hz).
+ * brake: the motor is off and the platter slows to a stop at a steady rate,
+ *   so the pitch falls all the way down; the sound gets duller and quieter as
+ *   it slows (a cartridge's output falls with the stylus speed).
+ * spinback: the hand throws the record back: from forward to `peak` x
+ *   backwards in a few hundredths of a second, then friction slows it to a
+ *   stop; the pitched-up reverse is darkened a little and fades as it stops. */
+function fxProgram(kind, seconds, opts) {
+    const o = opts || {}, n = Math.max(2, Math.ceil(seconds / FX_STEP) + 1);
+    const rate = new Float32Array(n), gain = new Float32Array(n), lp = new Float32Array(n);
+    const peak = o.peak || 3.5, turn = Math.min(0.05, 0.15 * seconds);
+    for (let k = 0; k < n; k++) {
+        const t = k * seconds / (n - 1), u = t / seconds;
+        if (kind === 'brake') {
+            const r = 1 - u;
+            rate[k] = r; gain[k] = Math.sqrt(r); lp[k] = 250 + 17750 * Math.pow(r, 1.5);
+        } else {
+            let r;
+            if (t <= turn) r = 1 - (1 + peak) * (1 - Math.cos(Math.PI * t / turn)) / 2;
+            else r = -peak * Math.pow(1 - (t - turn) / (seconds - turn), 1.6);
+            const a = Math.abs(r);
+            rate[k] = r;
+            gain[k] = t <= turn ? 1 : Math.min(1, Math.sqrt(a));
+            lp[k] = clamp(18000 * Math.min(1, a + 0.15) / Math.pow(Math.max(1, a), 0.8), 300, 18000);
+        }
+    }
+    gain[n - 1] = 0;
+    return { step: seconds / (n - 1), rate, gain, lp, seconds };
+}
+
+/** A scratch of the incoming track's first downbeat over `beats` beats (1 or
+ * 2) at `beatSec` seconds a beat: strokes of the record (forward, back) in
+ * 16ths and 32nds, each a smooth push (speed rises and falls like a hand's,
+ * zero at every turn), and the crossfader gates: a baby scratch (both
+ * directions heard), then forward scratches (the fader shut on the way back)
+ * and a transform (three fader taps in one push). The last stroke brings the
+ * record back to the cue, silent, so the drop plays the downbeat in time.
+ * Positions are seconds of audio from the cue. */
+function scratchPattern(beatSec, beats) {
+    const u = beatSec / 4, X = clamp(0.9 * u, 0.05, 0.16);
+    // [direction, length in 16ths, gate: 1 open, 0 shut, 't' transform]
+    const seq = beats >= 2
+        ? [[1, 1, 1], [-1, 1, 1], [1, 1, 1], [-1, 1, 1], [1, 0.5, 1], [-1, 0.5, 0], [1, 0.5, 1], [-1, 0.5, 0], [1, 1, 't'], [-1, 1, 0]]
+        : [[1, 0.5, 1], [-1, 0.5, 1], [1, 0.5, 1], [-1, 0.5, 0], [1, 1, 't'], [-1, 1, 0]];
+    const strokes = [], gates = [];
+    let t = 0, pos = 0;
+    for (const [dir, len, gate] of seq) {
+        const dur = len * u, ext = gate === 't' ? 1.3 * X : len >= 1 ? X : 0.7 * X;
+        const to = dir > 0 ? ext : 0;
+        strokes.push({ t0: t, dur, from: pos, to });
+        if (gate === 1) gates.push([t, t + dur]);
+        else if (gate === 't') for (const [a, b] of [[0, 0.22], [0.38, 0.6], [0.76, 1]]) gates.push([t + a * dur, t + b * dur]);
+        t += dur; pos = to;
+    }
+    return { dur: t, strokes, gates, beats, beatSec };
+}
+
+const SCRATCH_RAMP = 0.0015;   // a crossfader cut takes this long (no click)
+
+/** Where the record is at `t` seconds into a scratch pattern: position
+ * (seconds from the cue), speed, and the crossfader gain. */
+function scratchAt(pattern, t) {
+    let st = pattern.strokes[pattern.strokes.length - 1];
+    for (const s of pattern.strokes) if (t < s.t0 + s.dur) { st = s; break; }
+    const tau = clamp((t - st.t0) / st.dur, 0, 1), d = st.to - st.from;
+    let gate = 0;
+    for (const [a, b] of pattern.gates) gate = Math.max(gate, clamp(Math.min(t - a, b - t) / SCRATCH_RAMP, 0, 1));
+    return { pos: st.from + d * (1 - Math.cos(Math.PI * tau)) / 2, rate: d * Math.PI / (2 * st.dur) * Math.sin(Math.PI * tau), gate };
+}
+
+/** The scratch as audio: channels `L`, `R` (sample rate `sr`) read at the
+ * pattern's record positions from sample `cue` on. */
+function renderScratch(L, R, sr, cue, pattern) {
+    const n = Math.round(pattern.dur * sr), oL = new Float32Array(n), oR = new Float32Array(n);
+    for (let k = 0; k < n; k++) {
+        const a = scratchAt(pattern, k / sr);
+        if (a.gate <= 0) continue;
+        const p = cue + a.pos * sr;
+        oL[k] = a.gate * fxRead(L, L.length, p, a.rate);
+        oR[k] = a.gate * fxRead(R, R.length, p, a.rate);
+    }
+    return { L: oL, R: oR };
+}
+
+/** A stereo reverb impulse response made up from noise: dense from the start
+ * (12 ms pre-delay, 8 ms onset), -60 dB after `decay` seconds, the highs dying
+ * first (a lowpass that closes over the tail), left and right uncorrelated.
+ * Scaled to unit energy, so the reverb is about as loud as what goes in.
+ * Seeded: the same room every time. */
+function reverbImpulse(sr, decay, seed) {
+    const n = Math.round(sr * Math.min(8, decay * 1.15)), pre = Math.round(sr * 0.012);
+    const chans = [];
+    for (let c = 0; c < 2; c++) {
+        let st = ((seed || 1) * 9781 + c * 6271 + 1) >>> 0;
+        const rnd = () => {      // mulberry32
+            st = (st + 0x6D2B79F5) >>> 0;
+            let x = Math.imul(st ^ (st >>> 15), st | 1);
+            x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+            return (((x ^ (x >>> 14)) >>> 0) / 4294967296) * 2 - 1;
+        };
+        const d = new Float32Array(n);
+        let lpv = 0, e = 0;
+        for (let k = pre; k < n; k++) {
+            const t = (k - pre) / sr;
+            const fc = 1500 + 10500 * Math.exp(-t / (0.35 * decay));
+            lpv += (1 - Math.exp(-2 * Math.PI * fc / sr)) * (rnd() - lpv);
+            d[k] = lpv * Math.exp(-6.91 * t / decay) * Math.min(1, t / 0.008);
+            e += d[k] * d[k];
+        }
+        const g = 1 / Math.sqrt(e || 1);
+        for (let k = 0; k < n; k++) d[k] *= g;
+        chans.push(d);
+    }
+    return chans;
 }
 
 // ── loudness and display ─────────────────────────────────────────────────
@@ -624,7 +865,8 @@ function energyPoints(tracks, width, height) {
 const setLength = tracks => Math.max(1, ...tracks.map(t => (t.set_time || 0) + Math.max(30, (t.mix_out || 0) - (t.play_from || 0))));
 
 const TECHNIQUE_NAMES = { blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut',
-                         loop_blend: 'blend over a loop', loop_bass: 'bass loop', chop: 'chop' };
+                         loop_blend: 'blend over a loop', loop_bass: 'bass loop', chop: 'chop',
+                         spinback: 'spinback', brake: 'brake stop', echo_throw: 'echo throw', scratch_in: 'scratch in', reverb_wash: 'reverb wash' };
 const describeTransition = tr => tr ? `${tr.bars} bar${tr.bars === 1 ? '' : 's'} · ${TECHNIQUE_NAMES[tr.technique] || tr.technique}${tr.tempo ? ' · ' + Math.round(tr.tempo) + ' bpm' : ''}` : '';
 
 /** One event for POST /api/dj/events (only the fields the contract names). */
@@ -645,5 +887,7 @@ root.DJCore = {
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
+    FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_STEP, fxRead, fxReadAhead, fxProgram,
+    scratchPattern, scratchAt, renderScratch, reverbImpulse,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
