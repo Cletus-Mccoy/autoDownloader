@@ -923,11 +923,13 @@ def pref_score(track, prefs):
 
 
 def energy_weight(target):
-    """How much missing the phase's energy costs: 2 per unit in the middle, up to
+    """How much missing the phase's energy costs: 2.5 per unit in the middle, up to
     three times that at the ends, so a peak (or a very calm stretch) gets what it
     asks for even where a cooler track would mix a little more smoothly (real
-    evenings: peaks 0.06-0.09 below what the pool could give at twice)."""
-    return 2.0 * (1.0 + 2.0 * abs(target - 0.5) / 0.5)
+    evenings: peaks 0.06-0.09 below what the pool could give at twice). 2.5, not 2:
+    with the stronger tempo, key and beat-match terms of mix_score the energy arc
+    flattened (hard techno warm-up/build/peak 0.57/0.57/0.67 for 0.45/0.65/0.92)."""
+    return 2.5 * (1.0 + 2.0 * abs(target - 0.5) / 0.5)
 
 
 def fit_score(track, phase, prefs=None):
