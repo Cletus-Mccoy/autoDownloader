@@ -38,13 +38,18 @@ def why_no_grid(a, b, by_id):
 
 def stats(text, library, store, seeds):
     techniques, styles, why, n = collections.Counter(), collections.Counter(), collections.Counter(), 0
-    verdict = {"sum": 0.0, "faults": 0, "bad": 0, "intro_layer": 0, "notes": collections.Counter()}
+    verdict = {"sum": 0.0, "faults": 0, "bad": 0, "intro_layer": 0, "notes": collections.Counter(),
+               "accents": collections.Counter(), "seconds": 0.0}
     full = tracks_total = 0
     by_id = {t["track_id"]: t for t in planner.load_pool(library, store)}
     for seed in seeds:
         result = planner.plan(text, library, store, llm=False, seed=seed)
         tracks = result["tracks"]
         tracks_total += len(tracks)
+        for t in tracks:
+            verdict["seconds"] += max(0.0, t["mix_out"] - t["play_from"])
+            for a in t.get("accents") or []:
+                verdict["accents"][a["name"]] += 1
         full += sum(1 for t in tracks if rulebook.play_rule(rulebook.track_style(t["playlist"], t["bpm"])) == "full")
         for a, b in zip(tracks, tracks[1:]):
             tr = a["transition"]
@@ -103,6 +108,10 @@ def main(argv=None):
                   f"with a fault {verdict['faults'] / n:.0%}, clearly bad (<= -0.3) {verdict['bad'] / n:.0%}, "
                   f"intro layers {verdict['intro_layer'] / n:.0%}")
             print("   critic notes: " + ", ".join(f"{k} {v}" for k, v in verdict["notes"].most_common(6)))
+            hours = max(1e-6, verdict["seconds"] / 3600)
+            print("   accents per hour: " + (", ".join(f"{k} {v / hours:.1f}" for k, v in
+                                                   verdict["accents"].most_common()) or "none")
+                  + f"; tracks per hour {played / hours:.1f}")
             for key in ("sum", "faults", "bad"):
                 grand[key] += verdict[key]
             total.update(techniques)

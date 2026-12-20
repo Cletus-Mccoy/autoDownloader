@@ -424,11 +424,11 @@ class Style:
 # a drop-in (the incoming starts on its drop where the outgoing's breakdown would drop)
 # and a breakdown swap (breakdown into breakdown, 4 bars; 2 in hard techno). Techno,
 # house, trance and EDM DJs use them a lot; drum and bass the drop-in.
-BREAKDOWN_4 = (_m("drop_in", 1, keys=ALL_KEYS), _m("breakdown_swap", 4, keys=("ok", "near")))
+BREAKDOWN_4 = (_m("drop_in", 1, keys=ALL_KEYS, unless=("calm",)), _m("breakdown_swap", 4, keys=("ok", "near")))
 BREAKDOWN_2 = (_m("drop_in", 1, keys=ALL_KEYS), _m("breakdown_swap", 2, keys=("ok", "near")))
 BREAKDOWN_DROP = (_m("drop_in", 1, keys=ALL_KEYS),)
 BREAKDOWN_PLACE = 1       # they join the style's order at this place (the critic decides from there) ...
-BREAKDOWN_LEAD = 0.5      # ... and lead this share of the time when one can be placed
+BREAKDOWN_LEAD = 0.25     # ... and lead this share of the time when one can be placed
 
 RULEBOOK = {
     # House, deep house: long phrase-matched blends over intro and outro, one bassline

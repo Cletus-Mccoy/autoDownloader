@@ -261,6 +261,30 @@ place 1 (`BREAKDOWN_PLACE`) only where they can be placed, and the beam search c
 as good as beat-matched. An engine without them plays them as a cut on `start` into
 `play_from`, which is already close for a drop-in.
 
+## 8c. Accents inside a track
+
+A DJ does more than transitions: a throw on the last beat of a phrase, a filter dip into the
+next section, a scratch fill in hip hop. `app/scripts/dj/accents.py` gives each planned track
+a list `accents` from a budget per hour per style (techno: about 8 echo throws, 4 EQ kills,
+2 loop rolls an hour; hip hop: 6 scratch fills, 3 vocal chops, 3 throws; house: 3 filter
+dips, 2 throws, 1 vocal chop; none in jazz, classical, rock and the other full-song styles),
+scaled by the phase energy (a calm phase about a third, the peak 1.15). Spacing: never the
+same trick twice in a row (a transition counts), one big trick (scratch, loop roll, vocal
+chop, riser) per 150 s, any two at least 30 s apart, nothing in a track's first 16 bars nor in
+its last 4 before the transition. Positions come from the bar energy: a throw on beat 4 of the
+bar before a section change or after a fill, an EQ kill or filter dip in the bar(s) before a
+groove section, a loop roll (2 bars) or riser (8 bars) into a drop, a scratch fill in the last
+bar of a 16-bar phrase, a vocal chop on the beat before a section starts.
+
+Engine contract (each entry of `track["accents"]`): `name`, `at` (file seconds on the deck's
+own clock), `bar` (index into the track's bars), `beat` (beats into that bar), `beats`
+(length), `big`, and the trick's parameters: `echo_throw` {delay_beats, feedback},
+`filter_dip` {lowpass_hz} (closes over `beats`, opens on the next downbeat), `eq_kill`
+{band: "low"} (off for `beats`, back on the next downbeat), `riser` {hp_to}, `loop_roll`
+{sizes, hp_to, drop_at} (`src_at` = `at`), `scratch` {pattern, sample {at, len}},
+`vocal_chop` {pattern, hook {start, end}}. Names and parameters follow `dj_tricks.js`
+`fromPlan` where it has them. An engine that does not know an accent skips it.
+
 ## 9. The learner's place
 
 - The rulebook's order gives each placed move a rank; the learner's technique score

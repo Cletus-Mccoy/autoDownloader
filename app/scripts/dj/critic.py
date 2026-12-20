@@ -236,7 +236,7 @@ def critique(out, inc, technique, bars, start, entry, swap_at=0.5, style=None):
     # the breakdown moves: both sides beatless (swap), or the incoming's drop where the outgoing would drop
     if technique == "drop_in":
         if sum(level(out, ko - j) < QUIET for j in range(1, 5)) >= 3 and level(inc, ki) >= LOUD:
-            score += DROP_ON_ONE + SECTION_END
+            score += DROP_ON_ONE
             notes.append("incoming drops where the outgoing's breakdown would drop")
         else:
             score -= DROP_OFF_PHRASE
