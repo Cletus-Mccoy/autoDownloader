@@ -75,7 +75,7 @@ PREF_WEIGHT = 0.6                  # at most this much fit score from what earli
 LEARNED_LENGTHS = (8, 16, 32, 64)  # bar sizes a learned overlap length snaps to
 VOCALS = ("any", "less", "more")      # read and kept, not acted on: no vocal analysis yet (event "unsupported")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop",
-              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash")
+              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue")
 
 PLANS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS dj_plans (
@@ -718,7 +718,14 @@ def mix_points(track, phase=None):
     after its intro, at the latest at the analysed mix-out (the outro). Among
     the phrases near the target, one where a breakdown starts wins: that is
     where a DJ leaves a track. Without phrases: the analysed mix-out, a long
-    track at the last 8-bar step before MAX_TRACK_SECONDS."""
+    track at the last 8-bar step before MAX_TRACK_SECONDS.
+
+    The rulebook's play rule comes first (rulebook.play_rule, see song_points)."""
+    # ── rulebook hook (rulebook agent, for the integrator): full songs and whole songs
+    rule = rulebook.play_rule(track_style(track))
+    if rule != "club":
+        return song_points(track, rule)
+    # ── end of hook
     play_from = float(track.get("mix_in") or 0.0)
     mix_out = float(track.get("mix_out") or track.get("duration") or 0.0)
     phrases = [float(p) for p in track.get("phrases") or []]
@@ -745,6 +752,23 @@ def mix_points(track, phase=None):
             s += 0.5                                  # its own outro is a natural way out too
         return s
     return play_from, max(options, key=score)
+
+
+def track_style(track):
+    """The rulebook style of a track (its playlist, its tempo)."""
+    return rulebook.track_style(track.get("playlist"), track.get("bpm_work") or track.get("bpm"))
+
+
+def song_points(track, rule):
+    """(play_from, mix_out) for the rulebook's 'song' and 'full' play rules: no
+    cut at a phrase near the phase's target. 'song' plays to the analysed outro
+    (mix_out); 'full' plays from the very start to the real ending (a segue
+    starts at the fade-out, or at the end of the sound before a gap)."""
+    if rule == "full":
+        mix_out, _, _ = rulebook.segue_point(track, track_style(track))
+        return 0.0, max(1.0, mix_out)
+    play_from = float(track.get("mix_in") or 0.0)
+    return play_from, float(track.get("mix_out") or track.get("duration") or 0.0)
 
 
 def playable_seconds(track, phase=None):
@@ -1323,7 +1347,10 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         # no intro to blend over means the incoming starts at full energy: keep it short
         return min(out_room, in_room) if in_room else min(out_room, 16)
 
-    entries = entry_points(inc)
+    out_style, in_style = track_style(out), track_style(inc)
+    out_full = rulebook.play_rule(out_style) == "full"
+    # a full song starts at its very beginning, never at a later phrase
+    entries = [mix_points(inc)[0]] if rulebook.play_rule(in_style) == "full" else entry_points(inc)
     if conf < SOME_CONFIDENCE:
         # unsure model, but steady bars where this mix would run: medium mixes are safe
         # (the 64-bar blends keep asking for the track-wide confidence, see cap below)
@@ -1335,13 +1362,12 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             conf_mix = conf
     else:
         conf_mix = conf
-    style = rulebook.pair_style(rulebook.track_style(out.get("playlist"), work_bpm(out)),
-                                rulebook.track_style(inc.get("playlist"), work_bpm(inc)), hard)
+    style = rulebook.pair_style(out_style, in_style, hard)
     step = float(inc.get("energy01", 0.5) or 0.5) - float(out.get("energy01", 0.5) or 0.5)
     sit = rulebook.Situation(
         gap=gap, direct=direct, key=rulebook.key_class(out.get("camelot"), inc.get("camelot")), conf=conf_mix,
         tags=rulebook.tags_for(phase_energy, step, room_from(entries[0]), (intro_end - entries[0]) / in_bar,
-                               gap, direct))
+                               gap, direct, from_club=not out_full, same_style=out_style == in_style))
     allowed = rulebook.moves(style, sit)
     # a grid that is only fairly regular gets medium-length blends, never the long ones
     cap = 64 if conf >= CONFIDENT else 16
@@ -1449,6 +1475,17 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     if loop_bars:
         result["loop_bars"] = int(loop_bars)
     fx = rulebook.fx_for(technique)
+    if technique == "segue":
+        # in time, not on the grid: a crossfade over the outgoing fade-out, or a gap
+        if out_full:
+            _, overlap, pause = rulebook.segue_point(out, out_style)
+            max_overlap, gap_s = rulebook.segue_params(style)
+            overlap = min(overlap, max_overlap)
+            pause = 0.0 if overlap else max(pause, gap_s)
+        else:
+            overlap, pause = min(4.0, rulebook.segue_params(style)[0]), 0.0
+        fx = {"gap_seconds": round(float(pause), 2), "overlap_seconds": round(float(overlap), 2)}
+        result["bars"] = int(round(overlap / bar)) if overlap else 0
     if fx:
         result["fx"] = fx
     return result
@@ -1501,6 +1538,8 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
             "reasons": _reasons(sequence[i - 1] if i else None, t, phase, prev_transition),
         })
         clock += max(1.0, mix_out - play_from)
+        if transition and transition.get("technique") == "segue":      # a pause between two songs
+            clock += float((transition.get("fx") or {}).get("gap_seconds") or 0.0)
     return tracks
 
 

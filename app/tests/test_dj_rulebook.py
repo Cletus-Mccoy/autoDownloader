@@ -7,19 +7,43 @@ import pytest
 from dj import learning, planner, rulebook
 from dj.rulebook import Situation
 
-# The folder playlists of the real library (2026-12-20) and the style each one gets.
+# Every folder playlist of the real library (2026-12-20) and the style it gets.
 REAL_STYLES = {
-    "Disco funky jazzy groove house": "disco", "0 Euro dance trance 0": "trance",
-    "Zware Techno House": "hard_techno", "Rock punk metal Indie stoner": "pop",
-    "EDX house deep phonk": "house", "Hiphop RnB Rap": "hiphop", "Rally house": "house",
-    "Techno": "techno", "DNB": "dnb", "Commercieel": "pop", "Disco jazzy piano house": "disco",
-    "House music": "house", "Old harcore": "hard_techno", "lo-fi hip-hop downtempo and chillout Ish": "downtempo",
-    "Oldies jazz ect": "disco", "Future deep and other house": "house", "Latino": "pop", "Garage": "house",
-    "Acid rave techno": "techno", "-van Core tot stevige Tek": "hard_techno", "Gabber": "hard_techno",
-    "Shranz": "hard_techno", "Hard bounce": "hard_techno", "Speed UK garage": "house", "0 pop electronica 0": "pop",
+    "-input genre- techno -": "techno", "-van Core tot stevige Tek": "hard_techno", "0 Euro dance trance 0": "trance",
+    "0 commerciële pop Indië electronica 0": "pop", "0 pop electronica 0": "pop", "0 shreddings 0": "metal_punk",
+    "Acid": "techno", "Acid rave techno": "techno", "Blok": "other", "Breakbeatys": "other", "Checke": "other",
+    "Classic country rock": "country", "Classic techno": "techno", "Commercieel": "pop", "DNB": "dnb",
+    "Disco funky jazzy groove house": "disco", "Disco jazzy piano house": "disco", "Dubbel Dick": "other",
+    "EDX house deep phonk": "house", "Future deep and other house": "house", "Gabber": "hard_techno",
+    "Garage": "house", "H": "other", "Hard bounce": "hard_techno", "Hiphop RnB Rap": "hiphop",
+    "House music": "house", "Jazz": "jazz", "Latino": "latin_club", "Movie songs": "songs", "Music To NAS": "other",
+    "Old harcore": "hard_techno", "Oldies": "songs", "Oldies jazz ect": "jazz", "Original s": "other", "Oth": "other",
+    "Phonky tunes": "hiphop", "Rally house": "house", "Rock punk metal Indie stoner": "rock", "Set rock": "rock",
+    "Setjes in de mix": "other", "Shranz": "hard_techno", "Something unknown": "other", "Speed UK garage": "house",
+    "Techno": "techno", "To research": "other", "To sort": "other", "UNK": "other", "Unnamed for now": "other",
+    "Video To NAS": "other", "Whoop": "other", "Zware Techno House": "hard_techno",
+    "lo-fi hip-hop downtempo and chillout Ish": "downtempo",
+    # names the library may get, and the test fixtures
     "Hard_techno_Industrial": "hard_techno", "Hiphop_RnB_Rap": "hiphop", "Drum & Bass": "dnb",
-    "H": "other", "Unnamed for now": "other", "Phonky tunes": "other",
 }
+# Genre names beyond the library: every kind of music gets a style.
+GENRE_STYLES = {
+    "Hip-Hop": "hiphop", "R&B": "hiphop", "UK Drill": "hiphop", "K-Pop": "pop", "Top 40 hits": "pop",
+    "Classic Rock": "rock", "Indie": "rock", "Heavy Metal": "metal_punk", "Punk": "metal_punk",
+    "Hardcore punk": "metal_punk", "Reggaeton": "latin_club", "Latin trap": "latin_club", "Salsa": "latin_live",
+    "Bachata": "latin_live", "Cumbia": "latin_live", "Regional Mexican": "latin_live", "Tech house": "house",
+    "Afro house": "house", "Deep house": "house", "Country": "country", "Bluegrass": "country",
+    "Classical piano": "classical", "Baroque": "classical", "Opera": "classical", "Jazz standards": "jazz",
+    "Bossa nova": "jazz", "Soul classics": "funk_soul", "Funk": "funk_soul", "Motown": "funk_soul",
+    "Reggae": "reggae", "Dancehall": "reggae", "Afrobeats": "afro", "Amapiano": "afro", "Ambient": "ambient",
+    "World music": "world", "Flamenco": "world", "Singer-songwriter": "songs", "Acoustic ballads": "songs",
+    "Dubstep": "dnb", "Nu disco": "disco", "Psytrance": "trance",
+}
+
+
+@pytest.mark.parametrize("name,style", sorted(GENRE_STYLES.items()))
+def test_genre_names_map_to_styles(name, style):
+    assert rulebook.playlist_style(name) == style
 
 
 @pytest.mark.parametrize("name,style", sorted(REAL_STYLES.items()))
@@ -107,7 +131,7 @@ def test_long_room_brings_the_64_bar_blend_but_not_at_the_peak():
 def test_fallbacks_and_accents():
     for name in rulebook.STYLES:
         style = rulebook.RULEBOOK[name]
-        assert style.moves and style.fallbacks
+        assert style.fallbacks and (style.moves or name in rulebook.FLOATING)
         assert all(not m.grid for m in style.fallbacks)
         assert all(not m.grid and 0 < share <= 0.5 for m, share in style.accents)
         lo, hi = style.lengths
@@ -255,3 +279,107 @@ def test_hip_hop_varies_its_way_out():
             for s in range(30)}
     assert len(seen) >= 2 and seen <= set(planner.NO_GRID)
     assert rulebook.variety("house") == 0.0
+
+
+
+# ── full songs: play to the end, then a segue ───────────────────────────
+def test_play_rules():
+    assert rulebook.play_rule("techno") == "club" and rulebook.play_rule("funk_soul") == "song"
+    for style in ("classical", "jazz", "rock", "metal_punk", "country", "latin_live", "songs", "world", "ambient"):
+        assert rulebook.play_rule(style) == "full" and style in rulebook.FLOATING
+        beat_moves = [m for m in rulebook.RULEBOOK[style].moves if m.grid]
+        assert all("same_style" in m.when for m in beat_moves)       # only country-pop into country-pop
+    assert rulebook.play_rule("nonsense") == "club"
+    assert rulebook.segue_params("classical") == (0.0, 2.5)             # never a crossfade between pieces
+
+
+def _song(energy, bar=2.0, duration=None, **extra):
+    return {"bar_energy": energy, "bar_seconds": bar, "mix_in": 0.0,
+            "duration": duration if duration is not None else len(energy) * bar, **extra}
+
+
+def test_natural_endings():
+    fade = _song([1.0] * 60 + [0.8, 0.6, 0.45, 0.3, 0.18, 0.08, 0.02, 0.0])
+    assert rulebook.natural_ending(fade) == (124.0, 132.0, "fade")       # falls from bar 62, silent after 66
+    hard = _song([1.0] * 60 + [0.9, 0.0, 0.0], duration=130.0)
+    assert rulebook.natural_ending(hard) == (122.0, 122.0, "hard")
+    assert rulebook.natural_ending({"duration": 200.0}) == (200.0, 200.0, "hard")
+    assert rulebook.segue_point(fade, "rock") == (129.0, 3.0, 0.0)       # the last 3 s of the fade overlap
+    assert rulebook.segue_point(fade, "classical") == (132.0, 0.0, 2.5)  # a pause, never a fade-over
+    assert rulebook.segue_point(hard, "jazz") == (122.0, 0.0, 1.5)
+
+
+def test_same_work_keeps_movements_together():
+    assert rulebook.same_work("Beethoven - Symphony No. 5: I. Allegro con brio",
+                              "Beethoven - Symphony No. 5: II. Andante con moto")
+    assert not rulebook.same_work("Beethoven - Symphony No. 5: I. Allegro", "Beethoven - Symphony No. 6: I. Allegro")
+    assert rulebook.same_work("Bach - Cello Suite No. 1 - 2. Allemande", "Bach - Cello Suite No. 1 - 3. Courante")
+    assert not rulebook.same_work("Song A", "Song B")
+
+
+def _rock(track_id, bpm=120.0, ending="hard", playlist="Rock punk metal Indie stoner", **extra):
+    n = 100
+    tail = [0.9, 0.0, 0.0] if ending == "hard" else [0.8, 0.6, 0.45, 0.3, 0.18, 0.08, 0.02, 0.0]
+    energy = [0.3] * 4 + [1.0] * (n - 4 - len(tail)) + tail
+    return _t(track_id, bpm=bpm, playlist=playlist, duration=n * 240 / bpm, mix_in=0.4, mix_out=150.0,
+              intro_end=8.0, bar_energy=energy, phrases=[0.4 + 8 * k * 240 / bpm for k in range(12)], **extra)
+
+
+def test_a_full_song_plays_from_its_start_to_its_end():
+    t = _rock(1)
+    play_from, mix_out = planner.mix_points(t, {"energy": 0.9, "hard": True})
+    assert play_from == 0.0 and mix_out == pytest.approx(rulebook.natural_ending(t)[1])
+    assert planner.playable_seconds(t) == pytest.approx(mix_out)
+
+
+def test_rock_into_rock_is_a_segue_never_a_beatmatch():
+    out, inc = _rock(1), _rock(2, bpm=120.5, camelot="9A")
+    t = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
+    assert t["technique"] == "segue" and t["fx"] == {"gap_seconds": 0.5, "overlap_seconds": 0.0} and t["bars"] == 0
+    assert t["play_from"] == 0.0 and t["tempo"] == 120.5
+    faded = planner.choose_transition(_rock(1, ending="fade"), inc, explore_allowed=False, rng=Rng(0.99))
+    assert faded["technique"] == "segue" and faded["fx"]["overlap_seconds"] == 3.0 and faded["fx"]["gap_seconds"] == 0
+    for loved in ("bass_swap", "blend", "cut"):      # the learner cannot turn it into a beatmatch
+        t = planner.choose_transition(out, inc, Loves(loved, 50.0), explore_allowed=False, rng=Rng(0.99))
+        assert t["technique"] in planner.NO_GRID
+
+
+def test_mixed_sets_never_beatmatch_into_a_floating_tempo():
+    club, jazz = _t(1, bpm=120.0), _rock(2, bpm=120.0, playlist="Jazz")
+    t = planner.choose_transition(club, jazz, explore_allowed=False, rng=Rng(0.99))
+    assert t["technique"] == "echo_throw" and t["play_from"] == 0.0            # a club track leaves on an echo
+    back = planner.choose_transition(jazz, _t(3, bpm=92.0, playlist="Hiphop RnB Rap"), explore_allowed=False,
+                                     rng=Rng(0.99))
+    assert back["technique"] == "segue" and back["fx"]["gap_seconds"] == 1.5  # jazz finishes, then the beat
+    classical = planner.choose_transition(jazz, _rock(4, playlist="Classical"), explore_allowed=False, rng=Rng(0.99))
+    assert classical["fx"]["gap_seconds"] == 2.5                               # the gentler side decides
+
+
+def test_country_pop_on_steady_drums_may_blend_8_bars():
+    a = _rock(1, playlist="Country", conf=0.95, ending="fade")
+    b = _rock(2, playlist="Country", conf=0.95, bpm=120.5)
+    t = planner.choose_transition(a, b, explore_allowed=False, rng=Rng(0.99))
+    assert t["technique"] in ("blend", "segue")
+    shaky = planner.choose_transition(_rock(1, playlist="Country", conf=0.6), b, explore_allowed=False, rng=Rng(0.99))
+    assert shaky["technique"] == "segue"
+
+
+def test_a_gap_moves_the_set_clock():
+    seq = [_rock(1), _rock(2, playlist="Classical"), _rock(3)]
+    tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.4}]}, seq,
+                                rng=random.Random(1))
+    first = tracks[0]
+    assert first["transition"]["technique"] == "segue" and first["transition"]["fx"]["gap_seconds"] == 2.5
+    assert tracks[1]["set_time"] == pytest.approx(first["mix_out"] - first["play_from"] + 2.5, abs=0.2)
+    assert tracks[1]["play_from"] == 0.0
+
+
+def test_new_club_styles_have_their_feel():
+    reg = rulebook.moves("latin_club", Situation())
+    assert reg[0] == ("bass_swap", 16) and all(bars <= 16 for _, bars in reg)
+    afro = rulebook.moves("afro", Situation())
+    assert afro[0] == ("bass_swap", 32) and ("blend", 32) not in afro           # one log drum at a time
+    assert ("blend", 32) in rulebook.moves("afro", Situation(tags=frozenset({"calm"})))
+    assert rulebook.moves("reggae", Situation(gap=9, direct=9)) == [("cut", 1)]
+    assert ("spinback", 1, 0.2) in rulebook.accents("reggae", Situation())
+    assert all(bars <= 8 for _, bars in rulebook.moves("funk_soul", Situation()))

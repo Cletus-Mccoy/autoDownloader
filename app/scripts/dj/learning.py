@@ -96,12 +96,12 @@ CREATE TABLE IF NOT EXISTS dj_state (
 EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
                "feedback", "volume", "replay", "nudge", "replan", "error", "note")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop",
-              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash")
+              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue")
 # a loop technique is judged as the mix it is built on
 LOOP_BASE = {"loop_blend": "blend", "loop_bass": "bass_swap"}
 # every technique's base for the self-check: the loops as their mix; the rulebook's
 # no-grid accents as a cut (one downbeat, no shared grid) or as the echo-out (a tail)
-TECHNIQUE_BASE = {**LOOP_BASE, "spinback": "cut", "brake": "cut", "scratch_in": "cut",
+TECHNIQUE_BASE = {**LOOP_BASE, "spinback": "cut", "brake": "cut", "scratch_in": "cut", "segue": "cut",
                   "echo_throw": "echo_out", "reverb_wash": "echo_out"}
 MAX_BATCH = 200                 # events per POST
 MAX_TEXT = 300                  # characters of a nudge / note / value text
@@ -827,7 +827,8 @@ def _why_text(why):
 _TECHNIQUE_PLURAL = {"blend": "blends", "bass_swap": "bass swaps", "filter": "filter mixes", "echo_out": "echo outs",
                      "cut": "cuts", "loop_blend": "loop blends", "loop_bass": "bass loops",
                      "chop": "chops", "spinback": "spinbacks", "brake": "brakes", "echo_throw": "echo throws",
-                     "scratch_in": "scratch-ins", "reverb_wash": "reverb washes"}
+                     "scratch_in": "scratch-ins", "reverb_wash": "reverb washes",
+                     "segue": "segues"}
 _TAG_TEXT = {"too_long": "too long", "too_short": "too short", "too_early": "too early", "too_late": "too late",
              "bass_clash": "with clashing basses", "vocal_clash": "with clashing vocals", "key_clash": "off key",
              "energy_drop": "losing the energy", "great_drop": "with a great drop"}
