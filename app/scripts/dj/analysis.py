@@ -365,14 +365,14 @@ KICK_REACH = 0.05              # s: a beat's kick is looked for this far around 
 KICK_RATE = 4410               # Hz: the kick band is matched at this rate (20x its top), sub-sample by interpolation
 TEMPLATE_PRE, TEMPLATE_POST = 0.012, 0.05   # s of the template before / after the kick's steepest rise
 ONSET_PRE = 0.045              # s before the steepest rise where the attack start is looked for
-CLICK_HZ = 2000.0              # a kick's click is looked for above this
-CLICK_BEFORE = 0.025           # s: ... at most this long before the body's attack
+CLICK_HZ = 2000.0              # a kick's click (and the hats and claps on its beat) are looked for above this
+CLICK_BEFORE = 0.03            # s: ... at most this long before the body's attack (further back is the hat before it)
 FILTER_LEAD = 0.0017           # s the zero-phase kick band lets an attack start early (measured on synthetic kicks: 1.6-1.9)
 TEMPLATE_KICKS = 64            # the clearest kicks that make the template
 MATCH_MIN = 0.6                # normalised match a beat needs to count as a clear kick
 KICK_LIFT = 2.0                # ... and its kick band this many times louder than just before it
 ATTACK_SHARE = 0.25            # the attack starts this share of the way up the template's rise
-GRID_HALF = 16                 # beats either side in the local tempo fit (an 8-bar window)
+GRID_HALF = 12                 # beats either side in the local tempo fit (about 6 bars)
 KICK_SHARE_MIN = 0.15          # fewer clear kicks than this share of beats: no kick lock (refine_beats instead)
 GRID_TOLERANCE = 0.005         # s: a clear kick this close to the grid counts towards grid_confidence
 
@@ -482,11 +482,14 @@ def _attack(env, rise, rate):
 
 
 def _click_lead(audio, starts, sample_rate):
-    """Seconds (<= 0) from the kick-band attack at `starts` back to the click of
-    the same kicks: the high band (above CLICK_HZ) averaged over them, its
-    envelope's attack start, when it is clear and within CLICK_BEFORE before
-    (or 3 ms after) the body. 0 without a clear click."""
-    pre, post = int(0.045 * sample_rate), int(0.02 * sample_rate)
+    """Seconds (<= 0) from the kick-band attack at `starts` back to where the
+    same kicks hit above the kick band: above CLICK_HZ, averaged over the kicks
+    (aligned, so only what comes with every kick stays), the steepest rise of
+    its envelope within CLICK_BEFORE before the body (or 3 ms after), and its
+    attack start. A layered kick's click, or a body that swells late (a
+    sidechained bass coming back after the kick), would otherwise put the beat
+    late. 0 without a clear hit."""
+    pre, post = int((CLICK_BEFORE + 0.02) * sample_rate), int(0.02 * sample_rate)
     audio = np.asarray(audio, dtype=np.float64)
     parts = [audio[s - pre:s + post] for s in starts if s - pre >= 0 and s + post <= len(audio)]
     if len(parts) < 8:
@@ -496,13 +499,16 @@ def _click_lead(audio, starts, sample_rate):
     f = np.fft.rfftfreq(nfft, 1.0 / sample_rate)
     h = np.clip((f - 0.5 * CLICK_HZ) / (0.5 * CLICK_HZ), 0.0, 1.0)
     high = np.fft.irfft(np.fft.rfft(np.mean(parts, axis=0), nfft) * h, nfft)[:n]
-    w = max(1, int(0.001 * sample_rate))
-    env = np.convolve(_envelope(high)[0], np.ones(w) / w, mode="same")
     ms = sample_rate / 1000.0
-    floor = float(np.median(env[:int(pre - CLICK_BEFORE * sample_rate - 3 * ms)]))
+    w = max(1, int(ms))
+    env = np.convolve(_envelope(high)[0], np.ones(w) / w, mode="same")
     lo, hi = int(pre - CLICK_BEFORE * sample_rate), int(pre + 3 * ms)
-    top = lo + int(np.argmax(env[lo:hi]))
-    if env[top] < 3 * floor:
+    d3 = int(3 * ms)
+    rise = env[lo + d3:hi + d3] - env[lo:hi]
+    k0 = lo + int(np.argmax(rise))
+    top = k0 + int(np.argmax(env[k0:k0 + 2 * d3]))
+    floor = float(env[max(0, k0 - int(10 * ms)):k0 + 1].min())
+    if env[top] < 2 * max(floor, 1e-12):
         return 0.0
     thr = floor + ATTACK_SHARE * (env[top] - floor)
     k = top
@@ -562,8 +568,8 @@ def kick_times(audio, beats, sample_rate=SAMPLE_RATE):
     onset = _attack(_envelope(np.mean(longer, axis=0))[0], opre, rate) if len(longer) >= 8 else None
     onset = (onset if onset is not None else opre) - opre          # kick-band samples from the template's rise
     shift = onset * step / sample_rate + FILTER_LEAD
-    # 5. a kick with a click (layered kicks, most techno): the beat is the click,
-    #    often 5-20 ms before the body swells in the kick band
+    # 5. the hit above the kick band (a layered kick's click, the punch before a
+    #    sidechained bass swells back): the beat is that hit, often 5-50 ms earlier
     shift += _click_lead(audio, [centres[i] + int(round((pos[i] + pre - mid) * step + shift * sample_rate))
                                  for i in best], sample_rate)
     times = beats + (pos + pre - mid) * step / sample_rate + shift
@@ -580,9 +586,9 @@ def kick_times(audio, beats, sample_rate=SAMPLE_RATE):
 
 
 def fit_grid(beats, kicks, match):
-    """(grid, residual): beat times from a robust local curve through the clear
-    kicks: per beat a weighted least-squares parabola over beat index (so a
-    tempo that wanders is followed without lag), GRID_HALF beats either side,
+    """(grid, residual): beat times from a robust local straight line through
+    the clear kicks: per beat a weighted least-squares line over beat index (a
+    tempo that wanders slowly is followed), GRID_HALF beats either side,
     tricube weights, bisquare rounds so a stray hit cannot pull it. Beats with
     no kicks around them follow the tracker's beats, moved by the median kick
     offset. residual = kick - grid."""
@@ -597,8 +603,8 @@ def fit_grid(beats, kicks, match):
     idx = np.arange(n)
     grid = y.copy()
     for _ in range(4):
-        S = np.zeros((n, 5))
-        R = np.zeros((n, 3))
+        S = np.zeros((n, 3))
+        R = np.zeros((n, 2))
         for o in range(-GRID_HALF, GRID_HALF + 1):
             j = idx + o
             ok = (j >= 0) & (j < n)
@@ -606,11 +612,10 @@ def fit_grid(beats, kicks, match):
             w = np.where(ok, (1 - (abs(o) / (GRID_HALF + 1.0)) ** 3) ** 3 * base[jj] * robust[jj], 0.0)
             # around the beat's own value, so the sums stay small numbers
             d = np.where(ok, y[jj] - y, 0.0)
-            S += w[:, None] * float(o) ** np.arange(5)[None, :]
-            R += (w * d)[:, None] * float(o) ** np.arange(3)[None, :]
-        M = np.stack([S[:, 0:3], S[:, 1:4], S[:, 2:5]], axis=1)
-        # a little ridge: a one-sided window stays solvable, and one with no weight keeps its own value
-        M += (1e-9 + 1e-6 * S[:, 0])[:, None, None] * np.diag([1e-3, 1e-1, 1.0])[None] + 1e-12 * np.eye(3)[None]
+            S += w[:, None] * float(o) ** np.arange(3)[None, :]
+            R += (w * d)[:, None] * float(o) ** np.arange(2)[None, :]
+        M = np.stack([S[:, 0:2], S[:, 1:3]], axis=1)
+        M += 1e-12 * np.eye(2)[None]                    # a window with no weight keeps its own value
         sol = np.linalg.solve(M, R[:, :, None])[:, :, 0]
         grid = y + sol[:, 0]
         r = y - grid
@@ -632,6 +637,14 @@ def lock_to_kicks(beats, audio, sample_rate=SAMPLE_RATE):
     if len(beats) < 16 or clear.mean() < KICK_SHARE_MIN:
         return None, {"grid_confidence": 0.0, "grid_error_ms": None}
     grid, residual = fit_grid(beats, kicks, match)
+    # never further from the tracker's beat than a kick can be looked for: a beat
+    # that would be is a fit gone wrong, and a track with many of them is not locked
+    far = np.abs(grid - np.asarray(beats, dtype=float)) > KICK_REACH + CLICK_BEFORE + 0.01
+    if far.mean() > 0.01:
+        return None, {"grid_confidence": 0.0, "grid_error_ms": None}
+    if far.any():
+        shift = float(np.median(grid - beats))
+        grid = np.maximum.accumulate(np.where(far, np.asarray(beats) + shift, grid))
     r = np.abs(residual[clear])
     return grid, {"grid_confidence": round(float(np.mean(clear & (np.abs(np.nan_to_num(residual, nan=1.0)) <= GRID_TOLERANCE))), 3),
                   "grid_error_ms": round(float(np.percentile(r, 90)) * 1000, 1)}
