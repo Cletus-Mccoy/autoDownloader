@@ -279,14 +279,15 @@ def test_learned_lengths_set_the_blend_length_only_with_evidence():
     assert clash["technique"] == "filter" and clash["bars"] == 16          # key clash: the rule stays
 
 
-def test_long_tracks_are_mixed_out_on_the_last_phrase_before_six_minutes():
+def test_long_tracks_are_mixed_out_on_the_phrase_nearest_the_play_target():
     phrases = [0.5 + i * 15.61 for i in range(56)]              # slightly drifting real-world grid
     seq = [_t(1, duration=900.0, mix_out=880.0, phrases=phrases), _t(2)]
     tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]}, seq)
     first = tracks[0]
     assert first["mix_out"] in [round(p, 3) for p in phrases]  # exactly on an analysed phrase start
     assert first["mix_out"] - first["play_from"] <= planner.MAX_TRACK_SECONDS
-    assert first["mix_out"] == round(max(p for p in phrases if p <= 0.5 + planner.MAX_TRACK_SECONDS), 3)
+    target = 0.5 + planner.play_target({"energy": 0.5})                 # 4 minutes at energy 0.5
+    assert first["mix_out"] == round(min(phrases, key=lambda p: abs(p - target)), 3)
     # the set clock and the beam search use the same length
     assert tracks[1]["set_time"] == pytest.approx(planner.playable_seconds(seq[0]), abs=0.2)
 
@@ -947,3 +948,41 @@ def test_a_bbq_is_a_mild_arc_and_stays_in_its_genres():
         event, tracks = _evening(pool, "rock and pop for a BBQ", seed=seed)
         allowed = {n for p in event["phases"] for n in p["genres"] + p["also"]}
         assert allowed and all(t["playlist"] in allowed for t in tracks), (seed, [t["playlist"] for t in tracks])
+
+
+# ── where a track is mixed out: a DJ's cut, not the whole song ───────────
+def _long_track(breakdown_bar=None):
+    """7 minutes at 2 s a bar: 16-bar intro, full energy after, phrases every 8 bars,
+    analysed outro at bar 192; optional breakdown of 16 bars from `breakdown_bar`."""
+    energy = [0.3] * 16 + [1.0] * 194
+    if breakdown_bar:
+        energy[breakdown_bar:breakdown_bar + 16] = [0.4] * 16
+    return {"mix_in": 0.0, "mix_out": 384.0, "duration": 420.0, "intro_end": 32.0, "bar_seconds": 2.0,
+            "phrases": [float(b * 2) for b in range(0, 210, 8)], "bar_energy": energy}
+
+
+def test_a_track_is_cut_shorter_at_the_peak_than_in_the_warm_up():
+    t = _long_track()
+    _, calm = planner.mix_points(t, {"energy": 0.1})
+    _, peak = planner.mix_points(t, {"energy": 0.9})
+    assert peak < calm < 384.0                       # neither plays to the outro
+    assert abs(peak - planner.play_target({"energy": 0.9})) <= 16
+    assert abs(calm - planner.play_target({"energy": 0.1})) <= 16
+
+
+def test_the_cut_prefers_the_start_of_a_breakdown():
+    t = _long_track(breakdown_bar=104)               # 208 s; the peak target is about 198 s
+    _, out = planner.mix_points(t, {"energy": 0.9})
+    assert out == 208.0
+
+
+def test_never_mixed_out_before_the_first_main_part():
+    t = _long_track(breakdown_bar=48)                # a breakdown right after the intro
+    _, out = planner.mix_points(t, {"energy": 1.0})
+    assert out >= max(planner.MIN_PLAY_SECONDS, 32.0 + planner.MAIN_BARS * 2.0)
+
+
+def test_a_short_track_plays_to_its_outro():
+    t = {"mix_in": 0.0, "mix_out": 130.0, "intro_end": 16.0, "bar_seconds": 2.0,
+         "phrases": [float(b * 2) for b in range(0, 72, 8)], "bar_energy": [1.0] * 72}
+    assert planner.mix_points(t, {"energy": 1.0}) == (0.0, 130.0)

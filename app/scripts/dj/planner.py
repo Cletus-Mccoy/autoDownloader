@@ -49,6 +49,14 @@ BEAM_WIDTH = 6
 EXPAND = 10
 MAX_TRACK_SECONDS = 6 * 60         # a long track is mixed out at a phrase near this point
 MIN_MIX_SECONDS = 60             # shorter than this between mix-in and mix-out: left out of sets
+# A DJ seldom plays a track whole: he lets it play through its first main part,
+# then leaves on a phrase, best where the track drops back into a breakdown.
+PLAY_CALM_SECONDS = 5 * 60         # how long a track plays in a calm phase (energy 0)...
+PLAY_PEAK_SECONDS = 3 * 60         # ...and at the peak (energy 1); in between, linear
+PLAY_NEUTRAL_SECONDS = 4 * 60      # no phase known
+MIN_PLAY_SECONDS = 150             # never mixed out before this, from where it started
+MAIN_BARS = 32                     # nor before this many bars after its intro: the first main part
+BREAKDOWN_DROP = 0.75              # the next 8 bars under this share of the last 16: a breakdown starts
 ARTIST_GAP = 6
 CONFIDENT = 0.7                    # downbeat confidence for the long (32/64-bar) blends
 SOME_CONFIDENCE = 0.5              # below this the grid is not trusted for any beat-matched mix
@@ -576,6 +584,7 @@ def load_pool(library_db, store_path):
             "json_extract(data, '$.mix_in') AS mix_in, json_extract(data, '$.mix_out') AS mix_out, "
             "json_extract(data, '$.intro_end') AS intro_end, json_extract(data, '$.outro_start') AS outro_start, "
             "json_extract(data, '$.bar_seconds') AS bar_seconds, json_extract(data, '$.phrases') AS phrases, "
+            "json_extract(data, '$.bar_energy') AS bar_energy_json, "
             "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence, "
             "json_extract(data, '$.beats[#-1]') AS last_beat, json_extract(data, '$.beats') AS beats_json, "
             "json_extract(data, '$.downbeats[#-1]') AS last_downbeat FROM analysis").fetchall()
@@ -591,6 +600,7 @@ def load_pool(library_db, store_path):
         playlist = m["playlist"] or (m["relpath"].split("/")[0] if "/" in m["relpath"] else "")
         track = {**dict(r), "title": m["title"], "artist": m["artist"], "playlist": playlist}
         track["phrases"] = json.loads(r["phrases"]) if r["phrases"] else []
+        track["bar_energy"] = json.loads(track.pop("bar_energy_json")) if r["bar_energy_json"] else []
         pool.append(track)
     add_energy_scores(pool)
     return pool
@@ -655,23 +665,63 @@ def tempo_gap(a, b):
     return min(abs(b * k - a) / a * 100 for k in (0.5, 1.0, 2.0))
 
 
-def mix_points(track):
-    """(play_from, mix_out) in seconds. A long track is mixed out at the last
-    phrase start before MAX_TRACK_SECONDS (phrases sit on downbeats); without
-    phrases, at the analysed mix-out."""
+def play_target(phase):
+    """How long a track should play in this phase: shorter the hotter it is."""
+    if not phase:
+        return PLAY_NEUTRAL_SECONDS
+    e = min(1.0, max(0.0, float(phase.get("energy", 0.5))))
+    return PLAY_CALM_SECONDS + (PLAY_PEAK_SECONDS - PLAY_CALM_SECONDS) * e
+
+
+def _breakdown_after(track, at):
+    """True when the 8 bars from `at` are clearly quieter than the 16 before it."""
+    energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
+    if not energy or bar <= 0:
+        return False
+    k = int(round((at - float(track.get("mix_in") or 0.0)) / bar))
+    before, after = energy[max(0, k - 16):k], energy[k:k + 8]
+    if len(before) < 8 or len(after) < 4:
+        return False
+    return sum(after) / len(after) < BREAKDOWN_DROP * (sum(before) / len(before))
+
+
+def mix_points(track, phase=None):
+    """(play_from, mix_out) in seconds. The track starts at its mix-in. It is
+    mixed out on a phrase start (phrases sit on downbeats) near the phase's play
+    target (play_target), never before MIN_PLAY_SECONDS nor before MAIN_BARS
+    after its intro, at the latest at the analysed mix-out (the outro). Among
+    the phrases near the target, one where a breakdown starts wins: that is
+    where a DJ leaves a track. Without phrases: the analysed mix-out, a long
+    track at the last 8-bar step before MAX_TRACK_SECONDS."""
     play_from = float(track.get("mix_in") or 0.0)
     mix_out = float(track.get("mix_out") or track.get("duration") or 0.0)
+    phrases = [float(p) for p in track.get("phrases") or []]
+    if not phrases:
+        return play_from, mix_out
+    bar = float(track.get("bar_seconds") or 2.0)
     if mix_out - play_from > MAX_TRACK_SECONDS:
-        limit = play_from + MAX_TRACK_SECONDS
-        earlier = [p for p in track.get("phrases") or [] if play_from + MIN_MIX_SECONDS <= p <= limit]
+        earlier = [p for p in phrases if play_from + MIN_MIX_SECONDS <= p <= play_from + MAX_TRACK_SECONDS]
         if earlier:
-            mix_out = float(earlier[-1])
-    return play_from, mix_out
+            mix_out = earlier[-1]
+    earliest = max(play_from + MIN_PLAY_SECONDS, float(track.get("intro_end") or play_from) + MAIN_BARS * bar)
+    options = [p for p in phrases if earliest - 1e-6 <= p < mix_out - 1e-6] + [mix_out]
+    if mix_out < earliest:
+        return play_from, mix_out           # a short track plays to its outro
+    target = play_from + play_target(phase)
+
+    def score(p):
+        s = -abs(p - target) / (16 * bar)           # one point per 16 bars away from the target
+        if _breakdown_after(track, p):
+            s += 1.0
+        if p == mix_out:
+            s += 0.5                                  # its own outro is a natural way out too
+        return s
+    return play_from, max(options, key=score)
 
 
-def playable_seconds(track):
+def playable_seconds(track, phase=None):
     """How long the track sounds in a set; the beam search and the set clock both use this."""
-    play_from, mix_out = mix_points(track)
+    play_from, mix_out = mix_points(track, phase)
     return max(1.0, mix_out - play_from)
 
 
@@ -924,7 +974,7 @@ def _reserved_for_peak(event, candidates):
     if phases[peak]["energy"] < 0.65 or peak == 0:
         return peak, set()
     pool = _phase_pool(phases[peak], candidates)
-    lengths = sorted(playable_seconds(t) for t in pool) or [240.0]
+    lengths = sorted(playable_seconds(t, phases[peak]) for t in pool) or [240.0]
     need = int(math.ceil(phases[peak]["minutes"] * 60 / lengths[len(lengths) // 2]))
     # the hottest of what the peak will really pick: its own playlists in its BPM band
     # (an `also` playlist or an off-band tempo scores too low there to be played)
@@ -963,7 +1013,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
         return base[index]
 
     first = [start] if start else []
-    beams = [(0.0, first, start_seconds + (playable_seconds(start) if start else 0.0))]
+    beams = [(0.0, first, start_seconds + (playable_seconds(start, phase_at(event, start_seconds)) if start else 0.0))]
     finished = []
     while beams:
         grown = []
@@ -1000,7 +1050,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                 continue
             options.sort(key=lambda o: o[0], reverse=True)
             for s, t in options[:EXPAND]:
-                grown.append((score + s, seq + [t], elapsed + playable_seconds(t)))
+                grown.append((score + s, seq + [t], elapsed + playable_seconds(t, event["phases"][index])))
         # judge beams by average step score so longer sequences are not favoured just for length
         grown.sort(key=lambda b: b[0] / max(1, len(b[1])), reverse=True)
         beams = grown[:BEAM_WIDTH]
@@ -1221,10 +1271,10 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
     tracks, clock, last_explored, entry = [], start_seconds, False, None
     for i, t in enumerate(sequence):
         nxt = sequence[i + 1] if i + 1 < len(sequence) else None
-        play_from, mix_out = mix_points(t)
+        phase = phase_at(event, clock)
+        play_from, mix_out = mix_points(t, phase)
         if entry is not None:
             play_from = entry
-        phase = phase_at(event, clock)
         transition, entry = None, None
         if nxt:
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
