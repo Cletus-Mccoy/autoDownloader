@@ -35,7 +35,7 @@ const C = root.DJCore;
 
 const TICK_MS = 25;
 const LOOKAHEAD = 1.5;         // seconds of knob changes scheduled ahead of the clock
-const ACCENT_AHEAD = 1.0;      // seconds before an accent sounds it is handed to the tricks
+const TRICK_AHEAD = 1.0;       // seconds before a planned trick sounds it is rendered and put on the clock
 const PREROLL = 4.0;           // seconds before the mix the incoming deck starts, muted, to lock
 const SETTLE = 0.3;            // seconds after play/seek before a deck's position is trusted
 const KEYLOCK_FROM = 0.02;     // key lock only for stretches this big or bigger: under it (a third of a semitone) the deck plays vinyl style, hits sample-tight
@@ -604,19 +604,6 @@ function kickOffset(buf, grid) {
     return C.clamp(near.reduce((p, q) => p + q, 0) / near.length, -0.06, 0.06);
 }
 
-/** A mono copy of a decoded track at 22.05 kHz, shaped like an AudioBuffer
- * (what the decks view reads its waveform from; a sixth of the stereo size at 44.1 kHz). */
-function viewCopy(buf) {
-    const SR = 22050, k = buf.sampleRate / SR, n = Math.floor(buf.length / k), x = new Float32Array(n);
-    const ch = [buf.getChannelData(0), buf.getChannelData(Math.min(1, buf.numberOfChannels - 1))];
-    for (let i = 0; i < n; i++) {
-        const a = Math.floor(i * k), b = Math.max(a + 1, Math.floor((i + 1) * k));
-        let v = 0; for (let j = a; j < b; j++) v += ch[0][j] + ch[1][j];
-        x[i] = v / (2 * (b - a));
-    }
-    return { sampleRate: SR, length: n, duration: n / SR, numberOfChannels: 1, getChannelData: () => x };
-}
-
 /** The deck player on DJStretch (dj_stretch.js): the same interface as the
  * media element and BufferPlayer, but the whole file lives in the stretch
  * worklet, so every tempo keeps its pitch (rate 1 is a bit-exact copy) and
@@ -631,7 +618,7 @@ class StretchPlayer {
         this.output = ctx.createGain();
         try { const keep = ctx.createConstantSource(); keep.offset.value = 0; keep.connect(this.output); keep.start(); this.keepAlive = keep; } catch (e) { /* old browser */ }
         this.mod = root.DJStretch.loadStretchModule(ctx);
-        this.sd = null; this._src = ''; this.loadToken = 0; this.dur = NaN;
+        this.sd = null; this._src = ''; this.loadToken = 0; this.dur = NaN; this.buffer = null;
         this.p0 = 0; this.t0 = 0; this._rate = 1;   // the clock: position p0 at context time t0, at _rate
         this.tStart = 0;                              // when the running start or seek sounds
         this.paused = true; this.ended = false;
@@ -649,7 +636,7 @@ class StretchPlayer {
 
     load() {
         this.pauseNow();
-        this.dur = NaN; this.p0 = 0; this.ended = false; this.view = null;
+        this.dur = NaN; this.p0 = 0; this.ended = false; this.buffer = null;
         const token = ++this.loadToken, url = this._src, ctx = this.ctx;
         if (!url) return;
         fetch(url).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
@@ -661,7 +648,7 @@ class StretchPlayer {
                     this.sd.connect(this.output);
                     this.sd.onended = e => { if (this.paused || e.time < this.tStart) return; this.p0 = this.dur; this.t0 = e.time; this.paused = true; this.ended = true; this.emit('ended'); };
                 }
-                this.view = viewCopy(buf);           // a light mono copy for the decks view (the full track goes to the worklet)
+                this.buffer = buf;                   // the decoded track: tricks read it (scratches, chops) and the decks view draws it
                 const l = buf.getChannelData(0).slice(), r = buf.numberOfChannels > 1 ? buf.getChannelData(1).slice() : l.slice();
                 this.dur = buf.duration;
                 return this.sd.loadChannels([l, r]);
@@ -670,7 +657,7 @@ class StretchPlayer {
                   () => { if (token === this.loadToken) this.emit('error'); });
     }
     /** Let the worklet drop the track (a finished deck holds no audio). */
-    release() { this.view = null; if (this.sd && Number.isFinite(this.dur)) { this.pauseNow(); this.sd._post({ type: 'unload' }); this.dur = NaN; ++this.loadToken; } }
+    release() { this.buffer = null; if (this.sd && Number.isFinite(this.dur)) { this.pauseNow(); this.sd._post({ type: 'unload' }); this.dur = NaN; ++this.loadToken; } }
 
     /** Jump while playing: from context time `when` on, file second `pos` is heard (a 46 ms crossfade centred on it). */
     seekAt(when, pos) {
@@ -773,7 +760,11 @@ class Deck {
         this.delay = ctx.createDelay(4);
         this.feedback = ctx.createGain();
         this.echoReturn = ctx.createGain(); this.echoReturn.gain.value = 0.8;
-        src.connect(this.srcGain).connect(this.trim).connect(this.low).connect(this.mid).connect(this.high).connect(this.hp).connect(this.lp).connect(this.fader).connect(master);
+        // DJTricks' insert (gate, bass kill, filter dips, flanger, overlay) between the deck's sound and its trim; neutral when idle
+        this.insert = root.DJTricks && root.DJTricks.createInsert ? root.DJTricks.createInsert(ctx) : null;
+        if (this.insert) { src.connect(this.srcGain).connect(this.insert.input); this.insert.output.connect(this.trim); }
+        else src.connect(this.srcGain).connect(this.trim);
+        this.trim.connect(this.low).connect(this.mid).connect(this.high).connect(this.hp).connect(this.lp).connect(this.fader).connect(master);
         this.lp.connect(this.echoSend).connect(this.delay).connect(this.feedback).connect(this.delay);
         this.delay.connect(this.echoReturn).connect(master);
         // A brake or spinback: the FX worklet (attached by startFx) -> a lowpass -> a gain, into the deck's chain
@@ -790,7 +781,7 @@ class Deck {
     }
 
     /** The decoded track for the decks view (StretchPlayer: a mono copy; BufferPlayer: its buffer; media: none). */
-    get buffer() { return this.el.view || this.el.buffer || null; }
+    get buffer() { return this.el.buffer || null; }
     /** The file second heard at context time `t` (exact on the stretch and buffer decks). */
     sourceTimeAt(t) { return this.el.sourceTimeAt && this.started && !this.el.paused ? this.el.sourceTimeAt(t) : this.pos(t); }
 
@@ -799,7 +790,7 @@ class Deck {
         if (this.el.release) this.el.release();      // the stretch deck lets go of the last track's audio
         this.entry = null; this.grid = null; this.started = false; this.ready = null; this.failed = false;
         this.seeks = 0; this.lastBeat = null; this.lastLock = null; this.settleUntil = Infinity; this.rate = 1; this.drift = null;
-        this.accentsDone = null;       // the plan's accents already handed to the tricks
+        this.tricksDone = null;        // the plan's in-track tricks already put on the clock
         this.rateSince = 0;
         this.scratchSrc = null; this.scratchLoading = null;   // the decoded audio around this track's entry, for a scratch
         this.hist = [];            // [ctx time, smoothed position] of the last seconds, to find its beats in the recording
@@ -970,6 +961,7 @@ class DJEngine {
         this.fxLive = new Set();       // effects on the clock or still ringing out
         this.lastFx = null;            // the last effect armed (or given up), for the view and tests
         this.fxSeq = 0; this.irCache = {};
+        this.trickHandles = [];        // DJTricks handles on the clock or sounding (stopped on skip, stop, re-plan)
         this.audioOffset = null;       // s the incoming deck's kicks are heard after the outgoing deck's (from the recordings)
     }
 
@@ -1098,6 +1090,7 @@ class DJEngine {
         if (this.mode === 'playing' && !quiet && this.cur.entry) this.emit('track_end', { track_id: this.cur.entry.track_id, position: this.cur.el.currentTime });
         if (this.tw) this.dropLoop(this.tw);
         this.dropAllFx();
+        this.stopTricks();
         if (this.decks) for (const d of this.decks) {
             // an <audio> still plays a tenth of a second of buffered sound after pause(): the fader takes it down at once
             const t = this.ctx.currentTime;
@@ -1219,6 +1212,7 @@ class DJEngine {
         const baseNow = cur.drift ? C.driftRate(cur.drift.from, C.beatPhase(cur.grid.downbeats, posA) - cur.drift.bar, cur.drift.bars) : 1;
         if (tw.glideStart <= posA || Math.abs(cur.rate - baseNow) > GLIDE_JOIN) { tw.glideStart = posA; tw.glideFrom = cur.rate; }
         if (old && !this.inTransition) { this.dropLoop(old); this.dropFx(old); }
+        if (old && old !== tw) this.stopTricks();           // a re-plan: what the old plan put on the clock goes
         if (old && old.scheduled > 0 && !this.inTransition) {
             // The old window already put knob changes on the clock: drop them, or
             // they still play out at the old mix point.
@@ -1249,7 +1243,7 @@ class DJEngine {
         cur.remember(t);
         cur.measureLag(t, this.ctx.sampleRate);
         if (cur.head) this.headSolo(t);
-        this.accentTick(t, cur, posA);
+        this.trickTick(t, cur, posA);
 
         // Tempo of the outgoing deck, changed once per beat: drift back to its
         // own tempo after the last mix, then glide into the next mix's tempo.
@@ -2095,43 +2089,85 @@ class DJEngine {
 
     // ── user actions ──────────────────────────────────────────────────────
     /** Skip: a short transition to the next track on the next phrase or downbeat. */
-    // ── tricks and accents ────────────────────────────────────────────────
-    /** What a trick needs from a deck: the context, where its voice goes in
-     * (before the deck's EQ and fader: it sounds like the deck), the deck's own
-     * sound to duck while the trick plays (slip: the track runs on under it),
-     * the track's audio, the exact file second at any context time, and the grid. */
+    // ── tricks (dj_tricks.js) ─────────────────────────────────────────────
+    /** The deck as DJTricks sees it: its insert (between the deck's sound and
+     * its trim, so a trick goes through the deck's EQ and fader), the decoded
+     * track, the exact file second at any context time and back, its tempo now. */
     trickDeck(d) {
-        return { ctx: this.ctx, name: d.name, input: d.trim, duck: d.srcGain.gain, grid: d.grid, entry: d.entry,
-                 rate: () => d.rate, read: (from, seconds) => d.el.read ? d.el.read(from, seconds) : Promise.resolve([]),
-                 sourceTimeAt: t => d.el.sourceTimeAt ? d.el.sourceTimeAt(t) : d.pos(t),
-                 contextTimeAt: pos => this.ctx.currentTime + (pos - d.pos(this.ctx.currentTime)) / d.rate };
+        const el = d.el, ctx = this.ctx;
+        return {
+            insert: d.insert, src: el.buffer || null, name: d.name, grid: d.grid, entry: d.entry,
+            bpm: (d.grid && d.grid.bpm || 120) * d.rate,
+            sourceTimeAt: t => (el.sourceTimeAt ? el.sourceTimeAt(t) : d.pos(t)),
+            contextTimeAt: f => (el.sd && el.sd.contextTimeAt ? el.sd.contextTimeAt(f) : ctx.currentTime + (f - d.pos(ctx.currentTime)) / d.rate),
+        };
     }
-    /** Play a trick (dj_tricks.js, DJTricks.perform) on a deck at context time `when`. */
+    /** One planned trick on the clock; its handle is kept to stop it on skip, stop or re-plan. */
+    playTrick(t, d, beatWall, extra) {
+        const T = root.DJTricks;
+        if (!T || typeof T.performPlanned !== 'function' || !d.insert || !d.started) return null;
+        let h = null;
+        try { h = T.performPlanned(this.ctx, t, this.trickDeck(d), beatWall, extra || {}); } catch (e) { h = null; }
+        if (!h) return null;                                  // cannot play here: skip it
+        this.trickHandles.push(h);
+        // a rewind ends in silence: the deck goes on from t.restart at restartAt
+        if (h.restartAt != null && t.restart != null && d.el.seekAt) d.el.seekAt(h.restartAt, t.restart);
+        this.emit('trick', { track_id: d.entry && d.entry.track_id, value: t.name, position: d.pos(h.start != null ? h.start : this.ctx.currentTime) });
+        return h;
+    }
+    /** Any trick by name now (DJTricks.perform), e.g. from the view. */
     perform(name, when, params = {}, d = this.cur) {
         const T = root.DJTricks;
-        if (!T || typeof T.perform !== 'function' || !d.started) return null;
-        let r = null;
-        try { r = T.perform(name, this.trickDeck(d), when, params); } catch (e) { r = null; this.emit('error', { value: 'trick ' + name + ': ' + (e && e.message) }); }
-        this.emit('trick', { track_id: d.entry && d.entry.track_id, value: name, position: d.pos(when) });
-        return r;
+        if (!T || typeof T.perform !== 'function' || !d.insert || !d.started) return null;
+        let h = null;
+        try { h = T.perform(this.ctx, name, this.trickDeck(d), when, params); } catch (e) { h = null; }
+        if (h) this.trickHandles.push(h);
+        return h;
     }
-    /** The plan's accents for the playing track (entry.accents: [{at: file second,
-     * trick, params}]) are put on the clock ACCENT_AHEAD s before they sound;
-     * none inside a mix (the transition owns the knobs then). */
-    accentTick(t, cur, posA) {
-        const list = cur.entry && cur.entry.accents;
-        if (!list || !list.length || !root.DJTricks) return;
-        const done = cur.accentsDone || (cur.accentsDone = new Set());
-        for (let i = 0; i < list.length; i++) {
-            const a = list[i];
-            if (done.has(i) || !Number.isFinite(a.at)) continue;
-            if (a.at < posA) { done.add(i); continue; }                       // passed (a seek or a jump)
-            const when = t + (a.at - posA) / cur.rate;
-            if (when - t > ACCENT_AHEAD) continue;
-            done.add(i);
-            const tw = this.tw;
-            if (this.inTransition || (tw && a.at > tw.startOut - 1)) continue;   // the mix owns the deck
-            this.perform(a.trick || a.name, when, a.params || a, cur);   // the critic's accents carry their parameters on the entry itself
+    /** Stop every trick on the clock or sounding (skip, stop, re-plan). */
+    stopTricks() {
+        const t = this.ctx ? this.ctx.currentTime : 0;
+        for (const h of this.trickHandles || []) { try { h.stop(t); } catch (e) { /* gone */ } }
+        this.trickHandles = [];
+    }
+    /** The plan's tricks, put on the clock TRICK_AHEAD s before they sound:
+     * the playing track's own (track.tricks, file seconds; none inside a mix,
+     * the transition owns the deck then) and the transition's (transition.tricks,
+     * beats of the transition, from either deck). */
+    trickTick(t, cur, posA) {
+        if (!root.DJTricks) return;
+        if (this.trickHandles.length > 16) this.trickHandles = this.trickHandles.filter(h => !(h.end < t - 1));
+        const list = cur.entry && cur.entry.tricks;
+        const tw = this.tw;
+        if (list && list.length) {
+            const done = cur.tricksDone || (cur.tricksDone = new Set());
+            for (let i = 0; i < list.length; i++) {
+                const k = list[i];
+                if (done.has(i) || !Number.isFinite(k.at)) continue;
+                if (k.at < posA) { done.add(i); continue; }                       // passed (a seek or a jump)
+                if ((k.at - posA) / cur.rate > TRICK_AHEAD) continue;
+                done.add(i);
+                if (this.inTransition || (tw && k.at > tw.startOut - 1)) continue;   // the mix owns the deck
+                this.playTrick(k, cur, null, {});
+            }
+        }
+        const tt = tw && tw.transition && tw.transition.tricks;
+        if (tt && tt.length && tw.posAtBeat && !tw.rescue) {
+            const done = tw.tricksDone || (tw.tricksDone = new Set());
+            const beatWall = beat => t + (tw.posAtBeat(beat) - posA) / cur.rate;
+            const open = (tw.firstAudibleBar || 0) * 4;     // the incoming's fader opens here
+            for (let i = 0; i < tt.length; i++) {
+                const k = tt[i];
+                if (done.has(i) || !Number.isFinite(k.at_beat)) continue;
+                const when = beatWall(k.at_beat);
+                if (when - t > TRICK_AHEAD) continue;
+                done.add(i);
+                if (when < t + 0.1) continue;                                      // too late to render it
+                const inn = k.deck === 'in', d = inn ? this.nxt : cur;
+                if (inn && !this.nxt.started) continue;
+                const dest = inn && k.at_beat < open && cur.insert ? cur.insert.overlay : undefined;
+                this.playTrick(k, d, beatWall, { dest });
+            }
         }
     }
 
@@ -2161,6 +2197,7 @@ class DJEngine {
     skip() {
         if (this.mode !== 'playing' || this.inTransition || !this.nxt.entry) return false;
         const posA = this.cur.pos(this.ctx.currentTime);
+        this.stopTricks();
         this.emit('skip', { track_id: this.cur.entry.track_id, position: posA });
         this.planWindow({ transition: C.skipTransition(this.cur.entry.transition), startOut: posA });   // planWindow moves it past the preroll
         return true;

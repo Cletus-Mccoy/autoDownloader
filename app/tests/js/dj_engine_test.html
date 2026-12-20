@@ -13,6 +13,7 @@
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
 <script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
 </head>
 <body>
@@ -623,7 +624,48 @@ async function rescueMix(kind) {
     await ctx.close();
 }
 
+/** The plan's in-track tricks (track.tricks, dj_tricks.js) go on the clock
+ * through the deck's insert: a bass kill for 2 beats at a planned file second. */
+async function plannedTricks() {
+    const tag = 'planned tricks';
+    if (!window.DJTricks) { ok(false, `${tag}: dj_tricks.js loaded`); return; }
+    const A = clickTrack(124, 0.3, 40), B = clickTrack(120, 0.5, 40);
+    const grid = (t, bpm) => ({ bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const at = gA.beats[8];
+    const plan = { plan_id: 'tricks', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[8] + 0.01, transition: { bars: 4, technique: 'blend', tempo: 122 },
+          tricks: [{ name: 'bass_kill', at, beats: 2, band: 'low', bar: 2, beat: 0, why: 'test' }] },
+        { track_id: 2, bpm: 120, play_from: gB.downbeats[2], mix_out: gB.downbeats[14], transition: null }] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)), onState: () => {},
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB), keyLock: false, streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx, dA = engine.decks[0];
+    ok(dA.insert && dA.insert.input, `${tag}: each deck has the tricks insert`);
+    await engine.start(plan);
+    let low = 0, lowAfter = null, tKill = null;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 12000) {
+        await new Promise(r => setTimeout(r, 20));
+        const v = dA.insert.low.gain.value, p = dA.pos(ctx.currentTime);
+        if (v < low) { low = v; if (tKill == null) tKill = p; }
+        if (p > at + 4 * 60 / 124 + 0.3) { lowAfter = v; break; }
+    }
+    const ev = events.find(e => e.type === 'trick');
+    log(`${tag}: event ${ev ? ev.value : 'none'}; insert low shelf lowest ${low.toFixed(1)} dB, first seen at ${tKill == null ? 'n/a' : (tKill - at).toFixed(3)} s from the planned beat; after the span ${lowAfter}`);
+    ok(ev && ev.value === 'bass_kill', `${tag}: the planned trick was played (${ev && ev.value})`);
+    ok(low < -20 && tKill != null && Math.abs(tKill - at) < 0.1, `${tag}: the bass goes out on the planned beat (${low.toFixed(1)} dB)`);
+    ok(lowAfter != null && Math.abs(lowAfter) < 0.5, `${tag}: and comes back after its 2 beats (${lowAfter})`);
+    engine.stop();
+    ok(engine.trickHandles.length === 0, `${tag}: stop lets go of every trick`);
+    await ctx.close();
+}
+
 async function main() {
+    await plannedTricks();
     await mix(false);
     await mix(true);
     await mix(true, false, null);
