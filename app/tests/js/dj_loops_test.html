@@ -131,7 +131,7 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
             if (type === 'transition_start') atStart = { state: engine.tw.loop && engine.tw.loop.state, loop: engine.tw.loop, technique: engine.tw.technique, audio: engine.audioOffset, corr: engine.tw.audioCorr };
             if (type === 'transition_end') atEnd = { audio: engine.audioOffset, corr: engine.tw.audioCorr };
         },
-        onState: () => {}, keyLock,
+        onState: () => {}, keyLock, keyLockFrom: 0,   // key lock (when on) at any stretch: this tests Chrome's WSOLA path
         loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
         streamUrl: e => (e.track_id === 1 ? A.url : B.url),
     });

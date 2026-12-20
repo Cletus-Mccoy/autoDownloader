@@ -8,7 +8,7 @@
      fader, so the silent incoming deck is heard too, and the click onsets of
      both decks are compared during the mix: that is the beat alignment as it
      comes out of the audio graph, not the engine's own estimate.
-     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream, Skip while the incoming deck pre-rolls, an 8-bar chop,
+     Runs four times (key lock off, key lock on at any stretch, the default key lock (vinyl under a 2% stretch), then off with grids that have holes and end early), then Skip with a broken stream, Skip while the incoming deck pre-rolls, an 8-bar chop,
      then two mixes whose grid breaks halfway (the safety net takes over): about two minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
@@ -60,8 +60,10 @@ function onsets(samples, times, thr = 0.15, gap = 0.08) {
 /** `holes`: the analysis is like a real one: the outgoing grid misses a beat
  * in the mix and stops a bar into it, the incoming grid misses a beat too.
  * The audio keeps its beats; the engine must carry the grids on. */
-async function mix(keyLock, holes = false) {
-    const tag = (keyLock ? 'key lock on' : 'key lock off') + (holes ? ', grids with holes' : '');
+async function mix(keyLock, holes = false, keyLockFrom = 0) {
+    // keyLockFrom 0: key lock at any stretch (Chrome's WSOLA); null: the engine's default, vinyl under 2%
+    const auto = keyLock && keyLockFrom == null;
+    const tag = (auto ? 'key lock auto' : keyLock ? 'key lock on' : 'key lock off') + (holes ? ', grids with holes' : '');
     const A = clickTrack(124, 0.3, 40), B = clickTrack(120, 0.5, 40);
     const grid = (t, bpm, missing = [], upTo = t.beats.length) => {
         const keep = t.beats.map((b, i) => [b, i]).filter(([, i]) => i < upTo && !missing.includes(i));
@@ -80,7 +82,7 @@ async function mix(keyLock, holes = false) {
         emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
         onState: () => {},
         loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
-        keyLock,
+        keyLock, ...(keyLockFrom != null ? { keyLockFrom } : {}),
         streamUrl: e => (e.track_id === 1 ? A.url : B.url),
     });
     engine.unlock();
@@ -125,7 +127,13 @@ async function mix(keyLock, holes = false) {
     log(`${tag}: kicks in the mix: out ${oa.length}, in ${ob.length}; offset median ${(median * 1000).toFixed(1)} ms, 80% under ${(p80 * 1000).toFixed(1)} ms, all ${errs.map(e => Math.round(e * 1000)).join(',')}`);
     ok(ob.length >= 12 && oa.length >= 12, `both decks play through the mix (${oa.length}/${ob.length})`);
     const mean = errs.reduce((a, b) => a + b, 0) / errs.length;
-    if (keyLock) {
+    if (auto) {
+        // 122/120 is a 1.7% stretch: under the 2% the engine keeps key lock for, both decks play vinyl style
+        const pp = engine.decks.map(d => d.el.preservesPitch);
+        log(`${tag}: preservesPitch per deck ${pp.join(',')}`);
+        ok(pp.every(x => x === false), `${tag}: a stretch under 2% plays without key lock (${pp.join(',')})`);
+    }
+    if (keyLock && !auto) {
         // Chrome's pitch-keeping stretch moves single hits around; on average they must sit together.
         ok(median < 0.02, `${tag}: incoming beats on the outgoing beats: median ${(median * 1000).toFixed(1)} ms`);
         ok(Math.abs(mean) < 0.015, `${tag}: no lasting offset (mean ${(mean * 1000).toFixed(1)} ms)`);
@@ -526,6 +534,7 @@ async function rescueMix(kind) {
 async function main() {
     await mix(false);
     await mix(true);
+    await mix(true, false, null);
     await mix(false, true);
     await skipAndBroken();
     await skipDuringPreroll();

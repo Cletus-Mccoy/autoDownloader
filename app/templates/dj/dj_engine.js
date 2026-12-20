@@ -27,6 +27,7 @@ const TICK_MS = 25;
 const LOOKAHEAD = 1.5;         // seconds of knob changes scheduled ahead of the clock
 const PREROLL = 4.0;           // seconds before the mix the incoming deck starts, muted, to lock
 const SETTLE = 0.3;            // seconds after play/seek before a deck's position is trusted
+const KEYLOCK_FROM = 0.02;     // key lock only for stretches this big or bigger: under it (a third of a semitone) the deck plays vinyl style, hits sample-tight
 const SEEK_ERR = 0.03;         // a muted incoming deck further off than this is seeked, not nudged
 const PRELOAD_AHEAD = 90;      // seconds before the mix the next track's analysis and audio load
 const RESCUE_ERR = 0.07;       // a phase error above this for more than a bar (after the first) is a train wreck
@@ -335,6 +336,11 @@ class Deck {
         this.lag = 0; this.lagN = 0; this.lagNext = 0;   // s its beats sound after its clock says (knob changes follow)
     }
 
+    setKeyLock(on) {
+        this.keyLock = on;
+        this.el.preservesPitch = on; this.el.mozPreservesPitch = on; this.el.webkitPreservesPitch = on;
+    }
+
     /** Note where the deck is (once settled), to find its beats in its recording. */
     remember(t) {
         if (!this.started || this.el.paused || t < this.settleUntil) return;
@@ -430,7 +436,8 @@ class DJEngine {
     /** `hooks.emit(type, fields)` sends a learning event; `hooks.onState(state)` repaints the view;
      *  `hooks.loadGrid(entry)` resolves the track's full analysis (or null);
      *  `hooks.streamUrl(entry)` (optional) where a track's audio comes from;
-     *  `hooks.keyLock` (default true) keeps pitch when the tempo changes. */
+     *  `hooks.keyLock` (default true) keeps pitch when the tempo changes by at least
+     *  `hooks.keyLockFrom` (default KEYLOCK_FROM, 2%; 0 = at any stretch). */
     constructor(hooks) {
         this.hooks = hooks;
         this.ctx = null;
@@ -505,7 +512,19 @@ class DJEngine {
 
     setKeyLock(on) {
         this.hooks.keyLock = on;
-        if (this.decks) for (const d of this.decks) { d.el.preservesPitch = on; d.el.mozPreservesPitch = on; d.el.webkitPreservesPitch = on; }
+        if (this.decks) for (const d of this.decks) d.setKeyLock(this.keyLockFor(d.rate));
+    }
+
+    /** Key lock for a deck at `rate`: only when it is on (hooks.keyLock) and
+     * the stretch is at least hooks.keyLockFrom (default KEYLOCK_FROM; 0 =
+     * always). Chrome's key lock (WSOLA) moves single kicks by +-15-20 ms in a
+     * saw over a few beats, which no phase correction can follow; a small
+     * stretch is better heard as a small pitch change, like a DJ riding the
+     * pitch fader. Decided when a deck starts, never while it is heard. */
+    keyLockFor(rate) {
+        if (this.hooks.keyLock === false) return false;
+        const from = this.hooks.keyLockFrom != null ? this.hooks.keyLockFrom : KEYLOCK_FROM;
+        return Math.abs(rate - 1) >= from - 1e-9;
     }
 
     setVolume(v) { if (this.ctx) this.volume.gain.setTargetAtTime(C.clamp(v, 0, 1), this.ctx.currentTime, 0.05); }
@@ -575,6 +594,7 @@ class DJEngine {
         d.el.currentTime = C.snapToDownbeat(grid.downbeats, entry.play_from || 0);
         d.setRate(1, this.ctx.currentTime);
         d.started = true;
+        d.setKeyLock(this.keyLockFor(d.rate));
         try { await d.el.play(); } catch (e) { return this.dropCurrent(entry); }
         this.trackStarted(d);
         this.preloadNext();
@@ -716,6 +736,7 @@ class DJEngine {
         if (target < 0) return;                              // its start is still in the future: wait
         nxt.setKnobs(C.initialValues(tw.curves, 'in'), t);
         nxt.setRate(tw.baseIn(posA), t);
+        nxt.setKeyLock(this.keyLockFor(tw.baseIn(posA)));   // muted still: the one moment it may change
         nxt.delay.delayTime.setValueAtTime(tw.curves.echoDelay, t);
         this.cur.delay.delayTime.setValueAtTime(tw.curves.echoDelay, t);
         this.cur.feedback.gain.setValueAtTime(tw.curves.echoFeedback, t);
