@@ -82,7 +82,9 @@ def test_local_files_join_through_the_folder_map(tmp_path, monkeypatch):
     stray = music / "Other" / "Nobody - Elsewhere.mp3"
     stray.write_bytes(b"x")
     centre = confirmed["H"][0]["centroid"]
-    local_vectors = {local_train.file_key(str(tagged)): _near(centre, np.random.default_rng(4)),
+    # Local files pass the same cutoff and margin rule as YouTube tracks, so the
+    # tagged file sits clearly inside "UK rap" (a small spread), not on its edge.
+    local_vectors = {local_train.file_key(str(tagged)): _near(centre, np.random.default_rng(4), spread=0.005),
                      local_train.file_key(str(stray)): _near(centre, np.random.default_rng(5))}
 
     local = groups.local_tracks(str(music), {"H": "Hiphop"}, local_vectors)
