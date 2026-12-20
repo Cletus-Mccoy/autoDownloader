@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ FX test (real time)</title>
+<!-- The real engine mixes two made-up tracks (124 bpm out, 120 bpm in) with
+     every FX technique: spinback, brake, echo throw, scratch in, reverb wash.
+     Each track is stereo: the right channel has a kick (110 Hz) and a 2 kHz
+     blip on every beat, the left channel is a slow ramp (the track position as
+     a level), so the slope of what a deck plays says how fast and in which
+     direction its record turns: a brake shows its rate falling to zero, a
+     spinback going backwards, a scratch its strokes. Measured per FX: where
+     the incoming downbeat lands against the outgoing track's own beat (ms),
+     the dry cut, no NaN and no clipping on the master, the loudness around the
+     drop, the effect's own shape (rate curve, echo times and decay, reverb
+     tail, scratch positions), and the clean-up: stop during an echo tail and
+     during a spinback, and a skip while a reverb wash is armed. About two
+     minutes. Run with run_page.py (test_dj_view.py does). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const C = window.DJCore;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const ms = x => (x * 1000).toFixed(1);
+const db = x => (20 * Math.log10(Math.max(1e-9, x))).toFixed(1);
+const sleep = t => new Promise(r => setTimeout(r, t));
+/** The q-quantile of |xs|. On a busy machine the recorder can drop a chunk, which
+ *  puts a few samples at the wrong time: checks use the 90th percentile, logs show the worst too. */
+const quant = (xs, q) => { const a = xs.map(Math.abs).sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(q * a.length))] : NaN; };
+const medianOf = xs => { const a = xs.slice().sort((x, y) => x - y); return a.length ? a[a.length >> 1] : NaN; };
+
+const RAMP = 0.02;               // the left channel rises this much per second of track
+/** A stereo float WAV: left = RAMP x position - 0.45, right = a kick (110 Hz,
+ *  80 ms) and a 2 kHz blip (15 ms) on every beat. */
+function track(bpm, firstBeat, seconds, kick = 0.45, blip = 0.12, sr = 44100) {
+    const n = Math.floor(seconds * sr), L = new Float32Array(n), R = new Float32Array(n), beats = [];
+    for (let k = 0; k < n; k++) L[k] = RAMP * k / sr - 0.45;
+    for (let b = firstBeat; b < seconds - 0.1; b += 60 / bpm) {
+        beats.push(b);
+        const s0 = Math.round(b * sr);
+        for (let k = 0; k < sr * 0.08 && s0 + k < n; k++) {
+            const t = k / sr;
+            R[s0 + k] += kick * Math.sin(2 * Math.PI * 110 * t) * Math.exp(-t / 0.02) + blip * Math.sin(2 * Math.PI * 2000 * t) * Math.exp(-t / 0.004);
+        }
+    }
+    // 32-bit float: the ramp's slope over a few ms is far below one 16-bit step
+    const buf = new ArrayBuffer(44 + n * 8), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 8, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 3, true); v.setUint16(22, 2, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 8, true); v.setUint16(32, 8, true); v.setUint16(34, 32, true); str(36, 'data'); v.setUint32(40, n * 8, true);
+    const pcm = new Float32Array(buf, 44);
+    for (let k = 0; k < n; k++) { pcm[2 * k] = L[k]; pcm[2 * k + 1] = R[k]; }
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+
+/** A recorder of mono taps (each [node, output channel]) on the context. Its
+ *  last channel is the context clock itself (a ConstantSource rising 1.0 per
+ *  second): every recorded sample carries its exact context time, however
+ *  late the ScriptProcessor runs or however many chunks a busy machine drops. */
+function recorder(ctx, taps) {
+    const clock = ctx.createConstantSource(), T0 = ctx.currentTime + 0.05, SPAN = 600;
+    clock.offset.value = 0; clock.offset.setValueAtTime(0, T0); clock.offset.linearRampToValueAtTime(SPAN, T0 + SPAN); clock.start();
+    taps = taps.concat([[clock, 0]]);
+    const merger = ctx.createChannelMerger(taps.length), proc = ctx.createScriptProcessor(1024, taps.length, taps.length), sink = ctx.createGain();
+    sink.gain.value = 0;
+    taps.forEach(([nd, ch], i) => {
+        const sp = ctx.createChannelSplitter(2);
+        nd.connect(sp); sp.connect(merger, ch || 0, i);
+    });
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const chunks = [];
+    proc.onaudioprocess = e => { chunks.push({ t0: e.playbackTime, ch: taps.map((_, i) => e.inputBuffer.getChannelData(i).slice()) }); };
+    return {
+        stop() { proc.onaudioprocess = null; },
+        get() {
+            const all = chunks.reduce((s, c) => s + c.ch[0].length, 0), sr = ctx.sampleRate;
+            const full = taps.map(() => new Float32Array(all));
+            let o = 0, lag = NaN;
+            for (const c of chunks) { for (let i = 0; i < taps.length; i++) full[i].set(c.ch[i], o); o += c.ch[0].length; }
+            // keep the samples recorded after the clock started; their time is T0 + the clock's value
+            const ck = full[taps.length - 1];
+            let first = 0; while (first < all && !(ck[first] > 0)) first++;
+            const len = all - first, ch = full.map(x => x.subarray(first)), t = new Float64Array(len);
+            for (let i = 0; i < len; i++) t[i] = T0 + ch[taps.length - 1][i];
+            if (chunks.length && len) lag = chunks[chunks.length - 1].t0 - t[len - 1];
+            const at = x => { let lo = 0, hi = len; while (lo < hi) { const mid = (lo + hi) >> 1; if (t[mid] < x) lo = mid + 1; else hi = mid; } return lo; };
+            const rms = (c, from, to) => { let s2 = 0, k = 0; for (let i = at(from), j = at(to); i < j; i++) { s2 += ch[c][i] * ch[c][i]; k++; } return Math.sqrt(s2 / Math.max(1, k)); };
+            const peak = (c, from, to) => { let p = 0; for (let i = at(from), j = at(to); i < j; i++) p = Math.max(p, Math.abs(ch[c][i])); return p; };
+            /** Least-squares slope of channel c over [from, to) (units per second). */
+            const slope = (c, from, to) => {
+                const i0 = at(from), i1 = at(to), n = i1 - i0;
+                if (n < 8) return NaN;
+                let sx = 0, sy = 0, sxx = 0, sxy = 0;
+                for (let i = i0; i < i1; i++) { const x = t[i] - t[i0], y = ch[c][i]; sx += x; sy += y; sxx += x * x; sxy += x * y; }
+                return (n * sxy - sx * sy) / (n * sxx - sx * sx);
+            };
+            const finite = c => ch[c].every(Number.isFinite);
+            /** Slope of channel c divided by gain(t) (a known gain curve taken out first). */
+            const slopeOver = (c, from, to, gain) => {
+                const i0 = at(from), i1 = at(to), n = i1 - i0;
+                if (n < 8) return NaN;
+                let sx = 0, sy = 0, sxx = 0, sxy = 0;
+                for (let i = i0; i < i1; i++) { const x = t[i] - t[i0], y = ch[c][i] / gain(t[i]); sx += x; sy += y; sxx += x * x; sxy += x * y; }
+                return (n * sxy - sx * sy) / (n * sxx - sx * sx);
+            };
+            return { ch, t, at, rms, peak, slope, slopeOver, finite, sr, lag };
+        },
+    };
+}
+
+/** Onsets in channel c: times where |x| first crosses thr after `gap` of quiet. */
+function onsets(R, c, from, to, thr, gap = 0.1) {
+    const s = R.ch[c], out = [];
+    let last = -1;
+    for (let i = R.at(from), j = R.at(to); i < j; i++) {
+        const v = Math.abs(s[i]);
+        if (v > thr && R.t[i] - last > gap) out.push(R.t[i]);
+        if (v > thr) last = R.t[i];
+    }
+    return out;
+}
+
+/** Line through onset times on a beat grid of `beat` seconds: time of beat k from the first. */
+function beatLine(times, beat) {
+    const idx = times.map(x => Math.round((x - times[0]) / beat));
+    const mx = idx.reduce((a, b) => a + b, 0) / idx.length, my = times.reduce((a, b) => a + b, 0) / times.length;
+    const sl = idx.reduce((a, x, i) => a + (x - mx) * (times[i] - my), 0) / idx.reduce((a, x) => a + (x - mx) ** 2, 0);
+    const a = my - sl * mx;                    // time of beat 0 (the first onset's beat)
+    return { slope: sl, predict: tt => a + Math.round((tt - a) / sl) * sl };
+}
+
+const OUT_BPM = 124, IN_BPM = 120, TEMPO = 120;
+const A = track(OUT_BPM, 0.3, 40), B = track(IN_BPM, 0.5, 40, 0.5, 0.12);
+const gridOf = (t, bpm) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
+const gA = gridOf(A, OUT_BPM), gB = gridOf(B, IN_BPM);
+
+/** One mix with an FX. `mode`: 'normal', 'stop' (engine.stop() at `stopAt`
+ *  beats after the effect starts), 'skip' (Skip while the effect is armed). */
+async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt = 0, mixAt = 5 }) {
+    const tag = `${technique} ${bars}${fx ? ' ' + JSON.stringify(fx) : ''}${mode !== 'normal' ? ' ' + mode : ''}`;
+    const plan = { plan_id: 'fx', tracks: [
+        { track_id: 1, bpm: OUT_BPM, play_from: gA.downbeats[0], mix_out: gA.downbeats[mixAt] + 0.01, transition: { bars, technique, tempo: TEMPO, fx } },
+        { track_id: 2, bpm: IN_BPM, play_from: gB.downbeats[4], mix_out: gB.downbeats[14], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx, dA = engine.decks[0], dB = engine.decks[1];
+    const fxTap = ctx.createGain();
+    // tap every effect's return the moment it is armed (a polling loop can come too late on a busy machine)
+    const arm = engine.armFx.bind(engine);
+    let skipped = null;
+    engine.armFx = (t, p) => {
+        arm(t, p);
+        const f = engine.lastFx;
+        if (f && f.wet && !f.tapped) { f.wet.connect(fxTap); f.tapped = true; }
+        // the skip comes the moment the effect is armed, before the mix starts
+        if (mode === 'skip' && !skipped && f && f.state === 'on') {
+            skipped = { fx: f, at: ctx.currentTime, inTransition: engine.inTransition, accepted: engine.skip() };
+            skipped.after = { state: f.state, src: dA.srcGain.gain.value, tw: engine.tw };
+        }
+    };
+    const hi1 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' }), hi2 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' });
+    hi1.frequency.value = 1000; hi2.frequency.value = 1000; fxTap.connect(hi1).connect(hi2);
+    const lo1 = Object.assign(ctx.createBiquadFilter(), { type: 'lowpass' }), lo2 = Object.assign(ctx.createBiquadFilter(), { type: 'lowpass' });
+    lo1.frequency.value = 150; lo2.frequency.value = 150; fxTap.connect(lo1).connect(lo2);
+    // 0 A ramp (trim, pre-fader), 1 A beats (trim), 2 B beats after its fader, 3/4 master after the compressor,
+    // 5 effect return, 6 its highs (>1 kHz), 7 its lows (<150 Hz), 8 A beats after its fader, 9 B's ramp in the effect return,
+    // 10 A's highs before its fader (its blips: what the echo repeats)
+    const ah1 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' }), ah2 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' });
+    ah1.frequency.value = 1000; ah2.frequency.value = 1000; dA.trim.connect(ah1).connect(ah2);
+    const rec = recorder(ctx, [[dA.trim, 0], [dA.trim, 1], [dB.fader, 1], [engine.analyser, 0], [engine.analyser, 1],
+                               [fxTap, 1], [hi2, 1], [lo2, 1], [dA.fader, 1], [fxTap, 0], [ah2, 1]]);
+    await engine.start(plan);
+    const t0w = performance.now();
+    let fxSeen = null, stopped = null, srcMid = null;
+    while (performance.now() - t0w < 40000) {
+        await sleep(15);
+        const fxo = engine.lastFx;
+        if (fxo && fxo !== fxSeen) { fxSeen = fxo; }
+        if (mode === 'stop' && !stopped && fxo && fxo.state === 'on' && ctx.currentTime >= fxo.t0 + stopAt * fxo.beatWall) {
+            stopped = { fx: fxo, at: ctx.currentTime };
+            engine.stop();
+            stopped.state = fxo.state; stopped.live = engine.fxLive.size;
+            await sleep(250);
+            stopped.src = [dA.srcGain.gain.value, dB.srcGain.gain.value]; stopped.fxg = [dA.fxGain.gain.value, dB.fxGain.gain.value];
+            break;
+        }
+        if (fxo && fxo.state === 'on' && srcMid == null && ctx.currentTime > fxo.t0 + 0.1 && ctx.currentTime < fxo.tDrop - 0.05) srcMid = dA.srcGain.gain.value;
+        const te = events.find(e => e.type === 'transition_end');
+        if (te && ctx.currentTime > Math.max(te.t + 2.4, fxo && fxo.end ? fxo.end + 0.5 : 0)) break;
+    }
+    await sleep(100);
+    rec.stop();
+    const R = rec.get();
+    const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '')).join(' ');
+    const F = fxSeen;
+    log(`${tag}: recorder lag ${ms(R.lag)} ms; events ${types}; fx ${F ? F.state + (F.why ? ' (' + F.why + ')' : '') + (F.source ? ' from ' + F.source : '') : 'none'}`);
+    ok(R.finite(3) && R.finite(4) && R.finite(5), `${tag}: no NaN on the master or the effect`);
+    const pk = Math.max(R.peak(3, R.t[0], R.t[R.t.length - 1]), R.peak(4, R.t[0], R.t[R.t.length - 1]));
+    ok(pk < 1, `${tag}: no clipping on the master (peak ${pk.toFixed(3)})`);
+    const res = { tag, F, R, events, engine };
+
+    if (mode === 'stop') {
+        const S = stopped;
+        ok(S, `${tag}: stopped during the effect`);
+        if (S) {
+            log(`${tag}: stop ${ms(S.at - S.fx.t0)} ms into the effect: state ${S.state}, live ${S.live}, srcGain ${S.src.map(x => x.toFixed(3))}, fxGain ${S.fxg.map(x => x.toFixed(3))}`);
+            ok(S.state === 'done' && S.live === 0 && S.fx.disconnected, `${tag}: the effect is released at once (${S.state}, ${S.live} live)`);
+            ok(S.src.every(x => Math.abs(x - 1) < 1e-3) && S.fxg.every(x => x < 1e-3), `${tag}: both decks have their own sound back, FX gain shut`);
+            const after = Math.max(R.rms(3, S.at + 0.06, S.at + 0.24), R.rms(5, S.at + 0.06, S.at + 0.24));
+            const steps = [-0.04, 0, 0.02, 0.04, 0.06, 0.1, 0.15, 0.2].map(x => `${ms(x)}:${R.rms(3, S.at + x, S.at + x + 0.02).toExponential(1)}/${R.rms(5, S.at + x, S.at + x + 0.02).toExponential(1)}`);
+            log(`${tag}: master and effect after the stop: ${after.toExponential(2)} rms; master/effect per 20 ms from the stop: ${steps.join(' ')}`);
+            ok(after < 2e-3, `${tag}: silent after the stop (${after.toExponential(2)})`);
+        }
+        await ctx.close();
+        return res;
+    }
+    if (mode === 'skip') {
+        const S = skipped;
+        ok(S && S.accepted && !S.inTransition, `${tag}: skip accepted while the effect was armed before the mix`);
+        if (S) {
+            log(`${tag}: skip ${ms(S.fx.t0 - S.at)} ms before the effect (armed ${ms(S.fx.t0 - S.fx.armedAt)} ms ahead): old effect ${S.after.state}, srcGain ${S.after.src.toFixed(3)}, new window ${S.after.tw && S.after.tw.technique} ${S.after.tw && S.after.tw.bars}, its fx ${S.after.tw && S.after.tw.fx && S.after.tw.fx.state}`);
+            ok(S.after.state === 'done' && S.fx.disconnected, `${tag}: the armed effect is dropped (${S.after.state})`);
+            ok(S.after.tw && S.after.tw.technique === technique && (!S.after.tw.fx || S.after.tw.fx !== S.fx), `${tag}: the skip mix has an FX of its own`);
+            const quiet = R.rms(5, S.fx.t0, S.fx.t0 + 0.4);
+            ok(quiet < 1e-3, `${tag}: nothing of the dropped effect is heard (${quiet.toExponential(2)})`);
+            ok(F && F !== S.fx && F.state !== 'waiting', `${tag}: the skip mix armed its own effect (${F && F.state})`);
+        }
+        const te = events.find(e => e.type === 'transition_end');
+        ok(te && engine.lastTransition && engine.lastTransition.technique === technique, `${tag}: the skip mix completed`);
+        engine.stop(); await ctx.close();
+        return res;
+    }
+
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: transition started and ended`);
+    ok(!events.some(e => e.type === 'error') && !engine.lastRescue, `${tag}: no error, no rescue`);
+    ok(F && F.state !== 'off' && F.state !== 'waiting', `${tag}: effect armed (${F && F.state}${F && F.why ? ', ' + F.why : ''})`);
+    if (!(ts && te && F && F.t0)) { engine.stop(); await ctx.close(); return res; }
+    const beat = F.beatWall;
+    log(`${tag}: effect ${ms(F.t0 - ts.t)} ms after the mix start, drop ${ms(F.tDrop - ts.t)} ms (beat ${ms(beat)} ms, armed ${ms(F.t0 - F.armedAt)} ms ahead)`);
+    ok(Math.abs(beat - 60 / TEMPO) < 0.004, `${tag}: effect beat is the transition tempo's (${ms(beat)} ms)`);
+
+    // ── the drop: B's first kick against A's own beat carried on
+    const thr = 0.08;
+    const kA = onsets(R, 1, ts.t + 0.03, Math.min(F.t0, F.tDrop) - 0.03, thr);
+    const line = kA.length >= 3 ? beatLine(kA, beat) : null;
+    const kB = onsets(R, 2, F.tDrop - 0.2, F.tDrop + 4 * beat, thr);
+    if (line && kB.length) {
+        const want = line.predict(kB[0]);
+        const err = kB[0] - want;
+        res.dropErr = err;
+        log(`${tag}: A's kicks before the effect ${kA.length} (beat ${ms(line.slope)} ms); B's first kick ${ms(kB[0] - F.tDrop)} ms after the drop time, ${ms(err)} ms off A's beat`);
+        ok(Math.abs(err) < 0.010, `${tag}: the incoming downbeat lands on the beat (${ms(err)} ms)`);
+        ok(kB[0] > F.tDrop - 0.03, `${tag}: nothing of B before the drop (${ms(kB[0] - F.tDrop)} ms)`);
+        const kB2 = onsets(R, 2, F.tDrop - 0.2, F.tDrop + 8 * beat, thr);
+        const offs = kB2.map(x => x - line.predict(x));
+        log(`${tag}: B's kicks after the drop off A's beat: ${offs.map(x => ms(x)).join(', ')}`);
+    } else ok(false, `${tag}: kicks found (A ${kA.length}, B ${kB.length})`);
+    // ── the dry outgoing: gone after the drop (its fader), and it was there before
+    const dryBefore = R.rms(8, F.t0 - 2 * beat, F.t0 - 0.02), dryAfter = R.rms(8, F.tDrop + 0.01, F.tDrop + 2 * beat);
+    log(`${tag}: A dry after its fader: before the effect ${dryBefore.toFixed(4)}, after the drop ${dryAfter.toExponential(2)}`);
+    ok(dryAfter < 1e-3 && dryBefore > 0.02, `${tag}: outgoing dry cut on the drop`);
+    // ── loudness around the drop: half-beat windows from 2 beats before the effect to 4 beats after the drop
+    const win = [], w0 = F.t0 - 2 * beat;
+    for (let x = w0; x < F.tDrop + 4 * beat; x += beat / 2) win.push([x, Math.max(R.rms(3, x, x + beat / 2), R.rms(4, x, x + beat / 2))]);
+    const ref = (R.rms(3, w0, F.t0) + R.rms(4, w0, F.t0)) / 2, post = (R.rms(3, F.tDrop + beat, F.tDrop + 4 * beat) + R.rms(4, F.tDrop + beat, F.tDrop + 4 * beat)) / 2;
+    res.levels = { before: ref, after: post, windows: win.map(([x, v]) => [+(x - F.tDrop).toFixed(3), +(20 * Math.log10(v / ref)).toFixed(1)]) };
+    log(`${tag}: master level before ${db(ref)} dBFS, after the drop ${db(post)} dBFS (${(20 * Math.log10(post / ref)).toFixed(1)} dB); half-beat windows vs before: ${res.levels.windows.map(([x, v]) => `${x}:${v}`).join(' ')}`);
+    ok(Math.abs(20 * Math.log10(post / ref)) < 4, `${tag}: same loudness after the drop (${(20 * Math.log10(post / ref)).toFixed(1)} dB)`);
+    res.beat = beat;
+    return res;
+}
+
+/** The record's speed from the ramp on A's left channel: its slope, the FX
+ *  gain curve taken out, over the slope at normal speed. [seconds into the effect, rate, gain]. */
+function rateTrace(res) {
+    const { R, F } = res, P = F.program, s0 = R.slope(0, F.t0 - 0.3, F.t0 - 0.01), out = [];
+    const gainAt = tt => { const u = (tt - F.t0) / P.step, i = Math.max(0, Math.min(P.gain.length - 2, Math.floor(u))); const g = P.gain[i] + (P.gain[i + 1] - P.gain[i]) * (u - i); return g * Math.min(1, (tt - F.t0) / 0.005); };
+    // 6 ms windows: the rate a window shows is its mean, compared with the program's mean over it
+    for (let x = F.t0 + 0.008; x < F.t0 + P.seconds - 0.008; x += 0.004) {
+        const i0 = Math.round((x - F.t0) / P.step), i1 = Math.round((x + 0.006 - F.t0) / P.step);
+        let pr = 0, gmin = 1; for (let i = i0; i <= i1; i++) { pr += P.rate[i]; gmin = Math.min(gmin, P.gain[i]); }
+        if (gmin < 0.35) continue;
+        out.push([x + 0.003 - F.t0, R.slopeOver(0, x, x + 0.006, gainAt) / s0, pr / (i1 - i0 + 1)]);
+    }
+    return { s0, out };
+}
+
+async function main() {
+    // ── brake: rate falls 1 -> 0 over 2 beats, ending on the drop
+    {
+        const res = await fxMix({ technique: 'brake' });
+        const F = res.F;
+        if (F && F.program) {
+            const { s0, out } = rateTrace(res), P = F.program;
+            const errs = [], shown = [];
+            for (const [u, meas, pr] of out) {
+                errs.push(meas - pr);
+                if (shown.length < 12 && Math.round(u * 1000) % 80 < 4) shown.push(`${(u * 1000).toFixed(0)}ms:${meas.toFixed(2)}/${pr.toFixed(2)}`);
+            }
+            const p90 = quant(errs, 0.9), worst = quant(errs, 1), n = errs.length;
+            log(`brake: normal-speed ramp slope ${s0.toFixed(5)}/s; measured/program rate over ${n} points: 90% within ${p90.toFixed(3)}, worst ${worst.toFixed(3)}: ${shown.join(' ')}`);
+            ok(n > 50 && p90 < 0.03, `brake: the record slows as programmed (90% within ${p90.toFixed(3)} over ${n} points)`);
+            ok(Math.abs(F.tDrop - F.t0 - 2 * F.beatWall) < 1e-6 && Math.abs(P.seconds - 2 * F.beatWall) < 1e-6, 'brake: 2 beats, stopped on the drop');
+            const tail = res.R.rms(0, F.tDrop - 0.08, F.tDrop - 0.005), body = res.R.rms(1, F.t0 - 0.5, F.t0);
+            log(`brake: A in the last 75 ms before the drop ${tail.toExponential(2)} (normal beats ${body.toFixed(3)})`);
+        } else ok(false, 'brake: no program');
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── spinback: forward to 3.5x backwards, slowing to a stop, then a breath before the drop
+    {
+        const res = await fxMix({ technique: 'spinback' });
+        const F = res.F;
+        if (F && F.program) {
+            const { out } = rateTrace(res), P = F.program;
+            let minR = 0, minAt = 0; const errs = [], shown = [];
+            for (const [u, meas, pr] of out) {
+                if (meas < minR) { minR = meas; minAt = u; }
+                errs.push((meas - pr) / Math.max(1, Math.abs(pr)));
+                if (shown.length < 14 && Math.round(u * 1000) % 28 < 4) shown.push(`${(u * 1000).toFixed(0)}ms:${meas.toFixed(2)}/${pr.toFixed(2)}`);
+            }
+            const p90 = quant(errs, 0.9), worst = quant(errs, 1), n = errs.length;
+            log(`spinback: measured/program rate over ${n} points: 90% within ${(p90 * 100).toFixed(1)}%, worst ${(worst * 100).toFixed(1)}%, fastest backwards ${minR.toFixed(2)}x at ${(minAt * 1000).toFixed(0)} ms: ${shown.join(' ')}`);
+            ok(minR < -3 && minAt < 0.09, `spinback: the record goes backwards fast (${minR.toFixed(2)}x at ${(minAt * 1000).toFixed(0)} ms)`);
+            ok(n > 30 && p90 < 0.03, `spinback: speed follows the program (90% within ${(p90 * 100).toFixed(1)}%)`);
+            const gap = res.R.rms(0, F.t0 + P.seconds + 0.003, F.tDrop - 0.004) + res.R.rms(1, F.t0 + P.seconds + 0.003, F.tDrop - 0.004);
+            log(`spinback: whoosh ${ms(P.seconds)} ms, then ${ms(F.tDrop - F.t0 - P.seconds)} ms quiet before the drop (${gap.toExponential(2)} rms)`);
+            ok(gap < 2e-3, 'spinback: quiet between the whoosh and the drop');
+        } else ok(false, 'spinback: no program');
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── echo throw: repeats every 3/4 beat, each about 0.55 x the one before, thinner, tail gone after 3 beats
+    {
+        const res = await fxMix({ technique: 'echo_throw' });
+        const { R, F } = res;
+        if (F && F.wet) {
+            const beat = F.beatWall, d = F.spec.delayBeats * beat;
+            // each repeat's time: its peak (a threshold crossing comes later the softer the repeat)
+            const peakAt = (c, a, b) => { let p = 0, at = a; for (let i = R.at(a), j = R.at(b); i < j; i++) if (Math.abs(R.ch[c][i]) > p) { p = Math.abs(R.ch[c][i]); at = R.t[i]; } return [at, p]; };
+            const hiOn = onsets(R, 6, F.t0, F.tDrop + 4 * beat, 0.0004, 0.08).map(x => peakAt(6, x - 0.002, x + 0.025));
+            // repeats peak to peak against the thrown blip's own peak (A's highs before its fader)
+            const [b0] = peakAt(10, F.tDrop - beat - 0.02, F.tDrop - beat + 0.03);
+            const hi = hiOn.map(x => x[0] - b0 + F.tDrop - beat), peaks = hiOn.map(x => x[1]);
+            log(`echo throw: first repeat ${ms(hi[0] - (F.tDrop - beat) - d)} ms from one delay after the thrown blip`);
+            ok(hi.length && Math.abs(hi[0] - (F.tDrop - beat) - d) < 0.002, 'echo throw: first repeat on time');
+            const blip0 = F.tDrop - beat;              // the beat thrown in (the drop beat itself is not: the send shuts on it); times are peak to peak
+            const rel = hi.map(x => (x - blip0) / d);
+            log(`echo throw: delay ${ms(d)} ms; repeats at ${rel.map(x => x.toFixed(3)).join(', ')} delays after the thrown beat; peaks ${peaks.map(p => p.toFixed(4)).join(', ')}`);
+            const k1 = rel.findIndex(x => Math.abs(x - 1) < 0.03);
+            ok(k1 >= 0, 'echo throw: first repeat one delay after the thrown beat');
+            let onGrid = 0; for (const x of rel) if (Math.abs(x - Math.round(x)) * d < 0.003) onGrid++;
+            ok(onGrid >= Math.min(4, rel.length) && rel.length >= 3, `echo throw: repeats on the delay grid (${onGrid}/${rel.length} within 3 ms)`);
+            if (k1 >= 0 && peaks[k1 + 1]) {
+                const ratio = peaks[k1 + 1] / peaks[k1];
+                log(`echo throw: second/first repeat ${ratio.toFixed(3)} (feedback ${F.spec.feedback}, tail fade on)`);
+                ok(ratio > 0.25 && ratio < 0.65, `echo throw: each repeat softer (${ratio.toFixed(3)})`);
+            }
+            const lowWet = R.rms(7, F.tDrop - beat, F.tDrop + 2 * beat), lowDry = R.rms(1, F.t0 - 2 * beat, F.t0);
+            log(`echo throw: bass (<150 Hz) in the echoes ${db(lowWet / lowDry)} dB against A's dry beats`);
+            ok(lowWet / lowDry < 0.12, `echo throw: the tail carries little bass (${db(lowWet / lowDry)} dB)`);
+            const late = R.rms(5, F.tDrop + F.spec.tailBeats * beat + 0.02, F.tDrop + F.spec.tailBeats * beat + 0.3);
+            ok(late < 1e-3, `echo throw: tail gone after ${F.spec.tailBeats} beats (${late.toExponential(2)})`);
+            ok(F.state === 'done' && F.disconnected && res.engine.fxLive.size === 0, `echo throw: released after its tail (${F.state})`);
+        } else ok(false, 'echo throw: no effect');
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── scratch in: the strokes, read back from B's ramp in the scratch, against the pattern
+    {
+        const res = await fxMix({ technique: 'scratch_in' });
+        const { R, F } = res;
+        if (F && F.pattern) {
+            const p = F.pattern, g = F.level, sr = R.sr;
+            let worst = 0, n = 0, v0 = null; const shown = [];
+            // the ramp value at the cue: from the first open stretch, where the pattern position is known
+            const pts = [];
+            for (let u = 0.002; u < p.dur - 0.002; u += 0.002) {
+                const a = C.scratchAt(p, u);
+                if (a.gate < 1 || C.scratchAt(p, u - 0.003).gate < 1 || C.scratchAt(p, u + 0.003).gate < 1) continue;
+                const v = R.ch[9][R.at(F.t0 + u)] / g;
+                pts.push([a.pos, v]);
+            }
+            // v = v0 + RAMP x pos (one track second per second of audio)
+            v0 = medianOf(pts.map(([pos, v]) => v - RAMP * pos));
+            const errs = [];
+            for (const [pos, v] of pts) { const m = (v - v0) / RAMP; errs.push(m - pos); n++; if (shown.length < 10 && n % 12 === 0) shown.push(`${(pos * 1000).toFixed(0)}/${(m * 1000).toFixed(0)}`); }
+            const p90 = quant(errs, 0.9); worst = quant(errs, 1);
+            log(`scratch: from ${F.source} (cue moved ${ms(F.snap / sr)} ms onto the attack); record position pattern/measured ms: ${shown.join(' ')}; 90% within ${ms(p90)} ms, worst ${ms(worst)} ms over ${n} points`);
+            ok(n > 40 && p90 < 0.003, `scratch: the record follows the strokes (90% within ${ms(p90)} ms of audio)`);
+            ok(F.source === 'decoded', `scratch: the sample is the incoming's own drop downbeat, decoded (${F.source})`);
+            ok(Math.abs(F.t0 + p.dur - F.tDrop) < 1e-6, 'scratch: ends on the drop');
+            const sc = R.rms(5, F.t0, F.tDrop), bDry = R.rms(2, F.tDrop + 0.01, F.tDrop + 2 * F.beatWall);
+            log(`scratch level ${db(sc)} dBFS rms (B after the drop ${db(bDry)})`);
+            ok(sc > 0.2 * bDry, 'scratch: heard over the outgoing track');
+        } else ok(false, 'scratch: no pattern');
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── reverb wash: dry fades over a bar, wet tail rings on under the incoming track
+    {
+        const res = await fxMix({ technique: 'reverb_wash' });
+        const { R, F } = res;
+        if (F && F.wet) {
+            const beat = F.beatWall, kick = k => R.peak(8, F.tDrop - k * beat - 0.01, F.tDrop - k * beat + 0.06);
+            const dry = [6, 4, 3, 2, 1].map(k => [k, kick(k) / kick(6)]);
+            const tail = [0.1, 0.5, 1.0, 1.5, 2.0, 2.5].map(x => [x, R.rms(5, F.tDrop + x, F.tDrop + x + 0.1)]);
+            const washed = R.rms(5, F.tDrop - beat, F.tDrop);
+            log(`reverb: dry kicks k beats before the drop vs before the wash: ${dry.map(([k, v]) => `${k}:${v.toFixed(2)}`).join(' ')}; wet in the last beat ${db(washed)} dBFS, tail after the drop ${tail.map(([x, v]) => `${x}s:${db(v)}`).join(' ')} dBFS`);
+            ok(Math.abs(dry[1][1] - 1) < 0.05 && Math.abs(dry[3][1] - Math.cos(Math.PI / 4)) < 0.08 && dry[4][1] < 0.45, 'reverb: the dry track fades equal power over the wash bar');
+            ok(tail[0][1] > 0.3 * washed && tail[2][1] > 0.02 * washed && tail[2][1] < tail[0][1] && tail[5][1] < tail[2][1], 'reverb: the tail rings on and decays');
+            const late = R.rms(5, F.end - 0.1, F.end + 0.1);
+            ok(late < 2e-3, `reverb: gone by its end (${late.toExponential(2)})`);
+            const lowWet = R.rms(7, F.tDrop, F.tDrop + 1), lowDry = R.rms(1, F.t0 - 2 * beat, F.t0);
+            log(`reverb: bass (<150 Hz) in the tail ${db(lowWet / lowDry)} dB against A's dry beats`);
+            ok(lowWet / lowDry < 0.15, 'reverb: little bass in the tail');
+        } else ok(false, 'reverb: no effect');
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── clean-up
+    if (window.FX_ONLY) return;
+    await fxMix({ technique: 'echo_throw', mode: 'stop', stopAt: 1.4 });
+    await fxMix({ technique: 'spinback', mode: 'stop', stopAt: 0.5 });
+    await fxMix({ technique: 'reverb_wash', bars: 1, mode: 'skip' });
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>

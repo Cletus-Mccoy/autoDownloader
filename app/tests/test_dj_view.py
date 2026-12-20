@@ -140,6 +140,28 @@ def test_dj_loops_in_a_browser(chrome):
     assert result.startswith("PASS"), result
 
 
+def test_dj_fx_in_a_browser(chrome):
+    """FX techniques in the real engine (spinback, brake, echo throw, scratch
+    in, reverb wash): the incoming downbeat lands on the outgoing track's beat,
+    the dry outgoing cuts on the drop, no NaN or clipping, the brake and
+    spinback follow their turntable programs, the echoes repeat on the beat
+    grid and thin out, the scratch follows its strokes, the reverb tail rings
+    and decays, and stop or skip during an effect cleans every node up.
+    About two minutes."""
+    result = _run_page(chrome, "dj_fx_test.html", 300)
+    print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
+    assert result.startswith("PASS"), result
+
+
+def test_fx_techniques_are_known_to_the_engine():
+    core, engine = _asset("dj_core.js"), _asset("dj_engine.js")
+    for name in ("spinback", "brake", "echo_throw", "scratch_in", "reverb_wash"):
+        assert f"'{name}'" in core and f"case '{name}':" in core
+    assert "registerProcessor('dj-fx', DJFx);" in engine
+    # every way out of a window drops its effect; stop drops them all
+    assert engine.count("this.dropFx(") >= 6 and "this.dropAllFx();" in engine
+
+
 def test_loop_techniques_have_a_base_and_a_recorder():
     core, engine = _asset("dj_core.js"), _asset("dj_engine.js")
     assert "const LOOP_BASE = { loop_blend: 'blend', loop_bass: 'bass_swap' };" in core
