@@ -28,7 +28,7 @@ def test_player_has_the_dj_view(client):
 
 
 @pytest.mark.parametrize("name, marker", [
-    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_view.js", "/api/dj/plan"),
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_stretch.js", "root.DJStretch"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_view.js", "/api/dj/plan"),
 ])
 def test_dj_scripts_are_served(client, name, marker):
     resp = client.get(f"/dj/assets/{name}")
@@ -115,6 +115,17 @@ def test_dj_maths_in_a_browser(chrome):
     """Beat grids, alignment, tempo, phase lock, technique curves, and the
     curves rendered on an OfflineAudioContext (steps on the downbeat sample)."""
     result = _run_page(chrome, "dj_core_test.html", 60)
+    assert result.startswith("PASS"), result
+
+
+def test_dj_key_lock_stretch_in_a_browser(chrome):
+    """The key-lock deck (dj_stretch.js): clicks at 128 -> 130 / 124 bpm land on
+    the sample its timeline names (no drift over 60 s, through tempo changes, a
+    seek and a late event), kicks of a techno loop stay exact copies, a sine
+    keeps its pitch, tempo changes do not click, rate 1 is the file unchanged,
+    stop is sample-exact, and three decks fit the real-time budget easily."""
+    result = _run_page(chrome, "dj_stretch_test.html", 400)
+    print(result.replace(" | ", "\n"))
     assert result.startswith("PASS"), result
 
 
