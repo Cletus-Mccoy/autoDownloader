@@ -3,6 +3,7 @@ by player.html (templates/dj/view.html); its JavaScript lives next to it in
 templates/dj/, because the image copies templates/ whole and has no static/."""
 
 import os
+import re
 
 from flask import Blueprint, abort, current_app, send_from_directory
 
@@ -21,3 +22,20 @@ def asset(name):
     resp = send_from_directory(folder, name, mimetype="text/javascript", max_age=0)
     resp.headers["Cache-Control"] = "no-cache"
     return resp
+
+
+# Vocal hooks from the stems pass (data/dj/hooks next to the DJ store): the
+# manifest and the cut audio, read only. Only these names, so nothing else in
+# the data directory can be reached.
+HOOK_NAME = re.compile(r"^(manifest\.json|hooks/[0-9]+\.opus|oneshots/[0-9]+_[0-9]+\.opus)$")
+
+
+@bp.route("/dj/hooks/<path:name>")
+def hook(name):
+    if not HOOK_NAME.match(name):
+        abort(404)
+    folder = os.path.join(os.path.dirname(current_app.config["get_dj_store"]().path), "hooks")
+    sub, _, base = name.rpartition("/")
+    mimetype = "application/json" if base.endswith(".json") else "audio/ogg"
+    # send_from_directory refuses anything outside the folder; a missing file is a 404
+    return send_from_directory(os.path.join(folder, sub) if sub else folder, base, mimetype=mimetype, max_age=3600)
