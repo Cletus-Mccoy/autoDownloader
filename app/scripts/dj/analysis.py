@@ -192,6 +192,7 @@ def repair_beats(beats):
 SEGMENT_BARS = 8        # the bar phase may change only on these block borders (never more often)
 SWITCH_COST = 4.0       # votes a phase change has to win by (a dropped beat in a breakdown is real; noise is not)
 LIFT_WEIGHT = 0.5       # an energy lift (a kick or bass coming in) votes for its beat, this much at most
+LOW_BAND_HZ = 150.0     # the kick and bass band whose lifts vote for bar one
 WALTZ_SHARE = 0.6       # this share of model bars 3 beats long: not 4/4, the model's bars are kept
 
 
@@ -330,12 +331,13 @@ def sections(bar_energy, phrase_bars):
     return intro_end, outro_start
 
 
-def build_grid(beats, downbeats, beat_energy, duration, frames=None):
+def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=None):
     """Everything on top of the beat grid. Pure numpy, no audio.
 
     beats / downbeats: times in seconds from the tracker. beat_energy: mean
     energy from each beat to the next. frames: (times, rms) of the signal, to
-    measure the energy of beats the repair puts back.
+    measure the energy of beats the repair puts back. low_frames: (times, rms)
+    of the low band (kick and bass): its lifts vote for bar one.
 
     The beats are repaired as the player repairs them (repair_beats); 4/4 music
     then gets a downbeat on every 4th beat (regular_downbeat_indices), and
@@ -350,7 +352,10 @@ def build_grid(beats, downbeats, beat_energy, duration, frames=None):
         elif len(beat_energy) == len(raw) and len(raw):
             # each repaired beat takes the energy of the analysed beat it falls in
             beat_energy = beat_energy[np.clip(np.searchsorted(raw, beats + 1e-6) - 1, 0, len(raw) - 1)]
-    idx, regular = regular_downbeat_indices(beats, downbeats, beat_energy)
+    evidence = beat_energy
+    if low_frames is not None and len(low_frames[0]):
+        evidence = per_beat_energy(beats, low_frames[0], low_frames[1], duration)
+    idx, regular = regular_downbeat_indices(beats, downbeats, evidence)
     downbeats = beats[idx] if len(idx) else np.array([])
     ends = np.append(idx[1:], min(len(beats), idx[-1] + BEATS_PER_BAR)) if len(idx) else []
     bar_energy = np.array([beat_energy[a:b].mean() if b > a else 0.0 for a, b in zip(idx, ends)])
@@ -443,7 +448,9 @@ def analyze_signal(audio, tracker, sample_rate=SAMPLE_RATE):
     replay_gain = es.ReplayGain(sampleRate=sample_rate)(audio)
 
     times, rms = frame_rms(audio, sample_rate)
-    grid = build_grid(beats, downbeats, per_beat_energy(beats, times, rms, duration), duration, frames=(times, rms))
+    low = es.LowPass(cutoffFrequency=LOW_BAND_HZ, sampleRate=sample_rate)(audio)
+    grid = build_grid(beats, downbeats, per_beat_energy(beats, times, rms, duration), duration,
+                      frames=(times, rms), low_frames=frame_rms(low, sample_rate))
     loud_rms = float(np.percentile(rms, 90)) if len(rms) else 0.0
     return {
         "version": ANALYSIS_VERSION,

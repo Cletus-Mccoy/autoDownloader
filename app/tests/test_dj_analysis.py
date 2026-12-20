@@ -322,6 +322,29 @@ def test_essentia_analysis_of_a_synthetic_track():
     json.dumps(result)
 
 
+def test_essentia_bar_one_from_the_bass_when_the_model_gives_no_downbeats():
+    pytest.importorskip("essentia.standard", reason="essentia is only in the image")
+
+    def tracker(signal):            # beats only, and the first one a pickup (half a bar early)
+        grid = 0.5 + np.arange(-2, 48 * 4) * 0.5
+        return grid[grid >= 0], np.array([])
+
+    result = analysis.analyze_signal(_synth_track(), tracker, 44100)
+    assert result["downbeats"][0] == 0.5 and result["bar_seconds"] == pytest.approx(2.0, abs=0.01)
+
+
+def test_low_band_lifts_vote_when_given():
+    beats, _, energy = _track(phase=0, n_bars=64, intro=16, outro=8)
+    duration = float(beats[-1] + 0.5)
+    times = np.arange(0, duration, 0.02)
+    low = np.full(len(times), 0.1)
+    for b in range(16, 64, 8):                       # the bass comes back on beat 2 of every 8th bar
+        start = beats[4 * b + 2]
+        low[(times >= start) & (times < start + 8)] = 1.0
+    grid = build_grid(beats, [], energy, duration, low_frames=(times, low))
+    assert grid["downbeats"][0] == round(float(beats[2]), 3)
+
+
 def test_real_beat_this_model_when_present():
     """Runs only where the model was downloaded (DJ_BEAT_THIS_DIR), e.g. the live container."""
     import os
