@@ -375,6 +375,8 @@ ATTACK_SHARE = 0.25            # the attack starts this share of the way up the 
 GRID_HALF = 12                 # beats either side in the local tempo fit (about 6 bars)
 KICK_SHARE_MIN = 0.15          # fewer clear kicks than this share of beats: no kick lock (refine_beats instead)
 GRID_TOLERANCE = 0.005         # s: a clear kick this close to the grid counts towards grid_confidence
+LOCK_MIN_CONFIDENCE = 0.5      # below this grid_confidence the kick lock is not used
+LOCK_MAX_ERROR_MS = 5.0        # ... nor above this grid_error_ms
 
 
 def _band_filter(n, sample_rate, band):
@@ -628,7 +630,8 @@ def fit_grid(beats, kicks, match):
 
 
 def lock_to_kicks(beats, audio, sample_rate=SAMPLE_RATE):
-    """(beats, stats) or (None, stats) when the track has too few clear kicks.
+    """(beats, stats), or (None, stats) when the track has too few clear kicks
+    or they do not sit on one grid (LOCK_MIN_CONFIDENCE, LOCK_MAX_ERROR_MS).
     stats: grid_confidence (share of beats with a clear kick within
     GRID_TOLERANCE of the grid) and grid_error_ms (90th percentile of the clear
     kicks' distance to the grid)."""
@@ -646,8 +649,13 @@ def lock_to_kicks(beats, audio, sample_rate=SAMPLE_RATE):
         shift = float(np.median(grid - beats))
         grid = np.maximum.accumulate(np.where(far, np.asarray(beats) + shift, grid))
     r = np.abs(residual[clear])
-    return grid, {"grid_confidence": round(float(np.mean(clear & (np.abs(np.nan_to_num(residual, nan=1.0)) <= GRID_TOLERANCE))), 3),
-                  "grid_error_ms": round(float(np.percentile(r, 90)) * 1000, 1)}
+    stats = {"grid_confidence": round(float(np.mean(clear & (np.abs(np.nan_to_num(residual, nan=1.0)) <= GRID_TOLERANCE))), 3),
+             "grid_error_ms": round(float(np.percentile(r, 90)) * 1000, 1)}
+    # loose kicks (live drums, swing, a kick that changes): the lock would move
+    # the whole grid on weak evidence, so the track keeps the onset refinement
+    if stats["grid_confidence"] < LOCK_MIN_CONFIDENCE or stats["grid_error_ms"] > LOCK_MAX_ERROR_MS:
+        return None, {"grid_confidence": 0.0, "grid_error_ms": None}
+    return grid, stats
 
 
 def pick_phrase_offset(bar_energy):
@@ -754,7 +762,8 @@ def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=
     return {
         "bpm": round(tempo_from_beats(beats), 3),
         "downbeat_confidence": round(regular, 3),
-        # how far the beats can be trusted to sit on the kicks (None: no audio given)
+        # how far the beats can be trusted to sit on the kicks: 0 = not locked
+        # (onset refinement as in v2), None = no audio given
         "grid_confidence": kick_stats["grid_confidence"],
         "grid_error_ms": kick_stats["grid_error_ms"],
         "phrase_offset": offset,
