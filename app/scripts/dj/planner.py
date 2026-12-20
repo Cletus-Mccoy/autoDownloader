@@ -50,6 +50,7 @@ import uuid
 
 from . import occasions
 from . import rulebook
+from . import tricks as dj_tricks
 from .analysis import camelot_compatible
 
 DEFAULT_MINUTES = 60
@@ -2204,6 +2205,13 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
             break
         sequence = sequence + more[1:]
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
+    # performance tricks (scratches, loop rolls, vocal chops, acapellas) on top of the
+    # transitions; their own random stream, so the set itself stays the same
+    hooks, vocals = dj_tricks.load_hooks(store_path)
+    dj_tricks.add_tricks(event, sequence, tracks, random.Random(f"tricks-{seed}") if seed is not None else random.Random(),
+                         hooks, vocals, phase_at=phase_at)
+    dj_tricks.add_track_accents(event, sequence, tracks, random.Random(f"accents-{seed}") if seed is not None else random.Random(),
+                                hooks, vocals, phase_at=phase_at)
     if tracks:
         last = tracks[-1]
         end = last["set_time"] + last["mix_out"] - last["play_from"]
