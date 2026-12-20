@@ -13,7 +13,7 @@ REAL_STYLES = {
     "0 commerciële pop Indië electronica 0": "pop", "0 pop electronica 0": "pop", "0 shreddings 0": "metal_punk",
     "Acid": "techno", "Acid rave techno": "techno", "Blok": "other", "Breakbeatys": "other", "Checke": "other",
     "Classic country rock": "country", "Classic techno": "techno", "Commercieel": "pop", "DNB": "dnb",
-    "Disco funky jazzy groove house": "disco", "Disco jazzy piano house": "disco", "Dubbel Dick": "other",
+    "Disco funky jazzy groove house": "house", "Disco jazzy piano house": "house", "Dubbel Dick": "other",
     "EDX house deep phonk": "house", "Future deep and other house": "house", "Gabber": "hard_techno",
     "Garage": "house", "H": "other", "Hard bounce": "hard_techno", "Hiphop RnB Rap": "hiphop",
     "House music": "house", "Jazz": "jazz", "Latino": "latin_club", "Movie songs": "songs", "Music To NAS": "other",

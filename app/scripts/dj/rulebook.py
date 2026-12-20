@@ -81,7 +81,9 @@ def key_class(a, b):
 # rock, "Oldies jazz" is jazz. Words are whole words; a few phrases come first.
 STYLE_WORDS = (
     ("metal_punk", ("hardcore punk", "punk hardcore", "metalcore", "grindcore")),
-    ("house", ("afro house", "tech house", "deep house")),
+    # a house playlist with disco or funk in its name is mixed as house (long blends), not as disco (cuts, scratches)
+    ("house", ("afro house", "tech house", "deep house", "groove house", "disco house", "funky house", "jazzy house",
+               "nu disco house", "french house", "piano house")),
     ("classical", ("classical", "klassiek", "klassieke", "orchestra", "orchestral", "symphony", "symphonic",
                    "opera", "baroque", "chamber", "string quartet", "concerto", "sonata")),
     ("ambient", ("ambient", "drone", "new age", "meditation", "sleep")),
