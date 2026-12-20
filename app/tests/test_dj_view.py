@@ -182,7 +182,7 @@ def test_loop_techniques_have_a_base_and_a_recorder():
     assert "case 'loop_bass':" in core and "case 'loop_blend':" in core
     assert "loop_blend: 'blend over a loop'" in core and "loop_bass: 'bass loop'" in core
     # every way out of a window takes its loop off, so the deck gets its own sound back
-    for call in ("this.dropLoop(tw, t);", "if (old && !this.inTransition) this.dropLoop(old);"):
+    for call in ("this.dropLoop(tw, t);", "if (old && !this.inTransition) { this.dropLoop(old);"):
         assert call in engine
     assert engine.count("this.dropLoop(this.tw)") >= 4
     assert "registerProcessor('dj-recorder', DJRecorder);" in engine and "createScriptProcessor(2048, 2, 2)" in engine

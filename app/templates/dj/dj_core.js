@@ -514,7 +514,7 @@ const DEFAULTS = { fader: 1, low: 0, mid: 0, high: 0, hp: HP_OFF, lp: LP_OFF, ec
 const PARAMS = Object.keys(DEFAULTS);
 
 const FX_EDGE = 0.003;          // seconds an FX technique's fader steps take (no click)
-const FX_EDGE_LEAD = 0.002;    // ... done this long before the beat, so its attack is all the new deck's
+const FX_EDGE_LEAD = 0.004;    // ... done this long before the beat, so its attack is all the new deck's
 
 /** What an FX technique does besides the faders, for the engine to build:
  * which effect, from which beat of the transition (counted from its first

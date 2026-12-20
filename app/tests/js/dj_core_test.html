@@ -368,6 +368,9 @@ function lockChecks(name, r) {
     near(v(fi, 'out', 'hp', 0), C.HP_OFF, 1e-9, 'filter: highpass open at the start');
     near(v(fi, 'out', 'hp', 4), Math.sqrt(C.HP_OFF * 300), 1e-6, 'filter: exponential sweep');
     near(v(fi, 'out', 'hp', 8), 300, 1e-6, 'filter: highpass past the bass on the middle downbeat');
+    near(v(fi, 'out', 'hp', 16), 1500, 1e-6, 'filter: highpass at the top at the end');
+    near(v(fi, 'in', 'low', 7.99), C.KILL_DB, 1e-9, 'filter: incoming bass held back in the first half');
+    near(v(fi, 'in', 'low', 8), 0, 1e-9, 'filter: incoming bass in on the middle downbeat');
     near(v(fi, 'in', 'lp', 16), C.LP_OFF, 1e-9, 'filter: lowpass fully open at the end');
     near(v(fi, 'out', 'fader', 12), 1, 1e-9, 'filter: outgoing holds until the last quarter');
 
@@ -591,7 +594,7 @@ async function offlineTests() {
     near(inLow(7.995), K, 1e-3, 'rendered: incoming lows still killed 10 ms before the swap');
     near(inLow(8), 0, 1e-3, 'rendered: incoming lows in on the swap downbeat sample');
     near(outFader(4), 1, 1e-3, 'rendered: outgoing fader full in the first half');
-    near(outFader(12), 1, 1e-3, 'rendered: outgoing fader holds to the last quarter');
+    near(outFader(12), 1, 1e-3, 'rendered: outgoing fader holds until the last quarter');
     near(outFader(14), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power over the last quarter');
     near(outFader(16), 0, 1e-3, 'rendered: outgoing gone at the end');
     near(inFader(0), 0, 1e-3, 'rendered: blend starts silent');
