@@ -3,7 +3,7 @@ how often, where they sit on the transition, and never over the other track's vo
 import json
 import random
 
-from dj import planner, tricks
+from dj import planner, rulebook, tricks
 
 
 def _seq(n, playlist, bpm=92.0, camelot="8A", energy=0.5, intro=40.0):
@@ -236,84 +236,113 @@ def test_vocal_in_knows_and_does_not_know():
     assert tricks.vocal_in(t, 0, 10, hooks={3: [{"start": 20, "end": 22}]}) is False
 
 
-# ── in-track accents ──
-def _full(n, playlist, bpm=124.0, energy_curve=None):
-    """Tracks with a regular grid: downbeats every bar from 0, phrases every 8 bars,
-    a bar energy curve (default: flat, then a drop at bar 48)."""
+# ── in-track tricks: the same placement step (place_tricks) ──
+BAR = 240 / 128
+
+
+def _track(track_id, playlist="Techno", bpm=128.0, n=240):
+    """Groove with a 16-bar breakdown every 64 bars and a fill before each 16-bar phrase."""
+    e = [0.3] * 16 + [1.0] * (n - 16)
+    for k in range(16, n, 16):
+        e[k - 1] = 0.4 if k % 64 else e[k - 1]
+    for b in range(80, n - 16, 64):
+        e[b:b + 16] = [0.25] * 16
     bar = 240 / bpm
-    seq = _seq(n, playlist, bpm=bpm)
-    for t in seq:
-        bars = int(400 / bar)
-        energy = energy_curve or [0.5] * 40 + [0.3] * 8 + [1.0] * (bars - 48)
-        t.update({"downbeats": [k * bar for k in range(bars)], "bar_energy": energy[:bars], "duration": 400.0,
-                  "phrases": [k * 8 * bar for k in range(bars // 8)], "mix_in": 0.0})
-    return seq
+    return {"track_id": track_id, "playlist": playlist, "bpm": bpm, "bar_seconds": bar, "bar_energy": e,
+            "downbeats": [k * bar for k in range(n)], "mix_in": 0.0, "camelot": "8A", "title": "t",
+            "artist": f"a{track_id}", "energy01": 0.7, "intro_end": 30.0}
 
 
-def _accents(seq, plan, energy, seed, hooks=None, vocals=None, hard=False):
-    tricks.add_track_accents(_event(energy, hard), seq, plan, random.Random(seed), hooks or {}, vocals or {},
-                             phase_at=planner.phase_at)
-    return [p.get("tricks", []) for p in plan]
+def _set(playlist, energy, n_tracks=12, bpm=128.0, technique="bass_swap", hooks=None, vocals=None, seed=1):
+    seq, tracks, clock = [], [], 0.0
+    for i in range(n_tracks):
+        t = _track(i + 1, playlist, bpm)
+        seq.append(t)
+        play_from, mix_out = 0.0, 200 * t["bar_seconds"]
+        tracks.append({"track_id": t["track_id"], "set_time": clock, "play_from": play_from, "mix_out": mix_out,
+                       "transition": {"technique": technique, "bars": 16, "tempo": bpm, "key_ok": True}
+                       if i + 1 < n_tracks else None, "reasons": []})
+        clock += mix_out - play_from
+    event = {"phases": [{"name": "p", "minutes": clock / 60 + 1, "energy": energy}]}
+    counts = tricks.place_tricks(event, seq, tracks, random.Random(seed), hooks or {}, vocals or {}, planner.phase_at)
+    return tracks, {t["track_id"]: t for t in seq}, counts
 
 
-def _span_plan(seq, technique="bass_swap", bars=16):
-    plan = _plan(seq, technique=technique, bars=bars, spacing=330.0)
-    for p in plan:
-        p["play_from"], p["mix_out"] = 10.0, 340.0
-    return plan
+def _all(tracks):
+    return [(t["set_time"] + a["at"] - t["play_from"], a) for t in tracks for a in t["tricks"]]
 
 
-def test_accents_sit_inside_the_track_on_phrase_ends_or_drops():
-    seen = set()
-    for style, playlist, bpm in (("hiphop", "Hiphop RnB Rap", 92.0), ("techno", "Techno", 132.0),
-                                 ("house", "Tech house", 126.0), ("trance", "0 Euro dance trance 0", 138.0)):
-        for seed in range(25):
-            seq = _full(6, playlist, bpm=bpm)
-            plan = _span_plan(seq)
-            for i, found in enumerate(_accents(seq, plan, 0.7, seed)):
-                t, bar = seq[i], 240 / bpm
-                assert len(found) <= 2
-                lo = 10.0 + ((16 if i else 0) + tricks.EDGE_BARS) * bar
-                for a in found:
-                    seen.add(a["name"])
-                    assert a["name"] in tricks.IN_TRACK
-                    assert lo - 1e-6 <= a["at"] and a["land"] <= 340.0 - tricks.EDGE_BARS * bar + 1e-6, (a, lo)
-                    if a["name"] == "rewind":
-                        assert a["restart"] < a["at"]
-                    elif "hook" not in a:
-                        assert abs(a["land"] - a["at"] - a["beats"] * bar / 4) < 1e-3
-                        assert any(abs(a["land"] - p) < 1e-3 for p in t["phrases"])     # lands on a phrase start (drops are too)
-                    if a["name"] in ("gater", "noise_riser", "ramp_delay", "pitch_roll"):
-                        assert abs(a["land"] - 48 * bar) < 1e-3                         # the drop at bar 48
-                for x, y in zip(found, found[1:]):
-                    assert y["at"] - x["at"] >= tricks.MIN_APART_BARS * bar - 1e-6
-    assert {"echo_throw", "scratch_fill", "bass_kill", "filter_dip", "gater", "noise_riser", "slicer"} <= seen, seen
+def test_one_field_per_place_and_the_counts_match():
+    tracks, _, counts = _set("Hiphop RnB Rap", 1.0, bpm=92.0, technique="cut")
+    assert all("accents" not in t for t in tracks)
+    assert counts["in_track"] == sum(len(t["tricks"]) for t in tracks) > 0
+    assert counts["transition"] == sum(len((t["transition"] or {}).get("tricks") or []) for t in tracks)
+    for _, a in _all(tracks):
+        assert a["name"] in tricks.IN_TRACK and a["land"] > a["at"]
 
 
-def test_calm_phases_get_only_gentle_accents():
-    for seed in range(30):
-        seq = _full(6, "Hiphop RnB Rap", bpm=92.0)
-        for found in _accents(seq, _span_plan(seq), 0.3, seed):
-            assert len(found) <= 1
-            assert all(a["name"] == "echo_throw" for a in found)
+def test_techno_gets_throws_and_kills_on_phrase_ends_never_scratches():
+    tracks, by_id, _ = _set("Techno", 0.9)
+    found = _all(tracks)
+    names = {a["name"] for _, a in found}
+    assert found and "echo_throw" in names and not names & {"scratch_fill", "vocal_chop", "word_cut"}
+    for t in tracks:
+        for a in t["tricks"]:
+            track = by_id[t["track_id"]]
+            assert abs(a["at"] - (rulebook.bar_time(track, a["bar"]) + a["beat"] * track["bar_seconds"] / 4)) < 0.01
+            if a["name"] == "echo_throw":
+                assert a["beat"] == 3.0                         # the last beat of the bar before a change
+            k = a["bar"]
+            assert tricks.EDGE_BARS <= k <= 200 - tricks.TAIL_BARS
 
 
-def test_slip_accents_never_cut_into_a_known_vocal():
-    for seed in range(30):
-        seq = _full(6, "Hiphop RnB Rap", bpm=92.0)
-        vocals = {t["track_id"]: [(0.0, 400.0)] for t in seq}
-        for found in _accents(seq, _span_plan(seq), 0.7, seed, vocals=vocals):
-            assert not any(a["name"] in tricks.SLIP and a["name"] != "word_cut" for a in found)
+def test_spacing_same_family_never_twice_in_a_row_and_big_ones_apart():
+    tracks, _, _ = _set("Hiphop RnB Rap", 1.0, bpm=92.0)
+    found = sorted(_all(tracks), key=lambda f: f[0])
+    assert any(a["name"] == "scratch_fill" for _, a in found)
+    for (t0, a0), (t1, a1) in zip(found, found[1:]):
+        assert tricks.family(a0["name"]) != tricks.family(a1["name"]) or t1 - t0 > 200 * 240 / 92
+        assert t1 - t0 >= tricks.SMALL_GAP - 1e-6
+    bigs = [t for t, a in found if a["big"]]
+    assert all(b - a >= tricks.BIG_GAP - 1e-6 for a, b in zip(bigs, bigs[1:]))
+    assert all(a["pattern"] in tricks.SCRATCH_PATTERNS for _, a in found if a["name"] == "scratch_fill")
+
+
+def test_a_calm_phase_gets_fewer_and_gentler_tricks_than_the_peak():
+    calm, _, _ = _set("Techno", 0.1)
+    peak, _, _ = _set("Techno", 1.0)
+    assert len(_all(calm)) < len(_all(peak))
+    assert not {a["name"] for _, a in _all(calm)} & set(tricks.LOUD_TRICKS)
+
+
+def test_styles_without_a_budget_play_none():
+    tracks, _, _ = _set("Classical", 1.0)
+    assert all(t["tricks"] == [] for t in tracks)
+
+
+def test_an_echo_throw_exit_is_not_followed_by_an_echo_throw_trick():
+    for seed in range(10):
+        tracks, _, _ = _set("Techno", 1.0, n_tracks=2, technique="echo_throw", seed=seed)
+        first = tracks[1]["tricks"][:1]
+        assert not first or tricks.family(first[0]["name"]) != "echo"
+
+
+def test_slip_tricks_never_cut_into_a_known_vocal():
+    for seed in range(10):
+        vocals = {i: [(0.0, 1000.0)] for i in range(1, 13)}
+        tracks, _, _ = _set("Hiphop RnB Rap", 1.0, bpm=92.0, vocals=vocals, seed=seed)
+        assert not any(a["name"] in tricks.SLIP for _, a in _all(tracks))
 
 
 def test_word_cut_lands_on_a_hook():
-    hooks = {i: [{"track_id": i, "start": 120.3, "end": 122.0, "bpm": 92.0, "key": "8A", "file": "h.wav"}] for i in range(1, 7)}
-    cuts = []
-    for seed in range(60):
-        seq = _full(6, "Hiphop RnB Rap", bpm=92.0)
-        for found in _accents(seq, _span_plan(seq), 0.8, seed, hooks=hooks):
-            cuts += [a for a in found if a["name"] == "word_cut"]
-    assert cuts
     bar = 240 / 92.0
+    hooks = {i: [{"track_id": i, "start": 100 * bar + 0.3, "end": 100 * bar + 2.0, "bpm": 92.0, "key": "8A",
+                  "file": "h.wav"}] for i in range(1, 13)}
+    cuts = []
+    for seed in range(10):
+        tracks, _, _ = _set("Hiphop RnB Rap", 1.0, bpm=92.0, hooks=hooks, seed=seed)
+        cuts += [a for _, a in _all(tracks) if a["name"] == "word_cut"]
+    assert cuts
     for a in cuts:
-        assert a["hook"]["start"] == 120.3 and a["at"] <= 120.3 and abs(a["at"] / bar - round(a["at"] / bar)) < 1e-6
+        assert a["hook"]["start"] == hooks[1][0]["start"] and a["at"] <= a["hook"]["start"]
+        assert abs(a["at"] - round(a["at"] / bar) * bar) < 2e-3

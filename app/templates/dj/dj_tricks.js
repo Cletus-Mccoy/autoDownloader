@@ -1024,7 +1024,7 @@ function performPlanned(ctx, t, deck, at, extra) {
     case 'acapella':
         return hook ? perform(ctx, 'acapella', deck, when, { ...base, hook, bars: t.bars || 8 }) : null;
     default: {
-        // the in-track accents: their fields are perform's params
+        // the in-track tricks: their fields are perform's params
         const p = { ...t, ...base };
         delete p.name; delete p.at; delete p.why; delete p.land; delete p.hook;
         if (t.name === 'noise_riser' && t.land != null && deck.contextTimeAt) p.drop = deck.contextTimeAt(t.land);

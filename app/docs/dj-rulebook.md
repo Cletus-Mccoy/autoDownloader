@@ -261,29 +261,48 @@ place 1 (`BREAKDOWN_PLACE`) only where they can be placed, and the beam search c
 as good as beat-matched. An engine without them plays them as a cut on `start` into
 `play_from`, which is already close for a drop-in.
 
-## 8c. Accents inside a track
+The critic judges the moves only. Tricks (8c) are placed after it, on the finished set,
+and never move a transition; a transition technique does count for their spacing.
+
+## 8c. Tricks: inside a track and on a transition
 
 A DJ does more than transitions: a throw on the last beat of a phrase, a filter dip into the
-next section, a scratch fill in hip hop. `app/scripts/dj/accents.py` gives each planned track
-a list `accents` from a budget per hour per style (techno: about 8 echo throws, 4 EQ kills,
-2 loop rolls an hour; hip hop: 6 scratch fills, 3 vocal chops, 3 throws; house: 3 filter
-dips, 2 throws, 1 vocal chop; none in jazz, classical, rock and the other full-song styles),
-scaled by the phase energy (a calm phase about a third, the peak 1.15). Spacing: never the
-same trick twice in a row (a transition counts), one big trick (scratch, loop roll, vocal
-chop, riser) per 150 s, any two at least 30 s apart, nothing in a track's first 16 bars nor in
-its last 4 before the transition. Positions come from the bar energy: a throw on beat 4 of the
-bar before a section change or after a fill, an EQ kill or filter dip in the bar(s) before a
-groove section, a loop roll (2 bars) or riser (8 bars) into a drop, a scratch fill in the last
-bar of a 16-bar phrase, a vocal chop on the beat before a section starts.
+next section, a scratch fill in hip hop, a loop roll into a drop. `app/scripts/dj/tricks.py`
+places all of them in ONE step after the set is built (`place_tricks`), walking the set in
+time, with one spacing for both kinds:
 
-Engine contract (each entry of `track["accents"]`): `name`, `at` (file seconds on the deck's
-own clock), `bar` (index into the track's bars), `beat` (beats into that bar), `beats`
-(length), `big`, and the trick's parameters: `echo_throw` {delay_beats, feedback},
-`filter_dip` {lowpass_hz} (closes over `beats`, opens on the next downbeat), `eq_kill`
-{band: "low"} (off for `beats`, back on the next downbeat), `riser` {hp_to}, `loop_roll`
-{sizes, hp_to, drop_at} (`src_at` = `at`), `scratch` {pattern, sample {at, len}},
-`vocal_chop` {pattern, hook {start, end}}. Names and parameters follow `dj_tricks.js`
-`fromPlan` where it has them. An engine that does not know an accent skips it.
+- **In a track** (`track["tricks"]`): a budget per hour per style (`BUDGET`; techno: about
+  8 echo throws, 4 bass kills, 2 filter dips, 1-2 loop rolls, a riser, a gater, a slicer an
+  hour; hip hop: 3 scratch fills, 3 throws, 2 vocal chops, 2 bass kills, a word cut-up, a
+  censor; house: 3 filter dips, 2 throws, a bass kill, a ping-pong, a vocal chop; disco:
+  filter dips, throws, a scratch fill; none in jazz, classical, rock and the other full-song
+  styles), scaled by the phase energy (a calm phase 0.3, the peak 1.15, credit carries over
+  between tracks). A calm phase gets no loud tricks (rewind, rolls, slicer, riser, gater).
+- **On a transition** (`transition["tricks"]`, at most one): the style rules (`STYLE_TRICKS`,
+  section 7 of `dj_tricks.md`): the hip hop scratch promise (party: one at least every 3
+  transitions, chill: a light one every 4), loop rolls into techno drops, vocal chops, an
+  acapella over a long intro. A `scratch_in` technique gets its pattern in `fx` instead.
+- **Spacing for both:** never the same family twice in a row (echo throw / ping-pong /
+  echo-out, scratch fill / scratch-in, bass kill / EQ kill ...; the transition technique
+  counts), one big trick per 150 s, any two at least 30 s apart, nothing in a track's first
+  16 bars nor its last 4 before the transition. Slip tricks (scratch fill, word cut, slicer,
+  censor, rewind, rolls) never replace a known vocal.
+
+Positions come from the critic's sections (bar energy): a throw, ping-pong or censor on beat
+4 of the bar before a section change or after a fill; a bass kill, slicer (1 bar) or filter
+dip (2 bars) before a groove section; a loop roll, gater, ramp delay (2 bars), pitch roll (1)
+or noise riser (8) into a drop; a scratch fill in the last bar of a 16-bar phrase; a vocal
+chop on the two beats before a section; a word cut-up in the bar a known hook starts; a
+rewind 8 bars after a drop, back 24 bars; a flanger over a breakdown's first 8 bars.
+
+Engine contract (each entry of `track["tricks"]`): `name` (a `DJTricks.perform` name),
+`at` (file seconds on the deck's own clock), `bar`, `beat` (beats into that bar), `beats`
+(length), `land`, `big`, `bpm`, `why`, and perform's parameters (`delayBeats`, `feedback`,
+`type`, `to`, `hold`, `snap`, `pattern`, `order`, `step`, `hook`, `find`, `restart`, `level`
+...). `DJTricks.performPlanned(ctx, trick, deck, at)` plays one of either kind. The earlier
+critic names map as: eq_kill -> bass_kill, riser -> noise_riser, scratch (in a track) ->
+scratch_fill; echo_throw, filter_dip, loop_roll, vocal_chop keep theirs. An engine that does
+not know a trick skips it.
 
 ## 9. The learner's place
 

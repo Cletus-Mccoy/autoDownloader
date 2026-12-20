@@ -1,6 +1,6 @@
 # dj_tricks.js: performance tricks
 
-Scratches, loop rolls, vocal chops, acapella layers, in-track accents and FX,
+Scratches, loop rolls, vocal chops, acapella layers, in-track tricks and FX,
 played on exact AudioContext times. Own code, no third-party parts. Served as
 `/dj/assets/dj_tricks.js` (global `DJTricks`). The planner (`scripts/dj/tricks.py`)
 decides where they go; the engine only plays what the plan says.
@@ -34,9 +34,17 @@ for (const t of tr.tricks || []) {
   const dest = t.deck === 'in' && t.at_beat < dropBeatOfFader ? deckOut.insert.overlay : undefined;
   handles.push(DJTricks.performPlanned(ctx, t, d, beat => beatWall(beat), { dest, hookSrc }));
 }
-// in-track accents: plan.tracks[i].tricks[] (file seconds of that track)
+// in-track tricks: plan.tracks[i].tricks[] (file seconds of that track)
 for (const t of track.tricks || []) handles.push(DJTricks.performPlanned(ctx, t, deckOfTrack, null, {}));
 ```
+
+The plan has exactly these two fields: `track.tricks` (in a track: `name`, `at` file
+second, `bar`, `beat`, `beats`, `land`, `big`, `bpm`, `why` + perform's params) and
+`transition.tricks` (on a transition: `name`, `deck`, `at_beat`, `beats`, `drop_beat`
++ params). Both come from one planner step (`tricks.place_tricks`, rulebook section
+8c) with one spacing. performPlanned ignores `bar`, `beat`, `big`, `why`. There is no
+`track.accents` any more; the critic's old names map as eq_kill -> `bass_kill`,
+riser -> `noise_riser`, scratch -> `scratch_fill`.
 
 - `beatWall(beat)`: context time of beat `beat` of the transition, counted from its
   first downbeat (the same count as `fxSpec`'s beats; negative = before it).

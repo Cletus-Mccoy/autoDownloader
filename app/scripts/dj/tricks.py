@@ -33,7 +33,7 @@ import json
 import os
 from dataclasses import dataclass
 
-from . import rulebook
+from . import critic, rulebook
 
 TRICKS = ("scratch", "loop_roll", "vocal_chop", "acapella")
 # the names dj_tricks.js knows (PATTERNS, CHOPS)
@@ -335,248 +335,302 @@ def _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals):
     return None
 
 
-def add_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at=None):
-    """Add "tricks" to the transitions of a built plan (tracks[i] goes into
-    tracks[i + 1]; sequence[i] is its analysed track). At most one trick per
-    transition. Returns the number added."""
-    hooks, vocals = hooks or {}, vocals or {}
-    since = {t: 0 for t in TRICKS}             # transitions since each trick was last played
-    last_big, last_name, added = -1e9, None, 0
-    for i, entry in enumerate(tracks[:-1]):
-        transition = entry.get("transition")
-        if not transition or i + 1 >= len(sequence):
-            continue
-        out, inc = dict(sequence[i]), dict(sequence[i + 1])
-        out["_mix_out"], out["_play_from"] = entry.get("mix_out"), entry.get("play_from")
-        inc["_play_from"] = tracks[i + 1].get("play_from")
-        phase = phase_at(event, entry.get("set_time", 0.0)) if phase_at and event else {}
-        energy = phase.get("energy")
-        style = rulebook.pair_style(rulebook.track_style(out.get("playlist"), out.get("bpm")),
-                                    rulebook.track_style(inc.get("playlist"), inc.get("bpm")), bool(phase.get("hard")))
-        edm = any(w in f"{out.get('playlist') or ''} {inc.get('playlist') or ''}".lower().replace("_", " ") for w in EDM_WORDS)
-        tags = _tags(out, inc, energy, edm)
-        calm = "calm" in tags
-        scale = CALM_SCALE if calm else PEAK_SCALE if "peak" in tags else 1.0
-        clock = float(entry.get("set_time") or 0.0) + float(entry.get("mix_out") or 0.0) - float(entry.get("play_from") or 0.0)
-        placed = None
-        for rule in STYLE_TRICKS.get(style, ()):
-            if calm and not rule.calm_patterns:
-                continue
-            if any(t not in tags for t in rule.when) or any(t in tags for t in rule.unless):
-                continue
-            if rule.trick == last_name:
-                continue                         # never the same trick twice in a row
-            if rule.trick in BIG and clock - last_big < BIG_GAP:
-                continue
-            due = rule.every and since[rule.trick] >= rule.every - 1 + (1 if calm else 0)
-            if not due and rng.random() >= rule.share * scale:
-                continue
-            trick = _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals)
-            if trick:
-                placed = trick
-                break
-        for t in since:
-            since[t] += 1
-        if not placed:
-            last_name = None
-            continue
-        if placed["name"] == "scratch" and transition.get("technique") == "scratch_in":
-            # the technique itself is the scratch: give the engine the pattern, no second one
-            fx = dict(transition.get("fx") or {})
-            fx.update({"pattern": placed["pattern"], "scratch_beats": placed["beats"], "beats": placed["beats"],
-                       "level": placed["level"]})
-            for k in ("hook", "sample"):
-                if k in placed:
-                    fx[k] = placed[k]
-            transition["fx"] = fx
-        else:
-            transition.setdefault("tricks", []).append(placed)
-        if placed.get("why"):
-            entry.setdefault("reasons", []).append(placed["why"])
-        since[placed["name"]] = 0
-        last_name = placed["name"]
-        if placed["name"] in BIG or placed.get("beats", 0) >= ROUTINE_BEATS:
-            last_big = clock
-        added += 1
-    return added
+# ── one placement step: in-track accents and transition tricks, one spacing ──
+# In-track tricks go in a track's "tricks" list (file seconds of that track);
+# transition tricks in its transition's "tricks" list (beats of the transition).
+# In-track dict:
+#   name   a DJTricks.perform name (IN_TRACK)
+#   at     file second where it starts: a downbeat plus `beat` beats
+#   bar    index of that bar in the analysed downbeats; beat: beats into it (0..3)
+#   beats  how long, in beats at the track's tempo; land: file second it lands on
+#   big    a big trick (spacing)
+#   + perform's parameters (delayBeats, feedback, type, to, hold, snap, pattern,
+#     order, step, hook, sample/find, restart ...), level, bpm, why.
+IN_TRACK = ("echo_throw", "ping_pong", "filter_dip", "bass_kill", "censor", "noise_riser", "loop_roll", "pitch_roll",
+            "gater", "ramp_delay", "slicer", "scratch_fill", "vocal_chop", "word_cut", "rewind", "flanger")
+SMALL_TRICKS = ("echo_throw", "ping_pong", "filter_dip", "bass_kill", "censor")
+SLIP = ("scratch_fill", "word_cut", "slicer", "censor", "rewind", "pitch_roll", "loop_roll")   # replace the deck's sound
+LOUD_TRICKS = ("rewind", "pitch_roll", "slicer", "loop_roll", "noise_riser", "gater")      # not in a calm phase
+SMALL_GAP = 30.0          # seconds between any two tricks (in-track; a transition trick counts)
+EDGE_BARS = 16            # no in-track trick in a track's first bars after it came in ...
+TAIL_BARS = 4             # ... nor in the last bars before its transition starts
+CALM_SHARE = 0.3          # the share of the hourly budget a calm phase gets ...
+PEAK_SHARE = 1.15         # ... and the peak; linear in phase energy in between
+LIGHT_SCRATCH = ("baby", "forward", "chirp", "release")
+FILL_SCRATCH = ("transformer", "flare", "chirp", "tear", "baby", "forward", "flare1", "stab", "crab")
 
-
-# ── in-track accents: moves inside a playing track, away from the transitions ──
-# A track's "tricks" list (next to its transition): dicts with
-#   name   a DJTricks.perform name (echo_throw, bass_kill, filter_dip, scratch_fill,
-#          word_cut, gater, noise_riser, slicer, censor, rewind, ping_pong,
-#          ramp_delay, flanger, pitch_roll)
-#   at     file second of THIS track where it starts (on a beat; the engine turns
-#          it into a context time with the deck's contextTimeAt)
-#   beats  length in beats; the trick ends on `land` (a phrase start or a drop)
-#   land   file second it lands on
-#   plus the trick's own parameters (pattern, order, step, delayBeats, ...), hook, why.
-IN_TRACK = ("echo_throw", "bass_kill", "filter_dip", "scratch_fill", "word_cut", "gater", "noise_riser", "slicer",
-            "censor", "rewind", "ping_pong", "ramp_delay", "flanger", "pitch_roll")
-SLIP = ("scratch_fill", "word_cut", "slicer", "censor", "rewind", "pitch_roll")   # replace the deck's own sound
-DROP_JUMP = 0.25          # bar energy rising this much over the 4 bars before: a drop inside the track
-MIN_APART_BARS = 8        # two accents in one track at least this far apart
-EDGE_BARS = 4             # none this close to the mix in or out
-
-
-@dataclass(frozen=True)
-class Accent:
-    trick: str
-    per_hour: float               # research densities (sections 1, 3)
-    where: str = "phrase"         # 'phrase' (ends on a phrase start), 'drop' (ends on a drop), 'hook'
-    beats: float = 1
-    params: tuple = ()            # extra fields for the engine, (key, value)
-    edm: bool = False             # only in tech house / EDM playlists
-    calm: bool = False            # allowed in calm phases
-
-
-A = Accent
-ACCENTS = {
-    "hiphop": (A("echo_throw", 4, beats=0.5, params=(("delayBeats", 0.75),), calm=True),
-               A("scratch_fill", 3, beats=4, params=(("pattern", (("transformer", 2), ("flare", 2))),)),
-               A("bass_kill", 2, beats=4), A("word_cut", 2, where="hook", beats=4),
-               A("censor", 1, beats=1), A("rewind", 0.5, where="drop", beats=2)),
-    "disco": (A("filter_dip", 3, beats=8, calm=True), A("echo_throw", 3, beats=0.5, calm=True),
-              A("scratch_fill", 1, beats=2, params=(("pattern", "baby"),))),
-    "funk_soul": (A("echo_throw", 3, beats=0.5, calm=True), A("filter_dip", 2, beats=8, calm=True)),
-    "house": (A("filter_dip", 3, beats=8, calm=True), A("echo_throw", 3, beats=0.5, calm=True),
-              A("ping_pong", 1.5, beats=0.5, params=(("delayBeats", 0.5),)), A("bass_kill", 1.5, beats=4),
-              A("gater", 3, where="drop", beats=8, edm=True), A("noise_riser", 3, where="drop", beats=16, edm=True),
-              A("slicer", 2, beats=4, params=(("order", "masher"),), edm=True), A("word_cut", 2, where="hook", beats=4, edm=True)),
-    "techno": (A("echo_throw", 8, beats=0.5, params=(("delayBeats", 0.75), ("feedback", 0.6)), calm=True),
-               A("filter_dip", 2, beats=8, params=(("type", "hp"),)), A("bass_kill", 2, beats=4),
-               A("gater", 1, where="drop", beats=8), A("slicer", 1, beats=4, params=(("order", "stutter"),)),
-               A("flanger", 1, beats=32), A("noise_riser", 1, where="drop", beats=16), A("ramp_delay", 1, where="drop", beats=8)),
-    "hard_techno": (A("echo_throw", 6, beats=0.5), A("slicer", 3, beats=4, params=(("order", "masher"),)),
-                    A("gater", 2, where="drop", beats=8, params=(("step", 0.125),)), A("bass_kill", 3, beats=4),
-                    A("pitch_roll", 2, where="drop", beats=4), A("noise_riser", 2, where="drop", beats=16)),
-    "trance": (A("gater", 3, where="drop", beats=16), A("noise_riser", 3, where="drop", beats=16),
-               A("filter_dip", 2, beats=8, calm=True), A("ramp_delay", 1, where="drop", beats=8), A("echo_throw", 2, beats=0.5)),
-    "dnb": (A("echo_throw", 4, beats=0.5), A("rewind", 1, where="drop", beats=2), A("bass_kill", 2, beats=4),
-            A("noise_riser", 2, where="drop", beats=16)),
-    "pop": (A("echo_throw", 4, beats=0.5, calm=True), A("bass_kill", 2, beats=4), A("word_cut", 2, where="hook", beats=4)),
-    "latin_club": (A("echo_throw", 3, beats=0.5), A("bass_kill", 2, beats=4)),
-    "reggae": (A("echo_throw", 6, beats=0.5, params=(("delayBeats", 0.75), ("feedback", 0.65)), calm=True),
-               A("rewind", 1, where="drop", beats=2)),
-    "afro": (A("filter_dip", 2, beats=8, calm=True), A("echo_throw", 3, beats=0.5, calm=True)),
-    "downtempo": (A("echo_throw", 2, beats=0.5, calm=True), A("filter_dip", 2, beats=8, calm=True)),
+# In-track tricks per hour at full energy, per style (research sections 1, 3, 4; the
+# critic's budget plus the moves dj_tricks.js adds). "house_edm": tech house / EDM playlists.
+BUDGET = {
+    "techno": {"echo_throw": 8, "bass_kill": 4, "filter_dip": 2, "loop_roll": 1.5, "noise_riser": 1, "gater": 1,
+               "slicer": 1, "flanger": 0.5, "ramp_delay": 0.5},
+    "hard_techno": {"echo_throw": 8, "bass_kill": 6, "loop_roll": 2, "slicer": 2, "pitch_roll": 1, "gater": 1,
+                    "noise_riser": 1},
+    "house": {"filter_dip": 3, "echo_throw": 2, "bass_kill": 1, "ping_pong": 1, "vocal_chop": 1, "word_cut": 1},
+    "house_edm": {"filter_dip": 2, "echo_throw": 2, "loop_roll": 2, "gater": 2, "noise_riser": 2, "slicer": 1,
+                  "vocal_chop": 1, "word_cut": 1, "bass_kill": 1},
+    "disco": {"filter_dip": 3, "echo_throw": 2, "scratch_fill": 1, "bass_kill": 1},
+    "funk_soul": {"echo_throw": 2, "scratch_fill": 1, "filter_dip": 1},
+    "trance": {"filter_dip": 2, "noise_riser": 2, "gater": 2, "echo_throw": 1, "ramp_delay": 0.5},
+    "hiphop": {"scratch_fill": 3, "echo_throw": 3, "vocal_chop": 2, "bass_kill": 2, "word_cut": 1, "censor": 1,
+               "rewind": 0.5},
+    "dnb": {"echo_throw": 4, "loop_roll": 2, "bass_kill": 2, "noise_riser": 1, "rewind": 1},
+    "pop": {"echo_throw": 3, "vocal_chop": 2, "bass_kill": 1},
+    "latin_club": {"echo_throw": 3, "vocal_chop": 2, "scratch_fill": 1},
+    "afro": {"echo_throw": 2, "filter_dip": 2},
+    "reggae": {"echo_throw": 3, "rewind": 1},
+    "downtempo": {"echo_throw": 1, "filter_dip": 1},
 }
+BIG_TRICKS = tuple(n for n in IN_TRACK if n not in SMALL_TRICKS) + ("scratch", "acapella")
+# one family = one trick for "never twice in a row" (transition techniques included)
+FAMILY = {"scratch": "scratch", "scratch_fill": "scratch", "scratch_in": "scratch",
+          "echo_throw": "echo", "ping_pong": "echo", "echo_out": "echo",
+          "vocal_chop": "vocal", "word_cut": "vocal", "acapella": "vocal",
+          "loop_roll": "roll", "pitch_roll": "roll", "bass_kill": "kill", "eq_kill": "kill",
+          "noise_riser": "riser", "ramp_delay": "riser"}
 
 
-def _downbeats(track):
-    rulebook._energy_downbeats(track)
-    return track.get("downbeats") or []
+def family(name):
+    return FAMILY.get(name, name)
 
 
-def _phrase_starts(track):
-    phrases = [float(p) for p in (track.get("phrases") or [])]
-    if phrases:
-        return phrases
-    bar = float(track.get("bar_seconds") or 0.0)
-    start = float(track.get("mix_in") or 0.0)
-    end = float(track.get("duration") or track.get("mix_out") or 0.0)
-    return [start + k * 8 * bar for k in range(int((end - start) / (8 * bar)) + 1)] if bar > 0 else []
+def energy_share(phase):
+    e = min(1.0, max(0.0, float((phase or {}).get("energy", 0.5))))
+    return CALM_SHARE + (PEAK_SHARE - CALM_SHARE) * e
 
 
-def _drops(track):
-    """Downbeat times where the bar energy jumps up (a drop inside the track)."""
+def _slots(track, name, k_lo, k_hi, hooks=None):
+    """(bar, beat) where `name` starts inside bars [k_lo, k_hi], from the critic's sections."""
+    s = critic.sections(track)
     energy = track.get("bar_energy") or []
-    out = []
-    for k in range(4, len(energy)):
-        if energy[k] - max(energy[k - 4:k]) >= DROP_JUMP:
-            out.append(rulebook.bar_time(track, k))
-    return out
+    ends = sorted(set(s["rises"]) | set(s["falls"]) | {f + 1 for f in s["fills"]})
+    rises = [r for r in s["rises"] if k_lo + 2 <= r <= k_hi]
+    lvl = lambda k: critic.level(track, k)
+    if name in ("echo_throw", "ping_pong", "censor"):     # the last beat before a section change or after a fill
+        return [(e - 1, 3.0) for e in ends if k_lo <= e - 1 <= k_hi and lvl(e - 1) > 0.2]
+    if name in ("bass_kill", "filter_dip", "slicer"):      # the bar(s) before a groove section starts again
+        size = 2 if name == "filter_dip" else 1
+        return [(e - size, 0.0) for e in ends if k_lo <= e - size and e <= k_hi
+                and all(lvl(e - j) >= critic.LOUD for j in range(1, size + 1)) and lvl(e) >= critic.LOUD]
+    if name in ("loop_roll", "noise_riser", "gater", "ramp_delay", "pitch_roll"):   # into a drop
+        size = {"loop_roll": 2, "noise_riser": 8, "gater": 2, "ramp_delay": 2, "pitch_roll": 1}[name]
+        return [(r - size, 0.0) for r in rises if r - size >= k_lo]
+    if name == "scratch_fill":                             # the last bar of a 16-bar phrase in the groove
+        base = s["rises"][0] if s["rises"] else 0
+        return [(k, 0.0) for k in range(k_lo, k_hi + 1) if (k - base) % 16 == 15 and k < len(energy) and energy[k] >= critic.LOUD]
+    if name == "vocal_chop":                               # the two beats before a section starts
+        return [(e - 1, 2.0) for e in ends if k_lo <= e - 1 <= k_hi and lvl(e) >= critic.LOUD]
+    if name == "word_cut":                                 # the bar a known hook starts in
+        out = []
+        for h in (hooks or {}).get(track.get("track_id"), []):
+            k = rulebook.bar_index(track, h["start"])
+            if rulebook.bar_time(track, k) > h["start"] + 0.05:
+                k -= 1
+            if k_lo <= k <= k_hi:
+                out.append((k, 0.0))
+        return out
+    if name == "rewind":                                   # a pull-up 8 bars after a drop, back to 16 bars before it
+        return [(r + 8, 0.0) for r in s["rises"] if k_lo <= r + 8 <= k_hi and r - 16 >= k_lo - EDGE_BARS]
+    if name == "flanger":                                  # over the first 8 bars of a breakdown
+        return [(f, 0.0) for f in s["falls"] if k_lo <= f and f + 8 <= k_hi]
+    return []
 
 
-def track_accents(track, style, span, seconds, calm, edm, rng, hooks=None, vocals=None, scale=1.0):
-    """Accents inside one track's playing span [a, b] (file seconds), `seconds` it plays."""
-    rules = [r for r in ACCENTS.get(style, ()) if (not r.edm or edm) and (not calm or r.calm)]
-    if not rules or span[1] - span[0] <= 0:
-        return []
-    beat = _beat(track)
-    a, b = span
-    phrases = [p for p in _phrase_starts(track) if a < p < b]
-    drops = [p for p in _drops(track) if a < p < b]
-    hook_list = [h for h in (hooks or {}).get(track.get("track_id"), []) if a < h["start"] < b]
-    found, used = [], set()
-    for rule in rules:
-        if len(found) >= (1 if calm else 2):
-            break
-        if rule.trick in used:
-            continue
-        want = rule.per_hour * seconds / 3600.0 * scale
-        if rng.random() >= min(0.9, want):
-            continue
-        if rule.where == "hook":
-            spots = [h["start"] for h in hook_list]
-        elif rule.where == "drop":
-            spots = drops
+def _in_track(track, name, k, beat, rng, calm, hooks, vocals):
+    """The trick dict, or None (a slip trick over a known vocal, no hook)."""
+    bar_t = rulebook.bar_time(track, k)
+    beat_s = _beat(track)
+    a = {"name": name, "bar": int(k), "beat": float(beat), "at": round(bar_t + beat * beat_s, 3), "big": name in BIG_TRICKS,
+         "bpm": round(float(track.get("bpm") or 120), 2)}
+    s = critic.sections(track)
+    if name == "echo_throw":
+        a.update(beats=1.0, delayBeats=0.75, feedback=0.55)
+    elif name == "ping_pong":
+        a.update(beats=1.0, delayBeats=0.5, feedback=0.5)
+    elif name == "censor":
+        a.update(beats=1.0)
+    elif name == "filter_dip":       # the low-pass closes over the bars and opens on the next downbeat
+        a.update(beats=8.0, type="lp", to=400, hold=0.95, snap=True)
+    elif name == "bass_kill":
+        a.update(beats=4.0, db=-40)
+    elif name == "slicer":
+        a.update(beats=4.0, order=rng.choice(("masher", "stutter", "backbeat")))
+    elif name == "noise_riser":
+        a.update(beats=32.0, level=0.12)
+    elif name == "loop_roll":
+        a.update(beats=8.0, sizes=[1, 0.5, 0.25, 0.125], hp_to=2000)
+    elif name == "pitch_roll":
+        a.update(beats=4.0, pitchUp=12)
+    elif name == "gater":
+        a.update(beats=8.0, step=0.125 if style_is_fast(track) else 0.25)
+    elif name == "ramp_delay":
+        a.update(beats=8.0)
+    elif name == "flanger":
+        a.update(beats=32.0, sweepBeats=16)
+    elif name == "scratch_fill":
+        pat = rng.choice(LIGHT_SCRATCH if calm else FILL_SCRATCH)
+        a.update(beats=4.0, pattern=pat, level=0.55 if calm else 0.85,
+                 find=[round(a["at"], 3), round(a["at"] + 8 * beat_s, 3)])
+    elif name in ("vocal_chop", "word_cut"):
+        hook = min((h for h in (hooks or {}).get(track.get("track_id"), [])), default=None,
+                   key=lambda h: abs(h["start"] - a["at"]))
+        if name == "word_cut":
+            if not hook:
+                return None
+            a.update(beats=4.0, pattern="cutup", hook=hook)
         else:
-            spots = phrases
-        spots = list(spots)
-        rng.shuffle(spots)
-        for land in spots:
-            start = land - rule.beats * beat if rule.where != "hook" else land
-            if rule.where == "hook":
-                downs = _downbeats(track)
-                prior = [d for d in downs if d <= land + 0.05]
-                start = prior[-1] if prior else land
-                land = start + rule.beats * beat
-            if start < a or land > b:
-                continue
-            if any(abs(start - f["at"]) < MIN_APART_BARS * 4 * beat for f in found):
-                continue
-            # a trick that replaces the deck's sound never cuts into a known vocal
-            if rule.trick in SLIP and rule.trick != "word_cut" and vocal_in(track, start, land, None, vocals):
-                continue
-            trick = {"name": rule.trick, "at": round(start, 3), "beats": rule.beats, "land": round(land, 3),
-                     "bpm": round(float(track["bpm"]), 2)}
-            for k, v in rule.params:
-                trick[k] = [list(x) for x in v] if isinstance(v, tuple) and v and isinstance(v[0], tuple) else v
-            if rule.where == "hook":
-                trick["hook"] = min(hook_list, key=lambda h: abs(h["start"] - start))
-            if rule.trick == "rewind":
-                # pull up: spin back after the drop's first phrase, restart 16 bars before the drop
-                trick["at"] = round(land + 8 * 4 * beat - rule.beats * beat, 3)
-                trick["land"] = round(land + 8 * 4 * beat, 3)
-                trick["restart"] = round(max(a, land - 16 * 4 * beat), 3)
-                if trick["land"] > b:
-                    continue
-            trick["why"] = f"{rule.trick.replace('_', ' ')} {'into the drop' if rule.where == 'drop' else 'on the hook' if rule.where == 'hook' else 'on the phrase end'}"
-            found.append(trick)
-            used.add(rule.trick)
-            break
-    return sorted(found, key=lambda t: t["at"])
+            start = rulebook.bar_time(track, k + 1)
+            if hook and abs(hook["start"] - start) < 32 * beat_s:
+                a.update(hook=hook, why_hook="the track's hook")
+            else:                      # no hook known: the first beat of the section that follows
+                a.update(hook={"start": round(start, 3), "end": round(start + beat_s, 3)})
+            a.update(beats=2.0, pattern="stutter")
+    elif name == "rewind":
+        a.update(beats=2.0, restart=round(rulebook.bar_time(track, k - 24), 3))
+    a["land"] = round(a["at"] + a["beats"] * beat_s, 3)
+    if name in SLIP and vocal_in(track, a["at"], a["land"], None, vocals):
+        return None
+    where = {"echo_throw": "on the last beat of a phrase", "ping_pong": "on the last beat of a phrase",
+             "censor": "on the last beat of a phrase", "filter_dip": "before the next section",
+             "bass_kill": "before the next section", "slicer": "before the next section",
+             "scratch_fill": "at the end of a 16-bar phrase", "flanger": "over the breakdown",
+             "rewind": "after the drop", "word_cut": "on the hook", "vocal_chop": "into the next section"}
+    a["why"] = f"{name.replace('_', ' ')} {where.get(name, 'into the drop')}"
+    a.pop("why_hook", None)
+    return a
 
 
-def add_track_accents(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at=None):
-    """Add in-track "tricks" to every planned track (away from its transitions).
-    Returns the number added."""
-    added = 0
+def style_is_fast(track):
+    return float(track.get("bpm") or 0) >= rulebook.HARD_TECHNO_BPM
+
+
+def add_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at=None):
+    """Transition tricks only (the in-track ones off). Returns the number added."""
+    return place_tricks(event, sequence, tracks, rng, hooks, vocals, phase_at, in_track=False)["transition"]
+
+
+def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at=None, in_track=True):
+    """The one placement step for performance tricks, after the set is built:
+    walking the set in time, each track gets its in-track tricks (track["tricks"])
+    and then its transition its trick (transition["tricks"], or the scratch_in's
+    fx). One spacing for both: never the same family twice in a row (transition
+    techniques count), one big trick per BIG_GAP seconds, any two SMALL_GAP apart.
+    In-track tricks come from an hourly budget per style scaled by the phase
+    energy (credit carried over), on the critic's section boundaries; transition
+    tricks from STYLE_TRICKS with the hip hop scratch promise.
+    Returns {"in_track": n, "transition": n}."""
+    hooks, vocals = hooks or {}, vocals or {}
+    since = {t: 0 for t in TRICKS}             # transitions since each transition trick was last played
+    credit = {}
+    last_fam, last_big, last_any = None, -1e9, -1e9
+    counts = {"in_track": 0, "transition": 0}
     for i, entry in enumerate(tracks):
         if i >= len(sequence):
             break
         track = dict(sequence[i])
-        bar = float(track.get("bar_seconds") or 2.0)
-        play_from, mix_out = float(entry.get("play_from") or 0.0), float(entry.get("mix_out") or 0.0)
-        prev = tracks[i - 1].get("transition") if i else None
-        a = play_from + (int((prev or {}).get("bars") or 0) + EDGE_BARS) * bar
-        b = mix_out - EDGE_BARS * bar
-        # the outgoing transition's tricks start before mix_out (negative beats): stay clear
-        mine = entry.get("transition") or {}
-        first = min([t.get("at_beat", 0) for t in mine.get("tricks", [])] + [0])
-        b = min(b, mix_out + first * bar / 4 - bar)
         phase = phase_at(event, entry.get("set_time", 0.0)) if phase_at and event else {}
         energy = phase.get("energy")
-        style = rulebook.track_style(track.get("playlist"), track.get("bpm"))
-        if phase.get("hard"):
-            style = "hard_techno"
-        edm = any(w in str(track.get("playlist") or "").lower().replace("_", " ") for w in EDM_WORDS)
-        calm = energy is not None and energy < rulebook.CALM_ENERGY
-        scale = CALM_SCALE if calm else PEAK_SCALE if energy is not None and energy >= rulebook.PEAK_ENERGY else 1.0
-        found = track_accents(track, style, (a, b), max(0.0, mix_out - play_from), calm, edm, rng, hooks, vocals, scale)
-        if found:
-            entry["tricks"] = found
-            entry.setdefault("reasons", []).extend(t["why"] for t in found)
-            added += len(found)
-    return added
+        play_from, mix_out = float(entry.get("play_from") or 0.0), float(entry.get("mix_out") or 0.0)
+        set_time = float(entry.get("set_time") or 0.0)
+        if in_track:
+            entry["tricks"] = []
+            style = rulebook.track_style(track.get("playlist"), track.get("bpm_work") or track.get("bpm"))
+            if phase.get("hard") and style in ("techno", "house"):
+                style = "hard_techno"
+            if style == "house" and any(w in str(track.get("playlist") or "").lower().replace("_", " ") for w in EDM_WORDS):
+                style = "house_edm"
+            budget = BUDGET.get(style) if track.get("bar_energy") else None
+            calm = energy is not None and energy < rulebook.CALM_ENERGY
+            if budget:
+                share = energy_share(phase) * max(0.0, mix_out - play_from) / 3600.0
+                for name, rate in budget.items():
+                    credit[name] = credit.get(name, 0.0) + rate * share
+                k_lo = rulebook.bar_index(track, play_from) + EDGE_BARS
+                k_hi = rulebook.bar_index(track, mix_out) - TAIL_BARS
+                found = []
+                for name in sorted(budget, key=lambda n: -credit[n]):
+                    if credit[name] < 1.0 or (calm and name in LOUD_TRICKS):
+                        continue
+                    for k, beat in _slots(track, name, k_lo, k_hi, hooks):
+                        a = _in_track(track, name, k, beat, rng, calm, hooks, vocals)
+                        if a:
+                            found.append(a)
+                            break
+                for a in sorted(found, key=lambda x: x["at"]):
+                    when = set_time + a["at"] - play_from
+                    if (family(a["name"]) == last_fam or when - last_any < SMALL_GAP
+                            or (a["big"] and when - last_big < BIG_GAP)):
+                        continue
+                    if any(abs(a["at"] - b["at"]) < 2 * float(track.get("bar_seconds") or 2) for b in entry["tricks"]):
+                        continue
+                    entry["tricks"].append(a)
+                    entry.setdefault("reasons", []).append(a["why"])
+                    credit[a["name"]] -= 1.0
+                    counts["in_track"] += 1
+                    last_fam, last_any = family(a["name"]), when
+                    if a["big"]:
+                        last_big = when
+                    if family(a["name"]) == "scratch":
+                        since["scratch"] = 0              # a scratch fill keeps the hip hop promise too
+        # the transition out of this track
+        transition = entry.get("transition")
+        if not transition or i + 1 >= len(sequence) or i + 1 >= len(tracks):
+            continue
+        clock = set_time + mix_out - play_from
+        placed = _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam,
+                                   last_big, clock, last_any)
+        for t in since:
+            since[t] += 1
+        if placed:
+            if placed["name"] == "scratch" and transition.get("technique") == "scratch_in":
+                # the technique itself is the scratch: give the engine the pattern, no second one
+                fx = dict(transition.get("fx") or {})
+                fx.update({"pattern": placed["pattern"], "scratch_beats": placed["beats"], "beats": placed["beats"],
+                           "level": placed["level"]})
+                for k in ("hook", "sample"):
+                    if k in placed:
+                        fx[k] = placed[k]
+                transition["fx"] = fx
+            else:
+                transition.setdefault("tricks", []).append(placed)
+            if placed.get("why"):
+                entry.setdefault("reasons", []).append(placed["why"])
+            since[placed["name"]] = 0
+            counts["transition"] += 1
+            last_fam, last_any = family(placed["name"]), clock
+            if placed["name"] in BIG or placed.get("beats", 0) >= ROUTINE_BEATS:
+                last_big = clock
+        else:
+            last_fam = family(transition.get("technique"))
+    return counts
+
+
+def _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam, last_big, clock, last_any):
+    """The trick for the transition tracks[i] -> tracks[i + 1], or None."""
+    entry, transition = tracks[i], tracks[i]["transition"]
+    out, inc = dict(sequence[i]), dict(sequence[i + 1])
+    out["_mix_out"], out["_play_from"] = entry.get("mix_out"), entry.get("play_from")
+    inc["_play_from"] = tracks[i + 1].get("play_from")
+    energy = phase.get("energy")
+    style = rulebook.pair_style(rulebook.track_style(out.get("playlist"), out.get("bpm")),
+                                rulebook.track_style(inc.get("playlist"), inc.get("bpm")), bool(phase.get("hard")))
+    edm = any(w in f"{out.get('playlist') or ''} {inc.get('playlist') or ''}".lower().replace("_", " ") for w in EDM_WORDS)
+    tags = _tags(out, inc, energy, edm)
+    calm = "calm" in tags
+    scale = CALM_SCALE if calm else PEAK_SCALE if "peak" in tags else 1.0
+    for rule in STYLE_TRICKS.get(style, ()):
+        if calm and not rule.calm_patterns:
+            continue
+        if any(t not in tags for t in rule.when) or any(t in tags for t in rule.unless):
+            continue
+        if family(rule.trick) == last_fam:
+            continue                             # never the same trick twice in a row
+        if rule.trick in BIG and clock - last_big < BIG_GAP:
+            continue
+        due = rule.every and since[rule.trick] >= rule.every - 1 + (1 if calm else 0)
+        if not due and rng.random() >= rule.share * scale:
+            continue
+        trick = _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals)
+        if trick:
+            return trick
+    return None
