@@ -7,6 +7,8 @@ The reasoning and the sources are in app/docs/dj-rulebook.md.
 Pure data and small pure functions; the planner (choose_transition) places the
 moves on the tracks (grids, intros, loops) and asks the learner.
 """
+import bisect
+import json
 import re
 from dataclasses import dataclass
 
@@ -155,6 +157,47 @@ FULL_LEVEL = 0.6        # ... from this on the track is still going
 FADE_MIN_BARS = 3       # a fall from full to silence over at least this many bars is a fade-out
 
 
+def _energy_downbeats(track):
+    """The analysed downbeats when bar_energy has one value per downbeat (it is built
+    that way), else None. Old analyses have uneven downbeats: there the n-th energy
+    value is NOT at mix_in + n bars, so a lookup by time must go through them."""
+    downs = track.get("downbeats")
+    if downs is None and track.get("downbeats_json"):
+        try:
+            downs = track["downbeats"] = json.loads(track["downbeats_json"])
+        except (TypeError, ValueError):
+            downs = track["downbeats"] = []
+    energy = track.get("bar_energy") or []
+    if downs and len(downs) == len(energy):
+        return downs
+    return None
+
+
+def bar_index(track, t):
+    """Index into bar_energy of the bar that holds time `t` (nearest bar start)."""
+    downs = _energy_downbeats(track)
+    if downs:
+        i = bisect.bisect_left(downs, t)
+        if i > 0 and (i == len(downs) or t - downs[i - 1] < downs[i] - t):
+            i -= 1
+        return max(0, min(i, len(downs) - 1))
+    bar = float(track.get("bar_seconds") or 0.0)
+    if bar <= 0:
+        return 0
+    return int(round((t - float(track.get("mix_in") or 0.0)) / bar))
+
+
+def bar_time(track, k):
+    """Start time of bar_energy[k] (k may be one past the end: the end of the last bar)."""
+    downs = _energy_downbeats(track)
+    bar = float(track.get("bar_seconds") or 0.0)
+    if downs:
+        if k < len(downs):
+            return float(downs[max(0, k)])
+        return float(downs[-1]) + (k - len(downs) + 1) * bar
+    return float(track.get("mix_in") or 0.0) + k * bar
+
+
 def natural_ending(track):
     """(fade_start, sound_end, kind) in seconds from the track's bar energy:
     kind 'fade' when the energy falls from FULL_LEVEL to silence over
@@ -171,7 +214,7 @@ def natural_ending(track):
     if not loud:
         return duration, duration, "hard"
     last = loud[-1]
-    sound_end = min(duration, start + (last + 1) * bar) if duration else start + (last + 1) * bar
+    sound_end = min(duration, bar_time(track, last + 1)) if duration else bar_time(track, last + 1)
     full = [k for k in range(last + 1) if energy[k] >= FULL_LEVEL]
     if not full:
         return sound_end, sound_end, "hard"
@@ -179,7 +222,7 @@ def natural_ending(track):
     fall = energy[k0:last + 1]
     falling = sum(1 for a, b in zip(fall, fall[1:]) if b <= a + 0.05) >= 0.7 * max(1, len(fall) - 1)
     if last - k0 >= FADE_MIN_BARS and falling:
-        return start + (k0 + 1) * bar, sound_end, "fade"
+        return bar_time(track, k0 + 1), sound_end, "fade"
     return sound_end, sound_end, "hard"
 
 

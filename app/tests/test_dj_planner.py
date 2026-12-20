@@ -1417,3 +1417,16 @@ def test_steady_bars_around_the_mix_stand_in_for_a_low_confidence():
     t = planner.choose_transition({**out, "downbeats": wobbly}, inc, explore_allowed=False)
     assert t["technique"] not in planner.BEAT_MATCHED
     assert not planner.downbeats_regular({"bar_seconds": bar}, 0, 100)
+
+
+def test_exploration_skips_key_clashes_and_stays_near_the_rule():
+    out, inc = _t(1), _t(2, bpm=125)
+    rule = planner.choose_transition(out, inc, Fancy(), explore_allowed=False)
+    seen = set()
+    for seed in range(40):
+        t = planner.choose_transition(out, inc, Fancy(), rng=random.Random(seed))
+        if t["explore"]:
+            seen.add((t["technique"], t["bars"]))
+    assert seen and len(seen) <= planner.EXPLORE_NEAR and (rule["technique"], rule["bars"]) not in seen
+    clash = _t(2, bpm=125, camelot="2B")
+    assert not any(planner.choose_transition(out, clash, Fancy(), rng=random.Random(s))["explore"] for s in range(20))

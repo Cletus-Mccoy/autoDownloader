@@ -912,7 +912,7 @@ def _breakdown_after(track, at):
     energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
     if not energy or bar <= 0:
         return False
-    k = int(round((at - float(track.get("mix_in") or 0.0)) / bar))
+    k = rulebook.bar_index(track, at)
     before, after = energy[max(0, k - 16):k], energy[k:k + 8]
     if len(before) < 8 or len(after) < 4:
         return False
@@ -1757,7 +1757,7 @@ def groove_entry(track, entries):
     mix_in = float(track.get("mix_in") or 0.0)
 
     def level(entry):
-        k = max(0, int(round((entry - mix_in) / bar)))
+        k = rulebook.bar_index(track, entry)
         part = energy[k:k + 4]
         return sum(part) / len(part) if part else 0.0
     return next((e for e in entries if level(e) >= CUT_GROOVE), max(entries, key=level))
@@ -1806,7 +1806,7 @@ def loop_ok(track, start, bars, loop_bars, play_from=None):
     if not grid_regular(track, start - (lead + LEAD_BARS) * bar, start + bars * bar):
         return False
     energy = track.get("bar_energy") or []
-    k = int(round((start - mix_in) / bar))
+    k = rulebook.bar_index(track, start)
     first = k - loop_bars - 1
     region = energy[first:k - 1] if first >= 0 else []
     return len(region) == loop_bars and sum(region) / loop_bars >= LOOP_GROOVE
@@ -1815,6 +1815,7 @@ def loop_ok(track, start, bars, loop_bars, play_from=None):
 # Entry rules from the audit (app/tests/audit): the engine needs a run-up before a
 # beat-matched entry, and the mix must not end before the incoming reaches its groove.
 RUNUP_SECONDS = 5.0      # the engine's PREROLL (4 s) plus 1 s of file before a beat-matched entry
+EXPLORE_NEAR = 2          # an experiment picks among the next this many options after the rule's first
 BASSLESS = 0.45          # outgoing bar energy under this over the swap window: an outro without kick or bass
 
 
@@ -1850,7 +1851,7 @@ def groove_time(track):
     for k in range(len(energy)):
         part = energy[k:k + 4]
         if part and sum(part) / len(part) >= CUT_GROOVE:
-            return mix_in + k * bar
+            return rulebook.bar_time(track, k)
     return None
 
 
@@ -1859,7 +1860,7 @@ def _window_level(track, start, bars):
     energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
     if not energy or bar <= 0:
         return 1.0
-    k = max(0, int(round((start - float(track.get("mix_in") or 0.0)) / bar)))
+    k = rulebook.bar_index(track, start)
     part = energy[k:k + max(1, int(bars))]
     return sum(part) / len(part) if part else 1.0
 
@@ -2079,8 +2080,10 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                     + learner_bonus(_call(learner, "technique_score", tb[0], context)), reverse=True)
     technique, bars = ranked[0]
     explore = False
-    if explore_allowed and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
-        technique, bars = rng.choice(ranked[1:])
+    # an experiment stays close to the rules: one of the next two options, and only
+    # when the keys agree (a chop or loop into a clashing key is a test of nothing)
+    if explore_allowed and key_ok and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
+        technique, bars = rng.choice(ranked[1:1 + EXPLORE_NEAR])
         explore = True
     start, entry, loop_bars = placed[(technique, bars)]
     # beat-matched techniques run both decks at the outgoing tempo; the no-grid ones
