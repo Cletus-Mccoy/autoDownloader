@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Key lock listening test</title>
+<!-- Listening check for dj_stretch.js: pick an audio file, play it with key lock at
+     any tempo, compare with an <audio> element using preservesPitch. Not part of the app. -->
+<script src="../../templates/dj/dj_stretch.js"></script>
+<style>body { font: 14px sans-serif; margin: 2em; } button { margin-right: .5em; } #rate { width: 30em; }</style>
+</head>
+<body>
+<p><input type="file" id="file" accept="audio/*"></p>
+<p>Tempo ratio <input type="range" id="rate" min="0.9" max="1.1" step="0.001" value="1"> <span id="rv">1.000</span>
+   <button data-r="1">1.000</button><button data-r="1.015625">128 &rarr; 130</button><button data-r="0.96875">128 &rarr; 124</button></p>
+<p><button id="play">Play key lock</button><button id="html">Play &lt;audio&gt; preservesPitch</button><button id="stop">Stop</button></p>
+<p>File second heard: <span id="pos">-</span></p>
+<script>
+'use strict';
+let ctx, deck, url, el;
+const $ = id => document.getElementById(id);
+async function ready() {
+    if (!ctx) ctx = new AudioContext();
+    if (!deck) { deck = await DJStretch.createStretchNode(ctx); deck.connect(ctx.destination); }
+}
+$('file').onchange = async () => {
+    await ready();
+    const f = $('file').files[0];
+    url && URL.revokeObjectURL(url); url = URL.createObjectURL(f);
+    await deck.load(await ctx.decodeAudioData(await f.arrayBuffer()));
+};
+function setRate(r) {
+    $('rate').value = r; $('rv').textContent = (+r).toFixed(3);
+    if (deck) deck.setRate(+r);
+    if (el) el.playbackRate = +r;
+}
+$('rate').oninput = () => setRate($('rate').value);
+document.querySelectorAll('[data-r]').forEach(b => b.onclick = () => setRate(b.dataset.r));
+$('play').onclick = async () => { await ready(); stopAll(); await ctx.resume(); deck.start(ctx.currentTime + 0.1, 0); };
+$('html').onclick = () => { stopAll(); el = new Audio(url); el.preservesPitch = true; el.playbackRate = +$('rate').value; el.play(); };
+function stopAll() { if (deck && deck.active) deck.stop(ctx.currentTime + 0.02); if (el) { el.pause(); el = null; } }
+$('stop').onclick = stopAll;
+setInterval(() => { if (deck && deck.active) $('pos').textContent = deck.sourceTimeAt(ctx.currentTime).toFixed(3); }, 100);
+</script>
+</body>
+</html>

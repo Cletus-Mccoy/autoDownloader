@@ -36,6 +36,7 @@
         <button id="dj-good" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-800 hover:bg-emerald-700 text-sm">Good transition</button>
         <button id="dj-bad" type="button" class="px-3 py-1.5 rounded-lg bg-rose-900 hover:bg-rose-800 text-sm">Not this one</button>
         <button id="dj-skip" type="button" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm">Skip ⏭</button>
+        <button id="dj-decks-btn" type="button" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm" title="Show or hide the decks and mixer: how the DJ mixes, live">Decks ◫</button>
         <button id="dj-visuals" type="button" class="px-3 py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 text-sm" title="Open or close the visuals window">Visuals ✦</button>
         <label class="ml-auto text-xs text-gray-400 flex items-center gap-1" title="Keep each track's pitch when its tempo changes. Off: tighter beats, pitch moves a little with the tempo, like vinyl.">
           <input id="dj-keylock" type="checkbox" checked> Key lock
@@ -44,6 +45,8 @@
           <input id="dj-volume" type="range" min="0" max="100" value="90" class="w-28">
         </label>
       </div>
+
+      <div id="dj-decks" class="hidden bg-gray-900 border border-gray-800 rounded-xl p-2" aria-label="Decks and mixer"></div>
 
       <div class="bg-gray-900 border border-gray-800 rounded-xl p-4">
         <div class="text-xs text-gray-400 mb-2">Energy of the set</div>
@@ -81,4 +84,5 @@
 <script src="/dj/assets/dj_scenes_trippy.js" defer></script>
 <script src="/dj/assets/dj_scenes.js" defer></script>
 <script src="/dj/assets/dj_visual.js" defer></script>
+<script src="/dj/assets/dj_deckview.js" defer></script>
 <script src="/dj/assets/dj_view.js" defer></script>

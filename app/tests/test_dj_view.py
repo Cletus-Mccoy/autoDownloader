@@ -23,12 +23,12 @@ def test_player_has_the_dj_view(client):
     assert 'id="dj-view"' in html                                          # the partial is included
     assert "Describe the evening or event" in html
     assert "dj:'Resident DJ'" in html                                      # page title, same name as the button
-    for name in ("dj_core.js", "dj_engine.js", "dj_tricks.js", "dj_scenes.js", "dj_visual.js", "dj_view.js"):
+    for name in ("dj_core.js", "dj_engine.js", "dj_tricks.js", "dj_scenes.js", "dj_visual.js", "dj_deckview.js", "dj_view.js"):
         assert f"/dj/assets/{name}" in html
 
 
 @pytest.mark.parametrize("name, marker", [
-    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_tricks.js", "root.DJTricks"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_view.js", "/api/dj/plan"),
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_tricks.js", "root.DJTricks"), ("dj_stretch.js", "root.DJStretch"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_deckview.js", "root.DJDeckView"), ("dj_view.js", "/api/dj/plan"),
 ])
 def test_dj_scripts_are_served(client, name, marker):
     resp = client.get(f"/dj/assets/{name}")
@@ -126,6 +126,28 @@ def test_dj_tricks_in_a_browser(chrome):
     acapella layer on the grid with its pitch kept; the sample finder; and
     the plan entry point. About 10 seconds."""
     result = _run_page(chrome, "dj_tricks_test.html", 120)
+    print(result.replace(" | ", "\n"))
+    assert result.startswith("PASS"), result
+
+
+def test_dj_key_lock_stretch_in_a_browser(chrome):
+    """The key-lock deck (dj_stretch.js): clicks at 128 -> 130 / 124 bpm land on
+    the sample its timeline names (no drift over 60 s, through tempo changes, a
+    seek and a late event), kicks of a techno loop stay exact copies, a sine
+    keeps its pitch, tempo changes do not click, rate 1 is the file unchanged,
+    stop is sample-exact, and three decks fit the real-time budget easily."""
+    result = _run_page(chrome, "dj_stretch_test.html", 400)
+    print(result.replace(" | ", "\n"))
+    assert result.startswith("PASS"), result
+
+
+def test_dj_deck_view_follows_a_mix_in_a_browser(chrome):
+    """The decks and mixer view (dj_deckview.js) drawing while the real engine
+    mixes two kick tracks: waveforms load and scroll at the view speed, the
+    beat lines of both decks coincide during the beat-matched mix, the EQ and
+    faders it draws move like the bass swap, the countdown names it, and a
+    frame draws in well under 4 ms. About 25 s."""
+    result = _run_page(chrome, "dj_deckview_test.html", 120)
     print(result.replace(" | ", "\n"))
     assert result.startswith("PASS"), result
 

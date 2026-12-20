@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ key lock (time stretch) tests</title>
+<!-- Renders on OfflineAudioContexts through the real dj_stretch.js worklet and
+     measures: click onsets against the timeline (128 -> 130 / 124 bpm, 60 s, with
+     tempo changes, a seek and a late event), kicks of a made-up techno loop, the
+     pitch of a sine, clicks and level dips on tempo changes, rate 1 = the file
+     unchanged, and CPU per render quantum for three decks.
+     The result is the text of #result: PASS or FAIL, then the numbers.
+     Optional: ?file=<path to an audio file> adds a kick-timing check on a real track. -->
+<script>window.onerror = (m, src, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const S = window.DJStretch;
+const fails = [], logs = [];
+let checks = 0;
+const log = s => { logs.push(s); document.getElementById('log').textContent = logs.join('\n'); };
+function ok(cond, name) { checks++; if (!cond) fails.push(name); }
+function below(v, max, name) { checks++; if (!(v <= max)) fails.push(`${name}: ${v} > ${max}`); }
+const f2 = v => (Math.round(v * 100) / 100).toFixed(2);
+const f3 = v => (Math.round(v * 1000) / 1000).toFixed(3);
+
+// ── made-up tracks ──────────────────────────────────────────────────────
+// click track: a sharp 2 kHz click on every beat, starting at sample `lead`
+function clickTrack(sr, bpm, seconds, lead = 1000) {
+    const n = Math.round(seconds * sr), x = new Float32Array(n), clicks = [];
+    for (let k = 0; ; k++) {
+        const s = lead + Math.round(k * 60 / bpm * sr);
+        if (s + 0.02 * sr >= n) break;
+        clicks.push(s);
+        for (let i = 0; i < 0.015 * sr; i++) x[s + i] += 0.8 * Math.exp(-i / sr / 0.002) * Math.cos(2 * Math.PI * 2000 * i / sr);
+    }
+    return { chans: [x, x.slice()], clicks };
+}
+
+// techno loop: kick on the beat (160 -> 45 Hz sweep), open hat on the off-beat,
+// rolling 16th bassline, a detuned pad chord with a vocal-like vibrato lead
+function technoTrack(sr, bpm, seconds) {
+    const n = Math.round(seconds * sr), L = new Float32Array(n), R = new Float32Array(n), kicks = [];
+    const beat = 60 / bpm * sr;
+    let seed = 12345; const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * 2 - 1;
+    for (let k = 0; k * beat + 0.3 * sr < n; k++) {
+        const s = 800 + Math.round(k * beat); kicks.push(s);
+        let ph = 0;
+        for (let i = 0; i < 0.3 * sr && s + i < n; i++) {
+            const t = i / sr, f = 45 + 115 * Math.exp(-t / 0.03);
+            ph += 2 * Math.PI * f / sr;
+            const v = 0.7 * Math.sin(ph) * Math.exp(-t / 0.12) * Math.min(1, i / 8);
+            L[s + i] += v; R[s + i] += v;
+        }
+        const h = s + Math.round(beat / 2); let prev = 0;
+        for (let i = 0; i < 0.09 * sr && h + i < n; i++) {
+            const w = rnd(), v = 0.18 * (w - prev) * Math.exp(-i / sr / 0.03); prev = w;
+            L[h + i] += v; R[h + i] += 0.8 * v;
+        }
+        for (let q = 1; q < 4; q++) {     // bass on the 2nd-4th 16th
+            const b = s + Math.round(q * beat / 4), fb = [55, 65.4, 49][q - 1];
+            for (let i = 0; i < beat / 4 - 10 && b + i < n; i++) {
+                const env = Math.min(1, i / (0.004 * sr)) * Math.exp(-i / sr / 0.08);
+                const v = 0.25 * env * Math.sin(2 * Math.PI * fb * i / sr);
+                L[b + i] += v; R[b + i] += v;
+            }
+        }
+    }
+    for (let i = 0; i < n; i++) {
+        const t = i / sr;
+        const pad = 0.05 * (Math.sin(2 * Math.PI * 220 * t) + Math.sin(2 * Math.PI * 261.6 * t + 1) + Math.sin(2 * Math.PI * 329.6 * 1.003 * t + 2));
+        const vib = 0.06 * Math.sin(2 * Math.PI * (440 * t + 3 * Math.sin(2 * Math.PI * 5.5 * t) / 5.5)) * (0.6 + 0.4 * Math.sin(2 * Math.PI * 0.25 * t));
+        L[i] += pad + vib; R[i] += pad * 0.9 + vib;
+    }
+    return { chans: [L, R], kicks };
+}
+
+function sineTrack(sr, f, seconds, amp = 0.5) {
+    const n = Math.round(seconds * sr), x = new Float32Array(n);
+    for (let i = 0; i < n; i++) x[i] = amp * Math.sin(2 * Math.PI * f * i / sr);
+    return { chans: [x, x.slice()] };
+}
+
+// ── rendering ───────────────────────────────────────────────────────────
+// plan(ctx, decks) schedules; returns {out: Float32Array (left), decks, wall ms}
+async function render(sr, seconds, tracks, plan, opts = {}) {
+    const ctx = new OfflineAudioContext(2, Math.round(seconds * sr), sr);
+    await S.loadStretchModule(ctx);
+    const decks = [];
+    for (const t of tracks) {
+        const d = await S.createStretchNode(ctx, { channels: 2, trace: !!opts.trace });
+        await d.loadChannels(t.chans.map(c => c.slice()));
+        d.connect(ctx.destination);
+        decks.push(d);
+    }
+    await plan(ctx, decks);
+    for (const d of decks) await d.sync();
+    if (opts.during) opts.during(ctx, decks);
+    const t0 = performance.now();
+    const buf = await ctx.startRendering();
+    return { out: buf.getChannelData(0), right: buf.getChannelData(1), decks, wall: performance.now() - t0, ctx };
+}
+
+// sample indices where |y| first crosses thr after at least `gap` quiet samples
+function detectOnsets(y, thr, gap) {
+    const res = []; let last = -Infinity;
+    for (let i = 0; i < y.length; i++) {
+        if (Math.abs(y[i]) > thr) { if (i - last > gap) res.push(i); last = i; }
+    }
+    return res;
+}
+
+// for each heard onset: where the deck's own timeline says the file is, against the nearest real click
+function onsetErrors(out, deck, clicks, sr, skip = []) {
+    const det = detectOnsets(out, 0.4, Math.round(0.1 * sr));
+    const errs = [];
+    for (const n of det) {
+        if (skip.some(([a, b]) => n >= a && n <= b)) continue;
+        const p = deck.tl.pos(n), seg = deck.tl.segAt(n);
+        let best = clicks[0];
+        for (const c of clicks) if (Math.abs(c - p) < Math.abs(best - p)) best = c;
+        errs.push({ n, err: (best - p) / seg.r });       // output samples: + = heard early
+    }
+    return { det, errs };
+}
+
+function summarize(errs, sr) {
+    const ms = errs.map(e => e.err / sr * 1000);
+    const maxAbs = Math.max(...ms.map(Math.abs));
+    const mean = ms.reduce((a, b) => a + b, 0) / ms.length;
+    // drift: slope of error against time (ms per minute)
+    const ts = errs.map(e => e.n / sr), tm = ts.reduce((a, b) => a + b, 0) / ts.length;
+    let num = 0, den = 0;
+    ts.forEach((t, i) => { num += (t - tm) * (ms[i] - mean); den += (t - tm) * (t - tm); });
+    return { maxAbs, mean, drift: den ? num / den * 60 : 0, n: ms.length };
+}
+
+function freqOf(y, sr, from, to) {      // zero crossings (rising), interpolated
+    let first = -1, last = -1, count = 0;
+    for (let i = Math.round(from * sr); i < Math.round(to * sr); i++) {
+        if (y[i - 1] < 0 && y[i] >= 0) {
+            const t = (i - 1 + (-y[i - 1]) / (y[i] - y[i - 1])) / sr;
+            if (first < 0) first = t; last = t; count++;
+        }
+    }
+    return (count - 1) / (last - first);
+}
+
+function envelopeRange(y, sr, from, to) {   // dB range of the 10 ms RMS
+    const w = Math.round(0.01 * sr); let lo = Infinity, hi = -Infinity;
+    for (let i = Math.round(from * sr); i + w < Math.round(to * sr); i += w) {
+        let e = 0; for (let j = 0; j < w; j++) e += y[i + j] * y[i + j];
+        const db = 10 * Math.log10(e / w + 1e-20); lo = Math.min(lo, db); hi = Math.max(hi, db);
+    }
+    return { lo, hi };
+}
+
+function maxThirdDiff(y, from, to) {
+    let m = 0;
+    for (let i = from + 3; i < to; i++) m = Math.max(m, Math.abs(y[i] - 3 * y[i - 1] + 3 * y[i - 2] - y[i - 3]));
+    return m;
+}
+
+// lag (samples) of a file segment around src in the output around n (normalized correlation)
+function lagAt(out, file, src, n, before, after, search) {
+    let best = -Infinity, bestLag = 0;
+    for (let lag = -search; lag <= search; lag++) {
+        let xy = 0, xx = 0, yy = 0;
+        for (let j = -before; j < after; j += 2) {
+            const x = file[src + j] || 0, y = out[n + lag + j] || 0;
+            xy += x * y; xx += x * x; yy += y * y;
+        }
+        const c = xy / Math.sqrt(xx * yy + 1e-12);
+        if (c > best) { best = c; bestLag = lag; }
+    }
+    return { lag: bestLag, corr: best };
+}
+
+// ── tests ───────────────────────────────────────────────────────────────
+async function clickTempoTest(sr, bpmTo) {
+    const r = bpmTo / 128, tr = clickTrack(sr, 128, 64);
+    const when = 0.25037, offset = 1.3;
+    const res = await render(sr, 61, [tr], async (ctx, [d]) => { d.setRate(r); d.start(when, offset); });
+    const d = res.decks[0];
+    const { det, errs } = onsetErrors(res.out, d, tr.clicks, sr);
+    const sm = summarize(errs, sr);
+    // independent check of the page-side timeline: click k heard at when + (s_k - offset) / r
+    const expected = tr.clicks.map(s => Math.round(when * sr) + (s - offset * sr) / r).filter(n => n >= Math.round(when * sr) && n < res.out.length - 100);
+    let tlErr = 0;
+    for (const s of tr.clicks) { const n = d.contextTimeAt(s / sr, 0) * sr, e = Math.round(when * sr) + (s - offset * sr) / r; if (n === n) tlErr = Math.max(tlErr, Math.abs(n - e)); }
+    log(`clicks ${sr} Hz 128->${bpmTo}: ${det.length} heard / ${expected.length} expected, max error ${f3(sm.maxAbs)} ms, mean ${f3(sm.mean)} ms, drift ${f3(sm.drift)} ms/min, timeline vs formula ${f3(tlErr)} samples`);
+    ok(det.length === expected.length, `clicks ${bpmTo}: ${det.length} heard, ${expected.length} expected`);
+    below(sm.maxAbs, 1.0, `clicks ${sr} 128->${bpmTo} max error ms`);
+    below(Math.abs(sm.drift), 0.05, `clicks ${sr} 128->${bpmTo} drift ms/min`);
+    below(tlErr, 0.01, `timeline vs formula ${bpmTo}`);
+    return sm;
+}
+
+async function changesTest(sr) {
+    // tempo changes, a seek and a late tempo event (sent while the render is paused past its time)
+    const tr = clickTrack(sr, 128, 70);
+    const changes = [[5.1, 1.03], [13.7, 0.96], [22.2, 1.0], [31.0, 1.05], [40.5, 0.97]];
+    let shifted = null;
+    const ctxLen = 60;
+    const res = await render(sr, ctxLen, [tr], async (ctx, [d]) => {
+        d.start(0.1, 0);
+        for (const [t, r] of changes) d.setRate(r, t);
+        d.seek(50.0, 20.0);
+        d.onshift = e => { shifted = e; };
+    }, {
+        during: (ctx, [d]) => {
+            ctx.suspend(45.0).then(async () => { d.setRate(1.02, 44.9); await d.sync(); ctx.resume(); });
+        },
+    });
+    const d = res.decks[0];
+    const N = d.frame;
+    const { det, errs } = onsetErrors(res.out, d, tr.clicks, sr, [[50 * sr - N, 50 * sr + N]]);
+    const sm = summarize(errs, sr);
+    log(`changes + seek + late event: ${det.length} heard, max error ${f3(sm.maxAbs)} ms, mean ${f3(sm.mean)} ms; late event moved to ${shifted ? f3(shifted.time) : '-'} s`);
+    below(sm.maxAbs, 1.0, 'changes max error ms');
+    ok(shifted && shifted.kind === 'rate' && shifted.time > 44.9 && shifted.time < 45.2, `late event shifted: ${JSON.stringify(shifted)}`);
+    ok(det.length > 110, `changes: only ${det.length} clicks heard`);
+    return sm;
+}
+
+async function pitchTest(sr) {
+    const out = {};
+    for (const r of [130 / 128, 124 / 128]) {
+        const res = await render(sr, 30, [sineTrack(sr, 440, 40)], async (ctx, [d]) => { d.setRate(r); d.start(0, 0); });
+        const f = freqOf(res.out, sr, 1, 29), env = envelopeRange(res.out, sr, 1, 29);
+        log(`sine 440 Hz at rate ${f3(r)}: ${f3(f)} Hz, level ${f2(env.lo)}..${f2(env.hi)} dB`);
+        below(Math.abs(f - 440), 0.05, `pitch at rate ${r}`);
+        below(env.hi - env.lo, 1.0, `level ripple at rate ${r} dB`);
+        out[r] = f;
+    }
+    return out;
+}
+
+async function rampTest(sr) {
+    // tempo changes every 0.37 s: no clicks (3rd difference stays tiny), no level dips, pitch kept
+    const rates = [1.03, 0.95, 1.0, 1.05, 0.97, 1.0156, 0.96875];
+    const res = await render(sr, 20, [sineTrack(sr, 440, 30)], async (ctx, [d]) => {
+        d.start(0, 0);
+        for (let k = 1; k * 0.37 < 19.5; k++) d.setRate(rates[k % rates.length], k * 0.37);
+    });
+    const third = maxThirdDiff(res.out, Math.round(0.5 * sr), 20 * sr - 10);
+    const sine3 = 0.5 * Math.pow(2 * Math.sin(Math.PI * 440 / sr), 3);
+    const env = envelopeRange(res.out, sr, 0.5, 19.5), f = freqOf(res.out, sr, 0.5, 19.5);
+    log(`tempo change every 0.37 s: max 3rd difference ${(third).toExponential(2)} (clean sine ${sine3.toExponential(2)}), level ${f2(env.lo)}..${f2(env.hi)} dB, pitch ${f3(f)} Hz`);
+    below(third, 4 * sine3, 'clicks on tempo change (3rd difference)');
+    below(env.hi - env.lo, 1.0, 'level ripple on tempo changes dB');
+    below(Math.abs(f - 440), 0.1, 'pitch on tempo changes');
+}
+
+async function identityTest(sr) {
+    const tr = technoTrack(sr, 128, 20);
+    const when = 0.5, offset = 2.0;
+    const res = await render(sr, 15, [tr], async (ctx, [d]) => { d.start(when, offset); });
+    let m = 0;
+    const a = Math.round(when * sr), o = Math.round(offset * sr);
+    for (let i = a; i < res.out.length; i++) m = Math.max(m, Math.abs(res.out[i] - tr.chans[0][o + i - a]));
+    let pre = 0; for (let i = 0; i < a; i++) pre = Math.max(pre, Math.abs(res.out[i]));
+    log(`rate 1: max difference from the file ${m.toExponential(2)}, before start ${pre}`);
+    below(m, 1e-5, 'rate 1 is the file unchanged');
+    ok(pre === 0, 'silent before start');
+}
+
+async function stopEndTest(sr) {
+    let ended = null;
+    await render(sr, 4, [technoTrack(sr, 128, 3)], async (ctx, [d]) => {
+        d.setRate(1.05); d.start(0, 0); d.onended = ev => { ended = ev.time; };
+    });
+    await new Promise(r => setTimeout(r, 200));
+    const res = await render(sr, 4, [technoTrack(sr, 128, 10)], async (ctx, [e]) => { e.start(0.1, 1.0); e.stop(2.5); });
+    const at = Math.round(2.5 * sr);
+    let after = 0; for (let i = at; i < res.out.length; i++) after = Math.max(after, Math.abs(res.out[i]));
+    let before = 0; for (let i = at - 2000; i < at; i++) before = Math.max(before, Math.abs(res.out[i]));
+    log(`stop at 2.5 s: level after ${after.toExponential(1)}, just before ${f3(before)}; ended event at ${ended == null ? '-' : f3(ended)} s (file end heard at ${f3(3 / 1.05)} s)`);
+    ok(after < 1e-6 && before > 0.01, 'stop is a sample-exact gate');
+    ok(ended != null && Math.abs(ended - 3 / 1.05) < 0.002, `ended event time ${ended}`);
+}
+
+async function technoTest(sr, bpmTo, fileTrack) {
+    const r = bpmTo / 128, tr = fileTrack || technoTrack(sr, 128, 64);
+    const seconds = fileTrack ? Math.min(60, (tr.chans[0].length / sr - 61) / r) : 60;
+    const res = await render(sr, seconds, [tr], async (ctx, [d]) => { d.setRate(r); d.start(0.2, fileTrack ? 60 : 0); }, { trace: true });
+    const d = res.decks[0], lags = [];
+    for (const s of tr.kicks) {
+        const n = Math.round(d.contextTimeAt(s / sr, 0) * sr);
+        if (!(n > 0.3 * sr && n < res.out.length - 0.05 * sr)) continue;
+        const [pre, post] = tr.grid ? [0.02, 0.06] : [0.005, 0.02];
+        const l = lagAt(res.out, tr.chans[0], s, n, Math.round(pre * sr), Math.round(post * sr), Math.round(0.012 * sr));
+        // shape: the 25 ms from the beat on, where it was found (a longer window always holds some stretching)
+        if (tr.grid) l.corr = lagAt(res.out, tr.chans[0], s, n + l.lag, Math.round(0.005 * sr), Math.round(0.025 * sr), 0).corr;
+        lags.push(Object.assign(l, { s, n }));
+    }
+    const ms = lags.map(l => Math.abs(l.lag) / sr * 1000).sort((a, b) => a - b);
+    const corr = lags.map(l => l.corr).sort((a, b) => a - b);
+    const st = await d.stats();
+    log(`${fileTrack ? 'real track' : 'techno loop'} 128->${bpmTo}: ${lags.length} kicks, kick offset median ${f3(ms[ms.length >> 1])} ms, max ${f3(ms[ms.length - 1])} ms, worst kick shape match ${f3(corr[0])}; frames ${st.frames}, locked to a transient ${st.anchored}, searched ${st.searched}`);
+    const worst = lags.slice().sort((a, b) => Math.abs(b.lag) - Math.abs(a.lag)).slice(0, 4).filter(l => l.lag);
+    if (worst.length && Math.abs(worst[0].lag) / sr * 1000 > (fileTrack ? 1.5 : 1.0)) {     // show what the frames did there
+        const tr2 = await d.trace(), w0 = worst[0];
+        const near = tr2.filter(f => f[0] > w0.n - 2 * d.frame && f[0] < w0.n + d.frame);
+        log(`  frames near ${w0.n} (kick at file ${w0.s}): ` + near.map(f => `o${f[0]} nom${f[1]} a${f[2]} on${f[3]}`).join(' / '));
+    }
+    if (worst.length) log(`  worst kicks: ${worst.map(l => `${f3(l.n / sr)} s lag ${l.lag} corr ${f3(l.corr)}`).join(', ')}`);
+    // a real track has transients closer together than one frame: only one per frame sits exactly
+    below(ms[ms.length - 1], fileTrack ? 1.5 : 1.0, `${fileTrack ? 'real' : 'techno'} 128->${bpmTo} kick offset max ms`);
+    if (!fileTrack) below(1 - corr[0], 0.1, `techno 128->${bpmTo} kick shape (1 - correlation)`);
+    const tr3 = await d.trace(), devs = tr3.map(f => Math.abs(f[2] - f[1])).sort((a, b) => a - b);
+    log(`  frame offset from the timeline (between transients): median ${f2(devs[devs.length >> 1] / sr * 1000)} ms, 95% ${f2(devs[Math.floor(devs.length * 0.95)] / sr * 1000)} ms, max ${f2(devs[devs.length - 1] / sr * 1000)} ms`);
+}
+
+async function cpuTest(sr) {
+    const seconds = 60, tracks = [technoTrack(sr, 128, 64), technoTrack(sr, 126, 64), technoTrack(sr, 130, 64)];
+    const res = await render(sr, seconds, tracks, async (ctx, decks) => {
+        [130 / 128, 0.97, 1.04].forEach((r, i) => { decks[i].setRate(r); decks[i].start(0, 0); });
+    });
+    // baseline: the same three tracks as plain AudioBufferSourceNodes
+    const ctx = new OfflineAudioContext(2, seconds * sr, sr);
+    for (const t of tracks) { const b = ctx.createBuffer(2, t.chans[0].length, sr); b.copyToChannel(t.chans[0], 0); b.copyToChannel(t.chans[1], 1); const s = ctx.createBufferSource(); s.buffer = b; s.playbackRate.value = 1.02; s.connect(ctx.destination); s.start(0); }
+    const t0 = performance.now(); await ctx.startRendering(); const base = performance.now() - t0;
+    const quanta = seconds * sr / 128, per = (res.wall - base) / quanta, budget = 128 / sr * 1000;
+    log(`CPU: 3 decks, ${seconds} s rendered in ${Math.round(res.wall)} ms (plain buffer sources ${Math.round(base)} ms): ${f3(per * 1000)} us per render quantum for 3 decks = ${f2(100 * per / budget)}% of the ${f2(budget)} ms real-time budget`);
+    below(per / budget, 0.15, 'CPU share of real time for 3 decks');
+    return per;
+}
+
+async function loadFileTrack(path, sr) {
+    const data = await new Promise((res, rej) => { const x = new XMLHttpRequest(); x.open('GET', path); x.responseType = 'arraybuffer'; x.onload = () => res(x.response); x.onerror = rej; x.send(); });
+    const ctx = new OfflineAudioContext(2, sr, sr);
+    const b = await ctx.decodeAudioData(data);
+    const chans = [b.getChannelData(0).slice(), b.getChannelData(b.numberOfChannels > 1 ? 1 : 0).slice()];
+    // kicks: onsets of the low band (one-pole lowpass ~150 Hz), at least 0.3 s apart
+    const lp = new Float32Array(b.length); let y = 0; const k = 1 - Math.exp(-2 * Math.PI * 150 / sr);
+    for (let i = 0; i < b.length; i++) { y += k * ((chans[0][i] + chans[1][i]) / 2 - y); lp[i] = y; }
+    const w = 256, kicks = []; let prevE = 0, last = -1e9;
+    const es = []; for (let i = 0; i + w < b.length; i += w) { let e = 0; for (let j = 0; j < w; j++) e += lp[i + j] * lp[i + j]; es.push(e); }
+    const sorted = es.slice().sort((a, b2) => a - b2), loud = sorted[Math.floor(sorted.length * 0.9)];
+    for (let i = 1; i < es.length; i++) { if (es[i] > 4 * es[i - 1] + 1e-6 && es[i] > 0.3 * loud && i * w - last > 0.3 * sr) { kicks.push(i * w); last = i * w; } }
+    const beatsPath = new URLSearchParams(location.search).get('beats');
+    if (beatsPath) {     // the analysed beat grid (the same one the engine mixes on)
+        const beats = await new Promise((res, rej) => { const x = new XMLHttpRequest(); x.open('GET', beatsPath); x.responseType = 'json'; x.onload = () => res(x.response); x.onerror = rej; x.send(); });
+        return { chans, kicks: beats.map(t => Math.round(t * sr)), grid: true };
+    }
+    return { chans, kicks };
+}
+
+(async () => {
+    const t0 = performance.now();
+    const only = new URLSearchParams(location.search).get('only');
+    const want = name => !only || only.split(',').includes(name);
+    if (want('clicks')) { await clickTempoTest(44100, 130); await clickTempoTest(44100, 124); await clickTempoTest(48000, 130); }
+    if (want('changes')) await changesTest(44100);
+    if (want('pitch')) { await pitchTest(44100); await rampTest(44100); }
+    if (want('identity')) { await identityTest(44100); await stopEndTest(44100); }
+    if (want('techno')) { await technoTest(44100, 130); await technoTest(44100, 124); }
+    const file = new URLSearchParams(location.search).get('file');
+    if (file) {
+        const ft = await loadFileTrack(file, 44100);
+        await technoTest(44100, 130, ft);
+        await technoTest(44100, 122, ft);
+    }
+    if (want('cpu')) await cpuTest(44100);
+    log(`${checks} checks in ${Math.round((performance.now() - t0) / 1000)} s`);
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.join('; ')}` : 'PASS') + ' | ' + logs.join(' | ');
+})().catch(e => { document.getElementById('result').textContent = `FAIL error: ${e && e.stack || e}`; });
+</script>
+</body>
+</html>

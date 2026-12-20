@@ -32,6 +32,9 @@ const engine = new window.DJEngine({ emit: sendEvent, onState: render, loadGrid 
 // The visuals window: optional, it only reads the engine (see dj_visual.js).
 const visual = window.DJVisual ? window.DJVisual.attach(engine) : null;
 el('dj-visuals').addEventListener('click', () => { if (visual) visual.toggle(); });
+// The decks and mixer: optional, it only reads the engine (see dj_deckview.js).
+const decks = window.DJDeckView ? window.DJDeckView.attach(engine, el('dj-decks')) : null;
+el('dj-decks-btn').addEventListener('click', () => { if (decks) decks.toggle(); });
 
 async function requestPlan(body) {
     const r = await fetch('/api/dj/plan', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'fetch' }, body: JSON.stringify(body) });
