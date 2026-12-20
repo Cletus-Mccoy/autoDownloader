@@ -1141,7 +1141,9 @@ def fit_score(track, phase, prefs=None):
     bounded nudge from earlier evenings like this one (pref_score)."""
     score = pref_score(track, prefs)
     if phase["genres"]:
-        score += 1.0 if track["playlist"] in phase["genres"] else \
+        # the asked playlists clearly first (1.6, was 1.0: with the stronger mix terms the
+        # welcome extras took half of a "deep house" set)
+        score += 1.6 if track["playlist"] in phase["genres"] else \
             0.3 if track["playlist"] in (phase.get("also") or ()) else -1.5
     weight = phase.get("energy_weight") or energy_weight(phase["energy"])
     miss = track["energy01"] - phase["energy"]
