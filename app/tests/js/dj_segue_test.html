@@ -16,6 +16,7 @@
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
 <script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
 </head>
 <body>
@@ -139,7 +140,8 @@ const done = async res => { res.engine.stop(); await res.engine.ctx.close(); };
 const gains = { 0: 1, 2: 1 };
 // a deck that is silent there (not started yet: the exact decks fetch and decode first) has no position:
 // its ramp would read as 0.45 / RAMP; a stretch the recorder dropped reads NaN too
-const posOf = (R, c, x) => (R.rms(c + 1, x - 0.01, x + 0.01) > 1e-3 ? (R.mean(c, x - 0.01, x + 0.01) / gains[c] + 0.45) / RAMP : NaN);
+// (the whole 20 ms window must sound: half a window of silence at its start would read too far)
+const posOf = (R, c, x) => (Math.min(R.rms(c + 1, x - 0.012, x - 0.007), R.rms(c + 1, x + 0.007, x + 0.012)) > 1e-3 ? (R.mean(c, x - 0.01, x + 0.01) / gains[c] + 0.45) / RAMP : NaN);
 /** When the deck's ramp says it passed position p (first crossing). */
 function timeAtPos(R, c, p, from, to) {
     for (let x = from; x < to; x += 0.005) if (posOf(R, c, x) >= p) return x;
