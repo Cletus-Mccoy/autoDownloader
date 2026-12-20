@@ -678,10 +678,12 @@ def tempo_gap(a, b):
 def mark_hard_phases(event, text=""):
     """Set phase["hard"] where the set should be mixed fast: the phase's own name or
     playlists say hard/industrial techno, or the description does and the phase is
-    not a calm one (a "chill start" stays a chill start)."""
+    not a calm one (a "chill start" stays a chill start). Its `also` playlists do
+    not count: "house" finds "Zware Techno House" as an also, and a deep house
+    dinner must not be chopped at 90 seconds a track."""
     said = any(w in str(text or "").lower() for w in HARD_WORDS)
     for phase in event.get("phases") or []:
-        own = " ".join([str(phase.get("name") or "")] + list(phase.get("genres") or []) + list(phase.get("also") or []))
+        own = " ".join([str(phase.get("name") or "")] + list(phase.get("genres") or []))
         own = own.lower().replace("_", " ")
         phase["hard"] = any(w in own for w in HARD_WORDS) or (said and float(phase.get("energy", 0.5)) >= 0.55)
     return event

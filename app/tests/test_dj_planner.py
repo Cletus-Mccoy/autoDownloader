@@ -1186,6 +1186,9 @@ def test_hard_phases_are_marked_from_their_playlists_or_the_words():
     assert [p["hard"] for p in ev["phases"]] == [False, True]
     ev = {"phases": [{"name": "all night", "energy": 0.8, "genres": ["Techno"]}]}
     assert planner.mark_hard_phases(ev, "industrial warehouse rave")["phases"][0]["hard"] is True
+    # an `also` playlist ("house" also finds "Zware Techno House") does not make a house dinner hard
+    ev = {"phases": [{"name": "main", "energy": 0.3, "genres": ["House music"], "also": ["Zware Techno House"]}]}
+    assert planner.mark_hard_phases(ev, "deep house dinner")["phases"][0]["hard"] is False
 
 
 def test_a_hard_phase_plays_tracks_short():
