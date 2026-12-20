@@ -783,15 +783,37 @@ def _with_grid(track, **beat_args):
 def test_grid_regular_finds_extra_beats_and_holes():
     steady = {"beats": _beats(124, 300)}
     assert planner.grid_regular(steady, 10, 100)
-    extra = {"beats": _beats(124, 300, extras=[50.0])}
-    assert not planner.grid_regular(extra, 10, 100) and planner.grid_regular(extra, 60, 150)
-    one_hole = {"beats": _beats(124, 300, holes=[40.0])}
-    assert planner.grid_regular(one_hole, 10, 100)                     # the player fills a single gap
-    two_holes = {"beats": _beats(124, 300, holes=[40.0, 70.0])}
-    assert not planner.grid_regular(two_holes, 10, 100)
+    split = {"beats": _beats(124, 300, extras=[50.0])}               # one beat split in two: the player merges it
+    assert planner.grid_regular(split, 10, 100)
+    messy = {"beats": _beats(124, 300, extras=[40.0 + k * 1.3 for k in range(30)])}
+    assert not planner.grid_regular(messy, 10, 100) and planner.grid_regular(messy, 90, 180)
+    stray = [0.5 + k * 0.48 for k in range(600)]
+    stray.insert(100, stray[99] + 0.1); stray.insert(101, stray[100] + 0.1)   # 0.1 + 0.1 + 0.28: no whole beat
+    del stray[102]
+    assert not planner.grid_regular({"beats": stray}, 30, 70)
+    holes = {"beats": _beats(124, 300, holes=[40.0, 70.0])}
+    assert planner.grid_regular(holes, 10, 100)                        # whole beats missing: the player fills them
+    odd = [0.5 + k * 0.48 for k in range(600)]
+    odd = odd[:100] + [b + 0.34 for b in odd[100:]]                    # a gap of 1.7 beats: nothing to fill
+    odd_two = odd[:200] + [b + 0.34 for b in odd[200:]]                # and a second one
+    assert planner.grid_regular({"beats": odd}, 30, 70) and not planner.grid_regular({"beats": odd_two}, 30, 120)
     drift = {"beats": [0.5 + k * 0.48 * (1 + k / 6000) for k in range(600)]}   # a slow tempo drift is fine
     assert planner.grid_regular(drift, 0, 280)
     assert planner.grid_regular({}, 0, 100) and planner.grid_regular({"beats": []}, 0, 100)   # no grid: not judged
+
+
+def test_a_split_beat_in_the_intro_still_gets_a_blend():
+    """Rainer on the test player: 127 -> 127 bpm, same key, and an echo-out. The
+    incoming intro had two beats the tracker split in two (0.26 + 0.22 s for a
+    0.48 s beat); the player merges those, so the mix is beat-matched."""
+    out = _with_grid(_t(1, bpm=125.0, duration=400.0, mix_out=300.0, last_beat=399.0))
+    beat = 0.48
+    beats = [0.12 + k * beat for k in range(800)]
+    for i in (13, 17):                                                # split beats 13 and 17
+        beats.insert(i + 1 + (i == 17), beats[i + (i == 17)] + 0.26)
+    inc = {**_t(2, bpm=125.0, camelot="8A", intro_end=17.0, mix_in=0.12), "beats": beats}
+    assert planner.grid_regular(inc, 0.1, 30.2)
+    assert planner.choose_transition(out, inc, explore_allowed=False)["technique"] in planner.BEAT_MATCHED
 
 
 def test_an_irregular_intro_gets_no_beat_matched_mix():
@@ -813,7 +835,7 @@ def test_an_irregular_intro_gets_no_beat_matched_mix():
 def test_a_messy_first_phrase_is_skipped_for_a_clean_one():
     out = _with_grid(_t(1, duration=400.0, mix_out=300.0, last_beat=399.0))
     bar = 240 / 124.5
-    inc = _with_grid(_t(2, bpm=124.5, camelot="9A", intro_end=0.5 + 32 * bar), extras=[2.0, 4.0, 9.0, 12.0])
+    inc = _with_grid(_t(2, bpm=124.5, camelot="9A", intro_end=0.5 + 32 * bar), extras=[1.0 + k * 0.9 for k in range(16)])   # a beat split every other beat
     t = planner.choose_transition(out, inc, explore_allowed=False)
     assert t["technique"] in planner.BEAT_MATCHED
     assert t["play_from"] == round(inc["phrases"][1], 3)              # 8 bars in: the first clean phrase
@@ -826,7 +848,7 @@ def test_a_messy_first_phrase_is_skipped_for_a_clean_one():
 
 def test_the_pool_judges_the_stored_beats(tmp_path):
     lib, store_path = _make_library(tmp_path)
-    beats = _beats(125, 300, extras=[5.0, 7.0, 11.0])
+    beats = _beats(125, 300, extras=[2.0 + k * 1.5 for k in range(25)])
     Store(store_path).save({"id": 1, "root": "/r", "relpath": "House/0.mp3", "size": 10, "mtime": 1.0}, {
         "version": 1, "duration": 300.0, "bpm": 125.0, "camelot": "8A", "energy": -10.0, "danceability": 1.0,
         "mix_in": 0.5, "mix_out": 260.0, "intro_end": 31.0, "bar_seconds": 1.92, "downbeat_confidence": 0.9,
@@ -1068,7 +1090,7 @@ def test_no_loop_on_an_irregular_grid_before_the_mix():
     clean = planner.choose_transition(out, _intro_in(), LoopFan(), explore_allowed=False)
     assert clean["technique"] in planner.LOOPS
     # extra beats 10-12 bars before every start: outside a blend's LEAD_BARS, inside the loop's glide
-    extras = [p - k * BAR for p in out["phrases"] for k in (10, 11, 12)]
+    extras = [p - k * BAR + h * BAR / 4 + 0.05 for p in out["phrases"] for k in (10, 11, 12) for h in range(4)]
     shaky = _with_grid(_grooving(), extras=[e for e in extras if e > 1])
     t = planner.choose_transition(shaky, _intro_in(), LoopFan(), explore_allowed=False)
     assert t["technique"] not in planner.LOOPS and "loop_bars" not in t

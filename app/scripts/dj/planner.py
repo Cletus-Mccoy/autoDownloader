@@ -776,12 +776,21 @@ STEADY_SHARE = 0.9      # a mix window needs at least this share of steady beats
 LEAD_BARS = 8           # bars before the mix (outgoing) or after it (incoming) that must be regular too
 
 
+REPAIRED_SHARE = 1 / 8  # the player repairs a split beat or a whole-beat gap; at most one per 8 beats in a mix window
+
+
 def beat_grid(track):
-    """(median beat, extra-beat times, hole times, unsteady times) from the
-    track's beats, worked out once per track and cached on it; None without a
-    grid (nothing to judge: the downbeat confidence decides alone). Each
-    interval is judged against the median of the sane intervals of its 8 bars,
-    so a slow tempo drift is not an irregularity."""
+    """(median beat, extra-beat times, hole times, unsteady times, repaired times)
+    from the track's beats, worked out once per track and cached on it; None
+    without a grid (nothing to judge: the downbeat confidence decides alone).
+    Each interval is judged against the median of the sane intervals of its 8
+    bars, so a slow tempo drift is not an irregularity.
+
+    The beats are judged as the player will play them: it merges a beat the
+    tracker split in two (0.26 + 0.22 s for a 0.48 s beat) and fills a gap of
+    whole beats (dropExtraBeats, fillBeatGaps in dj_core.js). Those count as
+    repaired, not as irregular; only short intervals that add up to no whole
+    beat are extra beats, only gaps of no whole number of beats are holes."""
     if "_grid" in track:
         return track["_grid"]
     beats = track.get("beats")
@@ -794,38 +803,49 @@ def beat_grid(track):
     if beats and len(beats) >= 16:
         intervals = [b - a for a, b in zip(beats, beats[1:])]
         median = sorted(intervals)[len(intervals) // 2]
-        extras, holes, unsteady = [], [], []
+        extras, holes, unsteady, repaired = [], [], [], []
         if median > 0:
             for first in range(0, len(intervals), 32):
                 chunk = intervals[first:first + 32]
                 sane = sorted(v for v in chunk if EXTRA_BEAT * median <= v <= MISSED_BEAT * median)
                 local = sane[len(sane) // 2] if len(sane) >= len(chunk) / 2 else median
+                acc, acc_at = 0.0, None             # short intervals added up, from where
                 for j, v in enumerate(chunk):
                     at = beats[first + j]
-                    if v < EXTRA_BEAT * local:
-                        extras.append(at)
+                    if acc or v < EXTRA_BEAT * local:
+                        acc_at = at if not acc else acc_at
+                        acc += v
+                        if acc < (1 - STEADY) * local:
+                            continue                    # still short of one beat
+                        (repaired if acc <= (1 + STEADY) * local else extras).append(acc_at)
+                        acc = 0.0
                     elif v > MISSED_BEAT * local:
-                        holes.append(at)
+                        whole = round(v / local)
+                        (repaired if abs(v - whole * local) <= STEADY * local else holes).append(at)
                     elif abs(v - local) > STEADY * local:
                         unsteady.append(at)
-            grid = (median, extras, holes, unsteady)
+                if acc:
+                    extras.append(acc_at)
+            grid = (median, extras, holes, unsteady, repaired)
     track["_grid"] = grid
     return grid
 
 
 def grid_regular(track, start, end):
     """True when the beats between `start` and `end` (seconds) are regular enough
-    to beat-match on: no extra beat, at most one hole, STEADY_SHARE steady.
+    to beat-match on: no extra beat, at most one hole, STEADY_SHARE steady, and
+    no more than REPAIRED_SHARE of beats the player has to repair.
     A track without an analysed grid counts as regular."""
     grid = beat_grid(track)
     if not grid:
         return True
-    median, extras, holes, unsteady = grid
+    median, extras, holes, unsteady, repaired = grid
     lo = start - median           # the interval that starts just before the window ends inside it
     count = lambda times: bisect.bisect_right(times, end) - bisect.bisect_left(times, lo)
-    n_extra, n_hole, n_unsteady = count(extras), count(holes), count(unsteady)
+    n_extra, n_hole, n_unsteady, n_repaired = count(extras), count(holes), count(unsteady), count(repaired)
     beats = max(1.0, (end - start) / median)
-    return n_extra == 0 and n_hole < 2 and (n_extra + n_hole + n_unsteady) / beats <= 1 - STEADY_SHARE
+    return (n_extra == 0 and n_hole < 2 and (n_extra + n_hole + n_unsteady) / beats <= 1 - STEADY_SHARE
+            and n_repaired / beats <= REPAIRED_SHARE)
 
 
 def energy_bucket(energy):
