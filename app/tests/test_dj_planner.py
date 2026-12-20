@@ -292,6 +292,20 @@ def test_long_tracks_are_mixed_out_on_the_phrase_nearest_the_play_target():
     assert tracks[1]["set_time"] == pytest.approx(planner.playable_seconds(seq[0]), abs=0.2)
 
 
+def test_a_cut_enters_where_the_incoming_has_its_groove():
+    # Rainer on the test player: a cut went "from party to silent" into a quiet build.
+    bar = 240 / 140
+    phrases = [0.5 + 16 * bar, 0.5 + 32 * bar]
+    quiet_build = [0.07] * 16 + [0.9] * 150
+    inc = _t(2, bpm=140, phrases=phrases, bar_energy=quiet_build)
+    t = planner.choose_transition(_t(1), inc)
+    assert t["technique"] in ("echo_out", "cut")
+    assert t["play_from"] == pytest.approx(phrases[0], abs=1e-3)
+    # loud from the first beat, or nothing known: it still starts at its mix-in
+    assert planner.choose_transition(_t(1), _t(2, bpm=140, phrases=phrases, bar_energy=[0.9] * 166))["play_from"] == 0.5
+    assert planner.choose_transition(_t(1), _t(2, bpm=140, phrases=phrases))["play_from"] == 0.5
+
+
 def test_half_and_double_time_get_a_transition_without_a_shared_grid():
     t = planner.choose_transition(_t(1, bpm=87.0), _t(2, bpm=174.0))
     assert t["technique"] in ("echo_out", "cut") and t["tempo"] == 174.0

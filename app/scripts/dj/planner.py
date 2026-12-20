@@ -1152,6 +1152,25 @@ def mix_starts(track, mix_out, bar, play_from=None):
 LATE_ENTRY_BARS = 32     # the incoming may start up to this many bars after its mix-in, on a phrase
 
 
+CUT_GROOVE = 0.6         # a cut or echo-out enters where the next 4 bars reach this share of the loud level
+
+
+def groove_entry(track, entries):
+    """For a cut or echo-out: the first entry whose next 4 bars carry the groove
+    (CUT_GROOVE). A DJ cutting into a track with a quiet build drops in where it
+    is already going, not into near silence. No entry that loud: the loudest one."""
+    energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
+    if not energy or bar <= 0:
+        return entries[0]
+    mix_in = float(track.get("mix_in") or 0.0)
+
+    def level(entry):
+        k = max(0, int(round((entry - mix_in) / bar)))
+        part = energy[k:k + 4]
+        return sum(part) / len(part) if part else 0.0
+    return next((e for e in entries if level(e) >= CUT_GROOVE), max(entries, key=level))
+
+
 def entry_points(track):
     """Where the incoming track may start, earliest first: its mix-in, then the
     phrase starts in its intro (or its first 16 bars when it has no intro), at
@@ -1281,7 +1300,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     for tech, bars in allowed:
         if tech not in BEAT_MATCHED:
             start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
-            placed.setdefault((tech, bars), (start, entries[0], None))
+            placed.setdefault((tech, bars), (start, groove_entry(inc, entries), None))
             continue
         if tech in LOOPS:
             for entry in entries:
@@ -1307,7 +1326,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         # irregular beats in one of the windows: a mix that needs no shared grid
         for tech, bars in (("echo_out", 4), ("cut", 1)):
             start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
-            placed.setdefault((tech, bars), (start, entries[0], None))
+            placed.setdefault((tech, bars), (start, groove_entry(inc, entries), None))
     allowed = list(placed)
     # loop_blend leads when the outgoing drops into a breakdown at the mix start (a blend
     # over a breakdown is weak, over the groove loop strong); loop_bass comes right after
