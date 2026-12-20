@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ visuals: Studio tab test</title>
+<!-- The visuals window (dj_visual.js) with the Studio tab (dj_studio.js) on a
+     made-up engine: a live AudioContext playing kicks and hats into an
+     analyser, a 124 bpm beat grid and a drop. Checks:
+     - the window stays closed on load and when a set starts, even when it was
+       open last time; the chosen tab (Studio) is remembered;
+     - every layout with every palette and every background draws without an
+       error and is not blank; layouts look different from each other;
+     - the settings panel changes the settings, and they persist (a new Studio
+       reads them back); the album-art palette is taken from a picture;
+     - a frame is cheap in the small window and at full-screen size.
+     Then it draws a contact sheet of the presets (#sheet, window.sheetDone). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; window.hadError = true; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_studio.js"></script>
+<script src="../../templates/dj/dj_visual.js"></script>
+<style>body { margin: 0; background: #111; color: #ddd; font: 12px sans-serif; width: 1300px; } #sheet { display: block; margin-top: 8px; }</style>
+</head>
+<body>
+<div id="result">RUNNING</div>
+<pre id="log"></pre>
+<canvas id="sheet" width="1290" height="560"></canvas>
+<script>
+'use strict';
+const S = window.DJStudio;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => { logs.push(s); };
+const frames = n => new Promise(res => { const step = () => (n-- <= 0 ? res() : requestAnimationFrame(step)); requestAnimationFrame(step); });
+const median = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
+
+// last visit: the window was open, on the Studio tab
+localStorage.setItem('dj-visual-v1', JSON.stringify({ mode: 'studio', closed: false, rect: { x: 20, y: 300, w: 380, h: 270 } }));
+localStorage.removeItem(S.STORE);
+
+function fakeEngine() {
+    const ctx = new AudioContext();
+    const an = ctx.createAnalyser(); an.fftSize = 2048; an.smoothingTimeConstant = 0.6;
+    const out = ctx.createGain(); out.gain.value = 0.0001; out.connect(ctx.destination);
+    an.connect(out);
+    // 124 bpm kicks and off-beat hats, a minute of it
+    const sr = ctx.sampleRate, n = sr * 60, buf = ctx.createBuffer(1, n, sr), x = buf.getChannelData(0), beat = 60 / 124;
+    let seed = 3;
+    for (let b = 0; b * beat < 59.5; b++) {
+        const s0 = Math.round(b * beat * sr);
+        for (let k = 0; k < 0.2 * sr; k++) x[s0 + k] += 0.8 * Math.sin(2 * Math.PI * (50 + 90 * Math.exp(-k / sr / 0.03)) * k / sr) * Math.exp(-k / sr / 0.1);
+        const h0 = s0 + Math.round(beat / 2 * sr);
+        for (let k = 0; k < 0.05 * sr; k++) { seed = (seed * 16807) % 2147483647; x[h0 + k] += 0.25 * (seed / 2147483647 * 2 - 1) * Math.exp(-k / sr / 0.01); }
+    }
+    const src = ctx.createBufferSource(); src.buffer = buf; src.loop = true; src.connect(an); src.start();
+    const e = {
+        ctx, analyser: an, tw: null,
+        visualFrame() {
+            const b = ctx.currentTime / beat;
+            return { playing: true, beat: b, bar: b / 4, energy: 0.7, mix: 0, nextEnergy: null, bpm: 124, key: '8A', nextKey: null, target: 0.7, technique: null };
+        },
+    };
+    return e;
+}
+
+function picture(canvas) {      // share of lit pixels and the mean colour, from a 160x100 copy
+    const c = document.createElement('canvas'); c.width = 160; c.height = 100;
+    const g = c.getContext('2d'); g.drawImage(canvas, 0, 0, 160, 100);
+    const d = g.getImageData(0, 0, 160, 100).data;
+    let lit = 0, r = 0, gg = 0, b = 0;
+    for (let i = 0; i < d.length; i += 4) { if (d[i] + d[i + 1] + d[i + 2] > 60) lit++; r += d[i]; gg += d[i + 1]; b += d[i + 2]; }
+    const n = d.length / 4;
+    return { lit: lit / n, rgb: [r / n, gg / n, b / n], data: d };
+}
+const diff = (a, b) => { let s = 0; for (let i = 0; i < a.data.length; i += 4) s += Math.abs(a.data[i] - b.data[i]) + Math.abs(a.data[i + 1] - b.data[i + 1]) + Math.abs(a.data[i + 2] - b.data[i + 2]); return s / (a.data.length / 4) / 3; };
+
+(async () => {
+    const engine = fakeEngine();
+    const vis = window.DJVisual.attach(engine);
+    // (2) opening the DJ tab: closed, also once a set plays; the tab is remembered
+    ok(!vis.isOpen, 'the window is closed on load (it was open last time)');
+    ok(vis.mode === 'studio', `the Studio tab is remembered (${vis.mode})`);
+    vis.update({ mode: 'playing', current: { track_id: 1, title: 'Kick tool', artist: 'Test', bpm: 124 }, grid: { bpm: 124 }, queue: [], idx: 0, rate: 1 });
+    await frames(3);
+    vis.update({ mode: 'playing', current: { track_id: 1, title: 'Kick tool', artist: 'Test', bpm: 124 }, grid: { bpm: 124 }, queue: [], idx: 0, rate: 1 });
+    ok(!vis.isOpen && vis.raf === null, 'a set starting does not open the window');
+    vis.open();
+    await frames(5);
+    ok(vis.isOpen, 'the Visuals button (open) shows it');
+    ok(!vis.sp.classList.contains('hidden') && vis.cs.style.opacity === '1', 'Studio tab: the panel and the studio canvas show');
+    const st = vis.studio;
+    // (1) every layout x palette x background
+    const layouts = Object.keys(S.LAYOUTS), palettes = Object.keys(S.PALETTES), backs = Object.keys(S.BACKGROUNDS);
+    const pics = {}, blank = [];
+    let n = 0;
+    for (const L of layouts) for (const P of palettes) {
+        const B = backs[n++ % backs.length];
+        st.set({ layout: L, layer: 'none', palette: P, background: B, glow: 0.4, trails: 0.3 });
+        await frames(4);
+        const pic = picture(vis.cs);
+        if (pic.lit < 0.004) blank.push(`${L}/${P}/${B} (${(pic.lit * 100).toFixed(1)}% lit)`);
+        if (P === 'neon') pics[L] = pic;
+    }
+    for (const B of backs) { st.set({ layout: 'ring', layer: 'scope', palette: 'sunset', background: B }); await frames(4); if (picture(vis.cs).lit < 0.004) blank.push(`ring+scope/${B}`); }
+    log(`${layouts.length} layouts x ${palettes.length} palettes, ${backs.length} backgrounds: blank ${blank.length ? blank.join(', ') : 'none'}`);
+    ok(!blank.length, `nothing blank: ${blank.join(', ')}`);
+    ok(!window.hadError, 'no script error while drawing');
+    const pairs = [];
+    for (let i = 0; i < layouts.length; i++) for (let j = i + 1; j < layouts.length; j++) pairs.push([layouts[i], layouts[j], diff(pics[layouts[i]], pics[layouts[j]])]);
+    const least = pairs.sort((a, b) => a[2] - b[2])[0];
+    log(`layouts differ: least different pair ${least[0]}/${least[1]} ${least[2].toFixed(1)} (0..255 per channel)`);
+    ok(least[2] > 3, `every layout looks different (${least[0]}/${least[1]} ${least[2].toFixed(1)})`);
+    // the panel drives the settings, and they persist
+    const sel = vis.sp.querySelector('[data-k="layout"]');
+    sel.value = 'tunnel'; sel.dispatchEvent(new Event('change'));
+    const pre = vis.sp.querySelector('[data-k="preset"]');
+    pre.value = 'Neon ring'; pre.dispatchEvent(new Event('change'));
+    ok(st.settings.layout === 'ring' && st.settings.palette === 'neon' && st.settings.layer === 'particles', `a preset sets the controls (${JSON.stringify(st.settings)})`);
+    ok(sel.value === 'ring', 'the panel shows the preset');
+    const gl = vis.sp.querySelector('[data-k="glow"]'); gl.value = '0.35'; gl.dispatchEvent(new Event('input'));
+    const again = new S.Studio(document.createElement('canvas'));
+    ok(again.settings.layout === 'ring' && Math.abs(again.settings.glow - 0.35) < 1e-9 && again.settings.palette === 'neon', `settings persist (${JSON.stringify(again.settings)})`);
+    vis.setMode('classic'); vis.setMode('studio');
+    ok(JSON.parse(localStorage.getItem('dj-visual-v1')).mode === 'studio' && !('closed' in JSON.parse(localStorage.getItem('dj-visual-v1'))), 'the tab is saved, the open state is not');
+    // album art palette
+    const art = document.createElement('canvas'); art.width = art.height = 64;
+    const ag = art.getContext('2d'), gr = ag.createLinearGradient(0, 0, 64, 64);
+    gr.addColorStop(0, '#200040'); gr.addColorStop(0.5, '#e0206a'); gr.addColorStop(1, '#ffe08a'); ag.fillStyle = gr; ag.fillRect(0, 0, 64, 64);
+    st.set({ palette: 'art', background: 'art' });
+    st.setArt(art.toDataURL());
+    await new Promise(r => setTimeout(r, 300)); await frames(4);
+    log(`palette from the art: ${JSON.stringify(st.artPal)}`);
+    ok(st.artPal && st.artPal.length === 3, 'a palette is taken from the album art');
+    ok(picture(vis.cs).lit > 0.05, 'album art background draws');
+    // a drop: a big hit
+    engine.tw = { fx: { state: 'on', tDrop: engine.ctx.currentTime + 0.2 } };
+    let maxHit = 0;
+    for (let i = 0; i < 40; i++) { await frames(1); maxHit = Math.max(maxHit, st.hit); }
+    log(`biggest hit after the drop ${maxHit.toFixed(2)}`);
+    ok(maxHit > 1, 'a drop gives the biggest hit');
+    engine.tw = null;
+    // frame rate with the heaviest preset (MilkDrop tunnel: two layouts, glow, trails), small window and full-screen size.
+    // Headless Chromium draws 2D canvas on the processor (no graphics chip) on a busy test host: a real browser is faster.
+    const fps = async label => {
+        st.preset('MilkDrop tunnel');
+        await frames(15);
+        const ts = [];
+        await new Promise(res => { const step = t => { ts.push(t); if (ts.length < 61) requestAnimationFrame(step); else res(); }; requestAnimationFrame(step); });
+        const gaps = ts.slice(1).map((t, i) => t - ts[i]), f = 1000 / median(gaps);
+        log(`${label}: canvas ${vis.cs.width}x${vis.cs.height}, ${f.toFixed(0)} frames/s (software drawing)`);
+        return f;
+    };
+    const small = await fps('small window');
+    vis.win.classList.add('max'); vis.resize(); await frames(3);
+    const big = await fps('full screen size');
+    vis.win.classList.remove('max'); vis.resize();
+    ok(small >= 30, `small window keeps up (${small.toFixed(0)} frames/s)`);
+    ok(big >= 8, `full-screen size still moves (${big.toFixed(0)} frames/s)`);
+    // contact sheet of the presets
+    const sheet = document.getElementById('sheet'), sg = sheet.getContext('2d');
+    sg.fillStyle = '#111'; sg.fillRect(0, 0, sheet.width, sheet.height);
+    vis.win.style.width = '420px'; vis.win.style.height = '300px'; vis.resize();
+    const names = Object.keys(S.PRESETS);
+    for (let i = 0; i < names.length; i++) {
+        st.preset(names[i]); st.setArt(null);
+        await frames(90);
+        const x = 8 + (i % 3) * 427, y = 8 + Math.floor(i / 3) * 276;
+        sg.drawImage(vis.cs, x, y, 420, 250);
+        sg.fillStyle = '#eee'; sg.font = 'bold 14px sans-serif'; sg.fillText(names[i], x + 4, y + 266);
+    }
+    st.preset('Winamp classic bars');
+    // the window itself, with its panel, in the free sixth place of the sheet
+    const r = sheet.getBoundingClientRect();
+    Object.assign(vis.win.style, { left: (r.left + 8 + 2 * 427) + 'px', top: (r.top + 8 + 276) + 'px', width: '420px', height: '268px' });
+    vis.resize(); await frames(60);
+    window.sheetDone = true;
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.join('; ')}` : 'PASS') + ` (${checks} checks) | ` + logs.join(' | ');
+})().catch(e => { document.getElementById('result').textContent = `FAIL error: ${e && e.stack || e}`; });
+</script>
+</body>
+</html>
