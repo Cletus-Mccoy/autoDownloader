@@ -430,3 +430,23 @@ def test_a_bass_swap_out_of_a_bassless_outro_comes_early_or_becomes_a_blend():
     assert t["technique"] != "bass_swap" or t["fx"] == {"swap_at": 0.25}
     plain = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
     assert plain["technique"] != "bass_swap" or plain.get("fx") == {"swap_at": 0.25}
+
+
+def test_bar_energy_lookup_follows_uneven_downbeats():
+    # an old analysis: from 20 s on the model marked a downbeat every half bar,
+    # so bar_energy[k] is NOT at mix_in + k bars. Time 60 s is in a loud part;
+    # a lookup by bar count would land on the breakdown values further on.
+    bar = 2.0
+    downs = [i * bar for i in range(10)] + [20 + i * bar / 2 for i in range(60)]
+    energy = [1.0] * len(downs)
+    k60 = downs.index(60.0)
+    for k in range(30, 40):                 # breakdown at 40-45 s (indexes 30-39)
+        energy[k] = 0.2
+    track = {"bar_seconds": bar, "mix_in": 0.0, "downbeats": downs, "bar_energy": energy}
+    assert rulebook.bar_index(track, 60.0) == k60
+    assert rulebook.bar_time(track, k60) == 60.0
+    assert planner._window_level(track, 60.0, 8) == 1.0          # loud: not a bassless outro
+    assert planner._window_level(track, 40.0, 8) < planner.BASSLESS
+    # without downbeats, or with a count that does not match, the bar grid is used
+    plain = {"bar_seconds": bar, "mix_in": 0.0, "bar_energy": energy}
+    assert rulebook.bar_index(plain, 60.0) == 30
