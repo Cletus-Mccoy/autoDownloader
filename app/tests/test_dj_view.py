@@ -23,12 +23,12 @@ def test_player_has_the_dj_view(client):
     assert 'id="dj-view"' in html                                          # the partial is included
     assert "Describe the evening or event" in html
     assert "dj:'Resident DJ'" in html                                      # page title, same name as the button
-    for name in ("dj_core.js", "dj_engine.js", "dj_scenes.js", "dj_visual.js", "dj_deckview.js", "dj_view.js"):
+    for name in ("dj_core.js", "dj_engine.js", "dj_stretch.js", "dj_tricks.js", "dj_scenes.js", "dj_visual.js", "dj_deckview.js", "dj_view.js"):
         assert f"/dj/assets/{name}" in html
 
 
 @pytest.mark.parametrize("name, marker", [
-    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_stretch.js", "root.DJStretch"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_deckview.js", "root.DJDeckView"), ("dj_view.js", "/api/dj/plan"),
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_stretch.js", "root.DJStretch"), ("dj_tricks.js", "root.DJTricks"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_deckview.js", "root.DJDeckView"), ("dj_view.js", "/api/dj/plan"),
 ])
 def test_dj_scripts_are_served(client, name, marker):
     resp = client.get(f"/dj/assets/{name}")
@@ -115,6 +115,18 @@ def test_dj_maths_in_a_browser(chrome):
     """Beat grids, alignment, tempo, phase lock, technique curves, and the
     curves rendered on an OfflineAudioContext (steps on the downbeat sample)."""
     result = _run_page(chrome, "dj_core_test.html", 60)
+    assert result.startswith("PASS"), result
+
+
+def test_dj_tricks_in_a_browser(chrome):
+    """Performance tricks (dj_tricks.js) on an OfflineAudioContext: every
+    scratch pattern's record position, speed (pitch follows it like vinyl)
+    and fader; loop rolls whose repeats sit on the beat grid and whose drop
+    lands on its exact sample with no clicks; vocal chops on the grid; the
+    acapella layer on the grid with its pitch kept; the sample finder; and
+    the plan entry point. About 10 seconds."""
+    result = _run_page(chrome, "dj_tricks_test.html", 120)
+    print(result.replace(" | ", "\n"))
     assert result.startswith("PASS"), result
 
 

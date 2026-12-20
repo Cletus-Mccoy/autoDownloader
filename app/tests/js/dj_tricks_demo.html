@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ tricks demo</title>
+<!-- Listening check for dj_tricks.js, not part of the app: renders every trick
+     on a real track (8 bars: 4 before the trick's downbeat, 4 after, the deck
+     playing through its insert) and lists them to play or download as WAV.
+     Pick a file, or open with ?src=<audio file url>&bpm=<bpm>&at=<a downbeat,
+     seconds>. tricks_demo_render.py runs it headless and writes the WAVs. -->
+<script src="../../templates/dj/dj_tricks.js"></script>
+<style>body { font: 14px sans-serif; margin: 2em; } td { padding: 2px 10px; } input { width: 7em; }</style>
+</head>
+<body>
+<p><input type="file" id="file" accept="audio/*" style="width:auto">
+   bpm <input id="bpm" value="120"> downbeat at (s) <input id="at" value="60">
+   <button id="go">Render all</button></p>
+<table id="list"></table>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const T = window.DJTricks, $ = id => document.getElementById(id);
+const q = new URLSearchParams(location.search);
+window.demo = [];
+
+/** The tricks of the demo: [name, perform name, params, starts on the downbeat (true) or lands on it]. */
+function catalogue(beat) {
+    const pats = ['baby', 'forward', 'chirp', 'transformer', 'tear', 'stab', 'flare', 'crab', 'release'];
+    return [
+        ...pats.map(p => [`scratch_${p}`, 'scratch', { beats: 4, pattern: p }, false]),
+        ['scratch_routine', 'scratch', { beats: 8, pattern: [['forward', 3], ['baby', 2], ['chirp', 1], ['transformer', 2]] }, false],
+        ['loop_roll_1bar', 'loop_roll', { bars: 1 }, false],
+        ['loop_roll_4bars', 'loop_roll', { bars: 4 }, false],
+        ['pitch_roll', 'pitch_roll', { bars: 2 }, false],
+        ['vocal_chop_stutter', 'vocal_chop', { pattern: 'stutter' }, false],
+        ['vocal_chop_wordloop', 'vocal_chop', { pattern: 'wordloop' }, true],
+        ['word_cut', 'word_cut', {}, true],
+        ['scratch_fill', 'scratch_fill', { beats: 4 }, true],
+        ['slicer_masher', 'slicer', { order: 'masher' }, true],
+        ['slicer_stutter', 'slicer', { order: 'stutter' }, true],
+        ['censor', 'censor', { beats: 1 }, true],
+        ['vinyl_start', 'vinyl_start', { beats: 1 }, true],
+        ['rewind', 'rewind', { beats: 2 }, true],
+        ['noise_riser', 'noise_riser', { beats: 16 }, false],
+        ['gater_16ths', 'gater', { beats: 8, step: 0.25 }, true],
+        ['bass_kill', 'bass_kill', { beats: 4 }, false],
+        ['filter_dip', 'filter_dip', { beats: 8 }, false],
+        ['flanger', 'flanger', { beats: 16, sweepBeats: 8 }, true],
+        ['echo_throw', 'echo_throw', { beats: 0.5, delayBeats: 0.75 }, true],
+        ['ping_pong', 'ping_pong', { beats: 0.5, delayBeats: 0.5 }, true],
+        ['ramp_delay', 'ramp_delay', { beats: 8 }, false],
+        ['acapella_8bars', 'acapella', { bars: 4 }, true],
+    ];
+}
+
+function wav(buf) {
+    const n = buf.length, ch = buf.numberOfChannels, out = new DataView(new ArrayBuffer(44 + n * ch * 2));
+    const str = (o, s) => [...s].forEach((c, i) => out.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); out.setUint32(4, 36 + n * ch * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    out.setUint32(16, 16, true); out.setUint16(20, 1, true); out.setUint16(22, ch, true); out.setUint32(24, buf.sampleRate, true);
+    out.setUint32(28, buf.sampleRate * ch * 2, true); out.setUint16(32, ch * 2, true); out.setUint16(34, 16, true); str(36, 'data'); out.setUint32(40, n * ch * 2, true);
+    const data = [...Array(ch).keys()].map(c => buf.getChannelData(c));
+    for (let k = 0, o = 44; k < n; k++) for (let c = 0; c < ch; c++, o += 2) out.setInt16(o, Math.max(-1, Math.min(1, data[c][k])) * 32767, true);
+    return out.buffer;
+}
+
+async function renderAll(track, bpm, at) {
+    const sr = track.sampleRate, beat = 60 / bpm, bar = 4 * beat, p0 = at - 4 * bar, len = 8 * bar;
+    const cat = catalogue(beat);
+    $('list').innerHTML = '';
+    for (const [label, name, params, starts] of cat) {
+        const ctx = new OfflineAudioContext(2, Math.round((len + 3) * sr), sr);
+        const ins = T.createInsert(ctx);
+        const node = ctx.createBufferSource(); node.buffer = track; node.connect(ins.input); node.start(0, Math.max(0, p0), len + 3);
+        // the deck's trim (-6 dB, as the engine stages a loud master) after the insert, so tricks are trimmed too
+        const trim = ctx.createGain(); trim.gain.value = 0.5;
+        ins.output.connect(trim).connect(ctx.destination);
+        const deck = { insert: ins, src: track, bpm, sourceTimeAt: t => p0 + t, contextTimeAt: f => f - p0 };
+        const p = { ...params };
+        let when = 4 * bar;
+        if (!starts) {           // lands on the downbeat
+            if (name === 'loop_roll' || name === 'pitch_roll') { p.drop = 4 * bar; when = 4 * bar - p.bars * bar; }
+            else if (name === 'noise_riser') { p.drop = 4 * bar; when = 4 * bar - p.beats * beat; }
+            else when = 4 * bar - (p.beats || (name === 'vocal_chop' ? 2 : 4)) * beat;
+        }
+        if (name === 'scratch') p.find = [at, at + 8 * beat];     // the next stab after the downbeat, scratched over the bars before it
+        if (name === 'vocal_chop' || name === 'acapella') {
+            const f = T.findScratchSample(track, at, at + 8 * beat);
+            p.hook = f ? { start: f.cue, end: f.cue + (name === 'acapella' ? 4 * beat : 2 * beat), bpm } : { start: at, end: at + 4 * beat, bpm };
+        }
+        let h = null, err = '';
+        try { h = T.perform(ctx, name, deck, when, p); } catch (e) { err = e.message; }
+        const buf = await ctx.startRendering();
+        const blob = new Blob([wav(buf)], { type: 'audio/wav' }), url = URL.createObjectURL(blob);
+        const row = document.createElement('tr');
+        row.innerHTML = `<td>${label}</td><td>${h ? `${(h.start - p0 + p0).toFixed(2)}-${h.end.toFixed(2)} s` : 'skipped ' + err}</td>
+            <td><audio controls src="${url}"></audio></td><td><a download="${label}.wav" href="${url}">wav</a></td>`;
+        $('list').appendChild(row);
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        window.demo.push({ label, ok: !!h, wav: btoa(bin) });
+    }
+    $('result').textContent = `PASS demo ${window.demo.filter(d => d.ok).length}/${cat.length} rendered`;
+}
+
+function loadUrl(url) {
+    return new Promise((res, rej) => {
+        const x = new XMLHttpRequest();
+        x.open('GET', url); x.responseType = 'arraybuffer';
+        x.onload = () => (x.response ? res(x.response) : rej(new Error('empty')));
+        x.onerror = () => rej(new Error('cannot read ' + url));
+        x.send();
+    });
+}
+async function decode(ab) { return new OfflineAudioContext(2, 1, 44100).decodeAudioData(ab); }
+
+$('go').onclick = async () => {
+    const f = $('file').files[0];
+    if (!f) return;
+    renderAll(await decode(await f.arrayBuffer()), +$('bpm').value, +$('at').value);
+};
+if (q.get('src')) {
+    $('bpm').value = q.get('bpm') || 120; $('at').value = q.get('at') || 60;
+    loadUrl(q.get('src')).then(decode).then(b => renderAll(b, +$('bpm').value, +$('at').value))
+        .catch(e => { $('result').textContent = 'FAIL ' + e.message; });
+} else $('result').textContent = 'IDLE pick a file';
+</script>
+</body>
+</html>

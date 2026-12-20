@@ -48,10 +48,10 @@ import sys
 import time
 import uuid
 
-from . import accents
 from . import critic
 from . import occasions
 from . import rulebook
+from . import tricks as dj_tricks
 from .analysis import camelot_compatible
 
 DEFAULT_MINUTES = 60
@@ -2312,8 +2312,12 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
                     "(a shorter set rather than music nobody asked for)")
             event.setdefault("notes", []).append(note)
             last["reasons"].append(note)
-    # the tricks a DJ plays while a track runs (accents.py): a budget per hour, spaced
-    accents.plan_accents(event, tracks, by_id, random.Random(seed), phase_at)
+    # performance tricks (tricks.py), one step: in-track ones from a budget per hour per
+    # style (track["tricks"]) and one per transition at most (transition["tricks"]), one
+    # spacing; their own random stream, so the set itself stays the same
+    hooks, vocals = dj_tricks.load_hooks(store_path)
+    dj_tricks.place_tricks(event, sequence, tracks, random.Random(f"tricks-{seed}") if seed is not None else random.Random(),
+                           hooks, vocals, phase_at=phase_at)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
     return {"plan_id": plan_id, "event": event, "tracks": tracks}
 

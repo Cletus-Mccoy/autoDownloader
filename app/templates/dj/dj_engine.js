@@ -1983,8 +1983,14 @@ class DJEngine {
      * incoming deck's downbeat one bar earlier, recorded while it pre-rolled. */
     fxScratch(fx, at) {
         const ctx = this.ctx, sr = ctx.sampleRate, d = fx.inn, tw = this.tw, spec = fx.spec;
-        const pattern = fx.pattern = C.scratchPattern(fx.beatWall, spec.beats);
-        const reach = 0.25;                               // seconds of audio after the cue a stroke may reach (1.3 x 0.16 s + the reader's taps)
+        // the planner's pattern through DJTricks when it is loaded, else the built-in one
+        const T = typeof DJTricks !== 'undefined' ? DJTricks : null;
+        const usePattern = !!(T && spec.pattern);
+        const pattern = fx.pattern = usePattern
+            ? T.scratchPattern(spec.pattern, fx.beatWall, spec.beats, { sampleLen: spec.sampleLen || undefined })
+            : C.scratchPattern(fx.beatWall, spec.beats);
+        // seconds of audio after the cue a stroke may reach (DJTricks: up to 0.5 s, + the reader's taps)
+        const reach = usePattern ? 0.6 : 0.25;
         let L, R, cue;
         const dec = d.scratchSrc;
         const ci = dec && dec.entry === d.entry ? Math.round((tw.endIn - dec.offset) * sr) : -1;
@@ -1998,7 +2004,10 @@ class DJEngine {
             L = raw.l; R = raw.r; cue = pad; fx.source = 'ring';
         }
         cue += fx.snap = onsetSnap(L, R, cue, Math.round(0.02 * sr));
-        const audio = C.renderScratch(L, R, sr, cue, pattern);
+        const audio = usePattern
+            ? (r => ({ L: r.channels[0], R: r.channels[1] }))(T.renderScratch({ channels: [L, R], sampleRate: sr }, cue / sr, pattern, sr, fx.t0))
+            : C.renderScratch(L, R, sr, cue, pattern);
+        fx.patternSource = usePattern ? 'planner' : 'built-in';
         const buf = ctx.createBuffer(2, audio.L.length, sr);
         buf.getChannelData(0).set(audio.L); buf.getChannelData(1).set(audio.R);
         const node = ctx.createBufferSource(), gain = ctx.createGain();

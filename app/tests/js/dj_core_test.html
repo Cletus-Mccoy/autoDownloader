@@ -483,7 +483,11 @@ function lockChecks(name, r) {
     const et2 = C.techniqueCurves('echo_throw', 1, 128, { delay_beats: 9, feedback: 2, junk: 1 }).fx;
     ok(et2.delayBeats === 2 && et2.feedback === 0.8, 'echo throw settings kept in safe ranges');
     ok(C.techniqueCurves('brake', 1, 128).fx.beats === 2 && C.techniqueCurves('spinback', 1, 128).fx.beats === 1, 'brake 2 beats, spinback 1 beat by default');
-    ok(C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 1 }).fx.beats === 1 && C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 7 }).fx.beats === 2, 'scratch: 1 or 2 beats');
+    ok(C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 1 }).fx.beats === 1 && C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 7 }).fx.beats === 4
+       && C.techniqueCurves('scratch_in', 2, 100, { scratch_beats: 8 }).fx.beats === 8 && C.techniqueCurves('scratch_in', 2, 100, { beats: 2 }).fx.beats === 2,
+       'scratch: 1, 2, 4 or 8 beats, never longer than the transition');
+    ok(JSON.stringify(C.techniqueCurves('scratch_in', 1, 100, { pattern: [['baby', 2], ['chirp', 2]] }).fx.pattern) === '[["baby",2],["chirp",2]]'
+       && C.techniqueCurves('scratch_in', 1, 100, { pattern: 'transformer' }).fx.pattern === 'transformer', 'scratch: the planner pattern reaches the engine');
     const sc = C.techniqueCurves('scratch_in', 2, 100);
     near(v(sc, 'out', 'low', 1.49), 0, 1e-9, 'scratch: outgoing bass until the scratch');
     near(v(sc, 'out', 'low', 1.5), C.KILL_DB, 1e-9, 'scratch: outgoing bass out under the scratch');

@@ -48,8 +48,13 @@ def stats(text, library, store, seeds):
         tracks_total += len(tracks)
         for t in tracks:
             verdict["seconds"] += max(0.0, t["mix_out"] - t["play_from"])
-            for a in t.get("accents") or []:
+            for a in t.get("tricks") or []:                      # in-track tricks
                 verdict["accents"][a["name"]] += 1
+            for a in (t.get("transition") or {}).get("tricks") or []:   # transition tricks
+                verdict["accents"]["mix:" + a["name"]] += 1
+            fx = (t.get("transition") or {}).get("fx") or {}
+            if (t.get("transition") or {}).get("technique") == "scratch_in" and fx.get("pattern"):
+                verdict["accents"]["mix:scratch_in"] += 1
         full += sum(1 for t in tracks if rulebook.play_rule(rulebook.track_style(t["playlist"], t["bpm"])) == "full")
         for a, b in zip(tracks, tracks[1:]):
             tr = a["transition"]
@@ -109,9 +114,13 @@ def main(argv=None):
                   f"intro layers {verdict['intro_layer'] / n:.0%}")
             print("   critic notes: " + ", ".join(f"{k} {v}" for k, v in verdict["notes"].most_common(6)))
             hours = max(1e-6, verdict["seconds"] / 3600)
-            print("   accents per hour: " + (", ".join(f"{k} {v / hours:.1f}" for k, v in
+            print("   tricks per hour (mix: = in a transition): " + (", ".join(f"{k} {v / hours:.1f}" for k, v in
                                                    verdict["accents"].most_common()) or "none")
                   + f"; tracks per hour {played / hours:.1f}")
+            mix = sum(v for k, v in verdict["accents"].items() if k.startswith("mix:"))
+            inside = sum(verdict["accents"].values()) - mix
+            print(f"   tricks per hour: in a track {inside / hours:.1f}, on a transition {mix / hours:.1f}, "
+                  f"all {(inside + mix) / hours:.1f}")
             for key in ("sum", "faults", "bad"):
                 grand[key] += verdict[key]
             total.update(techniques)
