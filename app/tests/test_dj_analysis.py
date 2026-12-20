@@ -157,6 +157,42 @@ def test_build_grid_repairs_and_regularises_a_messy_grid():
     assert grid["downbeat_confidence"] > 0.8
 
 
+def _clicks(times, sr=44100, duration=None):
+    duration = duration or float(max(times)) + 1.0
+    audio = np.zeros(int(sr * duration))
+    for t in times:
+        i = int(round(t * sr))
+        audio[i:i + 300] += np.exp(-np.arange(min(300, len(audio) - i)) / 60.0)
+    return audio
+
+
+@pytest.mark.parametrize("offset_ms", [-25, -12, 0, 9, 17, 28])
+def test_refine_beats_finds_a_known_offset(offset_ms):
+    grid = _beats(128)                                  # the model's 20 ms-frame beats
+    onsets = analysis.onset_envelope(_clicks(grid + offset_ms / 1000.0))
+    refined = analysis.refine_beats(grid, onsets)
+    assert np.abs(refined - (grid + offset_ms / 1000.0)).max() < 0.002
+    framed = analysis.refine_beats(np.round(grid * 50) / 50, onsets)       # the 20 ms frame jitter stays per beat
+    assert abs(np.mean(framed - grid) * 1000 - offset_ms) <= 2
+
+
+def test_refine_beats_follows_a_slow_drift_and_leaves_no_onsets_alone():
+    grid = _beats(256)
+    drift = np.linspace(-0.015, 0.02, len(grid))          # the real onsets drift 35 ms over the track
+    refined = analysis.refine_beats(grid, analysis.onset_envelope(_clicks(grid + drift)))
+    assert np.abs(refined - (grid + drift)).max() < 0.008
+    quiet = analysis.refine_beats(grid, (1000.0, np.zeros(int(grid[-1] * 1000) + 100)))
+    assert np.allclose(quiet, grid)
+
+
+def test_build_grid_stores_refined_beats_and_downbeats():
+    beats, downbeats, energy = _track(phase=0, n_bars=64, intro=8, outro=8)
+    onsets = analysis.onset_envelope(_clicks(beats + 0.018))
+    grid = build_grid(beats, downbeats, energy, float(beats[-1] + 0.5), onsets=onsets)
+    assert np.abs(np.array(grid["beats"]) - (beats + 0.018)).max() < 0.004
+    assert grid["downbeats"][0] == pytest.approx(beats[0] + 0.018, abs=0.004)
+
+
 def test_phrase_offset_follows_the_8_bar_changes():
     for offset in (0, 3, 5):
         levels = np.array([1.0 + 0.5 * (((b - offset) // 8) % 2) for b in range(64)])
@@ -315,7 +351,7 @@ def test_essentia_analysis_of_a_synthetic_track():
     assert result["bpm"] == pytest.approx(120, abs=0.1)
     assert result["camelot"] in ("8A", "8B")      # A minor, or its relative C major
     assert result["bar_seconds"] == pytest.approx(2.0, abs=0.01)
-    assert result["downbeats"][0] == 0.5
+    assert result["downbeats"][0] == pytest.approx(0.5, abs=0.005)    # on the measured onset (the kick attack)
     assert result["intro_end"] in result["phrases"]              # sections sit on phrase starts
     assert result["mix_out"] > result["mix_in"]
     assert result["version"] == analysis.ANALYSIS_VERSION
@@ -330,7 +366,7 @@ def test_essentia_bar_one_from_the_bass_when_the_model_gives_no_downbeats():
         return grid[grid >= 0], np.array([])
 
     result = analysis.analyze_signal(_synth_track(), tracker, 44100)
-    assert result["downbeats"][0] == 0.5 and result["bar_seconds"] == pytest.approx(2.0, abs=0.01)
+    assert result["downbeats"][0] == pytest.approx(0.5, abs=0.005) and result["bar_seconds"] == pytest.approx(2.0, abs=0.01)
 
 
 def test_low_band_lifts_vote_when_given():

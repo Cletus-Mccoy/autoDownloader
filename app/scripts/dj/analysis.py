@@ -18,7 +18,8 @@ tracks whose grid is irregular (meter changes, breaks without drums).
 import numpy as np
 
 ANALYSIS_VERSION = 2           # bump when results change, so the nightly step redoes them
-                               # 2: beats repaired like the player does, regular 4/4 downbeats
+                               # 2: beats repaired like the player does, regular 4/4 downbeats,
+                               #    beats placed below the 20 ms frame (refine_beats)
 SAMPLE_RATE = 44100
 BEATS_PER_BAR = 4
 BARS_PER_PHRASE = 8
@@ -291,6 +292,63 @@ def regular_downbeat_indices(beats, downbeats, beat_energy=None):
     return np.array(idx, dtype=int), float(trust)
 
 
+# ── sub-frame beat phase ────────────────────────────────────────────────
+# Beat This works in 20 ms frames; the audit measured analysed beats up to 35 ms
+# off the real onsets. Per 8-bar window the grid is shifted by the offset that
+# best fits the onset strength at the beats, smoothed across windows.
+ONSET_RATE = 1000.0     # onset envelope samples per second (1 ms steps)
+REFINE_MS = 30          # search +-30 ms
+REFINE_WINDOW = 32      # beats per window (8 bars)
+REFINE_GAIN = 1.15      # the best offset must beat no shift by this much, else no shift
+
+
+def onset_envelope(audio, sample_rate=SAMPLE_RATE, rate=ONSET_RATE):
+    """(rate, envelope): the positive change of the signal's level at 1 ms steps,
+    where a kick or snare starts. Feed it the low band for kick onsets."""
+    x = np.abs(np.asarray(audio, dtype=np.float64))
+    step = max(1, int(round(sample_rate / rate)))
+    usable = len(x) // step * step
+    if usable < 2 * step:
+        return rate, np.zeros(0)
+    level = x[:usable].reshape(-1, step).mean(axis=1)
+    # no smoothing: a centred one would move every onset a few ms early
+    env = np.maximum(0.0, np.diff(level, prepend=level[0]))
+    return sample_rate / step, env
+
+
+def refine_beats(beats, onsets):
+    """Beats moved by the per-window offset (+-REFINE_MS) that puts the most onset
+    strength on them; offsets median-smoothed over three windows and blended
+    linearly between window centres. onsets: (rate, envelope)."""
+    beats = np.asarray(beats, dtype=float)
+    rate, env = onsets
+    if len(beats) < 8 or len(env) == 0:
+        return beats
+    # a symmetric blur (no bias) so beats with frame jitter still count near their onset
+    k = np.arange(-12, 13)
+    kernel = np.exp(-0.5 * (k / 4.0) ** 2)
+    env = np.convolve(env, kernel / kernel.sum(), mode="same")
+    offsets = np.arange(-REFINE_MS, REFINE_MS + 1) / 1000.0
+    windows = range(0, len(beats), REFINE_WINDOW)
+    found, centres = [], []
+    for w in windows:
+        part = beats[w:w + REFINE_WINDOW]
+        idx = np.floor((part[:, None] + offsets[None, :]) * rate + 1e-9).astype(int)   # the bin the time falls in
+        valid = (idx >= 0) & (idx < len(env))
+        score = np.where(valid, env[np.clip(idx, 0, len(env) - 1)], 0.0).sum(axis=0)
+        zero = score[REFINE_MS]
+        best = int(score.argmax())
+        found.append(offsets[best] if score[best] > REFINE_GAIN * zero + 1e-12 else 0.0)
+        centres.append(float(part.mean()))
+    found = np.array(found)
+    if len(found) >= 3:
+        padded = np.concatenate([found[:1], found, found[-1:]])
+        found = np.median(np.stack([padded[:-2], padded[1:-1], padded[2:]]), axis=0)
+    shift = np.interp(beats, centres, found) if len(found) > 1 else np.full(len(beats), found[0])
+    out = beats + shift
+    return np.maximum.accumulate(out)          # never out of order
+
+
 def pick_phrase_offset(bar_energy):
     """Which bar (0..7) the 8-bar phrase grid starts on: (offset, confidence 0..1)."""
     bar_energy = np.asarray(bar_energy, dtype=float)
@@ -331,13 +389,14 @@ def sections(bar_energy, phrase_bars):
     return intro_end, outro_start
 
 
-def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=None):
+def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=None, onsets=None):
     """Everything on top of the beat grid. Pure numpy, no audio.
 
     beats / downbeats: times in seconds from the tracker. beat_energy: mean
     energy from each beat to the next. frames: (times, rms) of the signal, to
     measure the energy of beats the repair puts back. low_frames: (times, rms)
-    of the low band (kick and bass): its lifts vote for bar one.
+    of the low band (kick and bass): its lifts vote for bar one. onsets: (rate,
+    envelope) from onset_envelope, to place the beats below the 20 ms frame.
 
     The beats are repaired as the player repairs them (repair_beats); 4/4 music
     then gets a downbeat on every 4th beat (regular_downbeat_indices), and
@@ -356,6 +415,8 @@ def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=
     if low_frames is not None and len(low_frames[0]):
         evidence = per_beat_energy(beats, low_frames[0], low_frames[1], duration)
     idx, regular = regular_downbeat_indices(beats, downbeats, evidence)
+    if onsets is not None:
+        beats = refine_beats(beats, onsets)
     downbeats = beats[idx] if len(idx) else np.array([])
     ends = np.append(idx[1:], min(len(beats), idx[-1] + BEATS_PER_BAR)) if len(idx) else []
     bar_energy = np.array([beat_energy[a:b].mean() if b > a else 0.0 for a, b in zip(idx, ends)])
@@ -450,7 +511,8 @@ def analyze_signal(audio, tracker, sample_rate=SAMPLE_RATE):
     times, rms = frame_rms(audio, sample_rate)
     low = es.LowPass(cutoffFrequency=LOW_BAND_HZ, sampleRate=sample_rate)(audio)
     grid = build_grid(beats, downbeats, per_beat_energy(beats, times, rms, duration), duration,
-                      frames=(times, rms), low_frames=frame_rms(low, sample_rate))
+                      frames=(times, rms), low_frames=frame_rms(low, sample_rate),
+                      onsets=onset_envelope(audio, sample_rate))       # full band: no filter delay
     loud_rms = float(np.percentile(rms, 90)) if len(rms) else 0.0
     return {
         "version": ANALYSIS_VERSION,
