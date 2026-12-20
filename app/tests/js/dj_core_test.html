@@ -366,7 +366,11 @@ function lockChecks(name, r) {
 
     const fi = C.techniqueCurves('filter', 16, 120);
     near(v(fi, 'out', 'hp', 0), C.HP_OFF, 1e-9, 'filter: highpass open at the start');
-    near(v(fi, 'out', 'hp', 8), Math.sqrt(C.HP_OFF * 1200), 1e-6, 'filter: exponential sweep');
+    near(v(fi, 'out', 'hp', 4), Math.sqrt(C.HP_OFF * 300), 1e-6, 'filter: exponential sweep');
+    near(v(fi, 'out', 'hp', 8), 300, 1e-6, 'filter: highpass past the bass on the middle downbeat');
+    near(v(fi, 'out', 'hp', 16), 1500, 1e-6, 'filter: highpass at the top at the end');
+    near(v(fi, 'in', 'low', 7.99), C.KILL_DB, 1e-9, 'filter: incoming bass held back in the first half');
+    near(v(fi, 'in', 'low', 8), 0, 1e-9, 'filter: incoming bass in on the middle downbeat');
     near(v(fi, 'in', 'lp', 16), C.LP_OFF, 1e-9, 'filter: lowpass fully open at the end');
     near(v(fi, 'out', 'fader', 12), 1, 1e-9, 'filter: outgoing holds until the last quarter');
 
@@ -442,12 +446,14 @@ async function offlineTests() {
     near(inLow(7.995), K, 1e-3, 'rendered: incoming lows still killed 10 ms before the swap');
     near(inLow(8), 0, 1e-3, 'rendered: incoming lows in on the swap downbeat sample');
     near(outFader(4), 1, 1e-3, 'rendered: outgoing fader full in the first half');
-    near(outFader(12), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power at 3/4');
+    near(outFader(12), 1, 1e-3, 'rendered: outgoing fader holds until the last quarter');
+    near(outFader(14), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power over the last quarter');
     near(outFader(16), 0, 1e-3, 'rendered: outgoing gone at the end');
     near(inFader(0), 0, 1e-3, 'rendered: blend starts silent');
     ok(inFader(3) > 0.6 && inFader(3) < 0.75, `rendered: blend rising (${inFader(3).toFixed(3)})`);
-    near(hp(4), Math.sqrt(C.HP_OFF * 1200), 2, 'rendered: highpass sweep is exponential');
-    near(hp(8), 1200, 1, 'rendered: highpass at the top at the end');
+    near(hp(2), Math.sqrt(C.HP_OFF * 300), 2, 'rendered: highpass sweep is exponential');
+    near(hp(4), 300, 1, 'rendered: highpass past the bass on the middle downbeat');
+    near(hp(8), 1500, 1, 'rendered: highpass at the top at the end');
     ok(echo(3.99) > 0.8, 'rendered: echo send open before the cut');
     near(echo(4), 0, 1e-3, 'rendered: echo send closed on the cut sample');
     near(cut(-0.01), 0, 1e-3, 'rendered: cut silent before the downbeat');
