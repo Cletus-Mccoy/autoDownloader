@@ -21,7 +21,11 @@ const LOOP_BASE = { loop_blend: 'blend', loop_bass: 'bass_swap' };
  * scratched in, and the incoming track drops on the next downbeat. Like a
  * cut they need no shared grid. */
 const FX_TECHNIQUES = ['spinback', 'brake', 'echo_throw', 'scratch_in', 'reverb_wash'];
-const TECHNIQUES = ['blend', 'bass_swap', 'filter', 'echo_out', 'cut', 'loop_blend', 'loop_bass', 'chop'].concat(FX_TECHNIQUES);
+/** segue: full songs (classical, jazz, rock, ballads, live): the outgoing plays
+ * to its natural end, the incoming follows after a gap (bars 0) or over a
+ * crossfade in seconds; no beat grid, no tempo lock, both at their own speed. */
+const TECHNIQUES = ['blend', 'bass_swap', 'filter', 'echo_out', 'cut', 'loop_blend', 'loop_bass', 'chop', 'segue'].concat(FX_TECHNIQUES);
+const SEGUE_GAP = 1.5;         // seconds of silence between two songs (bars 0)
 const isFx = technique => FX_TECHNIQUES.indexOf(technique) >= 0;
 const KILL_DB = -26;           // a "killed" EQ band: low enough to vanish under the other deck
 const HP_OFF = 10;             // highpass this low lets everything through
@@ -319,6 +323,7 @@ function repairTransition(planned, aBpm, bBpm) {
     // a technique this engine does not know (a newer planner) plays as a cut
     if (TECHNIQUES.indexOf(p.technique) < 0) return Object.assign({}, p, { technique: 'cut', bars: 1, tempo: fits(p.tempo) ? p.tempo : bBpm });
     if (p.technique === 'cut') return Object.assign({}, p, { tempo: fits(p.tempo) ? p.tempo : bBpm });
+    if (p.technique === 'segue') return Object.assign({}, p, { bars: clamp(Math.round(p.bars) || 0, 0, 32), tempo: bBpm });
     if (isFx(p.technique)) return Object.assign({}, p, { bars: clamp(Math.round(p.bars) || 1, 1, 8), tempo: fits(p.tempo) ? p.tempo : bBpm });
     for (const tempo of [p.tempo, aBpm, bBpm, (aBpm + bBpm) / 2]) {
         if (tempo && fits(tempo)) return Object.assign({}, p, { tempo });
@@ -331,6 +336,8 @@ function skipTransition(planned) {
     const p = Object.assign({ bars: 8, technique: 'blend' }, planned || {});
     // a loop needs its bars recorded at a steady tempo before the mix: a skip has no time for that
     const technique = LOOP_BASE[p.technique] || p.technique;
+    // a skipped song does not play to its end: a short crossfade from where it is
+    if (technique === 'segue') return Object.assign({}, p, { technique, bars: 1, fx: Object.assign({}, p.fx, { overlap_seconds: 3 }) });
     // an FX needs one bar or two: a skip keeps it short
     const bars = technique === 'cut' ? 1 : isFx(technique) ? clamp(Math.round(p.bars) || 1, 1, 2) : clamp(Math.round(p.bars), 4, 8);
     return Object.assign({}, p, { technique, bars });
@@ -408,6 +415,7 @@ class PosTracker {
 function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
     const o = opts || {};
     const tr = repairTransition(o.transition || outTrack.transition, outGrid.bpm, inGrid.bpm);
+    if (tr.technique === 'segue') return segueWindow(outTrack, outGrid, inTrack, tr, o);
     const bars = Math.max(1, Math.round(tr.bars));
     const rateOut = clampRate(tr.tempo / outGrid.bpm);
     const rateIn = clampRate(tr.tempo / inGrid.bpm);
@@ -461,6 +469,38 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
         /** Outgoing track position `beats` beats into the transition (FX timing). */
         posAtBeat: beats => posAtPhase(outGrid.beats, outPh0 + beats),
     };
+}
+
+/** The window of a segue, in seconds of each track (no shared grid): the
+ * outgoing's natural ending starts at mix_out (not snapped to a bar), the
+ * incoming starts at its play_from (often its first sound). bars > 0: an
+ * equal-power crossfade of fx.overlap_seconds, else `bars` bars of the
+ * outgoing at its own tempo, starting at mix_out. bars 0: the incoming starts
+ * fx.gap_seconds after the outgoing has gone silent or ended. Both decks at
+ * their own speed (rate 1), no knob curves, no lock. */
+function segueWindow(outTrack, outGrid, inTrack, tr, o) {
+    const f = tr.fx || {}, bars = tr.bars;
+    const overlap = bars > 0 ? clamp(Number.isFinite(+f.overlap_seconds) && f.overlap_seconds !== null ? +f.overlap_seconds : bars * outGrid.barSeconds, 0.5, 60) : 0;
+    const gap = clamp(Number.isFinite(+f.gap_seconds) && f.gap_seconds !== null ? +f.gap_seconds : SEGUE_GAP, 0, 10);
+    const startOut = clamp(o.startOut != null ? o.startOut : (outTrack.mix_out != null ? outTrack.mix_out : outGrid.duration), 0, outGrid.duration);
+    const startIn = Math.max(0, o.startIn != null ? o.startIn : (inTrack.play_from || 0));
+    const curves = techniqueCurves('segue', 1, tr.tempo);
+    return {
+        technique: 'segue', bars, tempo: tr.tempo, rateOut: 1, rateIn: 1, transition: tr, overlap, gap,
+        startOut, endOut: bars > 0 ? Math.min(outGrid.duration, startOut + overlap) : outGrid.duration, startIn, endIn: startIn + overlap,
+        glideStart: barsFrom(outGrid.downbeats, startOut, -4), glideEnd: startOut, loop: null,
+        points: [], curves, firstAudibleBar: 0, durationWall: Math.max(overlap, 0.001),
+        targetIn: () => startIn, baseIn: () => 1, barAt: pos => (pos - startOut) / outGrid.barSeconds,
+        posAtBeat: beats => startOut + beats * outGrid.barSeconds / BEATS_PER_BAR,
+    };
+}
+
+/** Equal-power crossfade gains over `n` points: [outgoing, incoming]. */
+function segueCurves(n) {
+    const out = new Float32Array(n), inn = new Float32Array(n);
+    for (let k = 0; k < n; k++) { const x = k / (n - 1) * Math.PI / 2; out[k] = Math.cos(x); inn[k] = Math.sin(x); }
+    out[n - 1] = 0; inn[0] = 0;
+    return { out, in: inn };
 }
 
 // ── techniques: what every knob does per bar ─────────────────────────────
@@ -611,6 +651,8 @@ function techniqueCurves(technique, bars, tempo, fx) {
         out.fader = outF; inn.fader = inF;
         break;
     }
+    case 'segue':           // no knob curves: the engine fades in seconds (segueCurves), not on bars
+        break;
     case 'loop_blend':      // the blend, over a loop of the outgoing groove (the engine adds the loop)
     case 'blend':
     default:
@@ -868,8 +910,10 @@ const setLength = tracks => Math.max(1, ...tracks.map(t => (t.set_time || 0) + M
 
 const TECHNIQUE_NAMES = { blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut',
                          loop_blend: 'blend over a loop', loop_bass: 'bass loop', chop: 'chop',
-                         spinback: 'spinback', brake: 'brake stop', echo_throw: 'echo throw', scratch_in: 'scratch in', reverb_wash: 'reverb wash' };
-const describeTransition = tr => tr ? `${tr.bars} bar${tr.bars === 1 ? '' : 's'} · ${TECHNIQUE_NAMES[tr.technique] || tr.technique}${tr.tempo ? ' · ' + Math.round(tr.tempo) + ' bpm' : ''}` : '';
+                         segue: 'segue', spinback: 'spinback', brake: 'brake stop', echo_throw: 'echo throw', scratch_in: 'scratch in', reverb_wash: 'reverb wash' };
+const describeTransition = tr => !tr ? '' : tr.technique === 'segue'
+    ? `${TECHNIQUE_NAMES.segue}${tr.bars > 0 ? ` · ${tr.bars} bar${tr.bars === 1 ? '' : 's'} crossfade` : ' · gap'}`     // full songs: no beat grid, no shared tempo
+    : tr ? `${tr.bars} bar${tr.bars === 1 ? '' : 's'} · ${TECHNIQUE_NAMES[tr.technique] || tr.technique}${tr.tempo ? ' · ' + Math.round(tr.tempo) + ' bpm' : ''}` : '';
 
 /** One event for POST /api/dj/events (only the fields the contract names). */
 function eventPayload(planId, type, fields, nowMs) {
@@ -890,6 +934,6 @@ root.DJCore = {
     firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
     FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
-    scratchPattern, scratchAt, renderScratch, reverbImpulse,
+    scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, SEGUE_GAP,
 };
 })(typeof window !== 'undefined' ? window : globalThis);

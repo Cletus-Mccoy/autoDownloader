@@ -395,6 +395,41 @@ function lockChecks(name, r) {
     ok(ev0.every(e => e.type === 'set'), 'first point sets every knob');
 })();
 
+// ── segue: full songs, no beat grid ──────────────────────────────────────
+(() => {
+    ok(C.TECHNIQUES.indexOf('segue') >= 0 && C.TECHNIQUE_NAMES.segue && C.describeTransition({ bars: 0, technique: 'segue', tempo: 90 }).indexOf(C.TECHNIQUE_NAMES.segue) >= 0, 'segue: known, has a name');
+    const r0 = C.repairTransition({ bars: 0, technique: 'segue', tempo: 70 }, 70, 140);
+    ok(r0.technique === 'segue' && r0.bars === 0, `segue: bars 0 stays a gap (${JSON.stringify(r0)})`);
+    ok(C.repairTransition({ bars: 99, technique: 'segue', tempo: 70 }, 70, 140).bars === 32, 'segue: at most 32 bars');
+    ok(C.repairTransition({ bars: 4, technique: 'segue', tempo: 70 }, 70, 172).technique === 'segue', 'segue: no shared tempo needed');
+    const sk = C.skipTransition({ bars: 0, technique: 'segue', fx: { gap_seconds: 2 } });
+    ok(sk.technique === 'segue' && sk.bars === 1 && sk.fx.overlap_seconds === 3 && sk.fx.gap_seconds === 2, `segue: a skip is a 3 s crossfade (${JSON.stringify(sk)})`);
+    const A = grid(96, 0.4, 400), B = grid(72, 1.2, 300);       // A: 250.4 s long
+    const outT = { track_id: 1, mix_out: 231.37, transition: { technique: 'segue', bars: 0, tempo: 72 } }, inT = { track_id: 2, play_from: 0.77 };
+    const g = C.transitionWindow(outT, A, inT, B);
+    ok(g.technique === 'segue' && g.rateOut === 1 && g.rateIn === 1 && g.points.length === 0 && !g.loop, 'segue gap: no grid points, both at rate 1');
+    near(g.startOut, 231.37, 1e-9, 'segue gap: starts at mix_out as planned (not snapped to a downbeat)');
+    near(g.startIn, 0.77, 1e-9, 'segue gap: incoming from play_from (not snapped)');
+    near(g.gap, C.SEGUE_GAP, 1e-9, 'segue gap: default gap');
+    near(g.overlap, 0, 1e-9, 'segue gap: no overlap');
+    near(g.endOut, A.duration, 1e-9, 'segue gap: the outgoing plays to its end');
+    const x = C.transitionWindow(Object.assign({}, outT, { transition: { technique: 'segue', bars: 4, tempo: 72 } }), A, inT, B);
+    near(x.overlap, 4 * A.barSeconds, 1e-9, 'segue crossfade: overlap = bars of the outgoing');
+    near(x.endOut, 231.37 + 4 * A.barSeconds, 1e-9, 'segue crossfade: ends overlap seconds after mix_out');
+    const y = C.transitionWindow(Object.assign({}, outT, { transition: { technique: 'segue', bars: 2, tempo: 72, fx: { overlap_seconds: 6, gap_seconds: 0.5 } } }), A, inT, B);
+    near(y.overlap, 6, 1e-9, 'segue: fx.overlap_seconds wins');
+    near(y.gap, 0.5, 1e-9, 'segue: fx.gap_seconds');
+    const late = C.transitionWindow(Object.assign({}, outT, { mix_out: 999 }), A, inT, B);
+    near(late.startOut, A.duration, 1e-9, 'segue: mix_out past the end = the end');
+    const sc = C.segueCurves(101);
+    let worst = 0;
+    for (let i = 0; i < 101; i++) worst = Math.max(worst, Math.abs(sc.out[i] ** 2 + sc.in[i] ** 2 - 1));
+    ok(sc.out[0] === 1 && sc.in[0] === 0 && Math.abs(sc.out[100]) < 1e-12 && Math.abs(sc.in[100] - 1) < 1e-12, 'segue curves: from out to in');
+    near(worst, 0, 1e-6, 'segue curves: equal power all through');
+    const c = C.techniqueCurves('segue', 1, 90);
+    ok(!c.fx && ['low', 'mid', 'high', 'hp', 'lp', 'echo'].every(p => c.in[p].length === 0 && c.out[p].length === 0), 'segue: no EQ, filter or echo moves');
+})();
+
 // ── FX techniques: registry, curves, timing ──────────────────────────────
 (() => {
     const v = (c, deck, p, bar) => C.valueAt(c[deck][p], bar, C.DEFAULTS[p]);
