@@ -541,8 +541,13 @@ function fxSpec(technique, B, tempo, fx) {
                  tailBeats: num(f.tail_beats, 3, 2, 4), wet: num(f.wet, 0.8, 0.2, 1) };
     }
     case 'scratch_in': {
-        const beats = num(f.scratch_beats, 2, 1, 2) >= 1.5 ? 2 : 1;
-        return { kind: 'scratch_in', startBeat: drop - beats, dropBeat: drop, beats, level: num(f.level, 0.9, 0.3, 1.2) };
+        // 1, 2, 4 or 8 beats (never longer than the transition); the planner's pattern
+        // (a DJTricks pattern name or routine) is played when dj_tricks.js is loaded
+        const want = num(f.scratch_beats != null ? f.scratch_beats : f.beats, 2, 1, 8);
+        const beats = [8, 4, 2, 1].find(b => b <= want + 0.25 && b <= drop) || 1;
+        const pattern = typeof f.pattern === 'string' || Array.isArray(f.pattern) ? f.pattern : null;
+        const sampleLen = f.sample && Number.isFinite(+f.sample.len) ? +f.sample.len : null;
+        return { kind: 'scratch_in', startBeat: drop - beats, dropBeat: drop, beats, level: num(f.level, 0.9, 0.3, 1.2), pattern, sampleLen };
     }
     case 'reverb_wash': {
         const beats = Math.min(drop, num(f.wash_beats, BEATS_PER_BAR, 2, 8));
