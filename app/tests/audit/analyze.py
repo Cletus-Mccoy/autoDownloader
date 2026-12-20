@@ -336,6 +336,8 @@ def curve_steps(points, default):
     return steps
 
 
+AUDIBLE_ON_PURPOSE = {"cut", "chop", "echo_out", "segue", "brake", "spinback", "echo_throw", "scratch_in", "reverb_wash"}
+ABRUPT_DB = 4.0     # master loudness step (dB, beat to beat) a smooth mix must stay under
 KNOB_JUMP = {"fader": 0.3, "low": 9, "mid": 9, "high": 9, "hp": 1.3, "lp": 1.3, "echo": 0.3}   # per tick; hp/lp in octaves
 KNOB_DEFAULT = {"fader": 1.0, "low": 0.0, "mid": 0.0, "high": 0.0, "hp": 10.0, "lp": 22000.0, "echo": 0.0}
 
@@ -639,6 +641,24 @@ def analyze_one(base):
             lvl["bump_lu"] = round(bump, 1)
             if bump > 2.5:
                 penalize(min(15, 3 * (bump - 2.5) + 3), f"level bump +{bump:.1f} LU during the mix", "level")
+        # abruptness: the master's loudness beat by beat through the mix; outside the techniques
+        # meant to be heard (cut, chop, echo, effects, segue) no step from one beat to the next
+        if tech not in AUDIBLE_ON_PURPOSE and len(xm) > srm:
+            beat_w = bar_wall / 4
+            edges = np.arange(T0, T1 + beat_w, beat_w)
+            db = []
+            for a in edges:
+                i0, i1 = int((a - sm) * srm), int((a + beat_w - sm) * srm)
+                seg = xm[max(0, i0):max(0, i1)]
+                db.append(10 * np.log10((seg ** 2).mean() + 1e-12) if len(seg) > srm * beat_w * 0.5 else np.nan)
+            db = np.array(db)
+            steps_db = np.abs(np.diff(db))
+            if np.isfinite(steps_db).any():
+                k = int(np.nanargmax(steps_db))
+                lvl["abrupt_db"] = round(float(steps_db[k]), 1)
+                if steps_db[k] > ABRUPT_DB:
+                    penalize(min(20, 4 * (steps_db[k] - ABRUPT_DB) + 6),
+                             f"loudness step {steps_db[k]:.1f} dB from one beat to the next at bar {(edges[k + 1] - T0) / bar_wall:.1f} (the mix is heard)", "level")
         if np.isfinite(L_land) and L_land - ref < -5:
             d = ref - L_land
             penalize(min(20, 2 * (d - 5) + 5), f"incoming lands {d:.0f} LU quieter than the outgoing (quiet intro)", "level")
