@@ -154,6 +154,8 @@ async def play(a):
         await page.goto(a.base + "/", wait_until="load", timeout=60000)
         acc["timeOrigin"] = await page.evaluate("performance.timeOrigin")
         await page.click('button.nav-btn[data-view="dj"]')
+        if not a.keylock:
+            await page.evaluate("() => { const c = document.getElementById('dj-keylock'); c.checked = false; c.dispatchEvent(new Event('change')); }")
         replay = load_replay(a) if a.replay else None
         if replay:
             # the view's own engine, unlocked as a click would; each pair = one tiny plan (A just before its mix, then B)
@@ -372,7 +374,19 @@ def level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, technique):
         k = int(np.nanargmax(np.where(ok, np.abs(st), -1)))
         out["step_db_max"] = round(float(st[k]), 1)
         out["step_at"] = round(float(tt[k + 1] - T0), 2)
-    hole = (L < ref - 8) & (tt >= T0) & (tt <= T1 + 4 * beat_wall)
+    hole = (L < ref - 8) & (tt >= T0) & (tt <= T1 + 8 * beat_wall)
+    # the low end on its own (< 150 Hz): a bass cut the loudness (K-weighted, compressed) hardly shows
+    lo = signal.sosfilt(signal.butter(4, 150, btype="low", fs=srm, output="sos"), xm)
+    LB = []
+    for e0 in edges:
+        i0, i1 = int((e0 - sm) * srm), int((e0 + beat_wall - sm) * srm)
+        LB.append(10 * np.log10(np.mean(lo[i0:i1] ** 2) + 1e-12) if 0 <= i0 < i1 <= len(lo) else np.nan)
+    sb = np.diff(np.array(LB))
+    okb = np.isfinite(sb) & (tt[1:] >= T0 - beat_wall) & (tt[1:] <= T1 + 2 * beat_wall)
+    if okb.any():
+        k = int(np.nanargmax(np.where(okb, np.abs(sb), -1)))
+        out["bass_step_db_max"] = round(float(sb[k]), 1)
+        out["bass_step_at"] = round(float(tt[k + 1] - T0), 2)
     out["hole_beats"] = int(np.nansum(hole))
     out["level_per_beat_db"] = [None if not np.isfinite(v) else round(float(v - ref), 1) for v in L]
     # bass: raw low band per beat + fader + low EQ (the shelf moves the low band by about its gain)
@@ -531,6 +545,10 @@ def analyze_run(out):
         r["stall_ms_max"] = max([x["ms"] for x in r["stalls"]], default=0)
         r["seeks_in"] = [{"t": round(x["t"] - T0, 2), "from": round(x["from"], 3), "to": round(x["to"], 3), "fader": x["fader"], "rs": x["rs"]}
                          for x in raw["seeks"] if x["deck"] == idk and x["t"] is not None and a0 <= x["t"] <= T1]
+        r["rate_changes_per_s"] = [round(sum(1 for m in media if m["deck"] == dk and m["type"] == "ratechange" and T0 <= (m["t"] or -1) <= T1) / max(1e-3, T1 - T0), 1)
+                                   for dk in (od, idk)]
+        r["kick_jitter_iqr_ms"] = [round(float(np.percentile([v - g for g, v in x], 75) - np.percentile([v - g for g, v in x], 25)) * 1000, 1) if len(x) > 3 else None
+                                   for x in (so, si)]
         r["seeks_heard"] = sum(1 for x in raw["seeks"] if x["t"] is not None and a0 <= x["t"] <= T1 and (x["fader"] or 0) > 0.05)
         xs = []
         for dk in (od, idk):
@@ -564,8 +582,10 @@ def analyze_run(out):
             reasons.append(f"drift {r['drift_ms']:+.0f} ms over the mix")
         if r["stalls_heard"]:
             reasons.append(f"{len(r['stalls_heard'])} stall(s) while heard")
-        if r["technique"] not in ("cut",) and (r.get("step_db_max") or 0) > 3:
+        if r["technique"] not in ("cut",) and abs(r.get("step_db_max") or 0) > 2.5:
             reasons.append(f"loudness step {r['step_db_max']:+.1f} dB in one beat at {r['step_at']:+.1f} s (cutaway)")
+        if r["technique"] not in ("cut",) and abs(r.get("bass_step_db_max") or 0) > 6:
+            reasons.append(f"bass step {r['bass_step_db_max']:+.1f} dB in one beat at {r['bass_step_at']:+.1f} s (bass cutaway)")
         if r.get("hole_beats"):
             reasons.append(f"hole: {r['hole_beats']} beat(s) > 8 dB under the level before the mix")
         if r.get("master_gaps"):
@@ -580,7 +600,7 @@ def analyze_run(out):
         trans.append(r)
 
     ctxs = [c for c in raw["ctx"] if c.get("sr")]
-    run = {"label": raw["args"].get("label"), "plan": raw["args"].get("plan"), "throttle": raw["args"].get("throttle"),
+    run = {"args": raw["args"], "label": raw["args"].get("label"), "plan": raw["args"].get("plan"), "throttle": raw["args"].get("throttle"),
            "visuals": raw["args"].get("visuals"), "play_seconds": raw.get("play_seconds"),
            "baseLatency_ms": round(ctxs[-1]["baseLatency"] * 1000, 1) if ctxs and ctxs[-1].get("baseLatency") is not None else None,
            "outputLatency_ms": round(ctxs[-1]["outputLatency"] * 1000, 1) if ctxs and ctxs[-1].get("outputLatency") is not None else None,
@@ -619,8 +639,9 @@ def analyze_run(out):
 
 def markdown(rep):
     r = rep["run"]
+    raw_args = r.get("args") or {}
     L = [f"# lagscope: {r.get('label') or ''}", "",
-         f"Plan \"{r['plan']}\", throttle {r.get('throttle') or 'none'}, visuals {'on' if r.get('visuals') else 'off'}, "
+         f"Plan \"{r['plan']}\", key lock {'off' if raw_args.get('keylock') is False else 'on'}, throttle {r.get('throttle') or 'none'}, visuals {'on' if r.get('visuals') else 'off'}, "
          f"{r.get('play_seconds')} s played, {r['skips']} skips, {r['blocked_posts']} learning posts blocked.",
          f"AudioContext baseLatency {r.get('baseLatency_ms')} ms, outputLatency {r.get('outputLatency_ms')} ms.",
          f"Stalls (waiting/stalled) over the whole run: {r['stalls_total']}. Long tasks: {r['longtasks_total']} "
@@ -664,7 +685,8 @@ def markdown(rep):
         rq = t.get("requests") or []
         if rq:
             bits.append("incoming requests: " + ", ".join(f"{q['range'] or 'full'} ttfb {q.get('ttfb_ms')} ms {q.get('mbit_s') or '-'} Mbit/s{' ' + q['failed'] if q.get('failed') else ''}" for q in rq[:4]))
-        bits.append(f"sound vs belief out/in {t.get('sound_vs_belief_ms')} ms")
+        bits.append(f"sound vs belief out/in {t.get('sound_vs_belief_ms')} ms, kick jitter IQR out/in {t.get('kick_jitter_iqr_ms')} ms, "
+                    f"rate changes/s out/in {t.get('rate_changes_per_s')}")
         if t.get("per_beat_ms"):
             bits.append("per beat (ms, + = incoming late): " + " ".join(f"{x:+.0f}" for x in t["per_beat_ms"][:48]))
         if bits:
@@ -687,6 +709,7 @@ def main():
     ap.add_argument("--no-skip", dest="skip", action="store_false", help="let the set run as planned")
     ap.add_argument("--throttle", default="", help="latency_ms,mbit (CDP network emulation), e.g. 20,30")
     ap.add_argument("--no-visuals", dest="visuals", action="store_false")
+    ap.add_argument("--no-keylock", dest="keylock", action="store_false", help="untick Key lock (vinyl: pitch follows tempo)")
     ap.add_argument("--secure", action="store_true", help="treat the player's origin as secure (AudioWorklet on), as https would")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--label", default="")
