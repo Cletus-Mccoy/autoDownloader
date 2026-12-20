@@ -22,6 +22,14 @@ the rulebook left out. This page is the plain-English version of that file. Trac
   enters where the incoming track already has its groove.
 - Drum and bass DJs line up two drops on the same 32-bar count (the double drop). The
   service does not detect drops yet, so it does not plan double drops (see weak spots).
+- Run-up: the player needs a few seconds to settle the incoming deck on the beat, so a
+  beat-matched entry is never placed in the first 5 seconds of a file when a downbeat (or a
+  phrase close to it) exists later in the intro.
+- No level hole: a beat-matched mix does not end before the incoming track reaches its
+  groove (the first bar at 60% of its loud level); the entry moves later until it does.
+- Bassless outro: when the outgoing track's last bars have little low end, a bass swap
+  has nothing to swap. A blend of the same length is preferred, or the swap happens early
+  (`fx.swap_at` = 0.25 of the mix) so the floor is never without bass.
 
 ## 2. EQ: one bassline at a time
 
@@ -73,6 +81,15 @@ the bar lines (downbeat confidence). Below 0.5 the bar lines are not trusted for
 disco, trance or drum and bass: phrases would not line up. In straight 4/4 techno and
 hard techno the kicks still meet when the bar estimate is shaky, so short moves (a chop
 or an 8-bar swap) are still allowed from 0.3.
+
+How the grid is made (analysis version 2): the model's beats are repaired first (extra
+beats dropped, gaps filled). For 4/4 music the bar lines are then made regular: each
+8-bar block votes for one of the four possible bar phases, from the model's downbeats plus
+kick/bass energy lifts (below 150 Hz), and the phase may only change every 8 bars. Tracks
+that are clearly not in 4 (a waltz: most model bars 3 beats long) keep the model's bar
+lines. `downbeat_confidence` is then the share of model downbeats that agree with the
+regular grid. Last, every 8-bar window of beats is nudged by up to 30 ms (1 ms steps) to
+sit on the attacks of the audio, because the model only works in 20 ms frames.
 
 ## 6. The styles
 
