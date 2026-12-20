@@ -336,6 +336,8 @@ def curve_steps(points, default):
     return steps
 
 
+AUDIBLE_ON_PURPOSE = {"cut", "chop", "echo_out", "segue", "brake", "spinback", "echo_throw", "scratch_in", "reverb_wash"}
+ABRUPT_DB = 4.0     # master loudness step (dB, beat to beat) a smooth mix must stay under
 KNOB_JUMP = {"fader": 0.3, "low": 9, "mid": 9, "high": 9, "hp": 1.3, "lp": 1.3, "echo": 0.3}   # per tick; hp/lp in octaves
 KNOB_DEFAULT = {"fader": 1.0, "low": 0.0, "mid": 0.0, "high": 0.0, "hp": 10.0, "lp": 22000.0, "echo": 0.0}
 
@@ -428,6 +430,20 @@ def health(rec, T0=None, T1=None):
 
 
 # ── one transition ─────────────────────────────────────────────────────────
+RT_SLIP_MS = 50.0     # the audio clock may fall this far behind the wall clock over a run
+
+
+def realtime(m):
+    """Real-time health of the page's audio: clock slip (ms) and the browser's underruns during the run."""
+    rt = m.get("realtime") or {}
+    p0, p1 = rt.get("playout_start") or {}, rt.get("playout_end") or {}
+    under = None
+    if p0 and p1 and p1.get("underrunDuration") is not None:
+        under = round((p1["underrunDuration"] - (p0.get("underrunDuration") or 0)) * 1000, 1)
+    return {"clock_slip_ms": rt.get("clock_slip_ms"), "underrun_ms": under, "decks": rt.get("decks"),
+            "ok": (rt.get("clock_slip_ms") is None or rt["clock_slip_ms"] <= RT_SLIP_MS) and (under is None or under <= RT_SLIP_MS)}
+
+
 def analyze_one(base):
     rec = Rec(base)
     m = rec.meta
@@ -438,7 +454,8 @@ def analyze_one(base):
            "from": f"{A.get('artist', '')} - {A.get('title', '')}"[:70], "to": f"{B.get('artist', '')} - {B.get('title', '')}"[:70],
            "from_id": A["track_id"], "to_id": B["track_id"], "bpm": [A.get("bpm"), B.get("bpm")],
            "key": [A.get("camelot"), B.get("camelot")], "planned": plan, "errors": m.get("errors", []),
-           "page_errors": m.get("page_errors", []), "wall_seconds": m.get("wall_seconds")}
+           "page_errors": m.get("page_errors", []), "wall_seconds": m.get("wall_seconds"),
+           "realtime": realtime(m)}
     ev = {e["type"]: e for e in reversed(m["events"])}          # first of each type
     start = next((e for e in m["events"] if e["type"] == "transition_start"), None)
     end = next((e for e in m["events"] if e["type"] == "transition_end"), None)
@@ -639,6 +656,24 @@ def analyze_one(base):
             lvl["bump_lu"] = round(bump, 1)
             if bump > 2.5:
                 penalize(min(15, 3 * (bump - 2.5) + 3), f"level bump +{bump:.1f} LU during the mix", "level")
+        # abruptness: the master's loudness beat by beat through the mix; outside the techniques
+        # meant to be heard (cut, chop, echo, effects, segue) no step from one beat to the next
+        if tech not in AUDIBLE_ON_PURPOSE and len(xm) > srm:
+            beat_w = bar_wall / 4
+            edges = np.arange(T0, T1 + beat_w, beat_w)
+            db = []
+            for a in edges:
+                i0, i1 = int((a - sm) * srm), int((a + beat_w - sm) * srm)
+                seg = xm[max(0, i0):max(0, i1)]
+                db.append(10 * np.log10((seg ** 2).mean() + 1e-12) if len(seg) > srm * beat_w * 0.5 else np.nan)
+            db = np.array(db)
+            steps_db = np.abs(np.diff(db))
+            if np.isfinite(steps_db).any():
+                k = int(np.nanargmax(steps_db))
+                lvl["abrupt_db"] = round(float(steps_db[k]), 1)
+                if steps_db[k] > ABRUPT_DB:
+                    penalize(min(20, 4 * (steps_db[k] - ABRUPT_DB) + 6),
+                             f"loudness step {steps_db[k]:.1f} dB from one beat to the next at bar {(edges[k + 1] - T0) / bar_wall:.1f} (the mix is heard)", "level")
         if np.isfinite(L_land) and L_land - ref < -5:
             d = ref - L_land
             penalize(min(20, 2 * (d - 5) + 5), f"incoming lands {d:.0f} LU quieter than the outgoing (quiet intro)", "level")
@@ -801,7 +836,12 @@ def analyze_dir(rec_dir, label=""):
     return {"label": label, "transitions": out, "failed": failed, "by_technique": summary, "selftest": selftest,
             "overall": {"n": len(scored), "score_mean": round(statistics.mean(r["score"] for r in scored), 1) if scored else None,
                         "beatmatched_share": round(len(matched) / len(scored), 2) if scored else None,
-                        "unreliable": sum(1 for r in scored if r.get("health"))}}
+                        "unreliable": sum(1 for r in scored if r.get("health")),
+                        "realtime": {"runs": sum(1 for r in out if (r.get("realtime") or {}).get("clock_slip_ms") is not None),
+                                     "not_real_time": sum(1 for r in out if not (r.get("realtime") or {}).get("ok", True)),
+                                     "worst_clock_slip_ms": max([r["realtime"]["clock_slip_ms"] for r in out if (r.get("realtime") or {}).get("clock_slip_ms") is not None], default=None),
+                                     "worst_underrun_ms": max([r["realtime"]["underrun_ms"] for r in out if (r.get("realtime") or {}).get("underrun_ms") is not None], default=None),
+                                     "decks": next((r["realtime"]["decks"] for r in out if (r.get("realtime") or {}).get("decks")), None)}}}
 
 
 def markdown(rep):
@@ -814,6 +854,11 @@ def markdown(rep):
     L.append(f"Transitions: {ov['n']} (failed to record: {len(rep['failed'])}), mean score **{ov['score_mean']}**, "
              f"beat-matched techniques {int((ov['beatmatched_share'] or 0) * 100)}% (blend/bass_swap/filter/loop/chop), "
              f"play time {run.get('play_seconds', '?')} s, runs with a health warning: {ov['unreliable']}")
+    rt = ov.get("realtime") or {}
+    if rt.get("runs"):
+        L.append("")
+        L.append(f"Real time ({', '.join(rt.get('decks') or [])} decks): worst audio-clock slip {rt['worst_clock_slip_ms']} ms, "
+                 f"worst underrun {rt['worst_underrun_ms']} ms, runs over {RT_SLIP_MS:g} ms: {rt['not_real_time']} of {rt['runs']}")
     L.append("")
     L.append("## Per technique")
     L.append("")

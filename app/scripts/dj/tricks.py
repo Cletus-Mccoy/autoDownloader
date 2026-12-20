@@ -166,21 +166,47 @@ def load_hooks(store_path):
             data = json.load(f)
     except (OSError, ValueError):
         return {}, {}
-    items = data.get("hooks", []) if isinstance(data, dict) else data
+    # version 1 of the stems pass: {"items": [hook | oneshot], "vocal_activity": {id: [{beats, vocal}]}};
+    # older: {"hooks": [...], "vocals": {id: spans}} or a plain list
+    v1 = isinstance(data, dict) and "items" in data
+    items = (data.get("items") if v1 else data.get("hooks", [])) if isinstance(data, dict) else data
     hooks, vocals = {}, {}
     for h in items if isinstance(items, list) else []:
+        if not isinstance(h, dict) or (v1 and (h.get("kind", "hook") != "hook" or h.get("usable") is False)):
+            continue                                   # one-shots and unusable hooks are no hook to chop
         try:
             tid, start, end = int(h["track_id"]), float(h["start"]), float(h["end"])
         except (KeyError, TypeError, ValueError):
             continue
         if end > start:
-            hooks.setdefault(tid, []).append({k: h[k] for k in ("track_id", "start", "end", "bpm", "key", "file") if k in h})
+            hooks.setdefault(tid, []).append({k: h[k] for k in ("track_id", "start", "end", "bpm", "key", "camelot", "file") if k in h})
     for tid, spans in ((data.get("vocals") or {}) if isinstance(data, dict) else {}).items():
         try:
             vocals[int(tid)] = [(float(a), float(b)) for a, b in spans]
         except (TypeError, ValueError):
             continue
+    for tid, windows in ((data.get("vocal_activity") or {}) if isinstance(data, dict) else {}).items():
+        try:
+            vocals.setdefault(int(tid), []).extend(_vocal_spans(windows))
+        except (TypeError, ValueError):
+            continue
     return hooks, vocals
+
+
+def _vocal_spans(windows, on=0.5):
+    """Spans [start, end] of the beats whose vocal activity (0..1 per beat) is at least `on`."""
+    spans = []
+    for w in windows or []:
+        beats, act = list(w.get("beats") or []), list(w.get("vocal") or [])
+        for i, (b, a) in enumerate(zip(beats, act)):
+            if float(a) < on:
+                continue
+            e = float(beats[i + 1]) if i + 1 < len(beats) else float(b) + (float(b) - float(beats[i - 1]) if i else 0.5)
+            if spans and abs(spans[-1][1] - float(b)) < 1e-6:
+                spans[-1] = (spans[-1][0], e)
+            else:
+                spans.append((float(b), e))
+    return spans
 
 
 def vocal_in(track, t0, t1, hooks=None, vocals=None):

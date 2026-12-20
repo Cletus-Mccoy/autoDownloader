@@ -228,6 +228,20 @@ def test_load_hooks_reads_both_manifest_shapes(tmp_path):
     assert tricks.load_hooks(str(store)) == ({}, {})
 
 
+def test_load_hooks_reads_the_stems_manifest_v1(tmp_path):
+    (tmp_path / "hooks").mkdir()
+    man = {"version": 1, "items": [
+        {"track_id": 1, "kind": "hook", "start": 157.0, "end": 171.8, "bpm": 129.7, "key": "G major", "camelot": "9B", "usable": True, "file": "hooks/1.opus"},
+        {"track_id": 2, "kind": "hook", "start": 10, "end": 20, "usable": False, "file": "hooks/2.opus"},
+        {"track_id": 1, "kind": "oneshot", "start": 124.0, "end": 124.3, "file": "oneshots/1_0.opus"}],
+        "vocal_activity": {"1": [{"start": 100, "end": 103, "beats": [100, 100.5, 101, 101.5, 102, 102.5], "vocal": [0, 0.6, 0.9, 0.2, 0.7, 0.8]}]}}
+    (tmp_path / "hooks" / "manifest.json").write_text(json.dumps(man))
+    hooks, vocals = tricks.load_hooks(str(tmp_path / "dj.db"))
+    assert list(hooks) == [1] and len(hooks[1]) == 1                    # usable hooks only, no one-shots
+    assert hooks[1][0]["file"] == "hooks/1.opus" and hooks[1][0]["camelot"] == "9B"
+    assert vocals == {1: [(100.5, 101.5), (102.0, 103.0)]}             # beats at 0.5 and up, joined
+
+
 def test_vocal_in_knows_and_does_not_know():
     t = {"track_id": 3}
     assert tricks.vocal_in(t, 0, 10) is None

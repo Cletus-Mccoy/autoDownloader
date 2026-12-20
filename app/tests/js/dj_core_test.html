@@ -352,6 +352,9 @@ function lockChecks(name, r) {
     near(v(bs, 'in', 'fader', 8), 1, 1e-9, 'bass swap: incoming full at the middle');
     near(v(bs, 'out', 'fader', 8), 1, 1e-9, 'bass swap: outgoing full at the middle');
     near(v(bs, 'out', 'fader', 16), 0, 1e-9, 'bass swap: outgoing gone at the end');
+    ok(v(bs, 'out', 'fader', 12) > 0.69 && v(bs, 'out', 'fader', 12) < 0.72, 'bass swap: outgoing falls equal-power over the whole second half (no late cut)');
+    ok(v(bs, 'out', 'high', 12) < -10 && v(bs, 'out', 'high', 12) > -16, 'bass swap: outgoing highs sink gradually after the swap');
+    near(v(bs, 'out', 'lp', 16), 700, 1e-6, 'bass swap: outgoing rolled off by a lowpass at the end');
     ok(v(bs, 'in', 'fader', 4) > 0.69 && v(bs, 'in', 'fader', 4) < 0.72, 'equal power: sin(45°) halfway up');
     ok(C.hasStepAt(bs.in.low, 8, 0) && !C.hasStepAt(bs.in.low, 4, 0), 'step detection');
 
@@ -397,6 +400,27 @@ function lockChecks(name, r) {
     const ev0 = C.automationEvents(bs, { bar: 0 }, 0);
     ok(ev0.every(e => e.type === 'set'), 'first point sets every knob');
 })();
+
+// ── breakdown moves (rulebook 8b): drop_in, breakdown_swap ───────────────
+{
+    ok(C.TECHNIQUES.indexOf('drop_in') >= 0 && C.TECHNIQUES.indexOf('breakdown_swap') >= 0 && C.isSegueLike('drop_in') && C.isSegueLike('breakdown_swap') && !C.isSegueLike('blend'), 'breakdown moves: known, run on the clock like a segue');
+    const d = C.repairTransition({ technique: 'drop_in', bars: 1, tempo: 140 }, 128, 140);
+    ok(d.technique === 'drop_in' && d.bars === 1 && d.tempo === 140, `drop_in: one bar at the incoming tempo (${JSON.stringify(d)})`);
+    const b = C.repairTransition({ technique: 'breakdown_swap', bars: 2, tempo: 150 }, 128, 150);
+    ok(b.technique === 'breakdown_swap' && b.bars === 2, `breakdown_swap: keeps its bars, no shared tempo needed (${JSON.stringify(b)})`);
+    ok(C.repairTransition({ technique: 'breakdown_swap', tempo: 175 }, 128, 175).bars === 4, 'breakdown_swap: 4 bars by default');
+    ok(C.skipTransition({ technique: 'drop_in', bars: 1 }).technique === 'cut', 'drop_in: a skip cuts');
+    const oG = C.normalizeGrid({ bpm: 120, beats: Array.from({ length: 400 }, (_, i) => 0.5 + i * 0.5), downbeats: Array.from({ length: 100 }, (_, i) => 0.5 + i * 2), duration: 210 }, { track_id: 1 });
+    const iG = C.normalizeGrid({ bpm: 140, beats: Array.from({ length: 400 }, (_, i) => 0.3 + i * 60 / 140), downbeats: Array.from({ length: 100 }, (_, i) => 0.3 + i * 240 / 140), duration: 200 }, { track_id: 2 });
+    const wd = C.transitionWindow({ track_id: 1, mix_out: 96.5, transition: { technique: 'drop_in', bars: 1, tempo: 140 } }, oG, { track_id: 2, play_from: 55.157 }, iG);
+    ok(wd.technique === 'drop_in' && wd.inFull === true && wd.rateIn === 1 && wd.rateOut === 1 && wd.startOut === 96.5 && Math.abs(wd.startIn - 55.157) < 1e-9, `drop_in window: out to its re-entry, in from its drop, own tempos (${wd.technique} ${wd.startOut} ${wd.startIn})`);
+    near(wd.overlap, 0.5, 1e-9, 'drop_in: the outgoing fades over one beat');
+    const ws = C.transitionWindow({ track_id: 1, mix_out: 80.5, transition: { technique: 'breakdown_swap', bars: 4, tempo: 140 } }, oG, { track_id: 2, play_from: 10 }, iG);
+    ok(ws.technique === 'breakdown_swap' && !ws.inFull && ws.points.length === 0, 'breakdown_swap window: no grid points, an equal-power crossfade');
+    near(ws.overlap, 8, 1e-9, 'breakdown_swap: crossfade over 4 bars of the outgoing');
+    near(ws.endOut, 88.5, 1e-9, 'breakdown_swap: the outgoing ends with the crossfade');
+    ok(/drop-in/.test(C.describeTransition({ technique: 'drop_in', bars: 1, tempo: 140 })), 'drop_in: has a name');
+}
 
 // ── segue: full songs, no beat grid ──────────────────────────────────────
 (() => {
@@ -598,8 +622,8 @@ async function offlineTests() {
     near(inLow(7.995), K, 1e-3, 'rendered: incoming lows still killed 10 ms before the swap');
     near(inLow(8), 0, 1e-3, 'rendered: incoming lows in on the swap downbeat sample');
     near(outFader(4), 1, 1e-3, 'rendered: outgoing fader full in the first half');
-    near(outFader(12), 1, 1e-3, 'rendered: outgoing fader holds until the last quarter');
-    near(outFader(14), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power over the last quarter');
+    near(outFader(12), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power from the swap to the end (half way)');
+    near(outFader(14), Math.cos(3 * Math.PI / 8), 0.01, 'rendered: outgoing fader equal power from the swap to the end (3/4)');
     near(outFader(16), 0, 1e-3, 'rendered: outgoing gone at the end');
     near(inFader(0), 0, 1e-3, 'rendered: blend starts silent');
     ok(inFader(3) > 0.6 && inFader(3) < 0.75, `rendered: blend rising (${inFader(3).toFixed(3)})`);

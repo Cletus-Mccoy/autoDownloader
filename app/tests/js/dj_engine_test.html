@@ -8,10 +8,12 @@
      fader, so the silent incoming deck is heard too, and the click onsets of
      both decks are compared during the mix: that is the beat alignment as it
      comes out of the audio graph, not the engine's own estimate.
-     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream, Skip while the incoming deck pre-rolls, an 8-bar chop,
+     Runs four times (key lock off, key lock on at any stretch, the default key lock (vinyl under a 2% stretch), then off with grids that have holes and end early), then Skip with a broken stream, Skip while the incoming deck pre-rolls, an 8-bar chop, two entries at the file start (cold start: blend, cut),
      then two mixes whose grid breaks halfway (the safety net takes over): about two minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
 </head>
 <body>
@@ -49,9 +51,12 @@ function clickTrack(bpm, firstBeat, seconds, sr = 22050, pad = 0, padHz = 330) {
 
 /** Onset times (context seconds) in one recorded channel. */
 function onsets(samples, times, thr = 0.15, gap = 0.08) {
-    const out = []; let last = -1;
+    const out = []; let last = -1, hole = -1;
     for (let i = 0; i < samples.length; i++) {
-        if (Math.abs(samples[i]) > thr && times[i] - last > gap) { out.push(times[i]); last = times[i]; }
+        // the recorder (a ScriptProcessor) loses blocks when the page is busy: a click that
+        // was already sounding when its block came back is no onset (it began in the hole)
+        if (i && times[i] - times[i - 1] > 2.5 / 44100) hole = times[i];
+        if (Math.abs(samples[i]) > thr && times[i] - last > gap && times[i] - hole > 0.0005) { out.push(times[i]); last = times[i]; }
         if (Math.abs(samples[i]) > thr) last = times[i];
     }
     return out;
@@ -60,8 +65,10 @@ function onsets(samples, times, thr = 0.15, gap = 0.08) {
 /** `holes`: the analysis is like a real one: the outgoing grid misses a beat
  * in the mix and stops a bar into it, the incoming grid misses a beat too.
  * The audio keeps its beats; the engine must carry the grids on. */
-async function mix(keyLock, holes = false) {
-    const tag = (keyLock ? 'key lock on' : 'key lock off') + (holes ? ', grids with holes' : '');
+async function mix(keyLock, holes = false, keyLockFrom = 0) {
+    // keyLockFrom 0: key lock at any stretch (Chrome's WSOLA); null: the engine's default, vinyl under 2%
+    const auto = keyLock && keyLockFrom == null;
+    const tag = (auto ? 'key lock auto' : keyLock ? 'key lock on' : 'key lock off') + (holes ? ', grids with holes' : '');
     const A = clickTrack(124, 0.3, 40), B = clickTrack(120, 0.5, 40);
     const grid = (t, bpm, missing = [], upTo = t.beats.length) => {
         const keep = t.beats.map((b, i) => [b, i]).filter(([, i]) => i < upTo && !missing.includes(i));
@@ -80,7 +87,7 @@ async function mix(keyLock, holes = false) {
         emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
         onState: () => {},
         loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
-        keyLock,
+        keyLock, ...(keyLockFrom != null ? { keyLockFrom } : {}),
         streamUrl: e => (e.track_id === 1 ? A.url : B.url),
     });
     engine.unlock();
@@ -122,10 +129,23 @@ async function mix(keyLock, holes = false) {
         .filter(e => Math.abs(e) < 0.2);                 // a kick at the window edge has no partner
     const abs = errs.map(Math.abs).sort((x, y) => x - y);
     const median = abs[Math.floor(abs.length / 2)], p80 = abs[Math.floor(abs.length * 0.8)];
+    // the test's ScriptProcessor recorder drops blocks when the page's main thread is busy:
+    // a kick that fell into such a gap was played, just not recorded here
+    const gaps = []; for (let i = 1; i < recT.length; i++) if (recT[i] - recT[i - 1] > 2.5 / ctx.sampleRate && recT[i] > ts.t && recT[i - 1] < te.t) gaps.push([recT[i - 1], recT[i]]);
+    const P = 60 / 122;
+    const lost = o => { if (!o.length) return 0; let n = 0; for (let x = o[0] - P * Math.floor((o[0] - ts.t) / P); x <= te.t - 0.05; x += P) if (x >= ts.t + 0.05 && !o.some(t => Math.abs(t - x) < 0.1) && gaps.some(([a, b]) => x > a - 0.01 && x < b + 0.01)) n++; return n; };
+    const lostA = lost(oa), lostB = lost(ob);
+    log(`${tag}: recorder gaps in the mix: ${gaps.length ? gaps.map(([a, b]) => `${(a - ts.t).toFixed(3)}+${((b - a) * 1000).toFixed(0)}ms`).join(' ') : 'none'}; kicks lost in them: out ${lostA}, in ${lostB}`);
     log(`${tag}: kicks in the mix: out ${oa.length}, in ${ob.length}; offset median ${(median * 1000).toFixed(1)} ms, 80% under ${(p80 * 1000).toFixed(1)} ms, all ${errs.map(e => Math.round(e * 1000)).join(',')}`);
-    ok(ob.length >= 12 && oa.length >= 12, `both decks play through the mix (${oa.length}/${ob.length})`);
+    ok(ob.length + lostB >= 12 && oa.length + lostA >= 12, `both decks play through the mix (${oa.length}+${lostA}/${ob.length}+${lostB})`);
     const mean = errs.reduce((a, b) => a + b, 0) / errs.length;
-    if (keyLock) {
+    if (auto) {
+        // 122/120 is a 1.7% stretch: under the 2% the engine keeps key lock for, both decks play vinyl style
+        const pp = engine.decks.map(d => d.el.preservesPitch), stretch = engine.decks[0].el.constructor.name === 'StretchPlayer';
+        log(`${tag}: preservesPitch per deck ${pp.join(',')}${stretch ? ' (stretch decks: key lock at every tempo)' : ''}`);
+        ok(stretch ? pp.every(x => x === true) : pp.every(x => x === false), `${tag}: ${stretch ? 'the stretch deck keeps the pitch' : 'a stretch under 2% plays without key lock'} (${pp.join(',')})`);
+    }
+    if (keyLock && !auto) {
         // Chrome's pitch-keeping stretch moves single hits around; on average they must sit together.
         ok(median < 0.02, `${tag}: incoming beats on the outgoing beats: median ${(median * 1000).toFixed(1)} ms`);
         ok(Math.abs(mean) < 0.015, `${tag}: no lasting offset (mean ${(mean * 1000).toFixed(1)} ms)`);
@@ -135,7 +155,9 @@ async function mix(keyLock, holes = false) {
         ok(abs[abs.length - 1] < 0.006, `${tag}: worst beat ${(abs[abs.length - 1] * 1000).toFixed(1)} ms`);
     }
     // Both decks ran at the transition tempo (mean beat, single beats jitter with the stretch).
-    const tempo = o => 60 * (o.length - 1) / (o[o.length - 1] - o[0]);
+    // a least-squares line through the kicks by beat number: a kick the recorder missed leaves a hole, not a slower tempo
+    const tempo = o => { const k = o.map(t => Math.round((t - o[0]) / P)), n = o.length, mk = k.reduce((a, b) => a + b, 0) / n, mt = o.reduce((a, b) => a + b, 0) / n;
+        let sxy = 0, sxx = 0; for (let i = 0; i < n; i++) { sxy += (k[i] - mk) * (o[i] - mt); sxx += (k[i] - mk) ** 2; } return 60 * sxx / sxy; };
     log(`${tag}: tempo during the mix: out ${tempo(oa).toFixed(2)}, in ${tempo(ob).toFixed(2)} bpm (planned 122)`);
     ok(Math.abs(tempo(oa) - 122) < 1, `outgoing deck at 122 bpm (${tempo(oa).toFixed(2)})`);
     ok(Math.abs(tempo(ob) - 122) < 1, `incoming deck at 122 bpm (${tempo(ob).toFixed(2)})`);
@@ -346,7 +368,12 @@ async function chopMix() {
         return out;
     };
     const from = ts.t - 0.3, to = te.t + 0.3;            // the recorder runs a buffer or two off the context clock
-    const eA = edges(0).filter(([, t]) => t > from && t < to), eB = edges(1).filter(([, t]) => t > from && t < to);
+    // A before its fader never goes quiet (its pad runs under the kicks): where it does, the recorder
+    // missed buffers on a busy machine (both decks drop out at once); an edge there is the recorder's
+    const holes = edges(2).filter(([k, t]) => t > from && t < to);
+    const inHole = t => holes.some(([, h]) => Math.abs(h - t) < 0.01);
+    const eA = edges(0).filter(([, t]) => t > from && t < to && !inHole(t)), eB = edges(1).filter(([, t]) => t > from && t < to && !inHole(t));
+    if (holes.length) log(`${tag}: recorder holes (A before its fader went quiet) at ${holes.map(([k, t]) => k + '@' + (t - ts.t).toFixed(2)).join(' ')}: edges there left out`);
     const kicks = onsets(ch[2], tt).filter(t => t > from - 0.5 && t < to + 0.5);
     const near = t => kicks.reduce((b, k) => (Math.abs(k - t) < Math.abs(b) ? k - t : b), Infinity);
     const offs = eA.concat(eB).map(([, t]) => near(t)), worst = Math.max(...offs.map(Math.abs));
@@ -365,6 +392,85 @@ async function chopMix() {
     const lastB = eB[eB.length - 1], lastA = eA[eA.length - 1];
     ok(lastB && lastB[0] === 'on' && lastA && lastA[0] === 'off' && lastB[1] >= lastA[1] - 0.005, `${tag}: the incoming deck keeps the last downbeat`);
     ok(engine.cur.entry.track_id === 2 && Math.abs(engine.cur.params.fader.value - 1) < 1e-3, `${tag}: the set goes on with the incoming track at full level`);
+    engine.stop();
+    await ctx.close();
+}
+
+/** An entry at the file start (B's first downbeat 50 ms in): no pre-roll is
+ *  possible, so the engine plays B's decoded head from the exact context time
+ *  and hands over to the track once it is lined up. Key lock off. B is heard
+ *  on its kicks from the first bar (recorded before the faders), with no gap
+ *  and no flam at the hand-over. */
+async function coldStart(technique, bars) {
+    const tag = `cold start ${technique}`;
+    const A = clickTrack(124, 0.3, 50), B = clickTrack(120, 0.05, 40);
+    const grid = (t, bpm, d) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: d, replay_gain: -3 });
+    const gA = grid(A, 124, 50), gB = grid(B, 120, 40);
+    const plan = { plan_id: 'test8', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[5], transition: { bars, technique, tempo: 122 } },
+        { track_id: 2, bpm: 120, play_from: gB.downbeats[0], mix_out: gB.downbeats[14], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx;
+    const merger = ctx.createChannelMerger(2), proc = ctx.createScriptProcessor(1024, 2, 2), sink = ctx.createGain();
+    sink.gain.value = 0;
+    engine.decks[0].trim.connect(merger, 0, 0); engine.decks[1].trim.connect(merger, 0, 1);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const rec = [[], []], recT = [];
+    proc.onaudioprocess = e => {
+        const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.getChannelData(1);
+        for (let i = 0; i < a.length; i++) { rec[0].push(a[i]); rec[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+    await engine.start(plan);
+    const t0 = performance.now();
+    let headSeen = false;
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 40000) {
+        await new Promise(r => setTimeout(r, 20));
+        if (engine.nxt.head) headSeen = true;
+    }
+    // a short mix can end with the head still on: it plays on until the track agrees with it (at most 8 s)
+    const t1 = performance.now();
+    while (!engine.handedOver && performance.now() - t1 < 9000) await new Promise(r => setTimeout(r, 50));
+    await new Promise(r => setTimeout(r, 3500));
+    const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '') + (e.value ? '=' + e.value : '')).join(' ');
+    log(`${tag}: events: ${types}`);
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: the mix ran (${types})`);
+    ok(!events.some(e => e.type === 'error') && !engine.lastRescue, `${tag}: no rescue`);
+    if (!(ts && te)) { engine.stop(); await ctx.close(); return; }
+    // the drift back to B's own tempo starts from the mix tempo (122/120), not from the lock's last nudge
+    const D = engine.cur.drift;
+    log(`${tag}: drift back from rate ${D ? D.from.toFixed(5) : 'n/a'} (mix tempo ${(122 / 120).toFixed(5)})`);
+    ok(D && Math.abs(D.from - 122 / 120) < 5e-4, `${tag}: the drift back starts from the mix tempo (${D ? D.from.toFixed(5) : 'n/a'})`);
+    const H = engine.handedOver;
+    log(`${tag}: head used ${headSeen}; handed over ${H ? (H.at - ts.t).toFixed(2) + ' s after the mix start' + (H.solo ? ' (after the mix, head played on)' : '') + ', last head offset ' + (H.offset == null ? 'n/a' : (H.offset * 1000).toFixed(1) + ' ms') : 'never'}`);
+    if (engine.cur.el.exact) ok(!headSeen, `${tag}: the exact deck starts on the beat itself, no head (${headSeen})`);
+    else ok(headSeen && H, `${tag}: the entry played from the head and handed over to the track`);
+    const I = engine.headInfo;
+    if (I) log(`${tag}: head start: grid offset ${(I.gridOffset * 1000).toFixed(1)} ms, target ${I.target.toFixed(4)} s, starts in ${(I.when * 1000).toFixed(1)} ms at ${I.offset.toFixed(4)} s, rate ${I.rate.toFixed(4)}, outgoing lag ${(I.lag * 1000).toFixed(1)} ms (${I.lagN}); lock errors ${I.errs.map(e => (e * 1000).toFixed(1)).join(',')} ms`);
+    // B's kicks against A's, from the mix start: the first bar separately
+    const oa = onsets(rec[0], recT).filter(t => t >= ts.t - 0.05 && t <= te.t + 4);
+    const ob = onsets(rec[1], recT).filter(t => t >= ts.t - 0.05 && t <= te.t - 0.05);
+    const off = t => oa.reduce((best, x) => (Math.abs(x - t) < Math.abs(best) ? x - t : best), Infinity);
+    const bar = 240 / 122, first = ob.filter(t => t < ts.t + bar).map(off), all = ob.map(off).filter(e => Math.abs(e) < 0.2);
+    const med = xs => { const s = xs.map(Math.abs).sort((x, y) => x - y); return s.length ? s[s.length >> 1] : NaN; };
+    log(`${tag}: B kicks against A: first bar ${first.map(e => (e * 1000).toFixed(1)).join(',')}; whole mix median ${(med(all) * 1000).toFixed(1)} ms, worst ${(Math.max(...all.map(Math.abs)) * 1000).toFixed(1)} ms (${all.length} kicks)`);
+    ok(first.length >= 3 && Math.max(...first.map(Math.abs)) < 0.004, `${tag}: B on A's beat from its first kick (${first.map(e => (e * 1000).toFixed(1)).join(',')} ms)`);
+    ok(all.length >= 4 * bars - 2 && med(all) < 0.003 && Math.max(...all.map(Math.abs)) < 0.006, `${tag}: B on A's beat through the mix (median ${(med(all) * 1000).toFixed(1)} ms)`);
+    // the hand-over: B's level per beat stays even (no gap, no doubled kick)
+    if (H) {
+        const kicksB = onsets(rec[1], recT).filter(t => t > H.at - 3 && t < H.at + 3);
+        const gaps = kicksB.slice(1).map((t, i) => t - kicksB[i]);
+        log(`${tag}: B kick spacing around the hand-over ${gaps.map((g, i) => (g * 1000).toFixed(0) + '@' + (kicksB[i + 1] - H.at).toFixed(2)).join(',')} ms (gap@s after the hand-over)`);
+        ok(gaps.length >= 8 && gaps.every(g => Math.abs(g - 60 / 122) < 0.004), `${tag}: B's kicks keep one beat apart across the hand-over`);
+    }
     engine.stop();
     await ctx.close();
 }
@@ -518,13 +624,84 @@ async function rescueMix(kind) {
     await ctx.close();
 }
 
+/** The plan's in-track tricks (track.tricks, dj_tricks.js) go on the clock
+ * through the deck's insert: a bass kill for 2 beats at a planned file second. */
+async function plannedTricks() {
+    const tag = 'planned tricks';
+    if (!window.DJTricks) { ok(false, `${tag}: dj_tricks.js loaded`); return; }
+    const A = clickTrack(124, 0.3, 40), B = clickTrack(120, 0.5, 40);
+    const grid = (t, bpm) => ({ bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const at = gA.beats[8];
+    const plan = { plan_id: 'tricks', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[8] + 0.01, transition: { bars: 4, technique: 'blend', tempo: 122 },
+          tricks: [{ name: 'bass_kill', at, beats: 2, band: 'low', bar: 2, beat: 0, why: 'test' }] },
+        { track_id: 2, bpm: 120, play_from: gB.downbeats[2], mix_out: gB.downbeats[14], transition: null }] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)), onState: () => {},
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB), keyLock: false, streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx, dA = engine.decks[0];
+    ok(dA.insert && dA.insert.input, `${tag}: each deck has the tricks insert`);
+    await engine.start(plan);
+    let low = 0, lowAfter = null, tKill = null;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 12000) {
+        await new Promise(r => setTimeout(r, 20));
+        const v = dA.insert.low.gain.value, p = dA.pos(ctx.currentTime);
+        if (v < low) { low = v; if (tKill == null) tKill = p; }
+        if (p > at + 4 * 60 / 124 + 0.3) { lowAfter = v; break; }
+    }
+    const ev = events.find(e => e.type === 'trick');
+    log(`${tag}: event ${ev ? ev.value : 'none'}; insert low shelf lowest ${low.toFixed(1)} dB, first seen at ${tKill == null ? 'n/a' : (tKill - at).toFixed(3)} s from the planned beat; after the span ${lowAfter}`);
+    ok(ev && ev.value === 'bass_kill', `${tag}: the planned trick was played (${ev && ev.value})`);
+    ok(low < -20 && tKill != null && Math.abs(tKill - at) < 0.1, `${tag}: the bass goes out on the planned beat (${low.toFixed(1)} dB)`);
+    ok(lowAfter != null && Math.abs(lowAfter) < 0.5, `${tag}: and comes back after its 2 beats (${lowAfter})`);
+    engine.stop();
+    ok(engine.trickHandles.length === 0, `${tag}: stop lets go of every trick`);
+    await ctx.close();
+}
+
+/** The per-track offset of the heard beat against the grid, from the decoded audio
+ * (no timing involved): kicks made of a click and a distorted low body 25 ms later,
+ * on a grid that is `off` s early, with some beats missing and noise. */
+function kickOffsets() {
+    const sr = 44100, bpm = 140, beat = 60 / bpm, secs = 40;
+    for (const off of [0, 0.012, 0.035, -0.02]) {
+        const ctx = new OfflineAudioContext(2, 1, sr), buf = ctx.createBuffer(2, secs * sr, sr), L = buf.getChannelData(0), R = buf.getChannelData(1);
+        let seed = 1; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5);
+        for (let i = 0; i < L.length; i++) L[i] = R[i] = 0.02 * rnd();
+        const grid = [];
+        for (let k = 0; k * beat + 0.5 < secs - 1; k++) {
+            const g = 0.5 + k * beat; grid.push(g);
+            if (k % 16 === 7) continue;                                     // a missing kick now and then
+            const s0 = Math.round((g + off) * sr);
+            for (let j = 0; j < 0.15 * sr; j++) {
+                const t = j / sr, click = t < 0.004 ? 0.6 * rnd() * (1 - t / 0.004) : 0;
+                const body = t > 0.025 ? Math.tanh(4 * Math.sin(2 * Math.PI * 55 * (t - 0.025))) * Math.exp(-(t - 0.025) / 0.06) * 0.8 : 0;
+                L[s0 + j] += click + body; R[s0 + j] += click + body;
+            }
+        }
+        const got = window.DJEngine.kickOffset(buf, { beats: grid, downbeats: grid.filter((_, i) => i % 4 === 0), bpm, synthetic: false });
+        log(`kick offset: heard beat ${(off * 1000).toFixed(1)} ms after the grid -> measured ${(got * 1000).toFixed(2)} ms`);
+        ok(Math.abs(got - off) < 0.0015, `kick offset: the click the ear hears, not the body 25 ms later (${(off * 1000).toFixed(1)} -> ${(got * 1000).toFixed(2)} ms)`);
+    }
+}
+
 async function main() {
+    kickOffsets();
+    await plannedTricks();
     await mix(false);
     await mix(true);
+    await mix(true, false, null);
     await mix(false, true);
     await skipAndBroken();
     await skipDuringPreroll();
     await chopMix();
+    await coldStart('blend', 4);
+    await coldStart('cut', 1);
     await replanDropsScheduledKnobs();
     await pauseHoldsTheSet();
     await rescueMix('early');

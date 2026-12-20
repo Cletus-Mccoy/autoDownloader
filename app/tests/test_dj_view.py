@@ -23,12 +23,35 @@ def test_player_has_the_dj_view(client):
     assert 'id="dj-view"' in html                                          # the partial is included
     assert "Describe the evening or event" in html
     assert "dj:'Resident DJ'" in html                                      # page title, same name as the button
-    for name in ("dj_core.js", "dj_engine.js", "dj_tricks.js", "dj_scenes.js", "dj_visual.js", "dj_deckview.js", "dj_view.js"):
+    for name in ("dj_core.js", "dj_engine.js", "dj_stretch.js", "dj_tricks.js", "dj_scenes.js", "dj_visual.js", "dj_deckview.js", "dj_view.js"):
         assert f"/dj/assets/{name}" in html
 
 
+def test_dj_hooks_are_served_read_only(client, flask_app):
+    """The stems pass's manifest and cut audio, from data/dj/hooks; nothing else."""
+    folder = os.path.join(os.path.dirname(flask_app.config["get_dj_store"]().path), "hooks")
+    os.makedirs(os.path.join(folder, "hooks"), exist_ok=True)
+    os.makedirs(os.path.join(folder, "oneshots"), exist_ok=True)
+    with open(os.path.join(folder, "manifest.json"), "w") as f:
+        f.write('{"version": 1, "items": []}')
+    with open(os.path.join(folder, "hooks", "12.opus"), "wb") as f:
+        f.write(b"OggS-hook")
+    with open(os.path.join(folder, "oneshots", "12_0.opus"), "wb") as f:
+        f.write(b"OggS-shot")
+    with open(os.path.join(os.path.dirname(folder), "secret.txt"), "w") as f:
+        f.write("no")
+    r = client.get("/dj/hooks/manifest.json")
+    assert r.status_code == 200 and r.get_json() == {"version": 1, "items": []}
+    r = client.get("/dj/hooks/hooks/12.opus")
+    assert r.status_code == 200 and r.data == b"OggS-hook" and r.mimetype == "audio/ogg"
+    assert client.get("/dj/hooks/oneshots/12_0.opus").data == b"OggS-shot"
+    for bad in ("../secret.txt", "hooks/../../secret.txt", "hooks/%2e%2e/manifest.json", "hooks/12.wav", "secret.txt",
+                "hooks/13.opus", "..%2fsecret.txt"):
+        assert client.get(f"/dj/hooks/{bad}").status_code == 404, bad
+
+
 @pytest.mark.parametrize("name, marker", [
-    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_tricks.js", "root.DJTricks"), ("dj_stretch.js", "root.DJStretch"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_deckview.js", "root.DJDeckView"), ("dj_view.js", "/api/dj/plan"),
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_stretch.js", "root.DJStretch"), ("dj_tricks.js", "root.DJTricks"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_deckview.js", "root.DJDeckView"), ("dj_view.js", "/api/dj/plan"),
 ])
 def test_dj_scripts_are_served(client, name, marker):
     resp = client.get(f"/dj/assets/{name}")

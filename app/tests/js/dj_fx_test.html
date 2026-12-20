@@ -18,8 +18,9 @@
      minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
-<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
 <script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
 </head>
 <body>
 <pre id="log"></pre>
@@ -186,10 +187,14 @@ async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt =
     // 5 effect return, 6 its highs (>1 kHz), 7 its lows (<150 Hz), 8 A beats after its fader, 9 B's ramp in the effect return,
     // 10 A's highs before its fader (its blips: what the echo repeats)
     const ah1 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' }), ah2 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' });
-    ah1.frequency.value = 1000; ah2.frequency.value = 1000; dA.trim.connect(ah1).connect(ah2);
-    const rec = recorder(ctx, [[dA.trim, 0], [dA.trim, 1], [dB.fader, 1], [engine.analyser, 0], [engine.analyser, 1],
+    // deck A as it reaches its trim, but before the tricks insert (its idle 10 Hz high-pass would take the ramp's DC away):
+    // the track (srcGain) plus the effect return (fxGain), at the trim's gain
+    const preA = ctx.createGain(); dA.srcGain.connect(preA); dA.fxGain.connect(preA);
+    ah1.frequency.value = 1000; ah2.frequency.value = 1000; preA.connect(ah1).connect(ah2);
+    const rec = recorder(ctx, [[preA, 0], [preA, 1], [dB.fader, 1], [engine.analyser, 0], [engine.analyser, 1],
                                [fxTap, 1], [hi2, 1], [lo2, 1], [dA.fader, 1], [fxTap, 0], [ah2, 1]]);
     await engine.start(plan);
+    preA.gain.value = dA.trim.gain.value;
     const t0w = performance.now();
     let fxSeen = null, stopped = null, srcMid = null;
     while (performance.now() - t0w < 40000) {
