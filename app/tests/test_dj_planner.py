@@ -188,11 +188,11 @@ def test_transition_rules():
     assert short_intro["bars"] == 16                           # 31 bars of intro: the 16-bar phrase that fits
     assert long["tempo"] == 124.0
     far = planner.choose_transition(_t(1), _t(2, bpm=140))
-    assert far["technique"] in ("echo_out", "cut")
+    assert far["technique"] in planner.NO_GRID
     clash = planner.choose_transition(_t(1), _t(2, bpm=125, camelot="2B"))
     assert clash["technique"] == "filter" and not clash["key_ok"]
     shaky = planner.choose_transition(_t(1, conf=0.3), _t(2))
-    assert shaky["technique"] in ("echo_out", "cut")
+    assert shaky["technique"] in planner.NO_GRID
     cut = planner.choose_transition(_t(1), _t(2, bpm=90))
     if cut["technique"] == "cut":
         assert cut["tempo"] == 90.0 and cut["bars"] == 1
@@ -299,7 +299,7 @@ def test_a_cut_enters_where_the_incoming_has_its_groove():
     quiet_build = [0.07] * 16 + [0.9] * 150
     inc = _t(2, bpm=140, phrases=phrases, bar_energy=quiet_build)
     t = planner.choose_transition(_t(1), inc)
-    assert t["technique"] in ("echo_out", "cut")
+    assert t["technique"] in planner.NO_GRID
     assert t["play_from"] == pytest.approx(phrases[0], abs=1e-3)
     # loud from the first beat, or nothing known: it still starts at its mix-in
     assert planner.choose_transition(_t(1), _t(2, bpm=140, phrases=phrases, bar_energy=[0.9] * 166))["play_from"] == 0.5
@@ -308,7 +308,7 @@ def test_a_cut_enters_where_the_incoming_has_its_groove():
 
 def test_half_and_double_time_get_a_transition_without_a_shared_grid():
     t = planner.choose_transition(_t(1, bpm=87.0), _t(2, bpm=174.0))
-    assert t["technique"] in ("echo_out", "cut") and t["tempo"] == 174.0
+    assert t["technique"] in planner.NO_GRID and t["tempo"] == 174.0
 
 
 def test_no_long_blend_into_a_track_without_an_intro():
@@ -588,11 +588,11 @@ def test_medium_grid_confidence_gets_a_medium_blend():
     medium = planner.choose_transition(_outgoing(conf=0.6, room_bars=40), inc, explore_allowed=False)
     assert medium["technique"] in ("blend", "bass_swap", "filter") and 8 <= medium["bars"] <= 16
     shaky = planner.choose_transition(_outgoing(conf=0.45, room_bars=40), inc, explore_allowed=False)
-    assert shaky["technique"] in ("echo_out", "cut")
+    assert shaky["technique"] in planner.NO_GRID
     clash = planner.choose_transition(_outgoing(), _t(2, bpm=124.5, camelot="2B", intro_end=80.0), explore_allowed=False)
-    assert clash["technique"] in ("filter", "echo_out", "cut") and not clash["key_ok"]
+    assert clash["technique"] in ("filter",) + planner.NO_GRID and not clash["key_ok"]
     far = planner.choose_transition(_outgoing(), _t(2, bpm=133.0, intro_end=80.0), explore_allowed=False)
-    assert far["technique"] in ("echo_out", "cut")
+    assert far["technique"] in planner.NO_GRID
 
 
 def test_real_shaped_evenings_get_long_blends_and_stay_on_the_grid():
@@ -753,7 +753,7 @@ def test_irregular_pool_takes_the_closest_tempo_and_safe_transitions():
                           and planner.tempo_gap(prev["bpm"], t["bpm"]) <= 25]
                 assert not closer, (seed, prev["bpm"], nxt["bpm"])
             if abs(nxt["bpm"] - prev["bpm"]) / prev["bpm"] > 0.06:
-                assert prev["transition"]["technique"] in ("echo_out", "cut")
+                assert prev["transition"]["technique"] in planner.NO_GRID
     a = _t(1, bpm=100.0)
     scores = [planner.mix_score(a, _t(2, bpm=100.0 * (1 + g / 100)), planner.NeutralLearner()) for g in (12, 20, 30)]
     assert scores == sorted(scores, reverse=True) and scores[1] - scores[2] > 1
@@ -825,11 +825,11 @@ def test_an_irregular_intro_gets_no_beat_matched_mix():
     inc = _with_grid(_t(2, bpm=124.5, camelot="9A", conf=0.551, intro_end=0.5 + 20 * bar), extras=messy)
     assert planner.choose_transition(out, {**inc, "beats": None}, explore_allowed=False)["technique"] in planner.BEAT_MATCHED
     t = planner.choose_transition(out, inc, explore_allowed=False)
-    assert t["technique"] in ("echo_out", "cut")
+    assert t["technique"] in planner.NO_GRID
     assert t["play_from"] == round(inc["mix_in"], 3)
     shaky_out = _with_grid(out, extras=[230.0 + k * 4 for k in range(40)])   # extra beats all through the outro
     clean_in = _with_grid(_t(2, bpm=124.5, camelot="9A", intro_end=0.5 + 20 * bar))
-    assert planner.choose_transition(shaky_out, clean_in, explore_allowed=False)["technique"] in ("echo_out", "cut")
+    assert planner.choose_transition(shaky_out, clean_in, explore_allowed=False)["technique"] in planner.NO_GRID
 
 
 def test_a_messy_first_phrase_is_skipped_for_a_clean_one():
@@ -967,7 +967,7 @@ def test_octave_errors_are_read_at_the_playlists_tempo():
     assert work[160.0] == 160.0 and work[80.0] == 80.0                    # fast punk and a slow ballad stay
     a, b = _t(1, bpm=206.9, bpm_work=103.45), _t(2, bpm=104.0)
     t = planner.choose_transition(a, b, explore_allowed=False)
-    assert t["technique"] in ("echo_out", "cut")                          # the grids are an octave apart
+    assert t["technique"] in planner.NO_GRID                          # the grids are an octave apart
     tracks = planner.build_plan({"phases": [{"name": "x", "minutes": 60, "genres": [], "energy": 0.5}]}, [a, b])
     assert tracks[0]["bpm"] == 206.9                                      # the plan keeps the analysed tempo
 

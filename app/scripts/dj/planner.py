@@ -43,6 +43,7 @@ import sys
 import time
 import uuid
 
+from . import rulebook
 from .analysis import camelot_compatible
 
 DEFAULT_MINUTES = 60
@@ -61,8 +62,7 @@ MAIN_BARS = 32                     # nor before this many bars after its intro: 
 BREAKDOWN_DROP = 0.75              # the next 8 bars under this share of the last 16: a breakdown starts
 # Hard / industrial techno is mixed fast: short plays, chops (cutting back and forth
 # between the two beat-matched tracks on the bar), cuts on the phrase, short swaps.
-HARD_WORDS = ("industrial", "hard techno", "hardtechno", "schranz", "warehouse", "hardgroove", "hard groove",
-              "fast mixing", "quick cuts", "zware techno", "rave", "peak time techno")
+HARD_WORDS = rulebook.HARD_WORDS        # the words live in the rulebook (whole words only)
 PLAY_HARD_CALM_SECONDS = 120       # a hard phase: about 2 minutes a track...
 PLAY_HARD_PEAK_SECONDS = 90        # ...down to 1.5 at its peak
 MIN_PLAY_HARD_SECONDS = 70
@@ -74,7 +74,8 @@ EARLY_BARS = 32                    # a mix may start up to this many bars before
 PREF_WEIGHT = 0.6                  # at most this much fit score from what earlier, similar evenings liked
 LEARNED_LENGTHS = (8, 16, 32, 64)  # bar sizes a learned overlap length snaps to
 VOCALS = ("any", "less", "more")      # read and kept, not acted on: no vocal analysis yet (event "unsupported")
-TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop")
+TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop",
+              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash")
 
 PLANS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS dj_plans (
@@ -676,14 +677,13 @@ def tempo_gap(a, b):
 
 
 def mark_hard_phases(event, text=""):
-    """Set phase["hard"] where the set should be mixed fast: the phase's own name or
-    playlists say hard/industrial techno, or the description does and the phase is
-    not a calm one (a "chill start" stays a chill start)."""
-    said = any(w in str(text or "").lower() for w in HARD_WORDS)
+    """Set phase["hard"] where the set should be mixed fast (rulebook.phase_is_hard):
+    the phase's name says hard/industrial techno, most of its own playlists are hard
+    techno, or the description says so and the phase is not a calm one (a "chill
+    start" stays a chill start)."""
+    said = rulebook.says_hard(text)
     for phase in event.get("phases") or []:
-        own = " ".join([str(phase.get("name") or "")] + list(phase.get("genres") or []) + list(phase.get("also") or []))
-        own = own.lower().replace("_", " ")
-        phase["hard"] = any(w in own for w in HARD_WORDS) or (said and float(phase.get("energy", 0.5)) >= 0.55)
+        phase["hard"] = rulebook.phase_is_hard(phase.get("name"), phase.get("genres"), phase.get("energy", 0.5), said)
     return event
 
 
@@ -1209,6 +1209,7 @@ def entry_points(track):
 # curves) or over its bass only, swapped for the incoming bass halfway (loop_bass).
 LOOPS = ("loop_blend", "loop_bass")
 BEAT_MATCHED = ("blend", "bass_swap", "filter", "chop") + LOOPS
+NO_GRID = rulebook.NO_GRID   # cut, echo-out and the accents: no shared grid, the incoming at its own tempo
 LOOP_BARS = (8, 4)          # loop lengths tried, longest first
 LOOP_GLIDE_BARS = 4         # the engine ends its tempo glide this many bars before the loop region
 LOOP_GROOVE = 0.6           # the loop region's mean bar energy (1.0 = the track's loud level) must reach this
@@ -1239,8 +1240,23 @@ def loop_ok(track, start, bars, loop_bars, play_from=None):
     return len(region) == loop_bars and sum(region) / loop_bars >= LOOP_GROOVE
 
 
+RULE_STEP = 0.15         # what each place down the rulebook's order costs in the ranking
+LEARNER_WEIGHT = 0.6     # a learner technique score (-1..1) counts this much ...
+LEARNER_CLEAR = 0.2      # ... and only from this size on: weaker evidence leaves the rulebook's order alone
+
+
+def learner_bonus(score):
+    """The learner's say in the ranking: bounded, and nothing for weak evidence,
+    so the rulebook's first choice wins unless the listening clearly says otherwise."""
+    try:
+        s = max(-1.0, min(1.0, float(score or 0.0)))
+    except (TypeError, ValueError):
+        return 0.0
+    return LEARNER_WEIGHT * s if abs(s) >= LEARNER_CLEAR else 0.0
+
+
 def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
-                      play_from=None, hard=False):
+                      play_from=None, hard=False, phase_energy=None):
     """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
 
     `mix_out`: where the planner mixes `out` out (mix_points; long tracks earlier
@@ -1250,11 +1266,14 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     `play_from` in the result is where `inc` starts: its mix-in, or a later
     phrase of its intro when the beats before it are irregular.
 
-    Rules first (what is safe), learner second (what has worked for this
-    listener), exploration last (a small share of on-purpose experiments).
-    A beat-matched technique is only offered where both grids are regular over
-    the whole mix plus LEAD_BARS (grid_regular); otherwise echo out or cut.
-    The loop techniques (LOOPS) also need loop_ok; their result carries `loop_bars`.
+    The rulebook (rulebook.py) says which moves a DJ would use for this pair: by
+    the pair's style (playlists, tempo, a hard phase), tempo gap, key relation,
+    grid confidence, room and energy. This function places them on the tracks: a
+    beat-matched move only where both grids are regular over the whole mix plus
+    LEAD_BARS (grid_regular), a loop only where loop_ok; the no-grid fallbacks
+    (echo throw, cut, ...) only when no beat-matched move fits. The learner then
+    reorders the placed moves, bounded (learner_bonus): it never adds a move the
+    rulebook left out. Exploration picks among the same moves.
     """
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
@@ -1278,27 +1297,15 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         # no intro to blend over means the incoming starts at full energy: keep it short
         return min(out_room, in_room) if in_room else min(out_room, 16)
 
-    # half/double time mixes well in the set (tempo_gap) but cannot be beat-matched
-    # bar for bar, so it gets a transition that needs no shared grid
-    if gap > 6 or direct > 6 or conf < SOME_CONFIDENCE:
-        allowed = [("echo_out", 4), ("cut", 1)]
-    elif not key_ok:
-        allowed = [("filter", 16), ("echo_out", 4), ("cut", 1)]
-    elif gap <= 3:
-        allowed = [("bass_swap", 32), ("blend", 32), ("filter", 16), ("bass_swap", 16),
-                   ("loop_blend", 32), ("loop_bass", 16)]       # moved up below when the music asks for them
-        if room_from(entry_points(inc)[0]) >= 64 and conf >= CONFIDENT:
-            allowed.insert(0, ("blend", 64))
-    else:
-        allowed = [("bass_swap", 16), ("filter", 16), ("echo_out", 4)]
-    if hard:
-        # fast mixing: chops and short swaps on matched beats, cuts on the phrase otherwise
-        if gap > 6 or direct > 6 or conf < SOME_CONFIDENCE:
-            allowed = [("cut", 1), ("echo_out", 4)]
-        elif not key_ok:
-            allowed = [("chop", 8), ("cut", 1), ("echo_out", 4)]      # chops never overlap, so a key clash hardly shows
-        else:
-            allowed = [("chop", 8), ("bass_swap", 8), ("cut", 1), ("chop", 16)]
+    entries = entry_points(inc)
+    style = rulebook.pair_style(rulebook.track_style(out.get("playlist"), work_bpm(out)),
+                                rulebook.track_style(inc.get("playlist"), work_bpm(inc)), hard)
+    step = float(inc.get("energy01", 0.5) or 0.5) - float(out.get("energy01", 0.5) or 0.5)
+    sit = rulebook.Situation(
+        gap=gap, direct=direct, key=rulebook.key_class(out.get("camelot"), inc.get("camelot")), conf=conf,
+        tags=rulebook.tags_for(phase_energy, step, room_from(entries[0]), (intro_end - entries[0]) / in_bar,
+                               gap, direct))
+    allowed = rulebook.moves(style, sit)
     # a grid that is only fairly regular gets medium-length blends, never the long ones
     cap = 64 if conf >= CONFIDENT else 16
 
@@ -1306,21 +1313,25 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     def fit(bars, room):
         return max([b for b in (8, 16, 32, 64) if b <= max(room, 8) and b <= min(bars, cap)] or [8])
     # how long DJs overlap in this playlist and tempo band (scanned mixes), once there
-    # is enough of it: it replaces the rule's length for the beat-matched blends
+    # is enough of it: it replaces the rule's length for the beat-matched blends,
+    # kept inside the style's range (rulebook.clamp_length)
     learned = _call(learner, "transition_lengths", out.get("playlist"), out.get("bpm"), default=None)
     median = learned.get("median_bars") if isinstance(learned, dict) and learned.get("level") else None
     if isinstance(median, (int, float)) and median > 0 and key_ok and gap <= 6:
         size = min(LEARNED_LENGTHS, key=lambda b: abs(math.log2(b) - math.log2(max(median, 1))))
+        size = rulebook.clamp_length(style, size)
         allowed = [(tech, size if tech in ("blend", "bass_swap", "loop_blend") else bars) for tech, bars in allowed]
+
+    def place_no_grid(tech, bars, into):
+        start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
+        into.setdefault((tech, bars), (start, groove_entry(inc, entries), None))
 
     # where each option can run: the latest start that leaves the grid room for the
     # whole mix, the earliest entry; a beat-matched one only on regular beats
-    entries = entry_points(inc)
     placed = {}
     for tech, bars in allowed:
         if tech not in BEAT_MATCHED:
-            start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
-            placed.setdefault((tech, bars), (start, groove_entry(inc, entries), None))
+            place_no_grid(tech, bars, placed)
             continue
         if tech in LOOPS:
             for entry in entries:
@@ -1342,11 +1353,20 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             if start is not None and grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
                 placed.setdefault((tech, size), (start, entry, None))
                 break
-    if not any(tech in BEAT_MATCHED for tech, _ in placed):
-        # irregular beats in one of the windows: a mix that needs no shared grid
-        for tech, bars in (("echo_out", 4), ("cut", 1)):
-            start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
-            placed.setdefault((tech, bars), (start, groove_entry(inc, entries), None))
+    matched = any(tech in BEAT_MATCHED for tech, _ in placed)
+    if not matched:
+        # no beat-matched move fits (tempo, key, confidence or irregular beats in a
+        # window): the style's no-grid moves, in its order, before any it lists anyway
+        fallback = {}
+        order = rulebook.fallbacks(style, sit) or [("cut", 1)]
+        # hip hop and disco DJs vary their way out (a scratch, then an echo, a spinback)
+        if len(order) > 1 and rulebook.variety(style) and rng.random() < rulebook.variety(style):
+            order.insert(0, order.pop(rng.choice(range(1, min(3, len(order))))))
+        for tech, bars in order:
+            place_no_grid(tech, bars, fallback)
+        for k, v in placed.items():
+            fallback.setdefault(k, v)
+        placed = fallback
     allowed = list(placed)
     # loop_blend leads when the outgoing drops into a breakdown at the mix start (a blend
     # over a breakdown is weak, over the groove loop strong); loop_bass comes right after
@@ -1362,25 +1382,38 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         # loop blend, the bass loop leads now and then (LOOP_BASS_SHARE), else it is second.
         lead = allowed[0][0] != "loop_blend" and rng.random() < LOOP_BASS_SHARE
         allowed.insert(0 if lead else min(1, len(allowed)), loop_bass)
+    if matched:
+        # the style's accents (a scratch-in in hip hop, a spinback into a lift) lead now
+        # and then even though a blend fits: at most one, by its share
+        for tech, bars, share in rulebook.accents(style, sit):
+            if rng.random() < share:
+                place_no_grid(tech, bars, placed)
+                if (tech, bars) in allowed:
+                    allowed.remove((tech, bars))
+                allowed.insert(0, (tech, bars))
+                break
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
-               "key_ok": key_ok, "phase": phase or "?",
-               "energy_step": round(inc.get("energy01", 0.5) - out.get("energy01", 0.5), 2)}
-    ranked = sorted(allowed, key=lambda tb: (1.0 - allowed.index(tb) * 0.15)
-                    + _call(learner, "technique_score", tb[0], context), reverse=True)
+               "key_ok": key_ok, "phase": phase or "?", "style": style,
+               "energy_step": round(step, 2)}
+    ranked = sorted(allowed, key=lambda tb: -allowed.index(tb) * RULE_STEP
+                    + learner_bonus(_call(learner, "technique_score", tb[0], context)), reverse=True)
     technique, bars = ranked[0]
     explore = False
     if explore_allowed and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
         technique, bars = rng.choice(ranked[1:])
         explore = True
     start, entry, loop_bars = placed[(technique, bars)]
-    # beat-matched techniques run both decks at the outgoing tempo; echo and cut need
-    # no shared grid, so the incoming plays at its own tempo
+    # beat-matched techniques run both decks at the outgoing tempo; the no-grid ones
+    # (echo, cut, spinback, ...) let the incoming play at its own tempo
     tempo = out["bpm"] if technique in BEAT_MATCHED else inc["bpm"]
     result = {"bars": int(bars), "technique": technique, "tempo": round(float(tempo), 2),
               "key_ok": bool(key_ok), "explore": explore, "start": round(float(start), 3),
               "play_from": round(float(entry), 3)}
     if loop_bars:
         result["loop_bars"] = int(loop_bars)
+    fx = rulebook.fx_for(technique)
+    if fx:
+        result["fx"] = fx
     return result
 
 
@@ -1418,7 +1451,7 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
         if nxt:
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
                                            phase=phase["name"], mix_out=mix_out, play_from=play_from,
-                                           hard=bool(phase.get("hard")))
+                                           hard=bool(phase.get("hard")), phase_energy=phase.get("energy"))
             mix_out = transition.pop("start")
             entry = transition.pop("play_from")
             last_explored = transition["explore"]
