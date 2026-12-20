@@ -416,7 +416,12 @@ class DJEngine {
         if (this.mode === 'playing' && !quiet && this.cur.entry) this.emit('track_end', { track_id: this.cur.entry.track_id, position: this.cur.el.currentTime });
         if (this.tw) this.dropLoop(this.tw);
         this.dropAllFx();
-        if (this.decks) for (const d of this.decks) { d.stop(); d.clear(); }
+        if (this.decks) for (const d of this.decks) {
+            // an <audio> still plays a tenth of a second of buffered sound after pause(): the fader takes it down at once
+            const t = this.ctx.currentTime;
+            holdAt(d.params.fader, t); d.params.fader.linearRampToValueAtTime(0, t + 0.01);
+            d.stop(); d.clear();
+        }
         this.tw = null; this.inTransition = false; this.pendingQueue = null; this.nxtReady = false; this.preloadToken = null;
         this.mode = 'idle'; this.paused = false;
         this.state(true);
