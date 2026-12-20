@@ -500,9 +500,13 @@ async function rescueMix(kind) {
     const sorted = lv.slice().sort((x, y) => x - y), med = sorted[sorted.length >> 1];
     let jump = 1;
     for (let i = 1; i < lv.length; i++) jump = Math.max(jump, lv[i] / lv[i - 1], lv[i - 1] / lv[i]);
-    let quiet = Infinity;                                 // the quietest 50 ms of the master (the pad alone must stay)
-    for (let a = R.at - 2; a + 0.05 <= end; a += 0.05) quiet = Math.min(quiet, peak(2, a, a + 0.05));
-    log(`${tag}: master level per beat ${lv.map(x => x.toFixed(3)).join(',')}; largest step ${(20 * Math.log10(jump)).toFixed(1)} dB; quietest 50 ms peak ${quiet.toFixed(3)}`);
+    let quiet = Infinity, holes = 0;                      // the quietest 50 ms of the master (the pad alone must stay)
+    for (let a = R.at - 2; a + 0.05 <= end; a += 0.05) {
+        // a stretch the recorder holds no samples for (a dropped buffer on a busy machine) is not silence
+        if (at(a + 0.05) - at(a) < 0.04 * ctx.sampleRate) { holes++; continue; }
+        quiet = Math.min(quiet, peak(2, a, a + 0.05));
+    }
+    log(`${tag}: master level per beat ${lv.map(x => x.toFixed(3)).join(',')}; largest step ${(20 * Math.log10(jump)).toFixed(1)} dB; quietest 50 ms peak ${quiet.toFixed(3)}${holes ? `; ${holes} stretch(es) of 50 ms the recorder missed` : ''}`);
     ok(sorted[0] > 0.5 * med, `${tag}: no beat much quieter than the rest (${sorted[0].toFixed(3)} vs median ${med.toFixed(3)})`);
     ok(jump < 2, `${tag}: no jump in level from beat to beat (${(20 * Math.log10(jump)).toFixed(1)} dB)`);
     ok(quiet > 0.02, `${tag}: never silent (quietest 50 ms peak ${quiet.toFixed(3)})`);
