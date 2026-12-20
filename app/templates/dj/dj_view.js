@@ -234,6 +234,7 @@ function render(s) {
     else if (s.inTransition && s.window) status = `Mixing: ${C.describeTransition(s.window)}${s.phaseError != null ? ` · phase ${(s.phaseError * 1000).toFixed(0)} ms` : ''}`;
     else if (s.window) status = `Next mix in ${mmss(s.window.toMix)} · ${C.describeTransition(s.window)}`;
     else if (s.mode === 'playing' && !(s.queue || [])[s.idx + 1]) status = 'Last track of the set.';
+    if (s.warning) status = `${s.warning}${status ? ' · ' + status : ''}`;   // e.g. no secure context: no key lock
     el('dj-status').textContent = status;
 
     const tracks = s.queue || [];
