@@ -48,6 +48,7 @@ import sys
 import time
 import uuid
 
+from . import occasions
 from .analysis import camelot_compatible
 
 DEFAULT_MINUTES = 60
@@ -100,8 +101,19 @@ _SYNONYMS = {
     "trance": {"trance", "euro"}, "garage": {"garage"}, "jazz": {"jazz", "jazzy"},
     "lofi": {"lofi", "downtempo"}, "downtempo": {"downtempo", "chillout"},
     "hardcore": {"hardcore", "harcore", "gabber"}, "gabber": {"gabber"},
-    "latin": {"latino"}, "latino": {"latino"}, "pop": {"pop", "commercieel"},
+    "latin": {"latin", "latino"}, "latino": {"latin", "latino"}, "pop": {"pop", "commercieel"},
+    "techno": {"techno", "schranz", "shranz"}, "industrial": {"industrial", "techno", "schranz", "shranz"},
+    "schranz": {"schranz", "shranz"}, "shranz": {"schranz", "shranz"},
+    "classical": {"classical", "klassiek", "klassieke", "orchestral"}, "klassiek": {"classical", "klassiek", "klassieke"},
+    "klassieke": {"classical", "klassiek", "klassieke"}, "orchestral": {"classical", "orchestral"},
+    "reggaeton": {"reggaeton", "latin", "latino"}, "salsa": {"salsa", "latin", "latino"},
+    "country": {"country"}, "soul": {"soul"}, "reggae": {"reggae"}, "ambient": {"ambient"},
+    "afro": {"afro", "afrobeat", "afrobeats"}, "hardstyle": {"hardstyle", "hardcore", "gabber"},
 }
+# Words that narrow a genre ("deep house", "hard techno"): a playlist whose name says
+# them is the first choice, the genre's other playlists only welcome (see match_playlists_tiered).
+_QUALIFY = {"hard": {"hard", "zware", "schranz", "shranz", "industrial"}, "zware": {"zware", "hard"},
+            "industrial": {"industrial", "zware", "schranz", "shranz"}, "deep": {"deep"}}
 
 # The genre a word names, to tell a playlist's own genre from a word it only shares:
 # in "Zware Techno House" the genre is techno, house only describes it.
@@ -111,7 +123,10 @@ GENRE_OF = {
     "rock": "rock", "punk": "rock", "metal": "rock", "indie": "rock", "stoner": "rock", "pop": "pop",
     "commercieel": "pop", "gabber": "hardcore", "hardcore": "hardcore", "harcore": "hardcore",
     "garage": "garage", "jazz": "jazz", "jazzy": "jazz", "lofi": "lofi", "downtempo": "downtempo",
-    "chillout": "downtempo", "latin": "latin", "latino": "latin",
+    "chillout": "downtempo", "latin": "latin", "latino": "latin", "industrial": "techno", "schranz": "techno",
+    "shranz": "techno", "classical": "classical", "klassiek": "classical", "klassieke": "classical",
+    "orchestral": "classical", "reggaeton": "latin", "salsa": "latin", "country": "country", "soul": "soul",
+    "reggae": "reggae", "ambient": "ambient", "afro": "afro", "hardstyle": "hardcore",
 }
 # Genres close enough that a playlist of one belongs at a night of the other (disco house at a house party).
 RELATED = {"house": {"disco", "garage"}, "disco": {"house", "jazz"}, "jazz": {"disco", "lofi"},
@@ -168,6 +183,29 @@ def match_playlists_tiered(words, playlists):
             continue
         own = playlist_genre(name)
         (primary if not asked or own is None or own in near else secondary).append(name)
+    # a playlist of the asked genre itself leads one of a close genre that only shares a
+    # synonym ("Jazz classics" before "Disco funky jazzy groove house" when jazz was asked)
+    exact = [n for n in primary if playlist_genre(n) in asked]
+    if exact and len(exact) < len(primary):
+        said = {w for w in _tokens(text) if w in GENRE_OF}
+        keep = [n for n in primary if n in exact or _tokens(n) & said]
+        secondary = [n for n in primary if n not in keep] + secondary
+        primary = keep
+    # the most specific match leads: "deep house" asks for the playlists that say deep,
+    # the genre's other playlists are welcome (also) but not the first choice
+    # (a qualifier is the word right before a genre word: "deep house", "hard techno";
+    # "build up hard" says energy, not a playlist)
+    qualifiers = set()
+    seq = _words(text)
+    for word, after in zip(seq, seq[1:]):
+        if after in GENRE_OF and word not in _STOP and not word.isdigit() and word not in GENRE_OF:
+            qualifiers |= _QUALIFY.get(word, {word})
+    if qualifiers and len(primary) > 1:
+        hits = {name: len(_tokens(name) & qualifiers) for name in primary}
+        best = max(hits.values())
+        if best > 0:
+            secondary = [n for n in primary if hits[n] < best] + secondary
+            primary = [n for n in primary if hits[n] == best]
     return primary, secondary
 
 
@@ -273,7 +311,12 @@ SHAPES = {
     "warm-up": [("warm-up", 0.5, 0.3), ("build", 0.5, 0.5)],          # opening for someone else: no peak
     "rising": [("warm-up", 0.3, 0.35), ("build", 0.35, 0.6), ("peak", 0.35, 0.82)],
     "rising-hard": [("warm-up", 0.25, 0.5), ("build", 0.3, 0.72), ("peak", 0.45, 0.95)],
+    "steady": [("start", 0.25, 0.4), ("main", 0.55, 0.5), ("end", 0.2, 0.4)],       # occasions: a steady level
+    "wind-down": [("high", 0.35, 0.8), ("deeper", 0.4, 0.62), ("late", 0.25, 0.45)],  # after-party, sunset
 }
+# An occasion's arc hint (occasions.TABLE) -> a shape; its energy range then scales the shape.
+ARC_SHAPES = {"peak": "arc", "steady": "steady", "rise": "rising", "warm-up": "warm-up", "wind-down": "wind-down"}
+_PRE = r"\b(?:pre[- ]?party|preparty|pre[- ]?drinks|indrinken|voorfeest)\b"
 _LOW = r"\b(?:keep it (?:low|down|easy|mellow)|low[- ]?key|low energy|background|laid[- ]back|mellow)\b"
 _WARM = r"\b(?:warm[- ]?up|warming up|opening|opener)\b"
 _BUILD = r"\b(?:build(?:s|ing)?(?: it)? up|build[- ]up|building)\b"
@@ -288,7 +331,7 @@ def pick_shape(text):
     low = text.lower()
     words = _tokens(low)
     calm, hot = bool(words & _CALM), bool(words & _HOT)
-    if re.search(_BUILD, low):
+    if re.search(_BUILD, low) or re.search(_PRE, low):
         return "rising-hard" if re.search(_HARD, low) else "rising"
     if re.search(_WARM, low) and not hot and "peak" not in words:
         return "warm-up"
@@ -299,8 +342,8 @@ def pick_shape(text):
     return "arc"
 
 
-_SLOWER = r"\b(?:slower|slow(?:er)? (?:it )?down|lower tempo|less bpm)\b"
-_FASTER = r"\b(?:faster|speed (?:it )?up|higher tempo|more bpm)\b"
+_SLOWER = r"\b(?:slower|slow(?:er)? (?:it )?down|lower tempo|less bpm|down-?tempo|langzamer)\b"
+_FASTER = r"\b(?:faster|speed (?:it )?up|higher tempo|more bpm|up-?tempo|sneller)\b"
 
 
 def _tempo_wish(text):
@@ -391,30 +434,124 @@ def _split_phases(shape, segments, total):
     return phases
 
 
+# Where a genre goes in the set: "peak with techno", "start with disco", "end on house",
+# "fading into dark techno", "a pre-party to a hard techno event" (the event's genre is
+# where the set ends up). "went to a house event" is context, not a wish.
+_PLACE = (r"\b(start(?:ing)?|begin(?:ning)?|open(?:ing)?|warm[- ]?up|build(?:ing)?|peak(?:ing)?|climax|piek|"
+          r"end(?:ing)?|finish(?:ing)?|clos(?:e|ing)|eindig(?:en)?)\s+(?:it\s+)?(?:with|on|in|at|met|op)\s+([^.,;!]+)")
+_INTO = r"\b(?:fad\w*|go\w*|mov\w*|drift\w*|slid\w*|turn\w*|evolv\w*|morph\w*)(?:\s+out|\s+over)?\s+in\s?to\s+([^.,;!]+)"
+_TOWARDS = (r"\b(?:pre[- ]?party|preparty|warm[- ]?up|opening|voorfeest|before)\s+(?:to|for|before|voor)\s+"
+            r"(?:a|an|the|een|het|de)?\s*([^.,;!]*?)\s*(?:event|party|night|set|gig|feest|festival|rave)\b")
+_CONTEXT = (r"\b(?:went|been|was|were|came|coming|ging|geweest)\s+(?:to|from|naar|van)\s+(?:a|an|the|een|het|de)?\s*"
+            r"[^.,;!]*?\s*(?:event|party|festival|gig|feest|club|concert)\b")
+
+
+def _role_phases(role, phases):
+    """The phases a placement word points at."""
+    role = role.lower()
+    if role.startswith(("end", "finish", "clos", "eindig")):
+        return [phases[-1]]
+    if role.startswith(("start", "begin", "open", "warm")):
+        return [phases[0]]
+    if role.startswith("build"):
+        hit = [p for p in phases if p["name"].startswith("build")]
+        return hit or phases[len(phases) // 2:len(phases) // 2 + 1]
+    hit = [p for p in phases if p["name"].startswith("peak")]
+    return hit or [max(phases, key=lambda p: p["energy"])]
+
+
+def _occasion_styles(text, playlists, phases, avoid=(), scale_energy=True):
+    """The occasion and mood layer: when a request names no genre, fill every phase
+    with the one or two styles the table (occasions.infer) finds best for it, the
+    next ones as `also`. Returns (inferred, notes); phases are changed in place.
+    A text asking for "a bit of everything" keeps the phases open."""
+    if occasions.says_mixed(text):
+        return None, ["a bit of everything asked: no genre limit"]
+    found = occasions.infer(text)
+    if not found:
+        return None, []
+    usable = [p for p in playlists if p not in avoid]
+    main, also = occasions.styles_in_library(found["styles"], usable)
+    if not main:
+        return found, ["none of the styles that fit ({}) is in the library".format(", ".join(found["styles"][:3]))]
+    lo, hi = found["energy"]
+    for p in phases:
+        if p["genres"]:
+            continue            # a phase the text placed a genre in keeps it
+        p["genres"], p["also"] = list(main), [a for a in also if a not in main]
+        p["from_table"] = True
+        if scale_energy:
+            # the shape's 0.25..0.95 onto the occasion's range
+            p["energy"] = round(max(0.05, min(0.95, lo + (p["energy"] - 0.25) / 0.7 * (hi - lo))), 2)
+        else:
+            p["energy"] = round(max(lo - 0.05, min(hi + 0.1, p["energy"])), 2)
+    names = ", ".join(w for _, w in found["matched"][:4])
+    return found, [f"read from the occasion ({names}): {', '.join(found['styles'][:2])}"]
+
+
+def _near_styles(names):
+    """The styles of these playlists and their closest styles (occasions.NEIGHBOURS)."""
+    styles = [st for st in dict.fromkeys(occasions.playlist_style(n) for n in names) if st]
+    return set(styles) | set(occasions.neighbours(styles))
+
+
+def _missing_genres(text, playlists, avoid=()):
+    """Genres the text names that the library has no playlist for (classical, country...):
+    their closest styles that it does have, as (asked, main, also)."""
+    asked = []
+    for word in _tokens(text):
+        genre = GENRE_OF.get(word)
+        if genre and genre not in asked:
+            asked.append("house" if genre == "garage" else genre)
+    usable = [p for p in playlists if p not in avoid]
+    missing = [g for g in asked if not match_playlists(g, usable)]
+    if not missing or len(missing) < len(asked):
+        return None
+    main, also = occasions.styles_in_library(occasions.neighbours(missing), usable)
+    return missing, main, also
+
+
 def keyword_event(text, playlists, minutes=None, bpms=None):
     """The no-LLM reader: length, an energy shape from the words (SHAPES),
-    playlists named in the text (sequential for 'X then Y'), an 'end on X' /
-    'finish with X' wish for the last phase, what to avoid, slower/faster.
-    With `bpms` ({playlist: [bpm]}, library_bpms) every phase gets a BPM band."""
+    playlists named in the text (sequential for 'X then Y'), placements ('peak
+    with techno', 'start with disco', 'end on house', 'fading into techno', 'a
+    pre-party to a hard techno event'), what to avoid, slower/faster. A text
+    that names no genre is read by its occasion, mood, era, time and crowd
+    (occasions.TABLE); a genre the library lacks is played by its closest
+    styles. With `bpms` ({playlist: [bpm]}, library_bpms) every phase gets a BPM band."""
     text = str(text or "")
     words = _tokens(text)
+    low = text.lower()
     shape_name = pick_shape(text)
     calm, hot = bool(words & _CALM), bool(words & _HOT)
     tempo = _tempo_wish(text)
     shift = (0.1 if hot and not calm and shape_name in ("arc", "rising") else 0.0) + TEMPO_ENERGY * tempo
-    end = re.search(r"(?:end|finish|close)\s+(?:on|with)\s+([^.,;!]+)", text, re.I)
-    main_text = text[:end.start()] if end else text
-    negative = r"\b(?:no|without|avoid|not)\s+([a-z0-9& -]+)"
+    negative = r"\b(?:no|without|avoid|not|geen|zonder)\s+([a-z0-9& -]+)"
     avoid = []
-    for phrase in re.findall(negative, text.lower()):
+    for phrase in re.findall(negative, low):
         avoid += [p for p in match_playlists(phrase, playlists) if p not in avoid]
-    main_text = re.sub(negative, " ", main_text, flags=re.I)
+    main_text = re.sub(negative, " ", text, flags=re.I)
+    main_text = re.sub(_CONTEXT, " ", main_text, flags=re.I)        # "went to a house event": context only
 
     def tiers(part):
         primary, secondary = match_playlists_tiered(part, playlists)
         primary = [p for p in primary if p not in avoid]
         secondary = [p for p in secondary if p not in avoid]
-        return (primary, secondary) if primary else (secondary, [])     # only "also" ones: they are what was asked
+        if not primary:
+            return secondary, []        # only "also" ones: they are what was asked
+        # an "also" playlist must be of an asked style or a close one: "house" also finds
+        # "Zware Techno House", which has no place at a deep house sunset
+        near = _near_styles(primary)
+        return primary, [p for p in secondary if occasions.playlist_style(p) in near]
+
+    # placements first: their genres go to their phases, not to the whole set
+    placed = []                                                       # (role, (genres, also))
+    for pattern, role in ((_TOWARDS, "end"), (_INTO, "end"), (_PLACE, None)):
+        for m in list(re.finditer(pattern, main_text, flags=re.I)):
+            what = tiers(m.group(m.lastindex))
+            if what[0]:
+                placed.append((role or m.group(1), what))
+                main_text = main_text.replace(m.group(0), " ")
 
     parts = [p for p in re.split(_THEN, main_text, flags=re.I) if p.strip()] or [main_text]
     segments = [(_minutes_from_text(p.lower()),) + tiers(p) for p in parts]
@@ -427,16 +564,63 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
     else:
         segments = [(None,) + everything]
         total = minutes
-    total = total or _minutes_from_text(text.lower()) or DEFAULT_MINUTES
+    total = total or _minutes_from_text(low) or DEFAULT_MINUTES
+
+    notes, found, styles = [], None, None
+    named_any = bool(everything[0])         # placed genres alone leave the rest to the occasion
+    # the words say the shape themselves ("chill start", "peak at midnight", "build up")
+    explicit = bool(re.search("|".join((_BUILD, _WARM, _LOW, _PRE)), low) or "peak" in words or hot or calm)
+    calm_arc = None
+    if not named_any and not occasions.says_mixed(text):
+        found = occasions.infer(text)
+        if found and found.get("arc") and not explicit:
+            shape_name, shift = ARC_SHAPES.get(found["arc"], shape_name), TEMPO_ENERGY * tempo
+    elif named_any and not explicit:
+        # a genre with a calm occasion ("deep house sunset", "techno dinner"): the genre
+        # decides the music, the occasion the shape and level
+        hint = occasions.infer(text)
+        if hint and hint.get("arc") in ("wind-down", "steady"):
+            shape_name, shift, calm_arc = ARC_SHAPES[hint["arc"]], TEMPO_ENERGY * tempo, hint["energy"]
     shape = [(name, share, max(0.1, min(0.95, energy + shift))) for name, share, energy in SHAPES[shape_name]]
+    if calm_arc:
+        lo, hi = calm_arc
+        shape = [(name, share, round(max(0.05, min(0.95, lo + (e - 0.25) / 0.7 * (hi - lo))), 2))
+                 for name, share, e in shape]
     phases = _split_phases(shape, segments, total)
-    if end:
-        end_primary, end_secondary = match_playlists_tiered(end.group(1), playlists)
-        if end_primary or end_secondary:
-            phases[-1]["genres"], phases[-1]["also"] = (end_primary, end_secondary) if end_primary else (end_secondary, [])
+    for role, (genres, also) in placed:
+        for p in _role_phases(role, phases):
+            base = [g for g in p["genres"] if g not in genres]
+            p["genres"], p["also"] = list(genres), list(dict.fromkeys(list(also) + base))
+    if not named_any:
+        missing = None if placed else _missing_genres(text, playlists, avoid)
+        if missing and missing[1]:
+            for p in phases:
+                p["genres"], p["also"], p["from_table"] = list(missing[1]), list(missing[2]), True
+            styles = list(missing[0])           # a top-up stays near classical, not near its stand-in
+            notes.append(f"no {', '.join(missing[0])} in the library: playing the closest styles")
+        else:
+            if missing:
+                notes.append(f"no {', '.join(missing[0])} in the library, nor anything close")
+            found, more = _occasion_styles(text, playlists, phases, avoid, scale_energy=not explicit)
+            notes += more
+    if placed:
+        # phases still unnamed ("peak with techno, hard"): the placed genres
+        first = placed[0][1]
+        for p in phases:
+            if not p["genres"]:
+                p["genres"], p["also"] = list(first[0]), list(first[1])
     title = re.split(r"[.,;!]", text.strip())[0][:60] or "Tonight"
     raw = {"title": title, "minutes": total, "phases": phases, "avoid": avoid, "source": "keywords"}
     event = normalize_event(raw, playlists, minutes=total)
+    event["notes"] = notes
+    if found and not styles:
+        styles = found["styles"][:2]
+    # the styles a phase filled from the table stands for: a top-up stays near them
+    for p, raw_phase in zip(event["phases"], phases):
+        if styles and raw_phase.get("from_table"):
+            p["styles"] = list(styles)
+    if found:
+        event["occasion"] = {"styles": found["styles"][:4], "matched": [w for _, w in found["matched"]]}
     if bpms:
         bpm_bands(event, bpms, 1.0 + TEMPO_STEP * tempo)
     return event
@@ -450,6 +634,17 @@ def event_prompt(text, playlists, minutes=None, previous=None, nudge=None):
         "energy is 0 (very calm) to 1 (peak time). vocals is any, less or more.",
         "genres and avoid must be names from this list of the user's playlists, exactly as written:",
         ", ".join(playlists),
+        "",
+        "Pick like a professional DJ:",
+        "- A genre named in the description always wins. Give each phase one or two main styles (genres) and",
+        "  at most a few close ones (also); never fill a phase with an unrelated style (no jazz in a techno set).",
+        "- \"deep house\" means the playlists that say deep first; disco house is only a neighbour.",
+        "- Closest styles, used only when the asked ones run short:",
+        *occasions.neighbour_lines(),
+        "- When no genre is named, read the occasion and mood (styles best first; energy 0..1; arc):",
+        *occasions.guidance(),
+        "- Phases follow the words: 'peak with techno' puts techno in the peak only; 'a pre-party to a hard",
+        "  techno event' ends near hard techno; 'went to a house event' is context, not a wish.",
         "",
         f"Description: {text}",
     ]
@@ -509,6 +704,14 @@ def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=No
             match = re.search(r"\{.*\}", reply or "", re.S)
             raw = json.loads(match.group(0)) if match else None
             event = normalize_event({**(raw or {}), "source": "llm"}, playlists, minutes)
+            if not nudge and not any(p["genres"] for p in event["phases"]):
+                # the LLM named no playlist: the occasion table, as the keyword reader does
+                found, notes = _occasion_styles(text, playlists, event["phases"], event.get("avoid") or (),
+                                                scale_energy=False)
+                event["notes"] = notes
+                for p in event["phases"]:
+                    if p.pop("from_table", False) and found:
+                        p["styles"] = found["styles"][:2]
             return bpm_bands(event, bpms) if bpms else event
         except Exception as e:
             # fall through: a dead or confused LLM must not stop the music. Only the
@@ -1099,6 +1302,18 @@ def _related_genre(track, wanted):
     return False
 
 
+def _neighbour_style(track, wanted, styles=None):
+    """True when the track's playlist's own style is one of the closest styles
+    (occasions.NEIGHBOURS) of the wanted playlists' styles, or one of them.
+    `styles`: what the phase was asked for when its playlists only stand in for
+    it (classical played from a downtempo playlist): the neighbours of those."""
+    style = occasions.playlist_style(track.get("playlist") or "")
+    if not style or not (wanted or styles):
+        return False
+    styles = list(styles or [s for s in (occasions.playlist_style(n) for n in wanted) if s])
+    return style in styles or style in occasions.neighbours(styles)
+
+
 def _phase_pool(phase, candidates):
     names = set(phase["genres"]) | set(phase.get("also") or ())
     inside = [t for t in candidates if t["playlist"] in names]
@@ -1217,6 +1432,13 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                 if not any(tempo_gap(prev_bpm, work_bpm(t)) <= 6 for t in inside):
                     inside += [t for t in free if t["playlist"] not in wanted and _related_genre(t, wanted)
                                and tempo_gap(prev_bpm, work_bpm(t)) <= 6]
+            if not inside and wanted:
+                # the asked playlists ran out: top up only from their closest styles; when
+                # those run out too, the set ends here: a shorter set beats wrong music
+                inside = [t for t in free if _neighbour_style(t, wanted, phase.get("styles"))]
+                if not inside:
+                    finished.append((score, seq, elapsed, last_index))
+                    continue
             if inside:
                 free = inside
             # a track the listener keeps skipping does not open the set
@@ -1309,6 +1531,11 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
                     return False
         return True
 
+    def allowed_at(t, k):
+        """May record t play in place k's phase at all (its playlists or their closest styles)?"""
+        return not wanted[k] or t["playlist"] in wanted[k] or \
+            _neighbour_style(t, wanted[k], phases[places[k]].get("styles"))
+
     def flow(k):
         """The tempo step into place k."""
         return tempo_gap(work_bpm(seq[k - 1]), work_bpm(seq[k]))
@@ -1333,6 +1560,7 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
             lo = work_bpm(seq[i - 1]) if i else None
             hi = work_bpm(seq[i + 1]) if i + 1 < n else None
             options = [t for t in spare if (t["playlist"] in wanted[i]) == inside
+                       and (inside or allowed_at(t, i))
                        and (lo is None or tempo_gap(lo, work_bpm(t)) <= 6)
                        and (hi is None or tempo_gap(work_bpm(t), hi) <= 6)]
             ks = touched([i])
@@ -1355,7 +1583,8 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
             for j in range(i + 1, n):
                 a, b = seq[i], seq[j]
                 if (a["playlist"] in wanted[j]) != (a["playlist"] in wanted[i]) or \
-                        (b["playlist"] in wanted[i]) != (b["playlist"] in wanted[j]):
+                        (b["playlist"] in wanted[i]) != (b["playlist"] in wanted[j]) or \
+                        not (allowed_at(a, j) and allowed_at(b, i)):
                     continue        # a swap never takes a record out of its genre
                 seams = [k for k in {i, i + 1, j, j + 1} if 0 < k < n]
                 worst = max(flow(k) for k in seams)
@@ -1378,7 +1607,8 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
                 lo_k, hi_k = min(i, j), max(i, j)
                 if any((seq[k]["playlist"] in wanted[k]) != (seq[k]["playlist"] in wanted[k + (1 if j < i else -1)])
                        for k in range(lo_k, hi_k + 1) if k != i) or \
-                        (seq[i]["playlist"] in wanted[i]) != (seq[i]["playlist"] in wanted[j]):
+                        (seq[i]["playlist"] in wanted[i]) != (seq[i]["playlist"] in wanted[j]) or \
+                        not allowed_at(seq[i], j):
                     continue        # a move never takes a record out of its genre
                 ks = range(lo_k, min(n, hi_k + 3))
                 old = list(seq)
@@ -1726,6 +1956,9 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
     return tracks
 
 
+SHORT_SET_SECONDS = 180    # a set this much shorter than asked says why
+
+
 def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, previous=None,
          learner=None, llm=None, ask=ask_llm, seed=None):
     """The whole planner: request in, contract response out."""
@@ -1762,6 +1995,14 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
             break
         sequence = sequence + more[1:]
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
+    if tracks:
+        last = tracks[-1]
+        end = last["set_time"] + last["mix_out"] - last["play_from"]
+        if end < event["minutes"] * 60 - SHORT_SET_SECONDS:
+            note = (f"the asked styles ran out: the set is {round(end / 60)} of {event['minutes']} minutes "
+                    "(a shorter set rather than music nobody asked for)")
+            event.setdefault("notes", []).append(note)
+            last["reasons"].append(note)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
     return {"plan_id": plan_id, "event": event, "tracks": tracks}
 
