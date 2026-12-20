@@ -50,7 +50,11 @@ const MOVE_ENTRY_BARS = 8;      // a re-plan during the pre-roll moves the runni
 const FX_ARM = 0.35;           // seconds before an effect starts that it is put on the clock
 const FX_MIN_LEAD = 0.03;      // closer than this to its start an effect is dropped (the faders still cut)
 const FX_XFADE = 0.005;        // seconds the track hands over to its own brake or spinback (the same sound at that instant)
+const FX_SEND_EARLY = 0.025;   // an echo or reverb send opens this long before its first beat: the attack is caught whole
+const FX_SEND_SHUT = 0.008;    // ... and is shut this long before the drop: the outgoing downbeat is not thrown
 const FX_RING_SECONDS = 8;     // what the FX worklet keeps of a deck's sound (a spinback reads back about a second)
+const LAG_WINDOW = 3.0;        // seconds of the outgoing deck's recording its audio lag is measured over
+const LAG_MAX = 0.12;          // the most the heard beats may sit off the clock's (seconds, either way)
 
 /** The FX worklet: keeps the last FX_RING_SECONDS of a deck's sound and, while
  * a program runs, plays it back at the program's speed (one rate per
@@ -248,6 +252,7 @@ class Deck {
         this.seeks = 0; this.lastBeat = null; this.lastLock = null; this.settleUntil = Infinity; this.rate = 1; this.drift = null;
         this.rateSince = 0;
         this.scratchSrc = null; this.scratchLoading = null;   // the decoded audio around this track's entry, for a scratch
+        this.hist = [];                                       // [ctx time, track position] over the last seconds
     }
 
     /** Load a plan entry (track + its grid) without playing it. */
@@ -276,6 +281,16 @@ class Deck {
     }
 
     sample(t) { if (this.started && !this.el.paused && t >= this.settleUntil) this.tracker.sample(t, this.el.currentTime); }
+
+    /** Remember where the deck was at `t` (the last few seconds): turns recorded
+     * frames back into track positions even while the tempo glides. */
+    note(t, pos) {
+        if (!this.started || this.el.paused || t < this.settleUntil || !Number.isFinite(pos)) return;
+        const h = this.hist;
+        if (h.length && (t <= h[h.length - 1][0] || pos <= h[h.length - 1][1])) { if (pos < h[h.length - 1][1] - 0.05) h.length = 0; else return; }
+        h.push([t, pos]);
+        while (h.length && h[0][0] < t - 8) h.shift();
+    }
 
     setRate(r, t) {
         r = C.clampRate(r);
@@ -316,6 +331,7 @@ class DJEngine {
         this.fxLive = new Set();       // effects on the clock or still ringing out
         this.lastFx = null;            // the last effect armed (or given up), for the view and tests
         this.fxSeq = 0; this.irCache = {};
+        this.audioLag = 0; this.lagCount = 0;   // how far the heard beats sit after the clock's (see measureLag)
     }
 
     /** Must run inside a click handler: browsers only let audio start from one. */
@@ -549,6 +565,7 @@ class DJEngine {
         for (const fx of this.fxLive) if (t > fx.end) this.releaseFx(fx);
         cur.sample(t); nxt.sample(t);
         const posA = cur.pos(t);
+        cur.note(t, posA);
         if (cur.el.paused || !cur.started) { this.state(); return; }
 
         // Tempo of the outgoing deck, changed once per beat: drift back to its
@@ -583,6 +600,8 @@ class DJEngine {
             this.startIncoming(t, posA);
         }
         if (nxt.started) this.lock(t, posA);
+        // before the window's first knob change goes on the clock: how late the outgoing deck is heard
+        if (tw.lag == null && toMix <= LOOKAHEAD + 0.7) tw.lag = this.measureLag(cur);
         this.schedule(t, posA);
         if (tw.curves.fx && nxt.started && !tw.rescue) this.armFx(t, posA);
         if (tw.loop && !tw.loop.state && !this.inTransition && posA >= tw.loop.regionEnd + 0.2 * cur.rate) this.armLoop(t, posA);
@@ -594,7 +613,7 @@ class DJEngine {
             this.played.push(nxt.entry.track_id);
             this.emit('track_start', { track_id: nxt.entry.track_id, position: nxt.pos(t) });
         }
-        if (this.inTransition && (tw.rescue ? t >= tw.rescue.cutAt + 0.02 : posA >= tw.endOut - 0.005)) this.finishTransition(t);
+        if (this.inTransition && (tw.rescue ? t >= tw.rescue.cutAt + 0.02 : posA >= tw.endOut - 0.005 + (tw.lag || 0) * cur.rate)) this.finishTransition(t);
         this.state();
     }
 
@@ -758,7 +777,7 @@ class DJEngine {
         const decks = { out: cur, in: nxt };
         while (tw.scheduled < tw.points.length) {
             const p = tw.points[tw.scheduled];
-            const at = t + (p.pos - posA) / cur.rate;
+            const at = t + (p.pos - posA) / cur.rate + (tw.lag || 0);   // on the beat as it is heard
             if (at > t + LOOKAHEAD) break;
             const when = Math.max(at, t + 0.005);           // a missed point (busy tab) happens now
             for (const ev of C.automationEvents(tw.curves, p, tw.scheduled)) {
@@ -858,6 +877,38 @@ class DJEngine {
         g.cancelScheduledValues(t); g.setValueAtTime(1, t + 0.01);
     }
 
+    // ── the heard beat ────────────────────────────────────────────────────
+    /** How far the deck's heard beats sit after where its clock (currentTime
+     * and the beat grid) puts them, in seconds. The sound reaches the graph
+     * through the media pipeline, and the grid comes from another decoder: on
+     * MP3s the kicks come about 60 ms after the clock's beats (WAV: none). The
+     * window's knob changes and effects are moved by it, so a cut or an effect
+     * lands on the beat you hear, not 60 ms before it. Measured like a loop's
+     * cut (loopShift): the kicks in the last LAG_WINDOW seconds of the deck's
+     * recording against its grid. No clear kicks: the last good measure. */
+    measureLag(d) {
+        const sr = this.ctx.sampleRate, h = d.hist, ring = d.ring;
+        if (!ring || !d.grid || h.length < 20) return this.audioLag;
+        const tEnd = Math.min(ring.end / sr - 0.02, h[h.length - 1][0]), tStart = Math.max(h[0][0], tEnd - LAG_WINDOW);
+        if (tEnd - tStart < 1.5) return this.audioLag;
+        const interp = (k, v, x) => {                          // column k -> column 1 - k at x, linear in the history
+            let lo = 0, hi = h.length - 1;
+            while (hi - lo > 1) { const m = (lo + hi) >> 1; if (h[m][k] <= x) lo = m; else hi = m; }
+            const a = h[lo], b = h[hi], f = (x - a[k]) / ((b[k] - a[k]) || 1);
+            return a[1 - k] + f * (b[1 - k] - a[1 - k]);
+        };
+        const posStart = interp(0, 0, tStart), posEnd = interp(0, 0, tEnd), edge = (LAG_MAX + 0.02) * d.rate;
+        const beats = d.grid.beats.filter(b => b > posStart + edge && b < posEnd - edge);
+        const f0 = Math.round(tStart * sr), n = Math.round((tEnd - tStart) * sr);
+        if (beats.length < 3 || !ring.has(f0, f0 + n)) return this.audioLag;
+        const raw = ring.read(f0, n);
+        const shift = loopShift(raw.l, raw.r, beats.map(b => Math.round(interp(1, 0, b) * sr) - f0), Math.round(LAG_MAX * sr));
+        if (!shift) return this.audioLag;
+        const lag = shift / sr;
+        this.audioLag = this.lagCount++ ? 0.5 * (this.audioLag + lag) : lag;
+        return lag;
+    }
+
     // ── FX techniques ─────────────────────────────────────────────────────
     /** Put the window's effect on the AudioContext clock, FX_ARM seconds before
      * it starts. Its times come from the outgoing deck's clock, like the knob
@@ -869,12 +920,12 @@ class DJEngine {
         if (!tw.fx) tw.fx = { kind: spec.kind, state: 'waiting', nodes: [], sources: [], spec };
         const fx = tw.fx;
         if (fx.state !== 'waiting') return;
-        const at = beats => t + (tw.posAtBeat(beats) - posA) / cur.rate;
+        const at = beats => t + (tw.posAtBeat(beats) - posA) / cur.rate + (tw.lag || 0);   // as heard
         const t0 = at(spec.startBeat), tDrop = at(spec.dropBeat);
         if (t0 - t > FX_ARM) return;
         this.lastFx = fx;
         if (t0 - this.ctx.currentTime < FX_MIN_LEAD) { fx.state = 'off'; fx.why = 'too late'; return; }
-        Object.assign(fx, { t0, tDrop, beatWall: (tDrop - t0) / (spec.dropBeat - spec.startBeat), out: cur, inn: nxt, armedAt: t });
+        Object.assign(fx, { t0, tDrop, beatWall: (tDrop - t0) / (spec.dropBeat - spec.startBeat), out: cur, inn: nxt, armedAt: t, lag: tw.lag || 0 });
         try {
             const why = { spinback: () => this.fxTurntable(fx), brake: () => this.fxTurntable(fx), echo_throw: () => this.fxEcho(fx),
                           scratch_in: () => this.fxScratch(fx, at), reverb_wash: () => this.fxReverb(fx) }[spec.kind]();
@@ -920,19 +971,22 @@ class DJEngine {
      * bass. */
     fxEcho(fx) {
         const ctx = this.ctx, spec = fx.spec, d = fx.out;
-        const send = ctx.createGain(), delay = ctx.createDelay(4), hp = ctx.createBiquadFilter(), lp = ctx.createBiquadFilter();
+        const send = ctx.createGain(), first = ctx.createDelay(4), loop = ctx.createDelay(4), hp = ctx.createBiquadFilter(), lp = ctx.createBiquadFilter();
         const fb = ctx.createGain(), wet = ctx.createGain();
         send.gain.value = 0; wet.gain.value = spec.wet; fb.gain.value = spec.feedback;
-        // a delay inside a feedback cycle runs one render quantum (128 frames) late on every pass, the first too
-        delay.delayTime.value = Math.min(3.9, spec.delayBeats * fx.beatWall - 128 / ctx.sampleRate);
+        // The first repeat comes through a plain delay; the rest go round a feedback cycle, where Chrome runs a
+        // delay one render quantum (128 frames) late on every pass: that one is a quantum shorter.
+        const d0 = Math.min(3.9, spec.delayBeats * fx.beatWall);
+        first.delayTime.value = d0; loop.delayTime.value = Math.max(128 / ctx.sampleRate, d0 - 128 / ctx.sampleRate);
         Object.assign(hp, { type: 'highpass' }); hp.frequency.value = 280; hp.Q.value = 0.7;
         Object.assign(lp, { type: 'lowpass' }); lp.frequency.value = 7000; lp.Q.value = 0.5;
-        d.lp.connect(send); send.connect(delay); delay.connect(hp); hp.connect(lp); lp.connect(fb); fb.connect(delay); lp.connect(wet); wet.connect(this.volume);
-        send.gain.setValueAtTime(0, fx.t0); send.gain.linearRampToValueAtTime(1, fx.t0 + 0.01);
-        send.gain.setValueAtTime(1, fx.tDrop - C.FX_EDGE); send.gain.linearRampToValueAtTime(0, fx.tDrop);
+        d.lp.connect(send); send.connect(first); first.connect(hp); hp.connect(lp); lp.connect(wet); wet.connect(this.volume);
+        lp.connect(fb); fb.connect(loop); loop.connect(hp);
+        send.gain.setValueAtTime(0, fx.t0 - FX_SEND_EARLY - 0.005); send.gain.linearRampToValueAtTime(1, fx.t0 - FX_SEND_EARLY);
+        send.gain.setValueAtTime(1, fx.tDrop - FX_SEND_SHUT - C.FX_EDGE); send.gain.linearRampToValueAtTime(0, fx.tDrop - FX_SEND_SHUT);
         const tail = spec.tailBeats * fx.beatWall;
         wet.gain.setValueCurveAtTime(Float32Array.from({ length: 200 }, (_, k) => spec.wet * Math.pow(1 - k / 199, 1.5)), fx.tDrop, tail);
-        Object.assign(fx, { nodes: [send, delay, hp, lp, fb, wet], tap: { from: d.lp, to: send }, wet, send, end: fx.tDrop + tail + 0.1 });
+        Object.assign(fx, { nodes: [send, first, loop, hp, lp, fb, wet], tap: { from: d.lp, to: send }, wet, send, end: fx.tDrop + tail + 0.1 });
     }
 
     /** Reverb wash: the outgoing deck goes into a long reverb (a made-up room,
@@ -948,8 +1002,8 @@ class DJEngine {
         Object.assign(hp, { type: 'highpass' }); hp.frequency.value = 220; hp.Q.value = 0.6;
         send.gain.value = 0; wet.gain.value = spec.wet;
         d.lp.connect(send); send.connect(hp); hp.connect(conv); conv.connect(wet); wet.connect(this.volume);
-        // one curve (1 ms points): rises (quarter sine) over the wash, shuts in FX_EDGE ending on the drop
-        const len = fx.tDrop - fx.t0, nPts = Math.max(8, Math.ceil(len / 0.001) + 1);
+        // one curve (1 ms points): rises (quarter sine) over the wash, shut in FX_EDGE just before the drop
+        const len = fx.tDrop - FX_SEND_SHUT - fx.t0, nPts = Math.max(8, Math.ceil(len / 0.001) + 1);
         send.gain.setValueCurveAtTime(Float32Array.from({ length: nPts }, (_, k) => {
             const x = k / (nPts - 1) * len;
             return Math.sin(Math.min(1, x / (len - C.FX_EDGE)) * Math.PI / 2) * C.clamp((len - x) / C.FX_EDGE, 0, 1);

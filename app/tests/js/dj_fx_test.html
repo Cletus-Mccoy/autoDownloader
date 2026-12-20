@@ -141,13 +141,15 @@ function beatLine(times, beat) {
 
 const OUT_BPM = 124, IN_BPM = 120, TEMPO = 120;
 const A = track(OUT_BPM, 0.3, 40), B = track(IN_BPM, 0.5, 40, 0.5, 0.12);
-const gridOf = (t, bpm) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
-const gA = gridOf(A, OUT_BPM), gB = gridOf(B, IN_BPM);
+/** A grid of a track's beats; `early` seconds before them (MP3s in Chrome: the kicks come ~60 ms after the analysed beats). */
+const gridOf = (t, bpm, early = 0) => { const beats = t.beats.map(b => b - early); return { bpm, beats, downbeats: beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 }; };
+let gA = gridOf(A, OUT_BPM), gB = gridOf(B, IN_BPM);
 
 /** One mix with an FX. `mode`: 'normal', 'stop' (engine.stop() at `stopAt`
  *  beats after the effect starts), 'skip' (Skip while the effect is armed). */
-async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt = 0, mixAt = 5 }) {
-    const tag = `${technique} ${bars}${fx ? ' ' + JSON.stringify(fx) : ''}${mode !== 'normal' ? ' ' + mode : ''}`;
+async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt = 0, mixAt = 5, early = 0 }) {
+    const tag = `${technique} ${bars}${fx ? ' ' + JSON.stringify(fx) : ''}${mode !== 'normal' ? ' ' + mode : ''}${early ? ` grid ${early * 1000} ms early` : ''}`;
+    gA = gridOf(A, OUT_BPM, early); gB = gridOf(B, IN_BPM, early);
     const plan = { plan_id: 'fx', tracks: [
         { track_id: 1, bpm: OUT_BPM, play_from: gA.downbeats[0], mix_out: gA.downbeats[mixAt] + 0.01, transition: { bars, technique, tempo: TEMPO, fx } },
         { track_id: 2, bpm: IN_BPM, play_from: gB.downbeats[4], mix_out: gB.downbeats[14], transition: null },
@@ -254,13 +256,19 @@ async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt =
     ok(F && F.state !== 'off' && F.state !== 'waiting', `${tag}: effect armed (${F && F.state}${F && F.why ? ', ' + F.why : ''})`);
     if (!(ts && te && F && F.t0)) { engine.stop(); await ctx.close(); return res; }
     const beat = F.beatWall;
+    log(`${tag}: audio lag measured ${engine.tw === null && engine.lastTransition ? '' : ''}${ms(res.lag = (F.lag != null ? F.lag : NaN))} ms`);
     log(`${tag}: effect ${ms(F.t0 - ts.t)} ms after the mix start, drop ${ms(F.tDrop - ts.t)} ms (beat ${ms(beat)} ms, armed ${ms(F.t0 - F.armedAt)} ms ahead)`);
     ok(Math.abs(beat - 60 / TEMPO) < 0.004, `${tag}: effect beat is the transition tempo's (${ms(beat)} ms)`);
 
     // ── the drop: B's first kick against A's own beat carried on
     const thr = 0.08;
     const kA = onsets(R, 1, ts.t + 0.03, Math.min(F.t0, F.tDrop) - 0.03, thr);
-    const line = kA.length >= 3 ? beatLine(kA, beat) : null;
+    // A's beat as heard: the effect's beat length, the median phase of A's kicks (one stray onset cannot move it)
+    let line = null;
+    if (kA.length >= 3) {
+        const ph = kA.map(x => x - Math.round((x - kA[0]) / beat) * beat).sort((a, b) => a - b), a0 = ph[ph.length >> 1];
+        line = { slope: beat, predict: tt => a0 + Math.round((tt - a0) / beat) * beat };
+    }
     const kB = onsets(R, 2, F.tDrop - 0.2, F.tDrop + 4 * beat, thr);
     if (line && kB.length) {
         const want = line.predict(kB[0]);
@@ -429,6 +437,20 @@ async function main() {
             log(`reverb: bass (<150 Hz) in the tail ${db(lowWet / lowDry)} dB against A's dry beats`);
             ok(lowWet / lowDry < 0.15, 'reverb: little bass in the tail');
         } else ok(false, 'reverb: no effect');
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── grids 60 ms before the kicks (as MP3s play): the engine hears it and moves the window onto the heard beat
+    {
+        const res = await fxMix({ technique: 'echo_throw', early: 0.06 });
+        const { R, F } = res;
+        if (F) {
+            log(`lag: measured ${ms(F.lag)} ms for kicks 60 ms after the grid; drop ${res.dropErr != null ? ms(res.dropErr) : 'n/a'} ms off A's heard beat`);
+            ok(Math.abs(F.lag - 0.06) < 0.006, `lag: measured ${ms(F.lag)} ms (60 ms)`);
+            const kB = onsets(R, 2, F.tDrop - 0.2, F.tDrop + 2 * F.beatWall, 0.08);
+            ok(kB.length && Math.abs(kB[0] - F.tDrop) < 0.008, `lag: the incoming downbeat is heard on the moved drop (${kB.length ? ms(kB[0] - F.tDrop) : 'none'} ms)`);
+            const lastA = R.peak(8, F.tDrop - 0.004, F.tDrop + 0.05);
+            ok(lastA < 0.01, `lag: the outgoing downbeat is not heard (dry ${lastA.toFixed(4)} after the drop)`);
+        }
         res.engine.stop(); await res.engine.ctx.close();
     }
     // ── clean-up

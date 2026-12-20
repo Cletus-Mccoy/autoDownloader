@@ -473,7 +473,8 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
 const DEFAULTS = { fader: 1, low: 0, mid: 0, high: 0, hp: HP_OFF, lp: LP_OFF, echo: 0 };
 const PARAMS = Object.keys(DEFAULTS);
 
-const FX_EDGE = 0.003;          // seconds an FX technique's fader steps take, ending on the beat (no click)
+const FX_EDGE = 0.003;          // seconds an FX technique's fader steps take (no click)
+const FX_EDGE_LEAD = 0.002;    // ... done this long before the beat, so its attack is all the new deck's
 
 /** What an FX technique does besides the faders, for the engine to build:
  * which effect, from which beat of the transition (counted from its first
@@ -623,7 +624,7 @@ function techniqueCurves(technique, bars, tempo, fx) {
     const fill = c => { for (const p of PARAMS) if (!c[p]) c[p] = []; return c; };
     const curves = { out: fill(out), in: fill(inn), echoDelay: 60 / (tempo || 120), echoFeedback: 0.55 };
     const spec = fxSpec(technique, B, tempo, fx);
-    if (spec) { curves.fx = spec; curves.edge = FX_EDGE; }
+    if (spec) { curves.fx = spec; curves.edge = FX_EDGE; curves.edgeLead = FX_EDGE_LEAD; }
     return curves;
 }
 
@@ -668,9 +669,10 @@ function firstAudible(fader) {
  * and a jump at the same instant. The engine turns the point into a time with
  * the outgoing deck's clock. Frequencies ramp exponentially. With
  * `curves.edge` (FX techniques) a step is a ramp of that many seconds that
- * ends on the point instead (`dt` on the event: seconds before the point). */
+ * ends `curves.edgeLead` before the point instead (`dt` on the event: seconds
+ * from the point). */
 function automationEvents(curves, point, index) {
-    const evs = [], edge = curves.edge || 0;
+    const evs = [], edge = curves.edge || 0, lead = curves.edgeLead || 0;
     for (const deck of ['out', 'in']) {
         for (const param of PARAMS) {
             const pts = curves[deck][param], def = DEFAULTS[param];
@@ -679,8 +681,8 @@ function automationEvents(curves, point, index) {
             if (index === 0) { evs.push({ deck, param, type: 'set', value: v }); continue; }
             if (hasStepAt(pts, point.bar, def)) {
                 if (edge) {
-                    evs.push({ deck, param, type: ramp, value: valueBefore(pts, point.bar, def), dt: -edge });
-                    evs.push({ deck, param, type: ramp, value: v });
+                    evs.push({ deck, param, type: ramp, value: valueBefore(pts, point.bar, def), dt: -edge - lead });
+                    evs.push({ deck, param, type: ramp, value: v, dt: -lead });
                     continue;
                 }
                 evs.push({ deck, param, type: ramp, value: valueBefore(pts, point.bar, def) });
@@ -887,7 +889,7 @@ root.DJCore = {
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
-    FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_STEP, fxRead, fxReadAhead, fxProgram,
+    FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
     scratchPattern, scratchAt, renderScratch, reverbImpulse,
 };
 })(typeof window !== 'undefined' ? window : globalThis);

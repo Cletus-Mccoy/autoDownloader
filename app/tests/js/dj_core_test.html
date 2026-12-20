@@ -431,7 +431,8 @@ function lockChecks(name, r) {
     ok(rw.fx.decay === 3.5 && rw.fx.beats === 4, 'reverb wash: 3.5 s decay, 1 bar wash');
     // a step on an FX: a 3 ms ramp ending on the beat, never a jump
     const evs = C.automationEvents(C.techniqueCurves('brake', 1, 120), { bar: 1 }, 4).filter(e => e.param === 'fader');
-    ok(evs.length === 4 && evs.every(e => e.type === 'lin') && evs.filter(e => e.dt === -C.FX_EDGE).length === 2, `FX fader steps are short ramps (${JSON.stringify(evs)})`);
+    ok(evs.length === 4 && evs.every(e => e.type === 'lin') && evs.filter(e => e.dt === -C.FX_EDGE - C.FX_EDGE_LEAD).length === 2 && evs.filter(e => e.dt === -C.FX_EDGE_LEAD).length === 2,
+       `FX fader steps are short ramps done just before the beat (${JSON.stringify(evs)})`);
     // the drop: the incoming track is at its play_from on the last downbeat
     const A = grid(126, 0.3, 600), Bg = grid(118, 0.7, 600);
     const outT = { mix_out: A.downbeats[60], transition: { technique: 'spinback', bars: 2, tempo: 118 } }, inT = { play_from: Bg.downbeats[16] };
