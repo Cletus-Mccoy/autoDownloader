@@ -152,8 +152,8 @@ def test_build_grid_repairs_and_regularises_a_messy_grid():
     energy_split = np.insert(energy, 101, energy[100])
     grid = build_grid(split, model, energy_split, float(beats[-1] + 0.5))
     assert len(grid["beats"]) == len(beats)
-    assert grid["downbeats"] == [round(float(b), 3) for b in beats[1::4]]
-    assert grid["intro_end"] == round(float(beats[1 + 16 * 4]), 3)
+    assert grid["downbeats"] == [round(float(b), 4) for b in beats[1::4]]
+    assert grid["intro_end"] == round(float(beats[1 + 16 * 4]), 4)
     assert grid["downbeat_confidence"] > 0.8
 
 
@@ -193,6 +193,146 @@ def test_build_grid_stores_refined_beats_and_downbeats():
     assert grid["downbeats"][0] == pytest.approx(beats[0] + 0.018, abs=0.004)
 
 
+# ── kick-locked grid ─────────────────────────────────────────────────────
+SR = 44100
+
+
+def _kick(sr=SR, hard=False):
+    """A dance-music kick: a pitch sweep (909-ish) or a distorted long one. Its
+    first sample is where it starts: the moment a beat should stand for."""
+    t = np.arange(int(0.25 * sr)) / sr
+    f = (45 + 150 * np.exp(-t / 0.02)) if hard else (50 + 110 * np.exp(-t / 0.03))
+    y = np.sin(2 * np.pi * np.cumsum(f) / sr) * np.exp(-t / (0.2 if hard else 0.12))
+    return np.tanh(3 * y) / np.tanh(3) if hard else y
+
+
+def _kick_track(times, duration, hard=False, seed=3, kicks_from=None):
+    """Kicks starting at `times` (sub-sample), offbeat hats, a bass line and noise.
+    kicks_from: a mask of which beats get a kick (a breakdown leaves some out)."""
+    rng = np.random.default_rng(seed)
+    n = int(duration * SR)
+    audio = 0.01 * rng.standard_normal(n)
+    k = _kick(hard=hard)
+    for j, tk in enumerate(times):
+        if kicks_from is not None and not kicks_from[j]:
+            continue
+        s = tk * SR
+        i, frac = int(np.floor(s)), s - np.floor(s)
+        kk = (1 - frac) * k + frac * np.concatenate([[0.0], k[:-1]])     # sub-sample start
+        m = min(len(kk), n - i)
+        audio[i:i + m] += 0.7 * kk[:m]
+    beat = float(np.median(np.diff(times)))
+    for tk in times:
+        h = int((tk + beat / 2) * SR)
+        if h + 2000 < n:
+            audio[h:h + 2000] += 0.08 * rng.standard_normal(2000) * np.exp(-np.arange(2000) / 300)
+    t = np.arange(n) / SR
+    audio += 0.1 * np.sin(2 * np.pi * 55 * t) * (np.sin(2 * np.pi * t / beat) > 0.3)
+    return audio
+
+
+def _tracker_beats(true, seed=5, bias=0.012):
+    """What Beat This gives: the beats on its 20 ms frames (10 ms steps after its
+    peak merging), a constant offset and some extra jitter."""
+    rng = np.random.default_rng(seed)
+    return np.round((true + bias + rng.uniform(-0.006, 0.006, len(true))) * 100) / 100
+
+
+@pytest.mark.parametrize("hard", [False, True])
+def test_kick_times_land_on_sub_sample_kicks(hard):
+    rng = np.random.default_rng(11)
+    true = 0.4 + np.arange(200) * 60 / 128.0 + rng.uniform(0, 1 / SR)
+    audio = _kick_track(true, true[-1] + 1.0, hard=hard)
+    kicks, match = analysis.kick_times(audio, _tracker_beats(true))
+    want = true
+    ok = np.isfinite(kicks)
+    assert ok.mean() > 0.95 and np.median(match[ok]) > 0.9
+    err = np.abs(kicks[ok] - want[ok]) * 1000
+    assert np.median(err) < 1.0 and np.percentile(err, 95) < 1.5
+
+
+def test_a_layered_kick_is_placed_on_its_click():
+    # a click, and the sub body 12 ms later: the beat is the click
+    true = 0.4 + np.arange(200) * 60 / 130.0
+    audio = _kick_track(true + 0.012, true[-1] + 1.0)
+    rng = np.random.default_rng(4)
+    for tk in true:
+        i = int(round(tk * SR))
+        audio[i:i + 90] += 0.5 * rng.standard_normal(90) * np.exp(-np.arange(90) / 30)
+    kicks, _m = analysis.kick_times(audio, _tracker_beats(true))
+    ok = np.isfinite(kicks)
+    assert ok.mean() > 0.9
+    assert abs(np.median(kicks[ok] - true[ok])) * 1000 < 1.0
+
+
+def test_lock_to_kicks_follows_a_wandering_tempo_and_removes_the_frame_jitter():
+    # tempo swings 124 -> 127 -> 124 bpm over the track, like a live-played or old disco record
+    n = 640
+    period = 60 / (125.5 + 1.5 * np.sin(np.linspace(0, 2 * np.pi, n)))
+    true = 0.5 + np.concatenate([[0.0], np.cumsum(period[:-1])])
+    audio = _kick_track(true, true[-1] + 1.0)
+    tracker = _tracker_beats(true)
+    grid, info = analysis.lock_to_kicks(tracker, audio)
+    want = true
+    err = np.abs(grid - want) * 1000
+    assert np.abs(tracker - want).max() * 1000 > 15          # the tracker's grid is off by far more
+    assert np.percentile(err, 95) < 1.5 and err.max() < 3.0
+    assert info["grid_confidence"] > 0.95 and info["grid_error_ms"] < 2.0
+    # no slow drift: the first and the last minute sit equally on the kicks
+    assert abs(np.median((grid - want)[:120]) - np.median((grid - want)[-120:])) * 1000 < 0.5
+
+
+def test_lock_to_kicks_bridges_a_breakdown_without_kicks():
+    true = 0.5 + np.arange(384) * 60 / 126.0
+    played = np.ones(len(true), dtype=bool)
+    played[160:224] = False                                   # 16 bars without a kick
+    audio = _kick_track(true, true[-1] + 1.0, kicks_from=played)
+    grid, info = analysis.lock_to_kicks(_tracker_beats(true), audio)
+    err = np.abs(grid - (true)) * 1000
+    assert np.percentile(err[played], 95) < 1.5
+    assert err[~played].max() < 6.0                           # the tracker's beats, smoothed and moved by the kick offset
+    assert 0.75 < info["grid_confidence"] < 0.9               # the breakdown has no kicks to vouch for it
+
+
+def test_lock_to_kicks_gives_up_without_kicks():
+    t = np.arange(int(60 * SR)) / SR
+    pad = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.01 * np.random.default_rng(1).standard_normal(len(t))
+    grid, info = analysis.lock_to_kicks(_beats(120, bpm=120), pad)
+    assert grid is None and info["grid_confidence"] == 0.0
+
+
+def test_build_grid_with_audio_puts_beats_and_downbeats_on_the_kicks():
+    beats, downbeats, energy = _track(phase=0, n_bars=64, intro=8, outro=8)
+    audio = _kick_track(beats + 0.0071, float(beats[-1] + 1.0))
+    grid = build_grid(_tracker_beats(beats), downbeats, energy, float(beats[-1] + 1.0), audio=audio)
+    want = beats + 0.0071
+    assert np.abs(np.array(grid["beats"]) - want).max() < 0.002
+    assert grid["downbeats"][0] == pytest.approx(want[0], abs=0.002)
+    assert grid["grid_confidence"] > 0.9 and grid["grid_error_ms"] < 2.0
+    assert grid["bpm"] == pytest.approx(128, abs=0.01)
+
+
+def test_build_grid_without_audio_reports_no_grid_confidence():
+    beats, downbeats, energy = _track(phase=0, n_bars=32, intro=4, outro=4)
+    grid = build_grid(beats, downbeats, energy, float(beats[-1] + 0.5))
+    assert grid["grid_confidence"] is None and grid["grid_error_ms"] is None
+
+
+def test_regrid_relocks_a_stored_v2_analysis_without_the_tracker():
+    beats, downbeats, energy = _track(phase=0, n_bars=48, intro=8, outro=8)
+    duration = float(beats[-1] + 1.0)
+    v2 = build_grid(_tracker_beats(beats), downbeats, energy, duration)       # what v2 stored
+    v2.update(version=2, key="A", camelot="8A")
+    audio = _kick_track(beats + 0.004, duration)
+    out = analysis.regrid(v2, audio)
+    want = beats + 0.004
+    assert out["version"] == analysis.ANALYSIS_VERSION and out["camelot"] == "8A"
+    assert np.abs(np.array(out["beats"]) - want).max() < 0.002
+    assert np.abs(np.array(out["downbeats"]) - want[::4][:len(out["downbeats"])]).max() < 0.002
+    assert out["mix_out"] in out["downbeats"] and out["intro_end"] in out["downbeats"]
+    assert out["grid_confidence"] > 0.9 and out["bpm"] == pytest.approx(128, abs=0.01)
+
+
 def test_phrase_offset_follows_the_8_bar_changes():
     for offset in (0, 3, 5):
         levels = np.array([1.0 + 0.5 * (((b - offset) // 8) % 2) for b in range(64)])
@@ -220,7 +360,7 @@ def test_build_grid_on_a_whole_track():
     beats, downbeats, energy = _track(phase=1, n_bars=96, intro=16, outro=16)
     duration = float(beats[-1] + 0.5)
     grid = build_grid(beats, downbeats, energy, duration)
-    assert grid["downbeats"][0] == round(float(beats[1]), 3)
+    assert grid["downbeats"][0] == round(float(beats[1]), 4)
     assert len(grid["downbeats"]) == 96
     assert grid["downbeat_confidence"] == 1.0
     assert grid["bpm"] == pytest.approx(128, abs=0.1)
@@ -378,7 +518,7 @@ def test_low_band_lifts_vote_when_given():
         start = beats[4 * b + 2]
         low[(times >= start) & (times < start + 8)] = 1.0
     grid = build_grid(beats, [], energy, duration, low_frames=(times, low))
-    assert grid["downbeats"][0] == round(float(beats[2]), 3)
+    assert grid["downbeats"][0] == round(float(beats[2]), 4)
 
 
 def test_real_beat_this_model_when_present():
@@ -505,6 +645,37 @@ def test_run_analyses_what_needs_it_and_survives_a_bad_file(tmp_path):
     assert again["done"] == 0 and again["failed"] == 0
     forced = dj_analyze.run(tracks, store, analyze=fake, track_ids=[1], force=True, out=lines.append)
     assert forced["done"] == 1
+
+
+def test_run_regrids_a_v2_analysis_of_the_same_file(tmp_path):
+    import dj_analyze
+
+    root = tmp_path / "music"
+    root.mkdir()
+    for i in (1, 2):
+        (root / f"{i}.mp3").write_bytes(b"x")
+    tracks = [{**_row(1), "root": str(root)}, {**_row(2), "root": str(root)}]
+    store = Store(str(tmp_path / "dj.db"))
+    store.save(tracks[0], {**RESULT, "version": 2})
+    store.save({**tracks[1], "size": 99}, {**RESULT, "version": 2})          # the file changed since
+
+    class Fake:
+        def __init__(self):
+            self.full, self.regrids = [], []
+
+        def __call__(self, path):
+            self.full.append(path)
+            return RESULT
+
+        def regrid(self, path, data):
+            self.regrids.append((path, data["version"]))
+            return {**data, "version": analysis.ANALYSIS_VERSION}
+
+    fake = Fake()
+    result = dj_analyze.run(tracks, store, analyze=fake, limit=10, out=lambda *_: None)
+    assert result["done"] == 2
+    assert fake.regrids == [(str(root / "1.mp3"), 2)] and fake.full == [str(root / "2.mp3")]
+    assert store.get(1)["version"] == analysis.ANALYSIS_VERSION
 
 
 def test_prune_refuses_an_empty_or_shrunken_library(tmp_path):

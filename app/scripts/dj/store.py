@@ -140,6 +140,16 @@ class Store:
             return None
         return {**json.loads(row["data"]), "track_id": track_id, "analyzed_at": row["analyzed_at"]}
 
+    def reusable(self, track, versions):
+        """The stored analysis of this same file (size and mtime unchanged) when
+        its version is one of `versions`, else None."""
+        with self._conn() as c:
+            row = c.execute("SELECT size, mtime, version, data FROM analysis WHERE track_id=?",
+                            (track["id"],)).fetchone()
+        if not row or row["version"] not in versions or row["size"] != track["size"] or row["mtime"] != track["mtime"]:
+            return None
+        return json.loads(row["data"])
+
     def summaries(self, track_ids=None):
         """The short columns only, for lists and the planner."""
         sql = f"SELECT track_id, {', '.join(COLUMNS)} FROM analysis"
