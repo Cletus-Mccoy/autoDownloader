@@ -346,7 +346,12 @@ async function chopMix() {
         return out;
     };
     const from = ts.t - 0.3, to = te.t + 0.3;            // the recorder runs a buffer or two off the context clock
-    const eA = edges(0).filter(([, t]) => t > from && t < to), eB = edges(1).filter(([, t]) => t > from && t < to);
+    // A before its fader never goes quiet (its pad runs under the kicks): where it does, the recorder
+    // missed buffers on a busy machine (both decks drop out at once); an edge there is the recorder's
+    const holes = edges(2).filter(([k, t]) => t > from && t < to);
+    const inHole = t => holes.some(([, h]) => Math.abs(h - t) < 0.01);
+    const eA = edges(0).filter(([, t]) => t > from && t < to && !inHole(t)), eB = edges(1).filter(([, t]) => t > from && t < to && !inHole(t));
+    if (holes.length) log(`${tag}: recorder holes (A before its fader went quiet) at ${holes.map(([k, t]) => k + '@' + (t - ts.t).toFixed(2)).join(' ')}: edges there left out`);
     const kicks = onsets(ch[2], tt).filter(t => t > from - 0.5 && t < to + 0.5);
     const near = t => kicks.reduce((b, k) => (Math.abs(k - t) < Math.abs(b) ? k - t : b), Infinity);
     const offs = eA.concat(eB).map(([, t]) => near(t)), worst = Math.max(...offs.map(Math.abs));

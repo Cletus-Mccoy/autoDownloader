@@ -48,6 +48,7 @@ const AUDIO_GAIN = 0.7;        // share of a heard offset one correction step ta
 const AUDIO_STEP_MAX = 0.006;  // the largest correction step (s) once the incoming deck can be heard
 const LAG_STEP = 0.5;          // seconds between two measurements of how late the outgoing deck's beats sound
 const LAG_MAX = 0.03;          // knob changes move at most this far (s) to land on the heard beat
+const STEP_RAMP = 0.003;      // seconds every knob step takes (a jump clicks)
 const AUDIO_BARS = 4;          // bars into the mix after which the correction holds still
 const MOVE_ENTRY_BARS = 8;      // a re-plan during the pre-roll moves the running incoming deck's entry at most this many bars
 
@@ -414,9 +415,11 @@ class Deck {
     /** Put every knob at `values` now, dropping anything still scheduled. */
     setKnobs(values, t) {
         for (const p of C.PARAMS) {
-            const ap = this.params[p];
-            ap.cancelScheduledValues(t);
-            ap.setValueAtTime(values[p] != null ? values[p] : C.DEFAULTS[p], t);
+            const ap = this.params[p], v = values[p] != null ? values[p] : C.DEFAULTS[p];
+            // from where it is to the new value in STEP_RAMP: a jump in a heard knob clicks
+            if (ap.cancelAndHoldAtTime) ap.cancelAndHoldAtTime(t); else { ap.cancelScheduledValues(t); ap.setValueAtTime(ap.value, t); }
+            if (p === 'hp' || p === 'lp') ap.exponentialRampToValueAtTime(Math.max(1, v), t + STEP_RAMP);
+            else ap.linearRampToValueAtTime(v, t + STEP_RAMP);
         }
     }
 
@@ -804,7 +807,9 @@ class DJEngine {
             if (this.wrecked(t, posA, posB, err)) return this.rescue(t, posA);
         }
         const silentFor = (tw.startOut - posA) / this.cur.rate + tw.firstAudibleBar * tw.durationWall / tw.bars;
-        if (Math.abs(err) > SEEK_ERR && silentFor > 1.0 && nxt.seeks < 3) {
+        // a seek only where nobody hears it: before the fader opens
+        const muted = nxt.params.fader.value < 1e-3;
+        if (Math.abs(err) > SEEK_ERR && silentFor > 1.0 && muted && nxt.seeks < 3) {
             nxt.seeks++;
             nxt.el.currentTime = tw.targetIn(posA + 0.05 * this.cur.rate) + tw.audioCorr;
             return;
@@ -932,13 +937,33 @@ class DJEngine {
             const at = t + (p.pos - posA) / cur.rate + (cur.lagN >= 3 ? cur.lag : 0);   // on the beat as it sounds
             if (at > t + LOOKAHEAD) break;
             const when = Math.max(at, t + 0.005);           // a missed point (busy tab) happens now
-            for (const ev of C.automationEvents(tw.curves, p, tw.scheduled)) {
-                const ap = decks[ev.deck].params[ev.param];
-                if (ev.type === 'set') ap.setValueAtTime(ev.value, when);
-                else if (ev.type === 'exp') ap.exponentialRampToValueAtTime(Math.max(1, ev.value), when);
-                else ap.linearRampToValueAtTime(ev.value, when);
-            }
+            this.scheduleEvents(C.automationEvents(tw.curves, p, tw.scheduled), decks, when, tw.scheduled === 0);
             tw.scheduled++;
+        }
+    }
+
+    /** Put one curve point's knob events on the clock at `when`. A step (a
+     * ramp to the old value, then a set) takes STEP_RAMP, since a jump clicks:
+     * a step down ends on the beat and a step up starts on it, so a fader
+     * swapped down and one swapped up never sound together. The first point
+     * starts from where each knob is. */
+    scheduleEvents(evs, decks, when, first) {
+        for (let i = 0; i < evs.length; i++) {
+            const ev = evs[i], ap = decks[ev.deck].params[ev.param];
+            const kind = ev.param === 'hp' || ev.param === 'lp' ? 'exp' : 'lin';
+            const to = (v, at, k) => (k === 'exp' ? ap.exponentialRampToValueAtTime(Math.max(1, v), at) : ap.linearRampToValueAtTime(v, at));
+            if (ev.type === 'set') {
+                if (first) { ap.setValueAtTime(ap.value, when); to(ev.value, when + STEP_RAMP, kind); }
+                continue;
+            }
+            const nx = evs[i + 1];
+            if (nx && nx.type === 'set' && nx.deck === ev.deck && nx.param === ev.param) {
+                const t0 = nx.value < ev.value ? when - STEP_RAMP : when;
+                to(ev.value, t0, ev.type); to(nx.value, t0 + STEP_RAMP, kind);
+                i++;
+                continue;
+            }
+            to(ev.value, when, ev.type);
         }
     }
 
