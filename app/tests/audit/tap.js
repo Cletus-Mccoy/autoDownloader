@@ -149,7 +149,9 @@ async function run(A, B, opts) {
     let gA = null, gB = null;
     const t0wall = performance.now();
     try {
-        await engine.start({ plan_id: 'audit', tracks: [A, B] });
+        // a stream that never becomes playable must not hang the run
+        await Promise.race([engine.start({ plan_id: 'audit', tracks: [A, B] }),
+                            new Promise((_, no) => setTimeout(() => no(new Error('track A did not start in 60 s')), 60000))]);
     } catch (e) { errors.push('start: ' + e.message); }
     // Wait for the end of the transition plus `post` seconds, or a timeout.
     await new Promise(resolve => {

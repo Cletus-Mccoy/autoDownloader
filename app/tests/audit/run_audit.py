@@ -154,9 +154,11 @@ async def play_all(base, jobs, rec_dir, parallel, post):
                 try:
                     await page.goto(base + "/", wait_until="load", timeout=60000)
                     await page.add_script_tag(content=tap_js)
-                    res = await page.evaluate("([a, b, o]) => window.DJAudit.run(a, b, o)",
-                                              [job["A"], job["B"], {"post": post, "timeout": 300, "synth": job.get("synth"),
-                                                                     "keyLock": job.get("keyLock", True)}])
+                    # the page has its own timeout; this one catches a page that hangs outright
+                    res = await asyncio.wait_for(page.evaluate(
+                        "([a, b, o]) => window.DJAudit.run(a, b, o)",
+                        [job["A"], job["B"], {"post": post, "timeout": 300, "synth": job.get("synth"),
+                                              "keyLock": job.get("keyLock", True)}]), timeout=420)
                     res["page_errors"] = errs[:10]
                     res["wall_seconds"] = round(time.time() - t0, 1)
                     save_recording(job, res, rec_dir)

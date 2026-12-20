@@ -179,8 +179,45 @@ def band_lag(xa, xb, sr, max_lag):
     return best
 
 
-def beat_alignment(rec, bar_times, beat_wall):
-    """Per bar: offset (ms, + = incoming late) between the two decks' beats."""
+def sound_beats(rec, deck, t0, t1, beat_times, win=0.06):
+    """Where a deck's beats really sound: for each beat the engine believed
+    (grid beat mapped through the deck's position), the nearest clear onset
+    within `win` s, kick band first, else transient band. A wider miss is not
+    matched (an offbeat hat is half a beat away, a 16th a quarter): no pattern
+    can be mistaken for the beat. Returns [(believed t, sound t)]."""
+    x, sr, start = rec.tap("raw" + deck, t0 - 0.3, t1 + 0.3)
+    if len(x) < sr:
+        return []
+    peaks = {}
+    for name, (lo, hi) in BANDS.items():
+        env = onset_env(x, sr, lo, hi, smooth=2)
+        if not len(env) or env.max() <= 0:
+            continue
+        pk, _ = signal.find_peaks(env, height=np.percentile(env, 90) * 0.5, distance=40)
+        peaks[name] = start + pk / 1000.0
+    out = []
+    for g in beat_times:
+        if not (t0 <= g <= t1):
+            continue
+        for name in ("low", "high"):
+            pt = peaks.get(name)
+            if pt is None or not len(pt):
+                continue
+            j = np.searchsorted(pt, g)
+            cand = [pt[k] for k in (j - 1, j) if 0 <= k < len(pt) and abs(pt[k] - g) <= win]
+            if cand:
+                out.append((g, min(cand, key=lambda v: abs(v - g))))
+                break
+    return out
+
+
+def beat_alignment(rec, bar_times, beat_wall, beatsA=None, beatsB=None):
+    """Per bar: offset (ms, + = incoming late) between the two decks' beats.
+    Primary ("beats"): each deck's sounding beats (sound_beats) paired with the
+    other deck's nearest one, median per 2-bar window. Fallback ("xcorr"):
+    cross-correlation of onset envelopes, only where it is unambiguous (the
+    kick band, or a transient correlation >= 0.6), for grids that miss their
+    kicks by more than 60 ms."""
     out = []
     rate = 1000
     max_lag = int(0.45 * beat_wall * rate)
@@ -189,16 +226,39 @@ def beat_alignment(rec, bar_times, beat_wall):
         t1 = bar_times[min(len(bar_times) - 1, k + 2)] if k + 2 < len(bar_times) else bar_times[k + 1]
         if t1 - t0 < 4 * beat_wall * 0.9:
             t1 = t0 + 2 * 4 * beat_wall
-        xa, sr, sa = rec.tap("rawA", t0, t1)
-        xb, srb, sb = rec.tap("rawB", t0, t1)
+        row = {"bar": k, "lag_ms": None, "coef": 0.0, "band": None, "t": round(t0, 3), "method": None}
+        if beatsA is not None and beatsB is not None:
+            sa = sound_beats(rec, "A", t0, t1, beatsA)
+            sb = sound_beats(rec, "B", t0, t1, beatsB)
+            row["matched"] = [len(sa), len(sb)]
+            iqr = lambda xs: float(np.percentile(xs, 75) - np.percentile(xs, 25)) * 1000 if len(xs) >= 3 else 99.0
+            spread = [iqr([v - g for g, v in sa]), iqr([v - g for g, v in sb])]
+            row["deck_spread_ms"] = [round(x, 1) for x in spread]
+            # a deck whose onsets scatter around its beats has no clear beat there (an intro, a
+            # breakdown, loose percussion): its "nearest onset" is noise, so the bar is not judged on it
+            if len(sa) >= 3 and len(sb) >= 3 and max(spread) <= 20:
+                ta = np.array([v for _, v in sa])
+                lags = []
+                for _, v in sb:
+                    d = v - ta[np.argmin(np.abs(ta - v))]
+                    if abs(d) < 0.45 * beat_wall:
+                        lags.append(d)
+                if len(lags) >= 3:
+                    row.update({"lag_ms": round(float(np.median(lags)) * 1000, 1), "method": "beats",
+                                "spread_ms": round(float(np.percentile(lags, 75) - np.percentile(lags, 25)) * 1000, 1)})
+                    out.append(row)
+                    continue
+        xa, sr, _ = rec.tap("rawA", t0, t1)
+        xb, srb, _ = rec.tap("rawB", t0, t1)
         if len(xa) < sr * 0.5 or len(xb) < srb * 0.5:
-            out.append({"bar": k, "lag_ms": None, "coef": 0.0})
+            out.append(row)
             continue
         n = min(len(xa), len(xb))
         lag, coef, band = band_lag(xa[:n], xb[:n], sr, max_lag)
-        ok = lag is not None and coef >= 0.3
-        out.append({"bar": k, "lag_ms": round(lag, 1) if ok else None, "coef": round(coef, 2), "band": band,
-                    "t": round(t0, 3)})
+        ok = lag is not None and ((band == "low" and coef >= 0.35) or coef >= 0.6)
+        row.update({"lag_ms": round(lag, 1) if ok else None, "coef": round(coef, 2), "band": band,
+                    "method": "xcorr" if ok else None})
+        out.append(row)
     return out
 
 
@@ -458,7 +518,9 @@ def analyze_one(base):
 
     # ── beats ──
     measured_beats = tech not in NO_GRID
-    beats = beat_alignment(rec, bar_times, beat_wall) if len(bar_times) >= 3 else []
+    beatsA_t = [v for v in (tA(b) for b in (gA.get("beats") or []) if w and w["startOut"] - 30 <= b <= w["endOut"] + 1) if v is not None]
+    beatsB_t = [v for v in (tB(b) for b in (gB.get("beats") or []) if w and w["startIn"] - 30 <= b <= w["endIn"] + 30) if v is not None]
+    beats = beat_alignment(rec, bar_times, beat_wall, beatsA_t, beatsB_t) if len(bar_times) >= 3 else []
     # bar index k in bar_times starts 2 bars before the mix: the pre-roll (muted) bars
     for b in beats:
         b["bar"] -= 2
@@ -624,7 +686,9 @@ def analyze_one(base):
         ph0 = round(phase(dA, w["startOut"]))
         for side, deck in (("out", "A"), ("in", "B")):
             for knob in KNOB_JUMP:
-                for bar in curve_steps(w["curves"][side][knob], KNOB_DEFAULT[knob]) if knob != "hp" and knob != "lp" else \
+                # the incoming deck waits with its fader down: its "default" before the first point is 0
+                default = 0.0 if (side == "in" and knob == "fader") else KNOB_DEFAULT[knob]
+                for bar in curve_steps(w["curves"][side][knob], default) if knob != "hp" and knob != "lp" else \
                         [p[0] for i, p in enumerate(w["curves"][side][knob]) if p[2] in ("step", "hold")]:
                     tt = tA(at_phase(dA, ph0 + bar))
                     if tt is not None:
@@ -761,8 +825,8 @@ def markdown(rep):
     L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in sorted(scored, key=lambda r: r["id"]):
         b, lv, bs = r.get("beat", {}), r.get("level", {}), r.get("bass", {})
-        L.append(f"| {r['id']} | {r.get('technique')} | {r.get('bars')} | {r['bpm'][0]}->{r['bpm'][1]} | {r['score']} | "
-                 f"{b.get('mean_abs_ms', '-')}/{b.get('max_abs_ms', '-')} | {b.get('drift_span_ms', '-')} | "
+        L.append(f"| {r['id']}{'*' if r.get('health') else ''} | {r.get('technique')} | {r.get('bars')} | {r['bpm'][0]}->{r['bpm'][1]} | {r['score']} | "
+                 f"{b.get('mean_abs_ms', '-')}/{b.get('max_abs_ms', '-')} ({b.get('n', 0)} bars) | {b.get('drift_span_ms', '-')} | "
                  f"{b.get('grid_err_A_ms', '-')}/{b.get('grid_err_B_ms', '-')} | {r.get('bars_off_beats', '-')} | "
                  f"{lv.get('pre_lufs', '-')}->{lv.get('land_lufs', '-')} | {lv.get('near_silence_s', '-')} | "
                  f"{bs.get('doubled_bars', '-')} | {'; '.join(r['reasons'])[:160]} |")
@@ -787,5 +851,6 @@ def markdown(rep):
             L.append(f"- `{f}`: recording failed (see rec/{f}.failed)")
     L.append("")
     L.append("Scores: 100 minus penalties (see app/tests/audit/README.md). Beat offsets come from the decks' "
-             "recorded kicks, not from the engine's own phase estimate.")
+             "recorded sound, not from the engine's own phase estimate. `*` = a health note (the browser was "
+             "short of time: audio clock behind wall time, stalls, dropouts): read those numbers with care.")
     return "\n".join(L) + "\n"
