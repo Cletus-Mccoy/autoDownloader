@@ -1140,3 +1140,28 @@ def test_loop_bass_leads_a_share_of_the_time_when_no_breakdown_asks_for_the_loop
     assert led["technique"] == "loop_bass" and led["loop_bars"] in (4, 8)
     not_led = planner.choose_transition(out, inc, explore_allowed=False, rng=_NoLead())
     assert not_led["technique"] != "loop_bass"
+
+
+# ── hard / industrial techno: fast mixing ────────────────────────────────
+def test_hard_phases_are_marked_from_their_playlists_or_the_words():
+    ev = {"phases": [{"name": "warm up", "energy": 0.3, "genres": ["Deep house"]},
+                     {"name": "peak", "energy": 0.9, "genres": ["Hard_techno_Industrial"]}]}
+    planner.mark_hard_phases(ev, "chill start then hard techno")
+    assert [p["hard"] for p in ev["phases"]] == [False, True]
+    ev = {"phases": [{"name": "all night", "energy": 0.8, "genres": ["Techno"]}]}
+    assert planner.mark_hard_phases(ev, "industrial warehouse rave")["phases"][0]["hard"] is True
+
+
+def test_a_hard_phase_plays_tracks_short():
+    t = _long_track()
+    _, out = planner.mix_points(t, {"energy": 0.9, "hard": True})
+    assert out <= 140 and out >= planner.MIN_PLAY_HARD_SECONDS
+    _, normal = planner.mix_points(t, {"energy": 0.9})
+    assert normal > out
+
+
+def test_a_hard_phase_chops_matched_tracks():
+    out, inc = _grooving(breakdown_bar=None), _intro_in(intro_bars=16)
+    t = planner.choose_transition(out, inc, explore_allowed=False, hard=True)
+    assert t["technique"] in ("chop", "bass_swap", "cut") and t["bars"] <= 16
+    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True)["technique"] == "chop"

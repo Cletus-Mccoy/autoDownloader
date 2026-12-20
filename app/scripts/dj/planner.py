@@ -59,6 +59,14 @@ PLAY_NEUTRAL_SECONDS = 4 * 60      # no phase known
 MIN_PLAY_SECONDS = 150             # never mixed out before this, from where it started
 MAIN_BARS = 32                     # nor before this many bars after its intro: the first main part
 BREAKDOWN_DROP = 0.75              # the next 8 bars under this share of the last 16: a breakdown starts
+# Hard / industrial techno is mixed fast: short plays, chops (cutting back and forth
+# between the two beat-matched tracks on the bar), cuts on the phrase, short swaps.
+HARD_WORDS = ("industrial", "hard techno", "hardtechno", "schranz", "warehouse", "hardgroove", "hard groove",
+              "fast mixing", "quick cuts", "zware techno", "rave", "peak time techno")
+PLAY_HARD_CALM_SECONDS = 120       # a hard phase: about 2 minutes a track...
+PLAY_HARD_PEAK_SECONDS = 90        # ...down to 1.5 at its peak
+MIN_PLAY_HARD_SECONDS = 70
+MAIN_BARS_HARD = 16
 ARTIST_GAP = 6
 CONFIDENT = 0.7                    # downbeat confidence for the long (32/64-bar) blends
 SOME_CONFIDENCE = 0.5              # below this the grid is not trusted for any beat-matched mix
@@ -66,7 +74,7 @@ EARLY_BARS = 32                    # a mix may start up to this many bars before
 PREF_WEIGHT = 0.6                  # at most this much fit score from what earlier, similar evenings liked
 LEARNED_LENGTHS = (8, 16, 32, 64)  # bar sizes a learned overlap length snaps to
 VOCALS = ("any", "less", "more")      # read and kept, not acted on: no vocal analysis yet (event "unsupported")
-TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass")
+TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop")
 
 PLANS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS dj_plans (
@@ -667,11 +675,26 @@ def tempo_gap(a, b):
     return min(abs(b * k - a) / a * 100 for k in (0.5, 1.0, 2.0))
 
 
+def mark_hard_phases(event, text=""):
+    """Set phase["hard"] where the set should be mixed fast: the phase's own name or
+    playlists say hard/industrial techno, or the description does and the phase is
+    not a calm one (a "chill start" stays a chill start)."""
+    said = any(w in str(text or "").lower() for w in HARD_WORDS)
+    for phase in event.get("phases") or []:
+        own = " ".join([str(phase.get("name") or "")] + list(phase.get("genres") or []) + list(phase.get("also") or []))
+        own = own.lower().replace("_", " ")
+        phase["hard"] = any(w in own for w in HARD_WORDS) or (said and float(phase.get("energy", 0.5)) >= 0.55)
+    return event
+
+
 def play_target(phase):
-    """How long a track should play in this phase: shorter the hotter it is."""
+    """How long a track should play in this phase: shorter the hotter it is, much
+    shorter in a hard phase."""
     if not phase:
         return PLAY_NEUTRAL_SECONDS
     e = min(1.0, max(0.0, float(phase.get("energy", 0.5))))
+    if phase.get("hard"):
+        return PLAY_HARD_CALM_SECONDS + (PLAY_HARD_PEAK_SECONDS - PLAY_HARD_CALM_SECONDS) * e
     return PLAY_CALM_SECONDS + (PLAY_PEAK_SECONDS - PLAY_CALM_SECONDS) * e
 
 
@@ -705,7 +728,9 @@ def mix_points(track, phase=None):
         earlier = [p for p in phrases if play_from + MIN_MIX_SECONDS <= p <= play_from + MAX_TRACK_SECONDS]
         if earlier:
             mix_out = earlier[-1]
-    earliest = max(play_from + MIN_PLAY_SECONDS, float(track.get("intro_end") or play_from) + MAIN_BARS * bar)
+    hard = bool(phase and phase.get("hard"))
+    earliest = max(play_from + (MIN_PLAY_HARD_SECONDS if hard else MIN_PLAY_SECONDS),
+                   float(track.get("intro_end") or play_from) + (MAIN_BARS_HARD if hard else MAIN_BARS) * bar)
     options = [p for p in phrases if earliest - 1e-6 <= p < mix_out - 1e-6] + [mix_out]
     if mix_out < earliest:
         return play_from, mix_out           # a short track plays to its outro
@@ -1144,7 +1169,7 @@ def entry_points(track):
 # before it) are looped, beat exact, and the mix runs over that loop (loop_blend: blend
 # curves) or over its bass only, swapped for the incoming bass halfway (loop_bass).
 LOOPS = ("loop_blend", "loop_bass")
-BEAT_MATCHED = ("blend", "bass_swap", "filter") + LOOPS
+BEAT_MATCHED = ("blend", "bass_swap", "filter", "chop") + LOOPS
 LOOP_BARS = (8, 4)          # loop lengths tried, longest first
 LOOP_GLIDE_BARS = 4         # the engine ends its tempo glide this many bars before the loop region
 LOOP_GROOVE = 0.6           # the loop region's mean bar energy (1.0 = the track's loud level) must reach this
@@ -1176,7 +1201,7 @@ def loop_ok(track, start, bars, loop_bars, play_from=None):
 
 
 def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
-                      play_from=None):
+                      play_from=None, hard=False):
     """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
 
     `mix_out`: where the planner mixes `out` out (mix_points; long tracks earlier
@@ -1227,6 +1252,14 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             allowed.insert(0, ("blend", 64))
     else:
         allowed = [("bass_swap", 16), ("filter", 16), ("echo_out", 4)]
+    if hard:
+        # fast mixing: chops and short swaps on matched beats, cuts on the phrase otherwise
+        if gap > 6 or direct > 6 or conf < SOME_CONFIDENCE:
+            allowed = [("cut", 1), ("echo_out", 4)]
+        elif not key_ok:
+            allowed = [("chop", 8), ("cut", 1), ("echo_out", 4)]      # chops never overlap, so a key clash hardly shows
+        else:
+            allowed = [("chop", 8), ("bass_swap", 8), ("cut", 1), ("chop", 16)]
     # a grid that is only fairly regular gets medium-length blends, never the long ones
     cap = 64 if conf >= CONFIDENT else 16
 
@@ -1345,7 +1378,8 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
         transition, entry = None, None
         if nxt:
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
-                                           phase=phase["name"], mix_out=mix_out, play_from=play_from)
+                                           phase=phase["name"], mix_out=mix_out, play_from=play_from,
+                                           hard=bool(phase.get("hard")))
             mix_out = transition.pop("start")
             entry = transition.pop("play_from")
             last_explored = transition["explore"]
@@ -1370,6 +1404,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     playlists = sorted({t["playlist"] for t in pool if t["playlist"]})
     rng = random.Random(seed)
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))
+    mark_hard_phases(event, " ".join(str(x or "") for x in (text, nudge)))
 
     by_id = {t["track_id"]: t for t in pool}
     played = list(played or [])

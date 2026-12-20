@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS dj_state (
 # counts, never scored: it says nothing about the listener's taste.
 EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
                "feedback", "volume", "replay", "nudge", "replan", "error", "note")
-TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass")
+TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop")
 # a loop technique is judged as the mix it is built on
 LOOP_BASE = {"loop_blend": "blend", "loop_bass": "bass_swap"}
 MAX_BATCH = 200                 # events per POST
@@ -380,7 +380,7 @@ def check_transition(a, b, technique=None, bars=None, mix_out=None, play_from=No
     if a.get("camelot") and b.get("camelot"):
         ok = camelot_compatible(a["camelot"], b["camelot"])
         parts["key"] = 1.0 if ok else -1.0
-        weights["key"] = 0.3 if technique in ("cut", "echo_out") else 1.0
+        weights["key"] = 0.3 if technique in ("cut", "echo_out") else 0.5 if technique == "chop" else 1.0
         if not ok:
             notes.append(f"key clash {a['camelot']} -> {b['camelot']}")
     gain_a, gain_b = a.get("replay_gain"), b.get("replay_gain")
@@ -399,7 +399,7 @@ def check_transition(a, b, technique=None, bars=None, mix_out=None, play_from=No
         if any(s[1] == "off" for s in sides):
             notes.append("a mix point missed the downbeat")
     energy_a, energy_b = a.get("bar_energy") or [], b.get("bar_energy") or []
-    if technique != "cut" and bars > 1 and energy_a and energy_b \
+    if technique not in ("cut", "chop") and bars > 1 and energy_a and energy_b \
             and a.get("downbeats") and b.get("downbeats") and mix_out is not None:
         ia = _nearest(a["downbeats"], mix_out)
         ib = _nearest(b["downbeats"], play_from)

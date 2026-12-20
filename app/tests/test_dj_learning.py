@@ -714,3 +714,12 @@ def test_notes_api_lists_newest_first_with_titles(client, monkeypatch, tmp_path)
     assert len(client.get("/api/dj/notes?limit=1").get_json()["notes"]) == 1
     assert client.get("/api/dj/notes?limit=x").status_code == 400
     assert client.post("/api/dj/notes").status_code == 405
+
+
+def test_chop_is_a_valid_technique_without_an_overlap_part():
+    from dj import learning
+    assert "chop" in learning.TECHNIQUES
+    a = {"bpm": 140, "camelot": "8A", "replay_gain": -8, "bar_energy": [1.0] * 64, "downbeats": [i * 1.7 for i in range(64)], "mix_out": 20.0}
+    b = {"bpm": 140, "camelot": "3B", "replay_gain": -8, "bar_energy": [1.0] * 64, "downbeats": [i * 1.7 for i in range(64)], "mix_in": 0.0}
+    r = learning.check_transition(a, b, technique="chop", bars=8)
+    assert "overlap" not in r["parts"]

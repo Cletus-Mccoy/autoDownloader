@@ -507,6 +507,21 @@ function techniqueCurves(technique, bars, tempo) {
         inn.fader = [[0, 0, 'step'], [q, 1, 'lin']];
         inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
         break;
+    case 'chop': {
+        // Fast mixing (hard techno): both tracks run beat-matched and the faders
+        // swap hard, one bar each for the first half, half a bar each after, so it
+        // builds; the incoming track keeps the last downbeat. Never both at once.
+        const outF = [], inF = [];
+        let b = 0, inOn = true;
+        while (b < B - 1e-9) {
+            outF.push([b, inOn ? 0 : 1, 'step']); inF.push([b, inOn ? 1 : 0, 'step']);
+            b += (B <= 4 || b >= B / 2) ? 0.5 : 1;
+            inOn = !inOn;
+        }
+        outF.push([B, 0, 'step']); inF.push([B, 1, 'step']);
+        out.fader = outF; inn.fader = inF;
+        break;
+    }
     case 'loop_blend':      // the blend, over a loop of the outgoing groove (the engine adds the loop)
     case 'blend':
     default:
@@ -604,7 +619,7 @@ function energyPoints(tracks, width, height) {
 const setLength = tracks => Math.max(1, ...tracks.map(t => (t.set_time || 0) + Math.max(30, (t.mix_out || 0) - (t.play_from || 0))));
 
 const TECHNIQUE_NAMES = { blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut',
-                         loop_blend: 'blend over a loop', loop_bass: 'bass loop' };
+                         loop_blend: 'blend over a loop', loop_bass: 'bass loop', chop: 'chop' };
 const describeTransition = tr => tr ? `${tr.bars} bar${tr.bars === 1 ? '' : 's'} · ${TECHNIQUE_NAMES[tr.technique] || tr.technique}${tr.tempo ? ' · ' + Math.round(tr.tempo) + ' bpm' : ''}` : '';
 
 /** One event for POST /api/dj/events (only the fields the contract names). */
