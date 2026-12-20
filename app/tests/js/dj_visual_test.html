@@ -5,16 +5,21 @@
 <title>Resident DJ visuals test (real time)</title>
 <!-- The real engine mixes two made-up click tracks (124 and 120 bpm, a quiet
      track into a loud one) with a 4-bar bass swap at 122 bpm, key lock off,
-     while the visuals window is open and drawing: first pinned on "Upgraded",
-     then on "Auto". Checks that the beat alignment is as good as without the
-     visuals (same limits as dj_engine_test.html), and that the visuals read
-     the sound and the beat grid, follow the mix, and stop drawing when closed.
-     Without WebGL (some headless browsers) only Classic can run: then the page
-     checks that Flow and Upgraded are switched off. About 30 seconds. Run with
+     while the visuals window is open and drawing on "Upgraded" (the heaviest
+     look) for the whole mix. Checks that the beat alignment is as good as
+     without the visuals (same limits as dj_engine_test.html), that the visuals
+     read the sound and the beat grid, and the director: every scene shader
+     compiles, skips in Upgraded use many transitions and hard scenes, the mix
+     is one scene change that follows it, Flow only crossfades to soft scenes,
+     Classic draws no WebGL, Auto rolls more than one level (seeded dice), and
+     the drawing stops when the window is closed or minimised. Without WebGL
+     (some headless browsers) only Classic can run: then the page checks that
+     Flow and Upgraded are switched off. About 40 seconds. Run with
      run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_scenes.js"></script>
 <script src="../../templates/dj/dj_visual.js"></script>
 </head>
 <body style="margin:0;width:800px;height:600px">
@@ -94,8 +99,25 @@ function pureFunctions() {
     ok(V.lookFor(0.72, 'flow') === 'flow' && V.lookFor(0.8, 'flow') === 'upgraded', 'lookFor: flow to upgraded only above the margin');
 }
 
+/** A seeded stand-in for Math.random (mulberry32), so the director's dice are the same every run. */
+function seeded(seed) {
+    return () => { seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+const smoothstep = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
+const nextFrames = async (vis, n = 2) => { const f = vis.debug.frames; const t = performance.now(); while (vis.debug.frames < f + n && performance.now() - t < 2000) await sleep(8); };
+
+function scenesLibrary() {
+    const D = window.DJScenes;
+    ok(D && typeof D.createRenderer === 'function', 'DJScenes is loaded before DJVisual');
+    if (!D) return;
+    ok(D.SCENES.length === 16, `16 scenes (${D.SCENES.length})`);
+    ok(D.SCENES.some(s => s.soft) && D.SCENES.some(s => !s.soft), 'scenes are both soft (Flow) and hard (Upgraded only)');
+    ok(D.TRANSITIONS.length === 10 && D.TRANSITIONS[0] === 'Crossfade', `10 transitions, the first a crossfade (${D.TRANSITIONS.join(',')})`);
+    log(`scenes: ${D.SCENES.map(s => s.name + (s.soft ? '*' : '')).join(', ')} (* = soft)`);
+}
+
 async function mixWithVisuals() {
-    const tag = 'key lock off, visuals on';
+    const tag = 'key lock off, visuals on (upgraded)';
     const A = clickTrack(124, 0.3, 40), B = clickTrack(120, 0.5, 40);
     const grid = (t, bpm, camelot, e) => {
         const downbeats = t.beats.filter((_, i) => i % 4 === 0);
@@ -122,6 +144,7 @@ async function mixWithVisuals() {
     ok(V.instance === vis && V.attach(engine) === vis, 'one visualizer per page');
     ok(!vis.isOpen, 'the window starts closed');
     ok(engine.visualFrame() === null, 'visualFrame is null before the set');
+    ok(!!vis.win.querySelector('[data-act="next"]'), 'the » (next visual) button exists');
     engine.unlock();
     const ctx = engine.ctx;
     ok(engine.analyser && typeof engine.analyser.getByteFrequencyData === 'function', 'engine.analyser exists after unlock');
@@ -134,27 +157,61 @@ async function mixWithVisuals() {
         ok(btn('flow').disabled && btn('upgraded').disabled && !btn('classic').disabled && !btn('auto').disabled, 'no WebGL: flow and upgraded buttons are disabled');
         vis.setMode('upgraded');
         ok(vis.mode !== 'upgraded', 'no WebGL: upgraded cannot be pinned');
+        vis.setMode('flow');
+        ok(vis.mode !== 'flow', 'no WebGL: flow cannot be pinned');
     } else {
         ok(!btn('flow').disabled && !btn('upgraded').disabled, 'WebGL: all look buttons enabled');
+        const tw = performance.now(), failed = vis.glx.warmAll();
+        log(`warmAll: ${vis.glx.scenes.length} scenes compiled in ${(performance.now() - tw).toFixed(0)} ms, failed: [${failed.join(', ')}]`);
+        ok(Array.isArray(failed) && failed.length === 0, `every scene shader compiles (failed: ${failed.join(', ')})`);
+        ok(vis.glx.scenes.length === 16 && vis.glx.transitions.length === 10, 'the renderer has 16 scenes and 10 transitions');
     }
+
+    // What the director does: every transition it starts, and the state after each frame.
+    const started = [], frameLog = [];
+    let rec = false;
+    const origSwitch = vis.switchScene.bind(vis), origChoose = vis.chooseLook.bind(vis);
+    vis.switchScene = (level, mixDriven) => {
+        const before = vis.tr;
+        origSwitch(level, mixDriven);
+        if (vis.tr && vis.tr !== before) started.push({ level, mode: vis.mode, type: vis.tr.type, to: vis.tr.to, beats: vis.tr.beats, mixDriven: vis.tr.mixDriven, tr: vis.tr });
+    };
+    vis.chooseLook = (vf, dt, mix) => {
+        origChoose(vf, dt, mix);
+        if (rec) frameLog.push({ mix, tr: vis.tr, prog: vis.tr ? vis.tr.prog : null, sceneA: vis.sceneA, level: vis.vlevel, wc: vis.weights.classic });
+    };
+    let glCalls = 0, glMs = 0, glMax = 0;
+    const glByScene = {};
+    if (webgl) {
+        const r = vis.glx.render.bind(vis.glx);
+        vis.glx.render = f => {
+            const t = performance.now(); glCalls++; r(f); const d = performance.now() - t; glMs += d; glMax = Math.max(glMax, d);
+            const k = vis.glx.scenes[f.a].name + (f.b != null && f.prog > 0 && f.prog < 1 ? '+' + vis.glx.scenes[f.b].name : '');
+            (glByScene[k] = glByScene[k] || []).push(d);
+        };
+    }
+
+    const softOf = i => !!(vis.glx && vis.glx.scenes[i].soft);
 
     // Tap each deck before its fader (as in the engine test).
     const merger = ctx.createChannelMerger(2), proc = ctx.createScriptProcessor(1024, 2, 2), sink = ctx.createGain();
     sink.gain.value = 0;
     engine.decks[0].trim.connect(merger, 0, 0); engine.decks[1].trim.connect(merger, 0, 1);
     merger.connect(proc).connect(sink).connect(ctx.destination);
-    const rec = [[], []], recT = [];
+    const recA = [[], []], recT = [];
     proc.onaudioprocess = e => {
         const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.getChannelData(1);
-        for (let i = 0; i < a.length; i++) { rec[0].push(a[i]); rec[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+        for (let i = 0; i < a.length; i++) { recA[0].push(a[i]); recA[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
     };
 
     await engine.start(plan);
-    if (webgl) vis.setMode('upgraded');
+    if (webgl) vis.setMode('upgraded');                 // the heaviest look, for the whole mix
+    rec = true;
     const t0 = performance.now(), frames0 = vis.debug.frames;
     const freq = new Uint8Array(engine.analyser.frequencyBinCount), binHz = ctx.sampleRate / engine.analyser.fftSize;
     const S = [];                                    // samples of what the visuals saw
-    let freqMax = 0, upW = null, glPx = null, preMix = null, autoAt = null, hueA = null, lcdMix = '', lcdPlay = '';
+    let freqMax = 0, upW = null, glPx = null, hueA = null, lcdMix = '', lcdPlay = '', lastNext = 0, nexts = 0;
+    const skipAt = [];
     while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 30000) {
         await sleep(16);
         const el = (performance.now() - t0) / 1000;
@@ -166,14 +223,18 @@ async function mixWithVisuals() {
         const d = vis.debug, vf = engine.visualFrame();
         S.push({ el, inT: engine.inTransition, playing: engine.mode === 'playing', beat: d.beat, pulse: d.pulse, fromGrid: d.fromGrid,
                  mix: d.mix, w: Object.assign({}, vis.weights), bass, vfBeat: vf && vf.beat, ctxT: ctx.currentTime, hue: vis.hue });
-        if (webgl && autoAt === null && el > 3) {
+        // Upgraded, before the mix: skip to the next visual a dozen times (the » button, the N key, next()).
+        if (webgl && !engine.inTransition && el > 0.5 && el < 5 && performance.now() - lastNext > 300) {
+            lastNext = performance.now();
+            skipAt.push(started.length);
+            if (nexts === 0) vis.win.querySelector('[data-act="next"]').click();
+            else if (nexts === 1) dispatchEvent(new KeyboardEvent('keydown', { key: 'n' }));
+            else vis.next();
+            nexts++;
+        }
+        if (webgl && upW === null && el > 6 && !engine.inTransition) {
             upW = Object.assign({}, vis.weights);
             glPx = glPixels(vis.glx, vis.cg);
-            vis.setMode('auto');
-            autoAt = el;
-        }
-        if (!engine.inTransition && el > 6.5 && !preMix) {
-            preMix = { w: Object.assign({}, vis.weights), bright: brightPixels(vis.c2), look: vis.look, opacity: vis.c2.style.opacity };
         }
         if (!engine.inTransition && hueA === null && el > 6.5) hueA = vis.hue;
         if (engine.inTransition && /MIXING/.test(vis.lcdNext.textContent)) lcdMix = vis.lcdNext.textContent;
@@ -194,8 +255,8 @@ async function mixWithVisuals() {
     const wall = te.t - ts.t;
     log(`mix took ${wall.toFixed(3)} s (4 bars at 122 bpm = ${(4 * 240 / 122).toFixed(3)} s)`);
     ok(Math.abs(wall - 4 * 240 / 122) < 0.15, `mix length is 4 bars at 122 bpm (${wall.toFixed(3)} s)`);
-    const oa = onsets(rec[0], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
-    const ob = onsets(rec[1], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
+    const oa = onsets(recA[0], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
+    const ob = onsets(recA[1], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
     const errs = ob.map(t => oa.reduce((best, x) => (Math.abs(x - t) < Math.abs(best) ? x - t : best), Infinity)).filter(e => Math.abs(e) < 0.2);
     const abs = errs.map(Math.abs).sort((x, y) => x - y);
     const median = abs[Math.floor(abs.length / 2)], worst = abs[abs.length - 1];
@@ -205,9 +266,10 @@ async function mixWithVisuals() {
     ok(worst < 0.006, `${tag}: worst beat ${(worst * 1000).toFixed(1)} ms`);
     ok(engine.cur.entry.track_id === 2, 'incoming deck is now the current one');
 
-    // ── the visuals ──
+    // ── the visuals read the sound and the grid ──
     const frames = vis.debug.frames - frames0, secs = (performance.now() - t0) / 1000;
     log(`visuals: ${frames} frames in ${secs.toFixed(1)} s (${(frames / secs).toFixed(0)} a second); analyser peak ${freqMax}`);
+    if (webgl) log(`GL: ${glCalls} frames drawn; shader resolution scale ${vis.glScale.toFixed(2)} (${vis.cg.width}x${vis.cg.height}), frame time ${vis.frameMs.toFixed(0)} ms`);
     ok(freqMax > 0, `the analyser hears the set (peak ${freqMax})`);
     ok(frames >= 30, `the visuals drew (${frames} frames)`);
     const play = S.filter(s => s.playing);
@@ -222,18 +284,15 @@ async function mixWithVisuals() {
     log(`pulse: on the beat ${pOn.toFixed(2)} (${onBeat.length} samples), between beats ${pOff.toFixed(2)} (${offBeat.length})`);
     ok(onBeat.length >= 5 && pOn > 0.7, `pulse peaks on the beat (${pOn.toFixed(2)})`);
     ok(offBeat.length >= 20 && pOff < 0.15, `pulse low between beats (${pOff.toFixed(2)})`);
-    // The grid's beat runs at the deck's tempo: 124 bpm before the mix.
     const pre = S.filter(s => s.playing && !s.inT && Number.isFinite(s.vfBeat) && s.el > 1 && s.el < 6);
     if (pre.length > 10) {
         const bpm = 60 * (pre[pre.length - 1].vfBeat - pre[0].vfBeat) / (pre[pre.length - 1].ctxT - pre[0].ctxT);
         log(`visualFrame beat runs at ${bpm.toFixed(2)} bpm before the mix (track A 124)`);
         ok(Math.abs(bpm - 124) < 1.5, `visualFrame beat follows the deck (${bpm.toFixed(2)} bpm)`);
     } else ok(false, `too few samples before the mix (${pre.length})`);
-    // What is heard and what pulses go together (the kick is on the grid's beat).
     const cb = corr(g.map(s => s.pulse), g.map(s => s.bass));
     log(`pulse vs heard bass: correlation ${cb.toFixed(2)}`);
     ok(cb > 0.2, `the pulse goes with the kicks heard (correlation ${cb.toFixed(2)})`);
-    // The mix: 0 before, rises to 1 during, 0 after.
     const before = S.filter(s => !s.inT && s.el < 6), during = S.filter(s => s.inT);
     const mixMax = Math.max(...during.map(s => s.mix));
     let drops = 0;
@@ -244,30 +303,91 @@ async function mixWithVisuals() {
     ok(vis.debug.mix === 0, 'mix is 0 again after the transition');
     ok(/BPM/.test(lcdPlay) && /Kick – A/.test(lcdPlay), `LCD shows the track (${lcdPlay})`);
     ok(/MIXING/.test(lcdMix), `LCD shows the mix (${lcdMix})`);
-    // The colour slides from A's key (8A) to B's key (3B).
     const hA = V.keyColour('8A').hue, hB = V.keyColour('3B').hue;
     log(`hue: track A ${hA.toFixed(3)}, before the mix ${hueA.toFixed(3)}, after ${hueAfter.toFixed(3)}, track B ${hB.toFixed(3)}`);
     ok(hueDist(hueA, hA) < 0.05, `colour is track A's key before the mix (${hueA.toFixed(3)})`);
     ok(hueDist(hueAfter, hB) < 0.5 * hueDist(hA, hB), `colour moved to track B's key over the mix (${hueAfter.toFixed(3)})`);
-    if (webgl) {
-        log(`pinned upgraded: weights ${JSON.stringify(upW)}, WebGL non-black pixels ${glPx}/${vis.cg.width * vis.cg.height}`);
-        ok(upW.upgraded > 0.9 && upW.classic < 0.1, `pinned upgraded takes over (${upW.upgraded.toFixed(2)})`);
-        ok(glPx > 0.05 * vis.cg.width * vis.cg.height, `the WebGL canvas draws (${glPx} non-black pixels)`);
-        ok(Number.isFinite(autoAt), 'switched to auto');
-        // During the mix Auto blends towards the look of the loud next track.
-        const late = during.filter(s => s.mix > 0.85);
-        const wl = late.length ? late[late.length - 1].w : null;
-        log(`auto during the mix: weights at mix ${late.length ? late[late.length - 1].mix.toFixed(2) : '-'}: ${JSON.stringify(wl)}; look after ${vis.look}`);
-        ok(wl && wl.classic < 0.3 && wl.flow + wl.upgraded > 0.7, `auto: the look blends to the next track's over the mix (${JSON.stringify(wl)})`);
-        ok(vis.look !== 'classic', `auto: the next track's look stays after the mix (${vis.look})`);
-    } else {
+
+    if (!webgl) {
         ok(S.every(s => s.w.classic === 1), 'no WebGL: classic all the way');
+        ok(started.length === 0 && glCalls === 0, 'no WebGL: no scene changes, nothing drawn on the GL canvas');
+    } else {
+        // ── upgraded: forced changes use many transitions and the hard scenes too ──
+        log(`pinned upgraded: weights ${JSON.stringify(upW)}, WebGL non-black pixels ${glPx}/${vis.cg.width * vis.cg.height}`);
+        ok(upW && upW.upgraded > 0.9 && upW.classic < 0.1, `pinned upgraded takes over (${upW && upW.upgraded.toFixed(2)})`);
+        ok(glPx > 0.05 * vis.cg.width * vis.cg.height, `the WebGL canvas draws (${glPx} non-black pixels)`);
+        const up = started.filter(s => s.level === 'upgraded' && !s.mixDriven);
+        const upTypes = [...new Set(up.map(s => s.type))].sort((a, b) => a - b), upHard = up.filter(s => !softOf(s.to)).length;
+        log(`upgraded: ${nexts} skips, ${up.length} changes, transitions ${upTypes.map(t => vis.glx.transitions[t]).join(', ')}; scenes ${[...new Set(up.map(s => vis.glx.scenes[s.to].name))].join(', ')}`);
+        ok(skipAt[1] > skipAt[0], 'the » button starts a change');
+        ok(skipAt[2] > skipAt[1], 'the N key starts a change');
+        ok(up.length >= 10, `upgraded: every skip starts a change (${up.length} of ${nexts})`);
+        ok(upTypes.length > 1, `upgraded: more than one kind of transition (${upTypes.join(',')})`);
+        ok(upHard > 0, `upgraded: hard (non-soft) scenes are picked too (${upHard})`);
+
+        // ── the DJ's mix is a scene change that follows the mix ──
+        const md = started.filter(s => s.mixDriven);
+        ok(md.length === 1, `the mix starts one mix-driven scene change (${md.length})`);
+        if (md.length) {
+            const m = md[0];
+            const along = frameLog.filter(f => f.tr === m.tr);
+            const off = along.filter(f => f.mix > 0 && Math.abs(f.prog - smoothstep(f.mix)) > 1e-6).length;
+            let back = 0;
+            for (let i = 1; i < along.length; i++) if (along[i].prog < along[i - 1].prog - 1e-3) back++;   // same slack as the mix check above
+            const maxProg = Math.max(...along.map(f => f.prog));
+            const i0 = frameLog.findIndex(f => f.tr === m.tr), endF = frameLog.slice(i0).find(f => f.tr !== m.tr);
+            log(`mix-driven change (${m.level}): ${vis.glx.transitions[m.type]} to ${vis.glx.scenes[m.to].name}, ${along.length} frames, prog up to ${maxProg.toFixed(3)}, ${off} off smooth(mix), ${back} steps back; after: tr ${endF && endF.tr ? 'set' : 'null'}, sceneA ${endF ? vis.glx.scenes[endF.sceneA].name : '-'}, mix ${endF ? endF.mix : '-'}`);
+            ok(m.level === 'upgraded' && m.mode === 'upgraded', 'the mix change plays in the pinned look');
+            ok(along.length > 30 && off === 0 && back === 0, `its progress is smooth(mix) frame by frame (${along.length} frames, ${off} off, ${back} back)`);
+            ok(maxProg > 0.9, `its progress reaches the end of the mix (${maxProg.toFixed(3)})`);
+            ok(endF && endF.tr === null && endF.sceneA === m.to, 'after the mix the change is done: no transition, the new scene plays');
+            ok(endF && (endF.mix === 0 || endF.mix > 0.99), `it completes at the end of the mix (mix ${endF && endF.mix})`);
+        }
+
+        // ── flow: only soft scenes, only see-through crossfades ──
+        ok(engine.mode === 'playing' && engine.cur.entry.track_id === 2, 'track B still plays for the look checks');
+        const f0 = started.length;
+        vis.setMode('flow');
+        await nextFrames(vis, 3);
+        for (let i = 0; i < 8; i++) { vis.next(); await nextFrames(vis, 2); await sleep(60); }
+        const fl = started.slice(f0);
+        log(`flow: ${fl.length} changes, transitions ${[...new Set(fl.map(s => vis.glx.transitions[s.type]))].join(', ')}; scenes ${[...new Set(fl.map(s => vis.glx.scenes[s.to].name))].join(', ')}`);
+        ok(fl.length >= 9, `flow: the pin and every skip start a change (${fl.length})`);
+        ok(fl.every(s => s.type === 0), `flow: every transition is a crossfade (${fl.map(s => s.type).join(',')})`);
+        ok(fl.every(s => softOf(s.to)), 'flow: every target is a soft scene');
+        ok(fl.every(s => s.level === 'flow'), 'flow: the level stays flow');
+        await sleep(800);
+        ok(vis.weights.flow > 0.6 && vis.weights.classic < 0.1, `flow takes over (${JSON.stringify(vis.weights)})`);
+
+        // ── classic: only the 2D canvas, no GL drawing ──
+        vis.setMode('classic');
+        const c0 = started.length;
+        await sleep(3200);
+        const g0 = glCalls;
+        await sleep(600);
+        const bright = brightPixels(vis.c2);
+        log(`classic: weights ${JSON.stringify(vis.weights)}, GL draws in 0.6 s ${glCalls - g0}, GL canvas opacity ${vis.cg.style.opacity}, bright 2D pixels ${bright}, level ${vis.debug.level}`);
+        ok(vis.weights.classic > 0.99, `classic: weights.classic goes to 1 (${vis.weights.classic.toFixed(3)})`);
+        ok(glCalls === g0 && vis.cg.style.opacity === '0', `classic: nothing drawn on the GL canvas (${glCalls - g0} draws)`);
+        ok(bright > 200, `the classic canvas draws bars and scope (${bright} bright pixels)`);
+        vis.next(); await nextFrames(vis, 2);
+        ok(started.length === c0 && vis.debug.level === 'classic' && vis.debug.scene === 'Classic', 'classic: a skip stays classic');
+
+        // ── auto: the level is rolled (seeded dice) ──
+        const realRandom = Math.random;
+        Math.random = seeded(1234);
+        try {
+            vis.setMode('auto');
+            await nextFrames(vis, 2);
+            const levels = [vis.debug.level];
+            for (let i = 0; i < 24; i++) { vis.next(); await nextFrames(vis, 2); levels.push(vis.debug.level); }
+            const seen = [...new Set(levels)];
+            log(`auto: levels after each skip ${levels.join(',')}`);
+            ok(seen.length > 1, `auto: more than one level over the skips (${seen.join(',')})`);
+            ok(levels.slice(1).every(l => l === 'flow' || l === 'upgraded'), 'auto: a skip never lands on classic');
+        } finally { Math.random = realRandom; }
     }
-    if (preMix) {
-        log(`before the mix (auto): look ${preMix.look}, weights ${JSON.stringify(preMix.w)}, classic opacity ${preMix.opacity}, bright 2D pixels ${preMix.bright}`);
-        ok(preMix.look === 'classic' && preMix.w.classic > 0.8, `auto: the quiet track gets classic (${preMix.look}, ${preMix.w.classic.toFixed(2)})`);
-        ok(preMix.bright > 200, `the classic canvas draws bars and scope (${preMix.bright} bright pixels)`);
-    } else ok(false, 'no sample before the mix');
+    rec = false;
 
     // ── window: close stops the drawing, open and toggle bring it back ──
     vis.close();
@@ -278,6 +398,8 @@ async function mixWithVisuals() {
     ok(vis.debug.frames === fc, `no frames while closed (${vis.debug.frames - fc})`);
     vis.update({ mode: 'playing', current: plan.tracks[1], queue: plan.tracks, idx: 1, grid: gB, rate: 1 });
     ok(!vis.isOpen, 'a state update does not reopen a window the listener closed');
+    vis.next();
+    ok(vis.raf === null, 'next() does not start drawing a closed window');
     vis.open();
     await sleep(600);
     const fo = vis.debug.frames;
@@ -295,10 +417,23 @@ async function mixWithVisuals() {
     await sleep(300);
     const fm = vis.debug.frames;
     await sleep(400);
-    ok(vis.debug.frames === fm, 'no frames while minimised');
+    ok(vis.debug.frames === fm && vis.raf === null, 'no frames while minimised');
     vis.win.querySelector('[data-act="min"]').click();
+    await sleep(300);
+    ok(vis.debug.frames > fm, 'un-minimise draws again');
     vis.win.querySelector('[data-act="close"]').click();
     ok(!vis.isOpen, 'the × button closes');
+    if (webgl) {     // what each scene costs on this machine (a frame drawn and waited for)
+        const gl = vis.glx.gl, px = new Uint8Array(4), cost = [];
+        const music = { time: 1, beat: 0.5, pulse: 0.5, bar: 0.3, bass: 0.5, mid: 0.4, high: 0.3, level: 0.5, energy: 0.8, hue: 0.6, minor: 0, speed: 1 };
+        const fx = { fb: 0.5, zoom: 1.01, rot: 0.01, chroma: 0.005, flash: 0, glitch: 0, mirror: false };
+        for (let i = 0; i < vis.glx.scenes.length; i++) {
+            const t = performance.now();
+            for (let k = 0; k < 5; k++) { vis.glx.render({ a: i, seedA: 0.3, b: null, prog: 0, trans: 0, fx, music, spec: vis.spec, wave: vis.wave }); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
+            cost.push([vis.glx.scenes[i].name, (performance.now() - t) / 5]);
+        }
+        log(`scene cost per frame at ${vis.cg.width}x${vis.cg.height}: ${cost.map(([n, ms]) => n + ' ' + ms.toFixed(1)).join(', ')} ms`);
+    }
     engine.stop();
     await ctx.close();
     log(`states seen: ${[...new Set(states)].join(',')}`);
@@ -307,6 +442,7 @@ async function mixWithVisuals() {
 async function main() {
     try { localStorage.removeItem('dj-visual-v1'); } catch (e) { /* no storage */ }
     pureFunctions();
+    scenesLibrary();
     await mixWithVisuals();
 }
 

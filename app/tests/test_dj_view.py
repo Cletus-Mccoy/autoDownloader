@@ -23,12 +23,12 @@ def test_player_has_the_dj_view(client):
     assert 'id="dj-view"' in html                                          # the partial is included
     assert "Describe the evening or event" in html
     assert "dj:'Resident DJ'" in html                                      # page title, same name as the button
-    for name in ("dj_core.js", "dj_engine.js", "dj_visual.js", "dj_view.js"):
+    for name in ("dj_core.js", "dj_engine.js", "dj_scenes.js", "dj_visual.js", "dj_view.js"):
         assert f"/dj/assets/{name}" in html
 
 
 @pytest.mark.parametrize("name, marker", [
-    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_visual.js", "root.DJVisual"), ("dj_view.js", "/api/dj/plan"),
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_view.js", "/api/dj/plan"),
 ])
 def test_dj_scripts_are_served(client, name, marker):
     resp = client.get(f"/dj/assets/{name}")
@@ -128,12 +128,16 @@ def test_dj_engine_mixes_in_a_browser(chrome):
 
 
 def test_dj_visuals_in_a_browser(chrome):
-    """The visuals window open and drawing during a real mix: the beats still
-    line up as tightly as without it (key lock off limits), the visuals read
-    the sound and the beat grid, pulse on the beat, blend looks and colours
-    over the mix, and stop drawing when closed. Without WebGL only Classic
-    runs (the page checks that fallback instead). About 30 seconds."""
+    """The visuals window open and drawing during a real mix on Upgraded:
+    the beats still line up as tightly as without it (key lock off limits),
+    the visuals read the sound and the beat grid, every scene shader compiles,
+    and the director behaves: Upgraded skips use many transitions and hard
+    scenes, the DJ's mix is one scene change that follows it, Flow only
+    crossfades to soft scenes, Classic draws no WebGL, Auto rolls the level;
+    drawing stops when the window is closed. Without WebGL only Classic runs
+    (the page checks that fallback instead). About 40 seconds."""
     # Software WebGL (SwiftShader) so Flow and Upgraded can run without a GPU.
     result = _run_page(chrome, "dj_visual_test.html", 180,
                        ("--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"))
+    print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
     assert result.startswith("PASS"), result

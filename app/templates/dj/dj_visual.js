@@ -50,82 +50,6 @@ function lookFor(e, current) {
 }
 const oneHot = look => ({ classic: +(look === 'classic'), flow: +(look === 'flow'), upgraded: +(look === 'upgraded') });
 
-// ── WebGL: flow and upgraded in one shader, blended by u_up ─────────────────
-const VERT = 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }';
-const FRAG = `
-precision mediump float;
-float frac(float x){ return x - floor(x); }
-uniform vec2 u_res; uniform float u_time, u_beat, u_pulse, u_bar, u_bass, u_mid, u_high, u_level, u_energy, u_hue, u_minor, u_up, u_mix;
-uniform sampler2D u_spec;
-vec3 hsv(float h, float s, float v){ vec3 k = clamp(abs(mod(h*6.0 + vec3(0.0,4.0,2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0); return v * mix(vec3(1.0), k, s); }
-vec3 flow(vec2 p){
-    float t = u_time * (0.15 + 0.6*u_energy);
-    p /= 1.0 + 0.08*u_pulse;
-    // A warped plasma: the bass pushes the warp, the energy sets the speed.
-    vec2 q = p + 0.35*vec2(sin(p.y*2.3 + t*0.9), cos(p.x*2.1 - t*0.7));
-    q += 0.2*vec2(sin(q.y*4.0 - t*1.3), cos(q.x*3.7 + t*1.1))*(0.5 + u_bass);
-    float v = sin(q.x*3.0 + t) + sin(q.y*3.4 - t*1.3) + sin((q.x + q.y)*2.6 + t*0.7) + sin(length(q*4.0)*3.0 - t*1.5);
-    v *= 0.25;
-    float band = 0.5 + 0.5*sin(v*9.42 + t*0.5);
-    vec3 c = hsv(u_hue + 0.12*v + 0.05*sin(t*0.3), 0.65 + 0.25*u_energy - 0.1*u_minor, 0.1 + 0.75*pow(band, 1.5)*(0.55 + 0.8*u_level));
-    c += hsv(u_hue + 0.15, 0.5, 1.0)*0.18*smoothstep(0.92, 1.0, band);
-    c += 0.25*u_pulse*hsv(u_hue + 0.5, 0.35, 1.0)*smoothstep(0.9, 0.0, length(p));
-    return c;
-}
-vec3 upgraded(vec2 p){
-    float r = length(p), a = atan(p.y, p.x);
-    float seg = 6.2831853/6.0;
-    a = abs(mod(a + u_mix*1.6*sin(u_time*0.6), seg) - seg*0.5);
-    vec2 q = r*vec2(cos(a), sin(a));
-    float depth = 0.32/(r + 0.04) + u_beat;
-    float ring = smoothstep(0.1, 0.0, abs(frac(depth) - 0.5) - 0.36 + 0.1*u_bass);
-    float s = texture2D(u_spec, vec2(clamp(r*1.1, 0.0, 1.0), 0.5)).r;
-    float rays = pow(abs(sin(q.y*11.0 + u_time*0.5)), 16.0 - 10.0*u_high);
-    vec3 c = hsv(u_hue + depth*0.04, 0.75 - 0.15*u_minor, 1.0)*ring*(0.25 + 1.3*s)*(0.5 + u_energy);
-    c += hsv(u_hue + 0.33, 0.55, 1.0)*rays*0.3*(0.3 + u_mid);
-    c += hsv(u_hue + 0.5, 0.2, 1.0)*0.5*u_bar*smoothstep(0.7, 0.0, r);
-    c += hsv(u_hue, 0.6, 1.0)*0.12*u_pulse;
-    return c*(0.35 + 0.65*smoothstep(0.0, 0.35, r));
-}
-void main(){
-    vec2 p = (gl_FragCoord.xy - 0.5*u_res)/u_res.y;
-    vec3 c = mix(flow(p), upgraded(p), u_up);
-    c *= 1.0 - 0.35*dot(p, p);
-    gl_FragColor = vec4(c, 1.0);
-}`;
-
-function makeGL(canvas) {
-    let gl = null;
-    try { gl = canvas.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: true }); } catch (e) { gl = null; }
-    if (!gl) return null;
-    const sh = (type, src) => {
-        const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
-        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
-        return s;
-    };
-    try {
-        const prog = gl.createProgram();
-        gl.attachShader(prog, sh(gl.VERTEX_SHADER, VERT)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FRAG));
-        gl.linkProgram(prog);
-        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
-        gl.useProgram(prog);
-        const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-        const loc = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-        const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-        const u = {};
-        for (const n of ['res', 'time', 'beat', 'pulse', 'bar', 'bass', 'mid', 'high', 'level', 'energy', 'hue', 'minor', 'up', 'mix', 'spec']) u[n] = gl.getUniformLocation(prog, 'u_' + n);
-        gl.uniform1i(u.spec, 0);
-        return { gl, u, tex };
-    } catch (e) {
-        if (root.console) console.warn('DJ visuals: WebGL off,', e.message || e);
-        return null;
-    }
-}
-
 const CSS = `
 #dj-vis{position:fixed;z-index:60;display:flex;flex-direction:column;min-width:260px;min-height:190px;resize:both;overflow:hidden;
   border-radius:10px;border:1px solid #2b3a55;background:#05080f;box-shadow:0 12px 40px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.08);
@@ -170,8 +94,14 @@ class Visual {
         this.peaks = new Float32Array(40); this.bars = new Float32Array(40);
         this.lastBar = NaN; this.lastLookBar = -1e9; this.lastLookAt = 0;
         this.frames = 0; this.lastFrame = 0; this.raf = null; this.time0 = performance.now();
+        this.glScale = 1; this.frameMs = 16; this.glScaleAt = 0;   // fewer shader pixels when frames are slow
         this.debug = { pulse: 0, bar: 0, beat: NaN, mix: 0, frames: 0, fromGrid: false };
         this.userClosed = false;
+        // the director (chooseLook): level, scene, transition, effects
+        this.vlevel = 'classic'; this.vbeat = 0; this.lastGridBeat = NaN; this.barsSince = 0; this.hold = 16; this.prevMix = 0;
+        this.sceneA = 0; this.seedA = Math.random(); this.tr = null; this.nextAsked = false;
+        this.fx = { fb: 0.3, zoom: 1.004, rot: 0.002, chroma: 0, flash: 0, glitch: 0, mirror: false, speed: 0.7 };
+        this.fxTarget = Object.assign({}, this.fx); this.hueShift = 0; this.hueShiftTarget = 0; this.punch = 0;
         this.load();
         this.build();
         document.addEventListener('visibilitychange', () => this.wake());
@@ -187,6 +117,7 @@ class Visual {
         w.id = 'dj-vis'; w.className = 'hidden'; w.setAttribute('role', 'region'); w.setAttribute('aria-label', 'Resident DJ visuals');
         w.innerHTML = `<div class="djv-bar"><span class="djv-title" title="Resident DJ · Visuals">Resident DJ</span>
             <span class="djv-looks">${['auto', ...LOOKS].map(k => `<button type="button" data-look="${k}" title="${k === 'auto' ? 'Follow the set' : 'Keep this look'}">${LOOK_NAMES[k]}</button>`).join('')}</span>
+            <button type="button" class="djv-btn" data-act="next" title="Next visual (N)">»</button>
             <button type="button" class="djv-btn" data-act="min" title="Minimise">–</button>
             <button type="button" class="djv-btn" data-act="fs" title="Full screen (or double-click the picture)">□</button>
             <button type="button" class="djv-btn x" data-act="close" title="Close (the Visuals button opens it again)">×</button></div>
@@ -200,10 +131,15 @@ class Visual {
         this.keepOnScreen();
         this.c2 = w.querySelector('.djv-2d'); this.cg = w.querySelector('.djv-gl');
         this.g2 = this.c2.getContext('2d');
-        this.glx = makeGL(this.cg);
+        this.glx = root.DJScenes ? root.DJScenes.createRenderer(this.cg) : null;
         this.cg.addEventListener('webglcontextlost', e => { e.preventDefault(); this.glx = null; this.syncButtons(); });
         this.lcdNow = w.querySelector('.now'); this.lcdNext = w.querySelector('.next');
         w.querySelectorAll('[data-look]').forEach(b => b.addEventListener('click', () => this.setMode(b.dataset.look)));
+        w.querySelector('[data-act="next"]').addEventListener('click', () => this.next());
+        addEventListener('keydown', e => {
+            if ((e.key === 'n' || e.key === 'N') && this.isOpen && !e.ctrlKey && !e.metaKey && !e.altKey
+                && !(document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName))) this.next();
+        });
         w.querySelector('[data-act="min"]').addEventListener('click', () => { w.classList.toggle('min'); this.save(); this.wake(); });
         w.querySelector('[data-act="fs"]').addEventListener('click', () => this.toggleFull());
         w.querySelector('[data-act="close"]').addEventListener('click', () => this.close());
@@ -277,7 +213,7 @@ class Visual {
         const d2 = Math.min(root.devicePixelRatio || 1, 2);
         // The shader is the costly part: cap its pixels (about 2 million) on big screens.
         let dg = Math.min(root.devicePixelRatio || 1, 1.5);
-        dg = Math.min(dg, Math.sqrt(2.1e6 / (w * h)));
+        dg = Math.min(dg, Math.sqrt(2.1e6 / (w * h))) * this.glScale;
         this.c2.width = Math.round(w * d2); this.c2.height = Math.round(h * d2);
         this.cg.width = Math.max(1, Math.round(w * dg)); this.cg.height = Math.max(1, Math.round(h * dg));
         this.scale2 = d2;
@@ -347,6 +283,17 @@ class Visual {
         if (ts - this.lastFrame < minGap) return;
         const dt = Math.min(0.1, (ts - (this.lastFrame || ts)) / 1000) || 1 / 60;
         this.lastFrame = ts;
+        // Slow frames (software WebGL, a weak chip) mean the shaders take the processor
+        // from the music: draw them on fewer pixels, and back up when there is room again.
+        // Never during a DJ mix: a resize rebuilds the buffers, a hitch right when timing counts.
+        if (live && this.glx && this.weights.classic < 0.99 && !(this.debug.mix > 0)) {
+            this.frameMs += (dt * 1000 - this.frameMs) * 0.1;
+            const down = this.frameMs > 28 && this.glScale > 0.3, up = this.frameMs < 18 && this.glScale < 1;
+            if ((down && ts - this.glScaleAt > 500) || (up && ts - this.glScaleAt > 20000)) {
+                this.glScale = down ? Math.max(0.3, this.glScale * Math.max(0.4, Math.sqrt(22 / this.frameMs))) : Math.min(1, this.glScale / 0.8);
+                this.glScaleAt = ts; this.frameMs = 20; this.resize();
+            }
+        }
         this.step(dt);
         this.draw();
         this.frames++; this.debug.frames = this.frames;
@@ -413,61 +360,153 @@ class Visual {
         Object.assign(this.debug, { pulse, bar: barFlash, beat: vf ? vf.beat : NaN, mix, fromGrid: grid && vf.playing, look: this.look, energy: this.eSm });
     }
 
-    /** Auto: the look follows the set. Changes land on a phrase boundary (every
-     * 8 bars, at least 16 bars apart), or blend in over a mix when the next
-     * track wants another look. A pinned look just eases in. */
-    chooseLook(vf, dt, mix) {
-        const s = this.state, cur = s && s.current, nx = s && (s.queue || [])[s.idx + 1];
-        const e = t => 0.6 * (t && t.energy != null ? t.energy : this.eSm) + 0.4 * this.eSm;
-        let target;
-        if (this.mode !== 'auto') target = oneHot(this.mode);
-        else {
-            const bar = vf && Number.isFinite(vf.bar) ? Math.floor(vf.bar) : NaN;
-            const want = lookFor(e(cur), this.look);
-            const now = performance.now();
-            const onPhrase = Number.isFinite(bar) ? (bar !== this.lastBar && bar % 8 === 0 && bar - this.lastLookBar >= 16)
-                : now - this.lastLookAt > 30000;
-            if (bar < this.lastLookBar) this.lastLookBar = bar - 16;     // a new track: bars count from 0 again
-            if (want !== this.look && onPhrase && !(mix > 0)) { this.look = want; this.lastLookBar = bar; this.lastLookAt = now; }
-            this.lastBar = bar;
-            target = oneHot(this.look);
-            if (mix > 0 && nx) {
-                // During a mix: blend from this look to the look the next track will get.
-                const after = lookFor(e(nx), this.look);
-                if (after !== this.look) {
-                    const m = smooth(mix), to = oneHot(after);
-                    for (const l of LOOKS) target[l] = target[l] * (1 - m) + to[l] * m;
-                    if (mix > 0.98) { this.look = after; this.lastLookBar = -1e9; this.lastLookAt = now; }
-                }
-            }
+    /** Skip to another visual now (the » button, or N). */
+    next() { this.nextAsked = true; this.wake(); }
+
+    /** Auto: a level for the coming stretch, at random, leaning on the energy:
+     * calm sets mostly classic and flow, the peak mostly upgraded. */
+    rollLevel() {
+        if (!this.glx) return 'classic';
+        const e = this.eSm, r = Math.random();
+        const pC = e < 0.4 ? 0.4 : e < 0.65 ? 0.15 : 0.05;
+        const pU = e < 0.4 ? 0.15 : e < 0.65 ? 0.4 : 0.8;
+        return r < pC ? 'classic' : r < pC + pU ? 'upgraded' : 'flow';
+    }
+
+    /** Start a scene change. `mixDriven`: its progress follows the DJ's mix. */
+    switchScene(level, mixDriven) {
+        if (!this.glx || level === 'classic') { this.barsSince = 0; this.hold = 16; return; }
+        const scenes = this.glx.scenes.filter(sc => (level === 'flow' ? sc.soft : true) && !this.glx.failed.includes(sc.name));
+        if (!scenes.length) return;
+        const from = this.tr ? this.tr.to : this.sceneA;
+        if (this.tr) { this.sceneA = this.tr.to; this.seedA = this.tr.seed; }   // a change during a change: carry on from the newer scene
+        let pick = scenes[Math.floor(Math.random() * scenes.length)].index;
+        if (pick === from && scenes.length > 1) pick = scenes[(scenes.findIndex(sc => sc.index === pick) + 1) % scenes.length].index;
+        const upgraded = level === 'upgraded';
+        const type = upgraded ? (Math.random() < 0.12 ? 0 : 1 + Math.floor(Math.random() * (this.glx.transitions.length - 1))) : 0;
+        const beats = upgraded ? [2, 4, 4, 8][Math.floor(Math.random() * 4)] : [8, 16][Math.floor(Math.random() * 2)];
+        this.tr = { to: pick, seed: Math.random(), type, start: this.vbeat, beats, mixDriven: !!mixDriven, typeSeed: Math.random() };
+        this.barsSince = 0;
+        this.hold = upgraded ? (this.eSm > 0.65 ? 8 : [8, 16][Math.floor(Math.random() * 2)]) : [16, 32][Math.floor(Math.random() * 2)];
+        // the effects that go with the new scene
+        const t = this.fxTarget;
+        if (upgraded) {
+            t.fb = [0, 0.45, 0.65, 0.8][Math.floor(Math.random() * 4)];
+            t.zoom = 1 + 0.004 + Math.random() * 0.025; t.rot = (Math.random() - 0.5) * 0.02;
+            t.mirror = Math.random() < 0.2; t.speed = 0.9 + 0.6 * this.eSm;
+        } else {
+            t.fb = 0.3; t.zoom = 1.004; t.rot = 0.002; t.mirror = false; t.speed = 0.55 + 0.3 * this.eSm;
         }
-        if (!this.glx) target = oneHot('classic');
-        const k = 1 - Math.exp(-dt * (mix > 0 && this.mode === 'auto' ? 8 : 1.6));
+    }
+
+    /** The director: which level (classic / flow / upgraded) and which scene
+     * plays, when it changes and how.
+     *   classic   the bars and the scope, nothing else
+     *   flow      the soft scenes, always see-through crossfades of 2-4 bars, a change every 16-32 bars
+     *   upgraded  every scene, every transition (1/2/4/8 beats on the beat), trails, colour split,
+     *             zoom and flash punches; a change every 8-16 bars
+     *   auto      rolls the level at random (leaning on the energy) and the scene with it
+     * Changes land on phrase boundaries; every DJ mix is a scene change that runs exactly as long as the mix. */
+    chooseLook(vf, dt, mix) {
+        // A beat clock that keeps running across tracks: the grid's beats when there is one, else the tempo.
+        const playing = !!(vf && vf.playing);
+        let dB = dt * (vf && vf.bpm > 40 ? vf.bpm : 120) / 60;
+        if (vf && Number.isFinite(vf.beat) && Number.isFinite(this.lastGridBeat)) {
+            const d = vf.beat - this.lastGridBeat;
+            if (d >= 0 && d < 1) dB = d;
+        }
+        if (!playing) dB = dt * 0.4;
+        this.lastGridBeat = vf ? vf.beat : NaN;
+        this.vbeat += dB;
+        this.beatPos = this.vbeat % 16;
+        const bar = vf && playing && Number.isFinite(vf.bar) ? Math.floor(vf.bar) : Math.floor(this.vbeat / 4);
+        const newBar = bar !== this.lastBar;
+        this.lastBar = bar;
+        if (newBar) this.barsSince++;
+        const phrase = newBar && ((bar % 8) + 8) % 8 === 0;
+        const mixStart = mix > 0 && !(this.prevMix > 0), mixEnd = !(mix > 0) && this.prevMix > 0;
+        this.prevMix = mix;
+
+        const pinned = this.mode !== 'auto' ? (this.glx ? this.mode : 'classic') : null;
+        let level = pinned || this.vlevel;
+        if (pinned && pinned !== this.vlevel) { this.vlevel = pinned; if (pinned !== 'classic') this.switchScene(pinned, false); }
+        if (!pinned && this.autoStarted !== true) { this.autoStarted = true; this.vlevel = this.rollLevel(); this.switchScene(this.vlevel, false); }
+        const due = phrase && this.barsSince >= this.hold;
+        if (this.nextAsked) {
+            this.nextAsked = false;
+            if (!pinned && (this.vlevel === 'classic' || Math.random() < 0.3)) this.vlevel = this.rollLevel() === 'classic' ? 'upgraded' : this.rollLevel();
+            if (this.vlevel === 'classic' && !pinned) this.vlevel = 'flow';
+            this.switchScene(this.vlevel, false);
+            if (this.tr) this.tr.beats = Math.min(this.tr.beats, 4);
+        } else if (mixStart || due) {
+            if (!pinned && (mixStart ? Math.random() < 0.6 : Math.random() < 0.5)) this.vlevel = this.rollLevel();
+            this.switchScene(this.vlevel, mixStart && playing);
+        }
+        level = this.vlevel;
+        if (!pinned) this.autoStarted = true;
+        if (this.mode !== 'auto') this.autoStarted = false;
+
+        // Transition progress: on the beat clock, or along the mix.
+        const tr = this.tr;
+        if (tr) {
+            tr.prog = tr.mixDriven ? (mixEnd || !(mix > 0) ? 1 : smooth(mix)) : clamp((this.vbeat - tr.start) / tr.beats, 0, 1);
+            if (tr.prog >= 1) { this.sceneA = tr.to; this.seedA = tr.seed; this.tr = null; }
+        }
+
+        // Effects: ease to the scene's targets, plus the punches on the beat in upgraded.
+        const up = level === 'upgraded', t = this.fxTarget, f = this.fx;
+        const ke = 1 - Math.exp(-dt * 2);
+        for (const k of ['fb', 'zoom', 'rot', 'speed']) f[k] += (t[k] - f[k]) * ke;
+        f.mirror = t.mirror && up;
+        const e = this.eSm;
+        f.chroma = up ? 0.003 + 0.014 * (this.pulse || 0) * (0.4 + e) : 0;
+        f.flash = up && e > 0.55 ? 0.12 * (this.barFlash || 0) : 0;
+        if (up && newBar && playing && e > 0.7 && Math.random() < 0.18) this.punch = 1;
+        this.punch *= Math.exp(-dt * 5);
+        f.glitch = up ? this.punch : 0;
+        if (up && newBar && playing && e > 0.6 && Math.random() < 0.3) this.hueShiftTarget += (Math.random() < 0.5 ? -1 : 1) / 12;
+        if (!up) this.hueShiftTarget = Math.round(this.hueShiftTarget);
+        this.hueShift += (this.hueShiftTarget - this.hueShift) * (1 - Math.exp(-dt * 4));
+        this.zoomNow = f.zoom + (up ? 0.018 * (this.pulse || 0) : 0);
+
+        // How much of the classic canvas shows.
+        const k = 1 - Math.exp(-dt * (mix > 0 ? 3 : 1.8));
+        const target = { classic: +(level === 'classic'), flow: +(level === 'flow'), upgraded: +(level === 'upgraded') };
         for (const l of LOOKS) this.weights[l] += (target[l] - this.weights[l]) * k;
-        this.debug.weights = Object.assign({}, this.weights);
+        this.look = level;
+        const sc = this.glx && level !== 'classic' ? this.glx.scenes[this.tr ? this.tr.to : this.sceneA] : null;
+        const name = sc ? sc.name : 'Classic';
+        if (name !== this.debug.scene) {
+            const el = this.win.querySelector('.djv-title');
+            el.textContent = `Resident DJ · ${name}`; el.title = `Resident DJ · ${name}`;
+        }
+        Object.assign(this.debug, {
+            weights: Object.assign({}, this.weights), level, scene: name,
+            transition: this.tr && this.glx ? this.glx.transitions[this.tr.type] : null, vbeat: this.vbeat,
+        });
     }
 
     draw() {
-        const wC = this.weights.classic, glW = 1 - wC;
-        this.c2.style.opacity = String(wC); this.cg.style.opacity = glW > 0.01 ? '1' : '0';
-        if (glW > 0.01 && this.glx) this.drawGL();
+        const wC = this.weights.classic;
+        this.c2.style.opacity = String(wC); this.cg.style.opacity = wC < 0.99 ? '1' : '0';
+        if (wC < 0.99 && this.glx) this.drawGL();
         if (wC > 0.01) this.drawClassic();
         else this.g2.clearRect(0, 0, this.c2.width, this.c2.height);
     }
 
     drawGL() {
-        const { gl, u, tex } = this.glx, w = this.cg.width, h = this.cg.height;
-        const up = this.weights.upgraded / Math.max(1e-3, this.weights.flow + this.weights.upgraded);
-        gl.viewport(0, 0, w, h);
-        gl.bindTexture(gl.TEXTURE_2D, tex);
-        if (this.spec) gl.texImage2D(gl.TEXTURE_2D, 0, gl.LUMINANCE, 64, 1, 0, gl.LUMINANCE, gl.UNSIGNED_BYTE, this.spec);
-        gl.uniform2f(u.res, w, h);
-        gl.uniform1f(u.time, ((performance.now() - this.time0) / 1000) % 1000);
-        gl.uniform1f(u.beat, this.beatPos || 0); gl.uniform1f(u.pulse, this.pulse || 0); gl.uniform1f(u.bar, this.barFlash || 0);
-        gl.uniform1f(u.bass, this.bass || 0); gl.uniform1f(u.mid, this.mid || 0); gl.uniform1f(u.high, this.high || 0);
-        gl.uniform1f(u.level, this.level || 0); gl.uniform1f(u.energy, this.eSm || 0);
-        gl.uniform1f(u.hue, this.hue); gl.uniform1f(u.minor, this.minor); gl.uniform1f(u.up, up); gl.uniform1f(u.mix, this.debug.mix || 0);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        const tr = this.tr, f = this.fx;
+        this.glx.render({
+            a: this.sceneA, seedA: this.seedA, b: tr ? tr.to : null, seedB: tr ? tr.seed : 0,
+            prog: tr ? tr.prog || 0 : 0, trans: tr ? tr.type : 0, transSeed: tr ? tr.typeSeed : 0,
+            fx: { fb: f.fb, zoom: this.zoomNow || f.zoom, rot: f.rot, chroma: f.chroma, flash: f.flash, glitch: f.glitch, mirror: f.mirror },
+            music: {
+                time: ((performance.now() - this.time0) / 1000) % 1000, beat: this.beatPos || 0, pulse: this.pulse || 0, bar: this.barFlash || 0,
+                bass: this.bass || 0, mid: this.mid || 0, high: this.high || 0, level: this.level || 0,
+                energy: this.eSm || 0, hue: frac(this.hue + this.hueShift), minor: this.minor, speed: f.speed,
+            },
+            spec: this.spec, wave: this.wave,
+        });
     }
 
     drawClassic() {
