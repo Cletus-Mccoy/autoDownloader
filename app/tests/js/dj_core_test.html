@@ -597,8 +597,8 @@ async function offlineTests() {
     near(inLow(7.995), K, 1e-3, 'rendered: incoming lows still killed 10 ms before the swap');
     near(inLow(8), 0, 1e-3, 'rendered: incoming lows in on the swap downbeat sample');
     near(outFader(4), 1, 1e-3, 'rendered: outgoing fader full in the first half');
-    near(outFader(12), 1, 1e-3, 'rendered: outgoing fader holds until the last quarter');
-    near(outFader(14), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power over the last quarter');
+    near(outFader(12), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power from the swap to the end (half way)');
+    near(outFader(14), Math.cos(3 * Math.PI / 8), 0.01, 'rendered: outgoing fader equal power from the swap to the end (3/4)');
     near(outFader(16), 0, 1e-3, 'rendered: outgoing gone at the end');
     near(inFader(0), 0, 1e-3, 'rendered: blend starts silent');
     ok(inFader(3) > 0.6 && inFader(3) < 0.75, `rendered: blend rising (${inFader(3).toFixed(3)})`);
