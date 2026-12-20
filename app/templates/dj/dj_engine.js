@@ -35,6 +35,7 @@ const C = root.DJCore;
 
 const TICK_MS = 25;
 const LOOKAHEAD = 1.5;         // seconds of knob changes scheduled ahead of the clock
+const HOOK_AHEAD = 15;         // seconds before a trick its vocal hook file is fetched and decoded
 const TRICK_AHEAD = 1.0;       // seconds before a planned trick sounds it is rendered and put on the clock
 const PREROLL = 4.0;           // seconds before the mix the incoming deck starts, muted, to lock
 const SETTLE = 0.3;            // seconds after play/seek before a deck's position is trusted
@@ -567,41 +568,46 @@ class BufferPlayer {
 }
 BufferPlayer.stretcher = null;
 
-/** Where the track's kicks sound against its analysed grid, from the decoded
- * audio (s, + = after the grid): low band (<150 Hz) onsets near up to 160
- * beats spread over the track, the median of the clear ones, refined to a
- * fraction of a sample. 0 when the audio or the grid gives no clear answer.
- * A grid and its kicks can sit tens of ms apart (analysis bias); the mix lines
- * up kicks, so this goes into the lock target. */
+/** Where the track's beat is heard against its analysed grid (s, + = after the
+ * grid), from the decoded audio: the beat-synchronous average of the
+ * pre-emphasised (highs weighted, so the click the ear hears counts, not only
+ * the low body that comes 20-50 ms later on sidechained techno) energy over up
+ * to 256 beats spread across the track, smoothed 1 ms; the attack is where
+ * that average first rises half way from its floor to its peak. An average
+ * over many beats finds distorted kicks too. 0 when there is no clear attack.
+ * A grid and its kicks can sit tens of ms apart; the mix lines up kicks, so
+ * this goes into the lock target. */
 function kickOffset(buf, grid) {
     if (!buf || !grid || !grid.beats || grid.beats.length < 16 || grid.synthetic) return 0;
-    const sr = buf.sampleRate, x = buf.getChannelData(0), n = x.length;
-    const a = Math.exp(-2 * Math.PI * 150 / sr), w = Math.round(0.060 * sr), sm = Math.max(1, Math.round(0.002 * sr));
-    const beats = grid.beats.filter(b => b * sr > w + sm * 4 && b * sr < n - w - sm * 4);
+    const sr = buf.sampleRate, n = buf.length, W = Math.round(0.08 * sr);
+    const L = buf.getChannelData(0), R = buf.getChannelData(Math.min(1, buf.numberOfChannels - 1));
+    const beats = grid.beats.filter(b => b * sr > W + 2 && b * sr < n - W - 2);
     if (beats.length < 16) return 0;
-    const step = Math.max(1, Math.floor(beats.length / 160)), offs = [];
+    const step = Math.max(1, Math.floor(beats.length / 256)), acc = new Float64Array(2 * W);
+    let used = 0;
     for (let i = 0; i < beats.length; i += step) {
-        const c = Math.round(beats[i] * sr), from = c - w - sm * 4, len = 2 * w + sm * 8;
-        // two one-pole low passes, rectified, smoothed over 2 ms; onset = rise over 2 ms
-        let y1 = 0, y2 = 0; const env = new Float32Array(len);
-        for (let k = 0; k < len; k++) { y1 = (1 - a) * x[from + k] + a * y1; y2 = (1 - a) * y1 + a * y2; env[k] = Math.abs(y2); }
-        let acc = 0; const s2 = new Float32Array(len);
-        for (let k = 0; k < len; k++) { acc += env[k] - (k >= sm ? env[k - sm] : 0); s2[k] = acc / sm; }
-        let best = -1, bk = -1, mean = 0;
-        for (let k = sm * 4; k < len - 1; k++) { const r = s2[k] - s2[k - sm]; mean += Math.max(0, r); if (r > best) { best = r; bk = k; } }
-        mean /= len;
-        if (bk <= sm * 4 || bk >= len - 2 || best < 4 * mean || best <= 0) continue;   // no clear kick near this beat
-        const r0 = s2[bk - 1] - s2[bk - 1 - sm], r2 = s2[bk + 1] - s2[bk + 1 - sm], den = r0 - 2 * best + r2;
-        const frac = den < 0 ? C.clamp(0.5 * (r0 - r2) / den, -0.5, 0.5) : 0;
-        // the rise over sm samples peaks ~sm/2 after the attack begins
-        offs.push((from + bk + frac - sm / 2) / sr - beats[i]);
+        const c = Math.round(beats[i] * sr);
+        let prev = 0.5 * (L[c - W - 1] + R[c - W - 1]);
+        for (let k = -W; k < W; k++) { const x = 0.5 * (L[c + k] + R[c + k]), y = x - 0.95 * prev; prev = x; acc[k + W] += y * y; }
+        used++;
     }
-    if (offs.length < 8) return 0;
-    offs.sort((p, q) => p - q);
-    const med = offs[offs.length >> 1];
-    const near = offs.filter(o => Math.abs(o - med) < 0.004);
-    if (near.length < offs.length * 0.5) return 0;               // kicks all over the place: no offset to trust
-    return C.clamp(near.reduce((p, q) => p + q, 0) / near.length, -0.06, 0.06);
+    const sm = Math.max(1, Math.round(0.001 * sr)), avg = new Float64Array(2 * W);
+    let run = 0;
+    for (let k = 0; k < 2 * W; k++) { run += acc[k] - (k >= sm ? acc[k - sm] : 0); avg[k] = run / (sm * used); }
+    // floor: the quietest 10 ms before the beat; peak: the loudest point from 30 ms before to 60 ms after
+    let floor = Infinity;
+    for (let k = sm; k + Math.round(0.01 * sr) < W; k += Math.round(0.002 * sr)) {
+        let m = 0; const e = k + Math.round(0.01 * sr); for (let j = k; j < e; j++) m += avg[j]; floor = Math.min(floor, m / (e - k));
+    }
+    let pk = -1, pv = 0;
+    for (let k = W - Math.round(0.03 * sr); k < W + Math.round(0.06 * sr); k++) if (avg[k] > pv) { pv = avg[k]; pk = k; }
+    if (pk < 0 || !(pv > 3 * floor)) return 0;                     // no clear attack on the beat
+    const half = floor + 0.5 * (pv - floor);
+    let k = pk; while (k > 0 && avg[k - 1] >= half) k--;
+    if (k <= 0) return 0;
+    const frac = (half - avg[k - 1]) / Math.max(1e-30, avg[k] - avg[k - 1]);
+    // the 1 ms box moves the rise sm/2 later
+    return C.clamp((k - 1 + frac - sm / 2 - W) / sr, -0.06, 0.06);
 }
 
 /** The deck player on DJStretch (dj_stretch.js): the same interface as the
@@ -962,6 +968,7 @@ class DJEngine {
         this.lastFx = null;            // the last effect armed (or given up), for the view and tests
         this.fxSeq = 0; this.irCache = {};
         this.trickHandles = [];        // DJTricks handles on the clock or sounding (stopped on skip, stop, re-plan)
+        this.hookBufs = new Map();     // decoded vocal hooks from the stems pass, by file
         this.audioOffset = null;       // s the incoming deck's kicks are heard after the outgoing deck's (from the recordings)
     }
 
@@ -2124,6 +2131,22 @@ class DJEngine {
         if (h) this.trickHandles.push(h);
         return h;
     }
+    /** A vocal hook or one-shot cut by the stems pass (data/dj/hooks, served at
+     * /dj/hooks/<file>), decoded once and kept for the set (a few hundred kB
+     * each); null until it is ready. hooks.hookUrl(file) overrides the url. */
+    hookSrc(t) {
+        const file = t && t.hook && t.hook.file;
+        if (!file || typeof fetch !== 'function') return null;
+        const c = this.hookBufs.get(file);
+        if (c) return c.buf || null;
+        const e = { buf: null };
+        this.hookBufs.set(file, e);
+        if (this.hookBufs.size > 24) this.hookBufs.delete(this.hookBufs.keys().next().value);
+        const url = this.hooks.hookUrl ? this.hooks.hookUrl(file) : `/dj/hooks/${file}`;
+        fetch(url).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
+            .then(d => this.ctx.decodeAudioData(d)).then(b => { e.buf = b; }, () => { /* the hook is read from the track itself */ });
+        return null;
+    }
     /** Stop every trick on the clock or sounding (skip, stop, re-plan). */
     stopTricks() {
         const t = this.ctx ? this.ctx.currentTime : 0;
@@ -2145,10 +2168,12 @@ class DJEngine {
                 const k = list[i];
                 if (done.has(i) || !Number.isFinite(k.at)) continue;
                 if (k.at < posA) { done.add(i); continue; }                       // passed (a seek or a jump)
+                if ((k.at - posA) / cur.rate > HOOK_AHEAD) continue;
+                const src = this.hookSrc(k);                                        // fetched ahead, ready by then
                 if ((k.at - posA) / cur.rate > TRICK_AHEAD) continue;
                 done.add(i);
                 if (this.inTransition || (tw && k.at > tw.startOut - 1)) continue;   // the mix owns the deck
-                this.playTrick(k, cur, null, {});
+                this.playTrick(k, cur, null, src ? { hookSrc: src } : {});
             }
         }
         const tt = tw && tw.transition && tw.transition.tricks;
@@ -2160,13 +2185,15 @@ class DJEngine {
                 const k = tt[i];
                 if (done.has(i) || !Number.isFinite(k.at_beat)) continue;
                 const when = beatWall(k.at_beat);
+                if (when - t > HOOK_AHEAD) continue;
+                const src = this.hookSrc(k);
                 if (when - t > TRICK_AHEAD) continue;
                 done.add(i);
                 if (when < t + 0.1) continue;                                      // too late to render it
                 const inn = k.deck === 'in', d = inn ? this.nxt : cur;
                 if (inn && !this.nxt.started) continue;
                 const dest = inn && k.at_beat < open && cur.insert ? cur.insert.overlay : undefined;
-                this.playTrick(k, d, beatWall, { dest });
+                this.playTrick(k, d, beatWall, src ? { dest, hookSrc: src } : { dest });
             }
         }
     }
@@ -2436,6 +2463,7 @@ class DJEngine {
     }
 }
 
+DJEngine.kickOffset = kickOffset;       // for tests
 root.DJEngine = DJEngine;
 DJEngine.loopShift = loopShift;     // for the loops test page
 DJEngine.onsetSnap = onsetSnap;     // for the FX test page
