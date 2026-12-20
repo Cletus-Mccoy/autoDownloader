@@ -208,6 +208,15 @@ function scratchAt(p, t) {
         const r = MOTOR_RAMP;
         if (x < r) { rate = (1 - Math.cos(Math.PI * x / r)) / 2; pos = st.from + x / 2 - r * Math.sin(Math.PI * x / r) / (2 * Math.PI); }
         else { rate = 1; pos = st.from + r / 2 + (x - r); }
+    } else if (st.shape === 'line') {
+        // constant speed (a reverse "censor" at -1x)
+        rate = d / st.dur; pos = st.from + rate * x;
+    } else if (st.shape === 'start') {
+        // a record let go from standstill: speed rises as sin^2 to 1.0 at the end (vinyl start);
+        // it covers half its time in audio
+        const D = st.dur;
+        rate = Math.pow(Math.sin(Math.PI * x / (2 * D)), 2);
+        pos = st.from + x / 2 - D * Math.sin(Math.PI * x / D) / (2 * Math.PI);
     } else {
         const tau = x / st.dur;
         pos = st.from + d * (1 - Math.cos(Math.PI * tau)) / 2;
@@ -245,7 +254,7 @@ function renderScratch(src, cue, pattern, sr, when, opts) {
             out[c][k] = g * lp[c];
         }
     }
-    return { channels: out, sampleRate: sr, start: k0 / sr, pattern };
+    return { channels: out, sampleRate: sr, start: k0 / sr, end: (k0 + n) / sr, pattern };
 }
 /** A short scratchable sample near [from, to] file seconds: an attack that
  * stands out (a vocal word, a stab, a snare) with a body after it that dies
@@ -373,10 +382,12 @@ function renderLoopRoll(src, srcAt, srcBeatSec, when, beatSec, bars, sr, opts) {
             const b = sampleOf(when + (st.fromBeat + (r + 1) * st.size) * beatSec, sr) - k0;
             onsets.push(a);
             const len = b - a, fade = Math.min(edge, len >> 2), fadeIn = Math.min(edgeIn, len >> 3);
+            // pitch riser: each repeat a little faster (and higher), up to opts.pitchUp semitones on the drop
+            const rate = o.pitchUp ? Math.pow(2, o.pitchUp * (a / n) / 12) : 1;
             for (let k = 0; k < len; k++) {
                 const env = gains[si] * Math.min(1, (k + 1) / fadeIn, (len - k) / fade);
-                const p = (from + k / sr) * ssr;
-                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p, ssr / sr);
+                const p = (from + rate * k / sr) * ssr;
+                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p, rate * ssr / sr);
             }
         }
     });
@@ -396,6 +407,8 @@ const CHOPS = {
     // 1/8 fader chops on the 1-beat loop (research 2.3)
     wordloop: { beats: 8, hits: [[0, 1, 0], [1, 1, 0], [2, 0.5, 0], [2.5, 0.5, 0], [3, 1, 0],
                                  ...Array.from({ length: 8 }, (_, i) => [4 + i * 0.5, 0.25, (i % 2) * 0.5])] },
+    // word cut-up: the word cut on beats 1, 2 and 3 (and the and of 3), the track back on 4
+    cutup: { beats: 4, hits: [[0, 0.75, 0], [1, 0.75, 0], [2, 0.5, 0], [2.5, 0.5, 0]] },
     // 3-3-2 over a bar: the chop on 1, the and of 2, and 4
     chop332: { beats: 4, hits: [[0, 1.5, 0], [1.5, 1.5, 0], [3, 1, 0]] },
     // call and answer: the chop on 1 and the and of 2, the hook's second beat answering
@@ -550,15 +563,337 @@ function play(ctx, dest, r, opts) {
 }
 
 /** Duck a deck's channel (any gain AudioParam) to 0 from t0 to t1 with
- * GATE_RAMP edges that finish on t0 and start on t1: the loop roll replaces
- * the deck, the deck is back on the drop sample. Leaves the value 1 after t1. */
+ * GATE_RAMP edges that both end on their time: silent from t0, fully back
+ * on t1, so the drop's attack on t1 is whole. The trick replacing the deck
+ * fades out by t1 itself. Leaves `level` (default 1) after t1. */
 function duck(param, t0, t1, level) {
     const lv = level == null ? 1 : level;
     param.setValueAtTime(lv, t0 - GATE_RAMP);
     param.linearRampToValueAtTime(0, t0);
-    param.setValueAtTime(0, t1);
-    param.linearRampToValueAtTime(lv, t1 + GATE_RAMP);
+    param.setValueAtTime(0, t1 - GATE_RAMP);
+    param.linearRampToValueAtTime(lv, t1);
 }
+
+// ── slicer / beatmasher ──────────────────────────────────────────────────
+// Slot i of the bar plays slice ORDER[i] of the captured bar (8 slices of an
+// 8th each; -1 = a rest).
+const SLICES = {
+    stutter: [0, 1, 0, 1, 4, 5, 6, 7],
+    masher: [0, 0, 2, 2, 4, 4, 6, 7],
+    backbeat: [0, 1, 2, 3, 2, 3, 6, 7],
+    skip: [0, 1, 2, 3, 4, 4, 4, 4],
+    gap: [0, 1, 2, -1, 4, 5, 6, -1],
+};
+const SLICE_NAMES = Object.keys(SLICES);
+
+/** A bar (or `bars`) of the source cut into 8th slices and replayed in the
+ * `order` (a SLICES name or a list). srcAt(beat): file second at a beat of
+ * the captured bar. Returns {channels, sampleRate, start, end, onsets}. */
+function renderSlicer(src, srcAt, srcBeatSec, when, beatSec, sr, opts) {
+    const s = source(src), o = opts || {}, ssr = s.sampleRate;
+    const at = typeof srcAt === 'function' ? srcAt : (b => srcAt + b * srcBeatSec);
+    const order = Array.isArray(o.order) ? o.order : SLICES[o.order] || SLICES.stutter;
+    const bars = Math.max(1, o.bars || 1), slot = 0.5, per = order.length;
+    const k0 = sampleOf(when, sr), kEnd = sampleOf(when + bars * BPB * beatSec, sr), n = Math.max(1, kEnd - k0);
+    const out = s.channels.map(() => new Float32Array(n)), onsets = [];
+    const edge = Math.max(4, Math.round(EDGE * sr)), edgeIn = Math.max(2, Math.round(EDGE_IN * sr));
+    for (let bar = 0; bar < bars; bar++) {
+        for (let i = 0; i < per; i++) {
+            const idx = order[i];
+            if (idx == null || idx < 0) continue;
+            const beat = bar * BPB + i * slot;
+            const a = sampleOf(when + beat * beatSec, sr) - k0, b = sampleOf(when + (beat + slot) * beatSec, sr) - k0;
+            const from = at(bar * BPB + idx * slot), len = b - a;
+            onsets.push(a);
+            for (let k = 0; k < len; k++) {
+                const env = Math.min(1, (k + 1) / edgeIn, (len - k) / edge), p = (from + k / sr) * ssr;
+                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p, ssr / sr);
+            }
+        }
+    }
+    return { channels: out, sampleRate: sr, start: k0 / sr, end: kEnd / sr, onsets };
+}
+
+/** A white-noise riser of `beats` beats ending on the drop: noise through a
+ * band-pass sweeping up (opts.from 300 Hz -> opts.to 9 kHz), rising in level
+ * (opts.level, default 0.18) and cut on the drop sample. Seeded noise.
+ * Returns {channels, sampleRate, start, end}. */
+function renderNoiseRiser(when, beats, beatSec, sr, opts) {
+    const o = opts || {}, k0 = sampleOf(when, sr), kEnd = sampleOf(when + beats * beatSec, sr), n = Math.max(1, kEnd - k0);
+    const L = new Float32Array(n), R = new Float32Array(n);
+    let st = 0x9e3779b9 >>> 0;
+    const rnd = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return st / 2147483648 - 1; };
+    const level = o.level == null ? 0.18 : o.level, f0 = o.from || 300, f1 = o.to || 9000;
+    // state-variable band-pass, swept per sample (no node automation needed: exact and offline-safe)
+    const bp = [{ lp: 0, bp: 0 }, { lp: 0, bp: 0 }], q = 1 / (o.q || 2.5), edge = Math.max(4, Math.round(EDGE * sr));
+    for (let k = 0; k < n; k++) {
+        const u = k / n, fc = f0 * Math.pow(f1 / f0, u), F = 2 * Math.sin(Math.PI * Math.min(fc, sr / 6) / sr);
+        const g = level * Math.pow(u, 1.5) * Math.min(1, (n - k) / edge);
+        const ch = [L, R];
+        for (let c = 0; c < 2; c++) {
+            const x = rnd(), f = bp[c];
+            const hp = x - f.lp - q * f.bp;
+            f.bp += F * hp; f.lp += F * f.bp;
+            ch[c][k] = g * f.bp * 2;
+        }
+    }
+    return { channels: [L, R], sampleRate: sr, start: k0 / sr, end: kEnd / sr };
+}
+
+// ── a deck's insert: the knobs tricks turn ───────────────────────────────
+/** Build once per deck and put in the deck's strip (deck source -> insert.input,
+ * insert.output -> the rest of the strip). Neutral when idle. Holds:
+ *   gate     a gain (gater, duck for slip tricks)
+ *   low      a low shelf at 200 Hz, gain in dB (bass kill)
+ *   hp, lp   a high-pass at 10 Hz and a low-pass at 22 kHz (filter dips)
+ *   flanger  a short modulated delay mixed in (wet 0 when idle)
+ *   dry      the deck's sound after all that (send FX tap here)
+ *   overlay  where rendered tricks go: summed after the gate, so a slip trick
+ *            is heard while the deck itself is ducked
+ * Rendered tricks of the incoming deck heard before its fader opens go to the
+ * audible deck's overlay instead (perform's params.dest). */
+function createInsert(ctx) {
+    const input = ctx.createGain(), output = ctx.createGain(), gate = ctx.createGain(), dry = ctx.createGain(), overlay = ctx.createGain();
+    const low = ctx.createBiquadFilter(), hp = ctx.createBiquadFilter(), lp = ctx.createBiquadFilter();
+    low.type = 'lowshelf'; low.frequency.value = 200; low.gain.value = 0;
+    hp.type = 'highpass'; hp.frequency.value = 10; hp.Q.value = 0.707;
+    lp.type = 'lowpass'; lp.frequency.value = Math.min(22000, ctx.sampleRate / 2 - 100); lp.Q.value = 0.707;
+    input.connect(low).connect(hp).connect(lp).connect(gate).connect(dry).connect(output);
+    overlay.connect(output);
+    // flanger: dry -> delay (1-6 ms, swept by an LFO) -> wet -> output; feedback through fb
+    const fDelay = ctx.createDelay(0.05), fWet = ctx.createGain(), fFb = ctx.createGain(), lfo = ctx.createOscillator(), lfoDepth = ctx.createGain();
+    fDelay.delayTime.value = 0.003; fWet.gain.value = 0; fFb.gain.value = 0;
+    lfo.frequency.value = 0.25; lfoDepth.gain.value = 0;
+    lfo.connect(lfoDepth).connect(fDelay.delayTime);
+    dry.connect(fDelay); fDelay.connect(fWet).connect(output); fDelay.connect(fFb).connect(fDelay);
+    lfo.start();
+    return { input, output, gate, low, hp, lp, dry, overlay, flanger: { delay: fDelay, wet: fWet, fb: fFb, lfo, depth: lfoDepth } };
+}
+
+/** Ramp an AudioParam from `from` to `v`, the ramp ending on t (no click).
+ * `from` is the value the param has before (a knob's idle value): a ramp
+ * with no event before it would start at time 0. */
+function setAt(param, v, t, ramp, from) {
+    const r = ramp == null ? GATE_RAMP : ramp;
+    param.setValueAtTime(from, t - r);
+    param.linearRampToValueAtTime(v, t);
+}
+/** Back to `v` from wherever the param is at t (stop): a fast exponential approach. */
+function release(param, v, t, ctx) {
+    const at = Math.max(t, ctx.currentTime);
+    if (param.cancelAndHoldAtTime) param.cancelAndHoldAtTime(at); else param.cancelScheduledValues(at);
+    param.setTargetAtTime(v, at, 0.002);
+}
+
+/** A send effect off the deck's dry tap: a delay line with feedback, a
+ * high-pass in the loop, wet out to `dest`. Returns the nodes. */
+function delayLine(ctx, tap, dest, delaySec, feedback, hpHz, pingPong) {
+    const send = ctx.createGain(), wet = ctx.createGain(), hp = ctx.createBiquadFilter();
+    send.gain.value = 0; wet.gain.value = 1;
+    hp.type = 'highpass'; hp.frequency.value = hpHz || 250;
+    tap.connect(send);
+    if (!pingPong) {
+        const d = ctx.createDelay(4), fb = ctx.createGain();
+        d.delayTime.value = delaySec; fb.gain.value = feedback;
+        send.connect(hp).connect(d); d.connect(fb).connect(d); d.connect(wet).connect(dest);
+        return { send, wet, nodes: [send, hp, d, fb, wet], delays: [d], fbs: [fb] };
+    }
+    // ping-pong: mono into the left delay, left feeds right, right feeds left
+    const dl = ctx.createDelay(4), dr = ctx.createDelay(4), fl = ctx.createGain(), fr = ctx.createGain(), merge = ctx.createChannelMerger(2);
+    const mono = ctx.createGain(); mono.channelCount = 1; mono.channelCountMode = 'explicit'; mono.channelInterpretation = 'speakers';
+    dl.delayTime.value = delaySec; dr.delayTime.value = delaySec; fl.gain.value = feedback; fr.gain.value = feedback;
+    send.connect(hp).connect(mono).connect(dl);
+    dl.connect(fl).connect(dr); dr.connect(fr).connect(dl);
+    dl.connect(merge, 0, 0); dr.connect(merge, 0, 1); merge.connect(wet).connect(dest);
+    return { send, wet, nodes: [send, hp, mono, dl, dr, fl, fr, merge, wet], delays: [dl, dr], fbs: [fl, fr] };
+}
+
+/** Every trick by name: DJTricks.perform(ctx, name, deck, when, params).
+ *   deck   {insert (createInsert), src (decoded track: AudioBuffer or
+ *          {channels, sampleRate}), sourceTimeAt(t) (file second heard at
+ *          context time t), bpm (the deck's tempo now)}
+ *   when   context time the trick starts (on a beat; a roll/riser: see `drop`)
+ *   params per trick (all optional), plus dest (where rendered audio goes,
+ *          default deck.insert.overlay) and src (another source, e.g. the
+ *          incoming track for a scratch-in or a hook file)
+ * Returns {name, start, end, nodes, stop(t)} or null (cannot play: skip it).
+ * stop(t) silences it from t and gives the insert its idle values back.
+ * Slip tricks duck the deck (insert.gate) for their span; the deck keeps
+ * running underneath and is back on the sample where the trick ends. */
+function perform(ctx, name, deck, when, params) {
+    const p = params || {}, ins = deck && deck.insert, sr = ctx.sampleRate;
+    const bpm = p.bpm || (deck && deck.bpm) || 120, beatSec = 60 / bpm;
+    const src = p.src || (deck && deck.src);
+    const dest = p.dest || (ins && ins.overlay) || ctx.destination;
+    const srcTime = t => (deck && deck.sourceTimeAt ? deck.sourceTimeAt(t) : NaN);
+    const srcAt = b => srcTime(when + b * beatSec);           // the deck's own audio at a beat from `when` (slip)
+    const fileBeat = p.srcBeat || beatSec;
+    const done = (h, extra) => Object.assign(h, { name }, extra || {});
+    // a rendered slip trick: play it, duck the deck for its span
+    const slip = (r, gain, filter) => {
+        const h = play(ctx, dest, r, { gain: gain == null ? 1 : gain, filter });
+        if (ins && p.slip !== false) duck(ins.gate.gain, r.start, r.end);
+        const stop0 = h.stop;
+        h.stop = t => { stop0(t); if (ins) release(ins.gate.gain, 1, t, ctx); };
+        return h;
+    };
+    const span = (b, def) => (b == null ? def : b);
+    switch (name) {
+    case 'scratch':                // over the mix (dest of the audible deck), no duck
+    case 'scratch_fill': {         // the deck's own word scratched in place of the deck (slip)
+        if (!src) return null;
+        const beats = span(p.beats, name === 'scratch_fill' ? 4 : 2);
+        let cue = p.cue, len = p.sampleLen;
+        if (cue == null) {
+            const a = p.find ? p.find[0] : srcTime(when), b = p.find ? p.find[1] : a + 8 * fileBeat;
+            const f = Number.isFinite(a) ? findScratchSample(src, a, b) : null;
+            if (!f) return null;
+            cue = f.cue; len = len || f.len;
+        }
+        const pat = scratchPattern(p.pattern || (name === 'scratch_fill' ? [['transformer', beats / 2], ['flare', beats / 2]] : 'baby'), beatSec, beats, { sampleLen: len });
+        const r = renderScratch(src, cue, pat, sr, when, { level: p.level });
+        const h = name === 'scratch_fill' ? slip(r) : play(ctx, dest, r, {});
+        return done(h, { pattern: pat, cue });
+    }
+    case 'loop_roll':
+    case 'pitch_roll': {
+        if (!src) return null;
+        const bars = span(p.bars, 1), drop = p.drop != null ? p.drop : when + bars * BPB * beatSec;
+        const start = drop - bars * BPB * beatSec;
+        const at = p.srcAt != null ? p.srcAt : (b => srcTime(start + b * beatSec));
+        if (typeof at !== 'function' && !Number.isFinite(at)) return null;
+        if (typeof at === 'function' && !Number.isFinite(at(0))) return null;
+        const h = loopRoll(ctx, dest, src, at, fileBeat, drop, bpm, bars,
+                           { ...p, pitchUp: name === 'pitch_roll' ? span(p.pitchUp, 12) : p.pitchUp, duck: ins && p.slip !== false ? ins.gate.gain : null });
+        return done(h);
+    }
+    case 'vocal_chop':
+    case 'word_cut': {
+        if (!src) return null;
+        const hook = p.hook || (() => {                 // the deck's own next word
+            const a = srcTime(when), f = Number.isFinite(a) ? findScratchSample(src, a, a + 8 * fileBeat) : null;
+            return f ? { start: f.cue, end: f.cue + Math.max(0.25, 2 * fileBeat), bpm } : null;
+        })();
+        if (!hook) return null;
+        const r = renderChops(src, hook, 60 / (hook.bpm || bpm), p.pattern || (name === 'word_cut' ? 'cutup' : 'stutter'), when, beatSec, sr, p);
+        const h = name === 'word_cut' ? slip(r) : play(ctx, dest, r, {});
+        return done(h);
+    }
+    case 'acapella': {
+        if (!src || !p.hook) return null;
+        return done(acapella(ctx, dest, src, p.hook, p.hook.bpm || bpm, when, bpm, span(p.bars, 8), p));
+    }
+    case 'slicer': {
+        if (!src || !Number.isFinite(srcTime(when))) return null;
+        const r = renderSlicer(src, b => srcTime(when + b * beatSec), fileBeat, when, beatSec, sr, p);
+        return done(slip(r));
+    }
+    case 'rewind':                 // a hand spins the record back fast, then silence (restart: the engine's)
+    case 'censor':                 // the deck's audio backwards at 1x for the span (slip)
+    case 'vinyl_start': {          // the record let go from standstill into the deck's playing position
+        if (!src) return null;
+        const beats = span(p.beats, name === 'rewind' ? 2 : name === 'censor' ? 1 : 1);
+        const dur = beats * beatSec;
+        let cue, stroke;
+        if (name === 'rewind') {
+            cue = srcTime(when);
+            const back = span(p.back, Math.min(cue, 4 * 2 * (0.85 * dur) / Math.PI));   // peak about -4x
+            stroke = [{ t0: 0, dur: 0.85 * dur, from: 0, to: -back, shape: 'hand' }, { t0: 0.85 * dur, dur: 0.15 * dur, from: -back, to: -back, shape: 'hand' }];
+        } else if (name === 'censor') {
+            cue = srcTime(when);
+            stroke = [{ t0: 0, dur, from: 0, to: -dur, shape: 'line' }];
+        } else {
+            cue = p.cue != null ? p.cue : srcTime(when + dur) - dur / 2;   // ends where the deck is then
+            stroke = [{ t0: 0, dur, from: 0, to: dur / 2, shape: 'start' }];
+        }
+        if (!Number.isFinite(cue)) return null;
+        const prog = { dur, strokes: stroke, gates: [[0, name === 'rewind' ? 0.85 * dur : dur]] };
+        const r = renderScratch(src, cue, prog, sr, when, { level: p.level, vinyl: name !== 'censor' });
+        const h = slip(r);
+        return done(h, { restartAt: name === 'rewind' ? r.end : null });
+    }
+    case 'noise_riser': {
+        const beats = span(p.beats, 16), drop = p.drop != null ? p.drop : when + beats * beatSec;
+        const r = renderNoiseRiser(drop - beats * beatSec, beats, beatSec, sr, p);
+        return done(play(ctx, p.dest || ctx.destination, r, {}));
+    }
+    // ── the insert's knobs ──
+    case 'gater': {                // trance gate: the deck chopped on 8ths or 16ths
+        if (!ins) return null;
+        const beats = span(p.beats, 4), step = span(p.step, 0.25), duty = clamp(span(p.duty, 0.5), 0.1, 0.9), depth = clamp(span(p.depth, 1), 0, 1);
+        const g = ins.gate.gain, end = when + beats * beatSec, n = Math.round(beats / step);
+        for (let i = 0; i < n; i++) {
+            const a = when + i * step * beatSec, b = a + duty * step * beatSec;
+            if (i === 0) g.setValueAtTime(1, a);
+            else { g.setValueAtTime(1 - depth, a - GATE_RAMP); g.linearRampToValueAtTime(1, a); }
+            g.setValueAtTime(1, b - GATE_RAMP); g.linearRampToValueAtTime(1 - depth, b);
+        }
+        g.setValueAtTime(1 - depth, end - GATE_RAMP); g.linearRampToValueAtTime(1, end);
+        return done({ start: when, end, nodes: [], stop: t => release(g, 1, t, ctx) });
+    }
+    case 'bass_kill': {            // the bass out for the span, slammed back on the 1
+        if (!ins) return null;
+        const end = when + span(p.beats, 4) * beatSec, kill = span(p.db, -40), g = ins.low.gain;
+        setAt(g, kill, when, 0.003, 0); g.setValueAtTime(kill, end - 0.002); g.linearRampToValueAtTime(0, end);
+        return done({ start: when, end, nodes: [], stop: t => release(g, 0, t, ctx) });
+    }
+    case 'filter_dip': {           // a low-pass (or high-pass) dip and back: down over the first half, up over the rest
+        if (!ins) return null;
+        const beats = span(p.beats, 4), end = when + beats * beatSec, hpMode = p.type === 'hp';
+        const f = hpMode ? ins.hp.frequency : ins.lp.frequency, idle = f.value, to = span(p.to, hpMode ? 800 : 400);
+        const mid = when + span(p.hold, 0.5) * beats * beatSec;
+        f.setValueAtTime(idle, when); f.exponentialRampToValueAtTime(to, mid);
+        if (p.snap) f.setValueAtTime(to, end - 0.003); f.exponentialRampToValueAtTime(idle, end);
+        return done({ start: when, end, nodes: [], stop: t => release(f, idle, t, ctx) });
+    }
+    case 'flanger': {
+        if (!ins) return null;
+        const beats = span(p.beats, 16), end = when + beats * beatSec, fl = ins.flanger;
+        // one sweep per opts.sweepBeats (default 2 bars), 1-5 ms
+        fl.lfo.frequency.setValueAtTime(1 / (span(p.sweepBeats, 8) * beatSec), when);
+        const on = [[fl.depth.gain, span(p.depthSec, 0.002)], [fl.fb.gain, span(p.feedback, 0.5)], [fl.wet.gain, span(p.wet, 0.7)]];
+        for (const [prm, v] of on) { setAt(prm, v, when, 0.05, 0); prm.setValueAtTime(v, end - 0.05); prm.linearRampToValueAtTime(0, end); }
+        const off = t => { for (const [prm] of on) release(prm, 0, t, ctx); };
+        return done({ start: when, end, nodes: [], stop: off });
+    }
+    // ── send effects off the deck's dry tap ──
+    case 'echo_throw':             // a word or snare thrown into a beat-synced echo, the deck plays on
+    case 'ping_pong':
+    case 'ramp_delay': {           // the delay time shrinks over the span: a pitch-rising build into the drop
+        if (!ins) return null;
+        const open = span(p.beats, name === 'ramp_delay' ? 8 : 0.5) * beatSec;
+        const delay = span(p.delayBeats, name === 'ping_pong' ? 0.5 : 0.75) * beatSec;
+        const fb = clamp(span(p.feedback, name === 'ramp_delay' ? 0.6 : 0.55), 0, 0.85);
+        const tail = span(p.tailBeats, 4) * beatSec;
+        const d = delayLine(ctx, ins.dry, p.dest || ins.overlay, delay, fb, p.hp || 250, name === 'ping_pong');
+        const wetLevel = span(p.wet, 0.8);
+        d.send.gain.setValueAtTime(0, when - GATE_RAMP); d.send.gain.linearRampToValueAtTime(1, when);
+        d.send.gain.setValueAtTime(1, when + open); d.send.gain.linearRampToValueAtTime(0, when + open + 0.005);
+        d.wet.gain.setValueAtTime(wetLevel, when);
+        let end = when + open + tail;
+        if (name === 'ramp_delay') {
+            for (const dl of d.delays) { dl.delayTime.setValueAtTime(delay, when); dl.delayTime.exponentialRampToValueAtTime(beatSec / 32, when + open); }
+            for (const g of d.fbs) { g.gain.setValueAtTime(fb, when); g.gain.linearRampToValueAtTime(Math.min(0.85, fb + 0.2), when + open); }
+            // cut on the drop: no tail into the new section
+            d.wet.gain.setValueAtTime(wetLevel, when + open - 0.003); d.wet.gain.linearRampToValueAtTime(0, when + open);
+            end = when + open;
+        } else {
+            d.wet.gain.setValueAtTime(wetLevel, end - 0.4 * tail); d.wet.gain.linearRampToValueAtTime(0, end);
+        }
+        // free the nodes after the tail (real time only: an offline render runs on no wall clock)
+        const offline = typeof OfflineAudioContext !== 'undefined' && ctx instanceof OfflineAudioContext;
+        const cleanup = offline ? null : setTimeout(() => d.nodes.forEach(x => x.disconnect()), Math.max(0, (end - ctx.currentTime + 0.5) * 1000));
+        return done({
+            start: when, end, nodes: d.nodes, send: d.send, wet: d.wet,
+            stop: t => { release(d.send.gain, 0, t, ctx); release(d.wet.gain, 0, t, ctx); },
+            cleanup,
+        });
+    }
+    default: return null;
+    }
+}
+const TRICK_NAMES = ['scratch', 'scratch_fill', 'loop_roll', 'pitch_roll', 'vocal_chop', 'word_cut', 'acapella', 'slicer',
+    'rewind', 'censor', 'vinyl_start', 'noise_riser', 'gater', 'bass_kill', 'filter_dip', 'flanger', 'echo_throw', 'ping_pong', 'ramp_delay'];
 
 // ── one call per trick: render + play ────────────────────────────────────
 /** Scratch `src` at file second `cue` from context time `when` for `beats`
@@ -648,10 +983,61 @@ function fromPlan(ctx, dest, t, at, src, hookSrc, bpm, opts) {
     }
 }
 
+/** THE engine entry for planned tricks. `t`: one entry of a transition's
+ * `tricks` list (has at_beat) or of a track's `tricks` list (has `at`, a file
+ * second of that track). `deck`: {insert, src, sourceTimeAt, contextTimeAt,
+ * bpm} of the deck whose audio t.deck names (in-track: the track's own deck).
+ * `at(beat)`: context time of a beat of the transition (null for in-track).
+ * extra: {dest (where the audio must be heard, e.g. the audible deck's
+ * insert.overlay for an incoming scratch before its fader opens), hookSrc
+ * (the decoded hook file when t.hook.file was fetched)}.
+ * Returns perform()'s handle or null. A rewind's handle has restartAt: seek
+ * the deck to t.restart at that time. */
+function performPlanned(ctx, t, deck, at, extra) {
+    if (!t || !deck) return null;
+    const e = extra || {};
+    const when = t.at_beat != null && at ? at(t.at_beat) : (deck.contextTimeAt && t.at != null ? deck.contextTimeAt(t.at) : NaN);
+    if (!Number.isFinite(when)) return null;
+    // a hook: in its own file (fetched) from 0, or in the track's audio at start..end
+    const hook = t.hook ? (e.hookSrc ? { start: t.hook.file_start || 0, end: (t.hook.file_start || 0) + (t.hook.end - t.hook.start), bpm: t.hook.bpm }
+                                     : { start: t.hook.start, end: t.hook.end, bpm: t.hook.bpm }) : null;
+    const base = { bpm: t.bpm || deck.bpm, level: t.level, dest: e.dest, src: hook && e.hookSrc ? e.hookSrc : undefined };
+    switch (t.name) {
+    case 'scratch': {
+        const p = { ...base, beats: t.beats || 2, pattern: t.pattern };
+        if (hook) { p.cue = hook.start; p.sampleLen = Math.min(0.5, hook.end - hook.start); }
+        else if (t.sample && t.sample.find) p.find = t.sample.find;
+        else if (t.sample && t.sample.at != null) { p.cue = t.sample.at; p.sampleLen = t.sample.len; }
+        return perform(ctx, 'scratch', deck, when, p);
+    }
+    case 'loop_roll':
+    case 'pitch_roll': {
+        const bars = Math.max(1, Math.round((t.beats || 4) / BPB));
+        const drop = t.drop_beat != null && at ? at(t.drop_beat) : when + bars * BPB * 60 / base.bpm;
+        const p = { ...base, bars, drop, sizes: t.sizes, gapBeats: t.gap_beats, hpTo: t.hp_to, pitchUp: t.pitchUp };
+        if (!(deck.sourceTimeAt && Number.isFinite(deck.sourceTimeAt(when))) && t.src_at != null) { p.srcAt = t.src_at; p.srcBeat = t.src_beat; }
+        return perform(ctx, t.name, deck, when, p);
+    }
+    case 'vocal_chop':
+    case 'word_cut':
+        return perform(ctx, t.name, deck, when, { ...base, hook: hook || undefined, pattern: t.pattern, repeat: t.repeat });
+    case 'acapella':
+        return hook ? perform(ctx, 'acapella', deck, when, { ...base, hook, bars: t.bars || 8 }) : null;
+    default: {
+        // the in-track accents: their fields are perform's params
+        const p = { ...t, ...base };
+        delete p.name; delete p.at; delete p.why; delete p.land; delete p.hook;
+        if (t.name === 'noise_riser' && t.land != null && deck.contextTimeAt) p.drop = deck.contextTimeAt(t.land);
+        return perform(ctx, t.name, deck, when, p);
+    }
+    }
+}
+
 root.DJTricks = {
     BPB, GATE_RAMP, EDGE, EDGE_IN, FADER, MOTOR_RAMP, PATTERNS, PATTERN_NAMES, CHOPS, CHOP_NAMES,
     readAt, scratchPattern, scratchAt, renderScratch, findScratchSample,
     loopRollPlan, rollFilterPoints, renderLoopRoll, renderChops, stretch, renderAcapella,
     play, duck, scratch, loopRoll, vocalChop, acapella, fromPlan,
+    SLICES, SLICE_NAMES, renderSlicer, renderNoiseRiser, createInsert, perform, performPlanned, TRICK_NAMES,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
