@@ -390,7 +390,9 @@ class PosTracker {
  * beat-by-beat grid the knobs move on, and the phase map that says where the
  * incoming deck must be for any position of the outgoing one.
  * `opts.startOut` overrides the planned mix_out (Skip, late preload),
- * `opts.transition` the planned transition. */
+ * `opts.startIn` the incoming entry point (play_from; a re-plan while the
+ * incoming deck already runs moves it with the mix), `opts.transition` the
+ * planned transition. */
 function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
     const o = opts || {};
     const tr = repairTransition(o.transition || outTrack.transition, outGrid.bpm, inGrid.bpm);
@@ -399,7 +401,7 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
     const rateIn = clampRate(tr.tempo / inGrid.bpm);
     const startOut = snapToDownbeat(outGrid.downbeats, o.startOut != null ? o.startOut : outTrack.mix_out);
     const endOut = barsFrom(outGrid.downbeats, startOut, bars);
-    const startIn = snapToDownbeat(inGrid.downbeats, inTrack.play_from || 0);
+    const startIn = snapToDownbeat(inGrid.downbeats, o.startIn != null ? o.startIn : (inTrack.play_from || 0));
     const outPh0 = Math.round(beatPhase(outGrid.beats, startOut));
     const outPh1 = Math.round(beatPhase(outGrid.beats, endOut));
     const inPh0 = Math.round(beatPhase(inGrid.beats, startIn));

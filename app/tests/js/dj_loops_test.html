@@ -294,9 +294,9 @@ async function main() {
     await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4 });
     await loopMix({ technique: 'loop_bass', bars: 8, loopBars: 4 });
     await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4, keyLock: true });
-    // B starts 8 bars into its file here: a skip while B already pre-rolls moves the mix ~2 bars on and re-aims B that far back; from
-    // play_from 2 bars in, that target lies before the file start (a separate preroll limit, not the loop's).
-    await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4, mode: 'skip', bFrom: 4 });
+    // B starts 2 bars (4.5 s) into its file: the skip comes while B already pre-rolls and moves the mix ~2 bars on; B's entry
+    // moves with it (re-aiming B back that far would need a spot before its file start).
+    await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4, mode: 'skip', bFrom: 2 });
     await loopMix({ technique: 'loop_blend', bars: 4, loopBars: 4, mode: 'noarm' });
 }
 

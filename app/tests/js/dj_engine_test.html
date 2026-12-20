@@ -8,7 +8,7 @@
      fader, so the silent incoming deck is heard too, and the click onsets of
      both decks are compared during the mix: that is the beat alignment as it
      comes out of the audio graph, not the engine's own estimate.
-     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream,
+     Runs three times (key lock off, on, then off with grids that have holes and end early), then Skip with a broken stream, Skip while the incoming deck pre-rolls,
      then two mixes whose grid breaks halfway (the safety net takes over): about two minutes. Run with run_page.py (test_dj_view.py does). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
@@ -191,6 +191,81 @@ async function skipAndBroken() {
     await engine.ctx.close();
 }
 
+/** Skip while the incoming deck already pre-rolls, its play_from only one bar
+ *  (2.5 s) into the file: the mix moves a few bars on, and the running incoming
+ *  deck must not be re-aimed to a spot before its file start (the seek would
+ *  stop at 0 and the safety net would have to take over). No rescue, and the
+ *  mix is beat-aligned in the recorded audio. */
+async function skipDuringPreroll() {
+    const tag = 'skip during the pre-roll';
+    const A = clickTrack(124, 0.3, 60), B = clickTrack(120, 0.5, 50);
+    const grid = (t, bpm, seconds) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: seconds, replay_gain: -3 });
+    const gA = grid(A, 124, 60), gB = grid(B, 120, 50);
+    const plan = { plan_id: 'test6', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[6], transition: { bars: 8, technique: 'blend', tempo: 122 } },
+        { track_id: 2, bpm: 120, play_from: gB.downbeats[1], mix_out: gB.downbeats[18], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx;
+    const merger = ctx.createChannelMerger(2), proc = ctx.createScriptProcessor(1024, 2, 2), sink = ctx.createGain();
+    sink.gain.value = 0;
+    engine.decks[0].trim.connect(merger, 0, 0); engine.decks[1].trim.connect(merger, 0, 1);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const rec = [[], []], recT = [];
+    proc.onaudioprocess = e => {
+        const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.getChannelData(1);
+        for (let i = 0; i < a.length; i++) { rec[0].push(a[i]); rec[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+    // every rate the outgoing deck is set to
+    const dA = engine.decks[0], rateLog = [], setRate = dA.setRate.bind(dA);
+    dA.setRate = (r, t) => { setRate(r, t); rateLog.push([t, dA.rate]); };
+    await engine.start(plan);
+    const t0 = performance.now();
+    let skip = null;
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 40000) {
+        await new Promise(r => setTimeout(r, 20));
+        const nxt = engine.nxt;
+        if (!skip && engine.tw && nxt.started && ctx.currentTime > nxt.settleUntil + 0.2 && !engine.inTransition) {
+            const old = engine.tw;
+            skip = { at: ctx.currentTime, posA: engine.cur.pos(ctx.currentTime), oldStartOut: old.startOut, oldStartIn: old.startIn, posB: nxt.el.currentTime, rate: dA.rate };
+            skip.accepted = engine.skip();
+            skip.tw = engine.tw;
+        }
+    }
+    await new Promise(r => setTimeout(r, 500));
+    const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '') + (e.value ? '=' + e.value : '')).join(' ');
+    log(`${tag}: events: ${types}`);
+    ok(skip && skip.accepted, `${tag}: skip accepted while the incoming deck pre-rolls`);
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: the mix ran (${types})`);
+    if (!(skip && ts && te)) { engine.stop(); await ctx.close(); return; }
+    const S = skip, N = S.tw;
+    log(`${tag}: skip ${(S.oldStartOut - dA.grid.downbeats[0]).toFixed(2)} s mix point -> ${(N.startOut - dA.grid.downbeats[0]).toFixed(2)} s; incoming entry ${S.oldStartIn.toFixed(2)} -> ${N.startIn.toFixed(2)} s, it was at ${S.posB.toFixed(2)} s`);
+    const LR = engine.lastRescue;
+    if (LR) log(`${tag}: rescued (${LR.why}) at bar ${LR.bar.toFixed(2)}, phase error ${(LR.error * 1000).toFixed(0)} ms`);
+    ok(!events.some(e => e.type === 'error') && !LR, `${tag}: no rescue`);
+    ok(N.startOut > S.oldStartOut + 0.1, `${tag}: the mix moved on (it was too close to skip to)`);
+    ok(N.targetIn(S.posA) >= 0, `${tag}: the new window wants the incoming deck inside its file at the skip (${N.targetIn(S.posA).toFixed(2)} s)`);
+    ok(ts.next_track_id === 2 && ts.bars === 8 && ts.technique === 'blend', `${tag}: short transition (${ts.bars} bars ${ts.technique})`);
+    // beats as heard, key lock off limits
+    const oa = onsets(rec[0], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
+    const ob = onsets(rec[1], recT).filter(t => t >= ts.t + 0.05 && t <= te.t - 0.05);
+    const errs = ob.map(t => oa.reduce((best, x) => (Math.abs(x - t) < Math.abs(best) ? x - t : best), Infinity)).filter(e => Math.abs(e) < 0.2);
+    const abs = errs.map(Math.abs).sort((x, y) => x - y), median = abs[Math.floor(abs.length / 2)];
+    log(`${tag}: kicks in the mix: out ${oa.length}, in ${ob.length}; offset median ${(median * 1000).toFixed(1)} ms, worst ${(abs[abs.length - 1] * 1000).toFixed(1)} ms`);
+    ok(ob.length >= 24 && oa.length >= 24, `${tag}: both decks play through the mix (${oa.length}/${ob.length})`);
+    ok(median < 0.003 && abs[abs.length - 1] < 0.006, `${tag}: beat-aligned: median ${(median * 1000).toFixed(1)} ms, worst ${(abs[abs.length - 1] * 1000).toFixed(1)} ms`);
+    engine.stop();
+    await ctx.close();
+}
+
 /** A new window (here: the mix moved later) must drop the knob changes the old
  *  one already put on the clock: a cut 1.5 s ahead must not fire anyway. */
 async function replanDropsScheduledKnobs() {
@@ -341,6 +416,7 @@ async function main() {
     await mix(true);
     await mix(false, true);
     await skipAndBroken();
+    await skipDuringPreroll();
     await replanDropsScheduledKnobs();
     await pauseHoldsTheSet();
     await rescueMix('early');

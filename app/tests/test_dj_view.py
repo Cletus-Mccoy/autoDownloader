@@ -124,6 +124,7 @@ def test_dj_engine_mixes_in_a_browser(chrome):
     a broken stream is dropped, Skip mixes early, and a mix whose grid
     breaks halfway is rescued without a gap. About two minutes."""
     result = _run_page(chrome, "dj_engine_test.html", 300)
+    print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
     assert result.startswith("PASS"), result
 
 
@@ -135,6 +136,7 @@ def test_dj_loops_in_a_browser(chrome):
     its bass, a skip drops an armed loop, and a loop that cannot be armed falls
     back to the plain technique. About two and a half minutes."""
     result = _run_page(chrome, "dj_loops_test.html", 240)
+    print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
     assert result.startswith("PASS"), result
 
 

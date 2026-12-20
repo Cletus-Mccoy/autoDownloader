@@ -35,6 +35,7 @@ const RESCUE_LEAD = 1.5;       // at least this many seconds from a rescue to it
 const RING_SECONDS = 40;       // how much of each deck's sound the loop recorder keeps
 const LOOP_FADE = 0.004;       // seconds the track and its loop cross over on the mix downbeat
 const LOOP_ALIGN = 0.08;       // the loop's cut may move this far (s) to sit on the kicks it recorded
+const MOVE_ENTRY_BARS = 8;      // a re-plan during the pre-roll moves the running incoming deck's entry at most this many bars
 
 /** Records a deck's raw sound into a ring buffer, sample frames numbered on the
  * AudioContext clock (frame = ctx time x sample rate). AudioWorklet where the
@@ -394,10 +395,22 @@ class DJEngine {
         const o = Object.assign({}, opts);
         const posA = cur.pos(this.ctx.currentTime);
         const minPos = posA + (PREROLL + 0.5) * cur.rate;
-        let tw = C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, o);
-        if (tw.startOut < minPos) tw = C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, Object.assign(o, { startOut: C.skipPoint(cur.grid, minPos) }));
-        tw.glideStart = Math.max(tw.glideStart, posA);
+        const make = () => C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, o);
+        let tw = make();
+        if (tw.startOut < minPos) { o.startOut = C.skipPoint(cur.grid, minPos); tw = make(); }
         const old = this.tw;
+        // The incoming deck already runs, muted and locked (pre-roll): when the
+        // mix moves N bars, its entry moves N bars too, so it stays where it is
+        // and the lock goes on. Re-aiming it back instead can need a position
+        // before its file start (a play_from a few seconds in): the seek stops
+        // at 0 and the mix starts out of phase. Moved too far (or still short
+        // of the file start), its pre-roll starts over.
+        if (nxt.started && old && !this.inTransition) {
+            const bars = Math.round(C.beatPhase(cur.grid.downbeats, tw.startOut) - C.beatPhase(cur.grid.downbeats, old.startOut));
+            if (Math.abs(bars) <= MOVE_ENTRY_BARS) { o.startIn = C.barsFrom(nxt.grid.downbeats, old.startIn, bars); tw = make(); }
+            if (Math.abs(bars) > MOVE_ENTRY_BARS || !(tw.targetIn(posA + 0.1 * cur.rate) >= 0)) { nxt.stop(); nxt.settleUntil = Infinity; }
+        }
+        tw.glideStart = Math.max(tw.glideStart, posA);
         if (old && !this.inTransition) this.dropLoop(old);
         if (old && old.scheduled > 0 && !this.inTransition) {
             // The old window already put knob changes on the clock: drop them, or
