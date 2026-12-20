@@ -482,11 +482,13 @@ function techniqueCurves(technique, bars, tempo) {
     case 'filter':
         // The outgoing track thins out under a rising highpass while the
         // incoming one opens up from behind a lowpass.
-        out.hp = [[0, HP_OFF, 'step'], [B, 1200, 'exp']];
+        // The basses never pile up: the outgoing highpass is past the bass (300 Hz)
+        // on the middle downbeat, and that is where the incoming bass comes in.
+        out.hp = [[0, HP_OFF, 'step'], [mid, 300, 'exp'], [B, 1500, 'exp']];
         out.fader = [[Math.max(0, B - q), 1, 'hold'], [B, 0, 'lin']];
         inn.lp = [[0, 250, 'step'], [B, LP_OFF, 'exp']];
         inn.fader = [[0, 0, 'step'], [q, 1, 'lin']];
-        inn.low = [[0, -10, 'step'], [mid, 0, 'lin']];
+        inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
         break;
     case 'echo_out': {
         // The outgoing deck feeds a delay over its last bar(s), then dry and
