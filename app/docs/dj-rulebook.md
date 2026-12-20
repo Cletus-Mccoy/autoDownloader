@@ -113,6 +113,50 @@ one, scratches, spinbacks and echo throws; drum and bass on decisive 16-bar mixe
 rewinds; hard and industrial techno on fast in-and-out cutting (chops: switching between
 the two beat-matched tracks bar by bar), 8-bar swaps and hard cuts.
 
+## 6b. Every kind of music
+
+Not everything is club music. A good DJ (and a good radio or playlist curator) treats
+each kind of music the way its listeners expect.
+
+**How a track is played** (the play rule, `rulebook.play_rule`):
+
+- **club**: mixed out on a phrase near the phase's play target, like a DJ edit
+  (house, techno, trance, disco, hip hop, dnb, afro, reggaeton, pop, downtempo).
+- **song**: the whole song up to its outro, then a short DJ mix (funk and soul, reggae
+  and dancehall: selectors play the tune).
+- **full**: from the very start to the real ending, never cut at a phrase (rock, metal
+  and punk, country, salsa and bachata, jazz, classical, singer-songwriter and oldies,
+  world, ambient). These have live drummers or rubato: the tempo floats, so they are
+  never beat-matched, and their songs have real endings.
+
+**Segue** (technique `segue`, for full songs): the song plays to its natural ending,
+read from its bar energy at the end: a fade-out (the energy falls from the full level to
+silence over 3 bars or more) or a hard ending (it stops within a bar or two). Over a
+fade-out the next song comes in for the last few seconds (a crossfade in time, not on the
+beat grid); after a hard ending there is a short gap. Per style (most crossfade seconds,
+gap seconds): classical 0 / 2.5 (a pause between pieces, never a fade into a quiet
+passage), jazz 4 / 1.5 (let the head out finish), ambient 20 / 0 (long washes), songs and
+world 5 / 1, country 4 / 0.8, salsa and bachata 4 / 0.8, rock 3 / 0.5, metal and punk
+1.5 / 0.3 (a hard cut at the song end, never a long overlap). Movements of one classical
+work belong together and in order (`rulebook.same_work`, for track order).
+
+| Style | Played | Moves | Accents |
+|---|---|---|---|
+| funk_soul (funk, soul, Motown, gospel) | song | bass swap 8, blend 8, filter 8, cut on the phrase; else echo throw, spinback on a lift, cut | none |
+| afro (afrobeats, amapiano, gqom) | club | bass swap 32, bass swap 16, blend 32 (calm only: the log drum is the bass, one at a time), filter 16, loop bass 16, blend 16, bass swap 8 | none |
+| latin_club (reggaeton, dembow, Latin trap, about 90-100 BPM) | club | bass swap 16, blend 8, bass swap 8, filter 8, cut on the phrase; else echo throw, spinback, cut | spinback on a lift 15%, a cut at the peak 15% |
+| reggae (reggae, dancehall, dub, ska) | song | bass swap 8 (juggling on one riddim), cut, blend 8; else echo throw, spinback, cut | pull-up/rewind (spinback) 20%, dub echo 15% |
+| rock, metal_punk, latin_live, jazz, classical, songs, world, ambient | full | segue; a club track going into one leaves on an echo throw or a reverb wash | none |
+| country | full | segue; modern country-pop on steady drums (both tracks country, confidence 0.8, within 2%) may blend 8 bars | none |
+
+K-pop and pop: phrase-aware 8-bar swaps or a cut on the phrase (the pop style).
+
+**Mixed sets.** When two styles meet, a floating-tempo style on either side decides,
+so nothing is ever beat-matched into or out of jazz, classical, rock and the others; of
+two floating styles the gentler one (the longer pause) decides. Between club styles the
+more cut-minded side decides (hip hop into house is mixed the hip hop way). Jazz into hip
+hop, a classic DJ move: the jazz track finishes, the beat comes in after it.
+
 ## 7. Effects and when not to use them
 
 - **Echo throw**: a beat-synced delay (3/4 beat, medium feedback) on the outgoing's last
@@ -175,6 +219,21 @@ the two beat-matched tracks bar by bar), 8-bar swaps and hard cuts.
 - DJ.Studio: "How To Mix Drum And Bass: DJing Guide" (8-16 bar mixes, 32 bars for double drops).
 - zZounds blog: "Improve your mix with a well placed backspin".
 - Thomann blog: "The 5 most important DJ Transitions".
-- Wikipedia: "Harmonic mixing".
+- Wikipedia: "Harmonic mixing" and "Gapless playback" (classical and live albums run on
+  without a gap; crossfades alter them).
+- Primare knowledge base: "Gapless and Crossfade Playback Explained".
+- James Cridland: "Music streaming services, and cross-fading songs, and decent segues"
+  (a considered segue instead of a blind crossfade).
+- Social Dance Community: "Latin Music DJ: Your Guide to Becoming a World-Class Salsa and
+  Bachata Mixer" (dancers want whole songs, clean starts and endings); Stanford Social
+  Dance: "DJ tips".
+- TIDAL Magazine: "So What's a Soundboy? The TIDAL Dancehall Dictionary"; Mixmag: "How
+  Jamaican soundsystem culture changed dance music forever"; Red Bull: "A brief history of
+  Jamaican soundsystem culture" (selectors, juggling on one riddim, pull-ups and rewinds).
+- Splice: "What is amapiano music? An in-depth guide with Kooldrink" (log drum, 110-115 BPM,
+  slow builds).
+- Digital DJ Tips: "How Pro DJs Know Where To Transition" and "Over To You: How Can I Mix
+  Well Between Different Genres?" (songs without beat-mix room: cut on the phrase or at the
+  song end).
 - DJ forum consensus on pitch range (about +-6% before key lock artefacts or a key shift;
   many DJs keep to 3-4%), e.g. Serato and DJ TechTools forum threads on key lock.

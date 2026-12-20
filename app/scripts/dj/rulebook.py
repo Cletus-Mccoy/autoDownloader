@@ -10,12 +10,16 @@ moves on the tracks (grids, intros, loops) and asks the learner.
 import re
 from dataclasses import dataclass
 
-STYLES = ("house", "disco", "techno", "hard_techno", "trance", "hiphop", "dnb", "pop", "downtempo", "other")
+STYLES = ("house", "disco", "funk_soul", "techno", "hard_techno", "trance", "hiphop", "dnb", "afro", "latin_club",
+          "reggae", "pop", "rock", "metal_punk", "country", "latin_live", "downtempo", "ambient", "jazz", "classical",
+          "songs", "world", "other")
 
 # Techniques that need no shared beat grid: the incoming plays at its own tempo.
-NO_GRID = ("cut", "echo_out", "echo_throw", "spinback", "brake", "scratch_in", "reverb_wash")
+# "segue": the song plays to its real end, then a crossfade over its fade-out or a
+# short gap after a hard ending (radio style); in time, not on the beat grid.
+NO_GRID = ("cut", "echo_out", "echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue")
 # Accents: the new no-grid moves with their own sound (the engine falls back to a cut).
-ACCENTS = ("echo_throw", "spinback", "brake", "scratch_in", "reverb_wash")
+ACCENTS = ("echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue")
 
 # ── tempo and key limits ────────────────────────────────────────────────
 LONG_GAP = 3.0         # a blend of 32 bars or more: tempos within 3% (the glide stays inaudible)
@@ -73,21 +77,136 @@ def key_class(a, b):
 
 # ── styles from playlist names ──────────────────────────────────────────
 # First match wins, so the order matters: "lo-fi hip-hop" is downtempo, "Disco ...
-# groove house" is disco, "Zware Techno House" is hard techno.
+# groove house" is disco, "Zware Techno House" is hard techno, "Rock punk metal" is
+# rock, "Oldies jazz" is jazz. Words are whole words; a few phrases come first.
 STYLE_WORDS = (
-    ("downtempo", ("lofi", "downtempo", "chillout", "chill out", "ambient", "lounge")),
+    ("metal_punk", ("hardcore punk", "punk hardcore", "metalcore", "grindcore")),
+    ("house", ("afro house", "tech house", "deep house")),
+    ("classical", ("classical", "klassiek", "klassieke", "orchestra", "orchestral", "symphony", "symphonic",
+                   "opera", "baroque", "chamber", "string quartet", "concerto", "sonata")),
+    ("ambient", ("ambient", "drone", "new age", "meditation", "sleep")),
+    ("downtempo", ("lofi", "downtempo", "chillout", "chill out", "lounge", "trip hop")),
+    ("jazz", ("jazz", "bebop", "swing", "big band", "bossa", "bossa nova", "smooth jazz")),
     ("hard_techno", ("industrial", "hard techno", "hardtechno", "schranz", "shranz", "zware", "hardgroove",
                      "hard groove", "gabber", "hardcore", "harcore", "hardstyle", "hard bounce", "tek", "core")),
-    ("dnb", ("dnb", "drum and bass", "drum n bass", "drumnbass", "jungle", "neurofunk", "liquid")),
+    ("dnb", ("dnb", "drum and bass", "drum n bass", "drumnbass", "jungle", "neurofunk", "liquid", "dubstep",
+             "riddim")),
     ("trance", ("trance", "euro", "eurodance", "psy", "psytrance")),
-    ("hiphop", ("hiphop", "rap", "rnb", "trap", "grime", "boom bap")),
-    ("disco", ("disco", "nu disco", "funk", "funky", "jazz", "jazzy", "soul", "boogie")),
+    ("latin_live", ("salsa", "bachata", "cumbia", "merengue", "mariachi", "regional mexican", "banda", "norteno",
+                    "corridos", "tango", "son cubano", "bolero", "kizomba")),
+    ("latin_club", ("reggaeton", "dembow", "latin trap", "perreo", "urbano", "latino", "latin", "moombahton")),
+    ("afro", ("amapiano", "afrobeats", "afrobeat", "afropop", "afro", "afroswing", "gqom")),
+    ("reggae", ("reggae", "dancehall", "dub", "ska", "rocksteady", "soca", "roots")),
+    ("hiphop", ("hiphop", "rap", "rnb", "trap", "grime", "boom bap", "drill")),
+    ("disco", ("disco", "nu disco", "funky", "boogie", "italo")),
+    ("funk_soul", ("funk", "soul", "motown", "northern soul", "rare groove", "gospel")),
     ("techno", ("techno", "acid", "minimal")),
     ("house", ("house", "garage", "edm")),
-    ("pop", ("pop", "commercieel", "commercial", "rock", "punk", "metal", "indie", "stoner", "latino", "latin",
-             "oldies", "country", "movie", "schlager", "electronica", "reggaeton")),
+    ("hiphop", ("phonk", "phonky")),
+    ("country", ("country", "bluegrass", "americana", "western", "honky tonk")),
+    ("rock", ("rock", "indie", "stoner", "grunge", "alternative", "britpop", "blues")),
+    ("metal_punk", ("metal", "punk", "thrash", "shreddings", "shredding", "emo", "screamo")),
+    ("pop", ("pop", "kpop", "k pop", "jpop", "j pop", "commercieel", "commercial", "top 40", "hits",
+             "electronica", "dance pop", "synthpop")),
+    ("songs", ("singer songwriter", "acoustic", "ballad", "ballads", "folk", "chanson", "oldies", "movie",
+               "soundtrack", "schlager", "levenslied", "nederlandstalig", "unplugged", "live", "piano ballads")),
+    ("world", ("world", "fado", "flamenco", "celtic", "bollywood", "arabic", "turkish", "balkan", "indian")),
 )
 HARD_TECHNO_BPM = 148.0   # a techno track from this tempo on is mixed the hard, fast way
+
+# How a style's tracks are played (planner.mix_points asks play_rule):
+#   club: mixed out on a phrase near the phase's play target (DJ edit length)
+#   song: played up to its analysed outro, then mixed (the whole song, a DJ's mix out)
+#   full: played to its real ending (natural_ending), then a segue: no phrase cut
+PLAY_RULES = {
+    "house": "club", "disco": "club", "techno": "club", "hard_techno": "club", "trance": "club", "hiphop": "club",
+    "dnb": "club", "afro": "club", "latin_club": "club", "pop": "club", "downtempo": "club", "other": "club",
+    "funk_soul": "song", "reggae": "song",
+    "rock": "full", "metal_punk": "full", "country": "full", "latin_live": "full", "ambient": "full",
+    "jazz": "full", "classical": "full", "songs": "full", "world": "full",
+}
+# Styles with a floating tempo (live players, rubato): never beat-matched, also not
+# when a club track comes in or goes out next to them.
+FLOATING = tuple(s for s, rule in PLAY_RULES.items() if rule == "full")
+# A segue per full-song style: (most seconds of crossfade over a fade-out, seconds
+# of gap after a hard ending). Classical never crossfades: a pause between pieces.
+SEGUE = {
+    "classical": (0.0, 2.5), "jazz": (4.0, 1.5), "ambient": (20.0, 0.0), "songs": (5.0, 1.0),
+    "world": (5.0, 1.0), "country": (4.0, 0.8), "rock": (3.0, 0.5), "metal_punk": (1.5, 0.3),
+    "latin_live": (4.0, 0.8),
+}
+DEFAULT_SEGUE = (4.0, 1.0)
+
+
+def play_rule(style):
+    """'club', 'song' or 'full' (PLAY_RULES); unknown styles play club-style."""
+    return PLAY_RULES.get(style, "club")
+
+
+def segue_params(style):
+    return SEGUE.get(style, DEFAULT_SEGUE)
+
+
+# ── natural endings ─────────────────────────────────────────────────────
+SOUND_LEVEL = 0.05      # bar energy (1.0 = the track's loud level) under this is silence
+FULL_LEVEL = 0.6        # ... from this on the track is still going
+FADE_MIN_BARS = 3       # a fall from full to silence over at least this many bars is a fade-out
+
+
+def natural_ending(track):
+    """(fade_start, sound_end, kind) in seconds from the track's bar energy:
+    kind 'fade' when the energy falls from FULL_LEVEL to silence over
+    FADE_MIN_BARS or more (fade_start: the first bar of the fall), 'hard' when it
+    stops within a bar or two (fade_start == sound_end). Without bar energy: the
+    duration, 'hard'."""
+    duration = float(track.get("duration") or 0.0)
+    energy = list(track.get("bar_energy") or [])
+    bar = float(track.get("bar_seconds") or 0.0)
+    start = float(track.get("mix_in") or 0.0)
+    if not energy or bar <= 0:
+        return duration, duration, "hard"
+    loud = [k for k, e in enumerate(energy) if e >= SOUND_LEVEL]
+    if not loud:
+        return duration, duration, "hard"
+    last = loud[-1]
+    sound_end = min(duration, start + (last + 1) * bar) if duration else start + (last + 1) * bar
+    full = [k for k in range(last + 1) if energy[k] >= FULL_LEVEL]
+    if not full:
+        return sound_end, sound_end, "hard"
+    k0 = full[-1]
+    fall = energy[k0:last + 1]
+    falling = sum(1 for a, b in zip(fall, fall[1:]) if b <= a + 0.05) >= 0.7 * max(1, len(fall) - 1)
+    if last - k0 >= FADE_MIN_BARS and falling:
+        return start + (k0 + 1) * bar, sound_end, "fade"
+    return sound_end, sound_end, "hard"
+
+
+def segue_point(track, style):
+    """(mix_out, overlap_seconds, gap_seconds) for a full-song track: the overlap
+    runs over the fade-out (at most the style's), else a gap after the ending."""
+    fade_start, sound_end, kind = natural_ending(track)
+    max_overlap, gap = segue_params(style)
+    overlap = min(max_overlap, sound_end - fade_start) if kind == "fade" else 0.0
+    if overlap < 0.5:
+        return sound_end, 0.0, gap
+    return sound_end - overlap, round(overlap, 2), 0.0
+
+
+# "Work: I. Allegro", "Work - 2. Adagio", "Work, Op. 27: III. Presto": the text before
+# the movement number names the work.
+_MOVEMENT = re.compile(r"\s*[:,\u2013-]\s*(?:[ivx]{1,4}|\d{1,2})\s*[.)]\s", re.IGNORECASE)
+
+
+def same_work(title_a, title_b):
+    """True when two classical titles look like movements of one work (the same
+    text before the movement number): a set keeps those together and in order.
+    For track order (the set-flow part of the planner)."""
+    def work(title):
+        t = str(title or "").lower()
+        m = _MOVEMENT.search(t)
+        return re.sub(r"[^a-z0-9]+", " ", t[:m.start()]).strip() if m else ""
+    a, b = work(title_a), work(title_b)
+    return bool(a) and len(a) >= 6 and a == b
 
 
 def _words(name):
@@ -96,6 +215,9 @@ def _words(name):
     text = re.sub(r"lo[\s-]*fi", "lofi", text)
     text = re.sub(r"r\s*&\s*b|r\s*n\s*b", "rnb", text)
     text = re.sub(r"drum\s*(?:&|and|n)\s*bass", "dnb", text)
+    text = re.sub(r"\bk[\s-]*pop\b", "kpop", text)
+    text = re.sub(r"\bj[\s-]*pop\b", "jpop", text)
+    text = re.sub(r"\bsinger[\s/-]*songwriter\b", "singer songwriter", text)
     return " " + " ".join(re.findall(r"[a-z0-9]+", text)) + " "
 
 
@@ -118,17 +240,25 @@ def track_style(playlist, bpm=None):
 
 # The more cut-minded style wins when two styles meet: a hip hop track into a
 # house track is mixed the hip hop way (short), house into techno the techno way.
-CUT_ORDER = ("hard_techno", "hiphop", "dnb", "pop", "disco", "other", "techno", "downtempo", "trance", "house")
+CUT_ORDER = ("hard_techno", "hiphop", "latin_club", "reggae", "dnb", "pop", "funk_soul", "disco", "afro", "other",
+             "techno", "downtempo", "trance", "house")
 
 
 def pair_style(out_style, in_style, hard=False):
-    """The style a transition from out_style into in_style is mixed in. A hard
-    phase (planner.mark_hard_phases) is always mixed the hard techno way; outside
-    one, only two hard tracks are: one hard track next to another style is mixed
-    as techno (fast techno into house is still a techno blend, not a chop)."""
+    """The style a transition from out_style into in_style is mixed in.
+
+    A floating-tempo style on either side (FLOATING: classical, jazz, rock, ...)
+    decides, so nothing is beat-matched into or out of it; two of them: the
+    gentler one (the longer pause). Else a hard phase (planner.mark_hard_phases)
+    is mixed the hard techno way; outside one, only two hard tracks are: one hard
+    track next to another style is mixed as techno. Otherwise the more
+    cut-minded style decides; an unknown playlist follows the known side."""
+    styles = [s if s in STYLES else "other" for s in (out_style, in_style)]
+    floating = [s for s in styles if s in FLOATING]
+    if floating:
+        return max(floating, key=lambda s: (segue_params(s)[1], -segue_params(s)[0]))
     if hard:
         return "hard_techno"
-    styles = [s if s in STYLES else "other" for s in (out_style, in_style)]
     if styles[0] == styles[1]:
         return styles[0]
     if "other" in styles:          # an unknown playlist: the known side says how to mix
@@ -353,6 +483,113 @@ RULEBOOK = {
     ), fallbacks=(
         _m("reverb_wash", 1), _m("echo_out", 4), _m("cut", 1),
     ), lengths=(8, 32)),
+    # Funk and soul: short blends and cuts on the phrase; the song plays to its outro.
+    "funk_soul": Style("funk_soul", (
+        _m("bass_swap", 8),
+        _m("blend", 8, keys=("ok",)),
+        _m("filter", 8, keys=ALL_KEYS),
+        _m("cut", 1),
+    ), fallbacks=(
+        _m("echo_throw", 2), _m("spinback", 1, unless=("calm",), lead=("energy_up",)), _m("cut", 1),
+    ), lengths=(8, 16), variety=0.3),
+    # Afrobeats, amapiano: longer blends; the log drum is the bass, so one at a time
+    # (bass swaps first, a plain blend only in calm phases).
+    "afro": Style("afro", (
+        _m("bass_swap", 32),
+        _m("bass_swap", 16),
+        _m("blend", 32, when=("calm",)),
+        _m("filter", 16, keys=ALL_KEYS),
+        _m("loop_bass", 16),
+        _m("blend", 16, keys=("ok",)),
+        _m("bass_swap", 8, keys=ALL_KEYS),
+    ), fallbacks=(
+        _m("echo_throw", 2), _m("reverb_wash", 1), _m("cut", 1),
+    ), lengths=(16, 64)),
+    # Reggaeton, dembow, Latin trap (about 90-100 BPM): 8-16 bar blends, quick cuts
+    # on the phrase, rewinds into a lift.
+    "latin_club": Style("latin_club", (
+        _m("bass_swap", 16),
+        _m("blend", 8, keys=("ok",)),
+        _m("bass_swap", 8, keys=ALL_KEYS),
+        _m("filter", 8, keys=ALL_KEYS),
+        _m("cut", 1),
+    ), fallbacks=(
+        _m("echo_throw", 2), _m("spinback", 1, unless=("calm",), lead=("energy_up",)), _m("cut", 1),
+    ), accents=(
+        (_m("spinback", 1, when=("energy_up",), unless=("calm",)), 0.15),
+        (_m("cut", 1, when=("peak",)), 0.15),
+    ), lengths=(8, 16), variety=0.3),
+    # Reggae and dancehall, selector style: tunes on one riddim juggled with short
+    # swaps, cuts, pull-ups (a rewind) and dub echoes.
+    "reggae": Style("reggae", (
+        _m("bass_swap", 8),
+        _m("cut", 1),
+        _m("blend", 8, keys=("ok",)),
+    ), fallbacks=(
+        _m("echo_throw", 2), _m("spinback", 1, unless=("calm",), lead=("energy_up",)), _m("cut", 1),
+    ), accents=(
+        (_m("spinback", 1, unless=("calm",)), 0.2),
+        (_m("echo_throw", 2), 0.15),
+    ), lengths=(8, 16), variety=0.4),
+    # Full-song styles (PLAY_RULES "full"): rock, metal and punk, country, Latin live
+    # (salsa, bachata), jazz, classical, songs, world, ambient. Live drums and rubato:
+    # no beat matching. The song plays to its real end, then a segue (a crossfade over
+    # its fade-out or a short gap, SEGUE); a club track going into one leaves on an
+    # echo throw or reverb wash. Modern country-pop on steady drums may blend 8 bars.
+    "rock": Style("rock", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "metal_punk": Style("metal_punk", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "country": Style("country", (_m("blend", 8, keys=("ok",), max_gap=2.0, min_conf=0.8, when=("same_style",)),), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "latin_live": Style("latin_live", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "jazz": Style("jazz", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "classical": Style("classical", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "songs": Style("songs", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "world": Style("world", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
+    "ambient": Style("ambient", (), fallbacks=(
+        _m("echo_throw", 2, when=("from_club",), lead=("from_club",)),
+        _m("reverb_wash", 1, when=("from_club",)),
+        _m("segue", 0, unless=("from_club",)),
+        _m("cut", 1),
+    ), lengths=(8, 16)),
     # Anything else: medium blends, safe fallbacks.
     "other": Style("other", (
         _m("bass_swap", 16),
@@ -373,6 +610,7 @@ FX = {
     "brake": {"beats": 2.0},
     "scratch_in": {"pattern": "baby", "beats": 1.0},
 }
+# segue: {"gap_seconds": .., "overlap_seconds": ..} comes from the track (segue_point).
 
 
 def _ordered(moves, sit):
@@ -423,9 +661,16 @@ def clamp_length(style, bars):
     return max(lo, min(hi, int(bars)))
 
 
-def tags_for(phase_energy=None, energy_step=None, room_bars=None, intro_bars=None, gap=None, direct=None):
-    """The Situation tags from the planner's numbers (None: unknown, no tag)."""
+def tags_for(phase_energy=None, energy_step=None, room_bars=None, intro_bars=None, gap=None, direct=None,
+             from_club=None, same_style=None):
+    """The Situation tags from the planner's numbers (None: unknown, no tag).
+    from_club: the outgoing track does not play to its end (its play rule is not
+    'full'); same_style: both tracks have the same style."""
     tags = set()
+    if from_club:
+        tags.add("from_club")
+    if same_style:
+        tags.add("same_style")
     if phase_energy is not None:
         if phase_energy < CALM_ENERGY:
             tags.add("calm")
