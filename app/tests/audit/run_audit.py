@@ -76,6 +76,46 @@ def jobs_from_plan(plan, n, label):
     return out[:n] if n else out
 
 
+# Self-test: made-up tracks with a known beat and a known analysis error (tap.js
+# synthTrack). Expected beat offset of B against A = shift A - shift B (the
+# engine lines up the grids, the sound sits -shift from its grid).
+SELFTEST = [
+    # id, technique, bars, bpm A, bpm B, tempo, shift A ms, shift B ms, B entry bars, extras
+    ("s1-blend-exact", "blend", 16, 124, 124, 124, 0, 0, 8, {}),
+    ("s2-blend-B15", "blend", 16, 124, 124, 124, 0, -15, 8, {}),
+    ("s3-bassswap-stretch30", "bass_swap", 8, 124, 120, 122, 10, -20, 8, {}),
+    ("s4-echo-acid-25", "echo_out", 4, 128, 128, 128, 0, 25, 8, {"acid": True}),
+    ("s5-cut-coldstart", "cut", 1, 126, 126, 126, 0, 0, 0, {}),
+    ("s6-quiet-intro", "bass_swap", 8, 124, 124, 124, 0, 0, 8, {"silentBars": 20}),
+    # s3 again without key lock (vinyl style: pitch follows tempo, no time-stretch in the browser)
+    ("s7-bassswap-stretch30-vinyl", "bass_swap", 8, 124, 120, 122, 10, -20, 8, {"keyLock": False}),
+]
+
+
+def selftest_jobs():
+    jobs = []
+    for k, (sid, tech, bars, ba, bb, tempo, sa, sb, entry_bars, extra) in enumerate(SELFTEST):
+        bar_a, bar_b = 240.0 / ba, 240.0 / bb
+        mix_out = 64 * bar_a
+        a = {"track_id": 990001 + 2 * k, "title": sid + " A", "artist": "selftest", "bpm": ba, "camelot": "8A",
+             "play_from": 0.0, "mix_out": round(mix_out, 4),
+             "transition": {"technique": tech, "bars": bars, "tempo": tempo, "key_ok": True, "explore": False}}
+        b = {"track_id": 990002 + 2 * k, "title": sid + " B", "artist": "selftest", "bpm": bb, "camelot": "8A",
+             "play_from": round(entry_bars * bar_b, 4), "mix_out": round(entry_bars * bar_b + 48 * bar_b, 4), "transition": None}
+        a["play_from"] = round(max(0.0, mix_out - lead_seconds(a)), 3)
+        spec_a = {"bpm": ba, "gridShiftMs": sa, "seed": 3 + k, "acid": bool(extra.get("acid"))}
+        spec_b = {"bpm": bb, "gridShiftMs": sb, "seed": 101 + k, "acid": bool(extra.get("acid")),
+                  "silentBars": extra.get("silentBars", 0)}
+        jobs.append({"id": sid, "plan": "selftest", "index": k, "plan_text": "self-test", "A": a, "B": b,
+                     "keyLock": extra.get("keyLock", True),
+                     "synth": {"A": spec_a, "B": spec_b},
+                     "expect": {"lag_ms": sa - sb, "grid_err_A_ms": -sa, "grid_err_B_ms": -sb,
+                                "near_silence": bool(extra.get("silentBars"))},
+                     "planned": {"technique": tech, "bars": bars, "tempo": tempo, "mix_out": a["mix_out"],
+                                 "play_from_in": b["play_from"], "loop_bars": None, "key_ok": True, "explore": False, "fx": None}})
+    return jobs
+
+
 def save_recording(job, res, rec_dir):
     arrays = {}
     for name, tp in (res.pop("taps") or {}).items():
@@ -115,7 +155,8 @@ async def play_all(base, jobs, rec_dir, parallel, post):
                     await page.goto(base + "/", wait_until="load", timeout=60000)
                     await page.add_script_tag(content=tap_js)
                     res = await page.evaluate("([a, b, o]) => window.DJAudit.run(a, b, o)",
-                                              [job["A"], job["B"], {"post": post, "timeout": 300}])
+                                              [job["A"], job["B"], {"post": post, "timeout": 300, "synth": job.get("synth"),
+                                                                     "keyLock": job.get("keyLock", True)}])
                     res["page_errors"] = errs[:10]
                     res["wall_seconds"] = round(time.time() - t0, 1)
                     save_recording(job, res, rec_dir)
@@ -144,6 +185,7 @@ def main():
     ap.add_argument("--post", type=float, default=12.0)
     ap.add_argument("--label", default="")
     ap.add_argument("--analyze-only", action="store_true")
+    ap.add_argument("--selftest", action="store_true", help="also play the made-up tracks with known errors")
     a = ap.parse_args()
     rec_dir = os.path.join(a.out, "rec")
     os.makedirs(rec_dir, exist_ok=True)
@@ -167,7 +209,10 @@ def main():
             with open(os.path.join(a.out, f"plan-{label}.json"), "w") as f:
                 json.dump(plan, f, indent=1)
             jobs += jobs_from_plan(plan, a.n, label)
-        print(f"{len(jobs)} transitions from {len(plans)} plan(s), {a.parallel} at a time", flush=True)
+        if a.selftest:
+            jobs = selftest_jobs() + jobs
+        print(f"{len(jobs)} transitions from {len(plans)} plan(s){' + self-test' if a.selftest else ''}, "
+              f"{a.parallel} at a time", flush=True)
         asyncio.run(play_all(a.base, jobs, rec_dir, a.parallel, a.post))
     play_seconds = time.time() - started
     report = analyze.analyze_dir(rec_dir, label=a.label)

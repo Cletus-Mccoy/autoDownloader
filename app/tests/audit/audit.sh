@@ -5,13 +5,20 @@
 #
 #   bash app/tests/audit/audit.sh <autoDownloader worktree> ["set description" ...] [n per plan]
 #   env: PARALLEL (3), OUT (local report dir), PLAN_FILES (saved plan JSONs to replay, space separated),
-#        KEEP=1 (keep the recordings on the host), AUDIT_HOST, LABEL
+#        KEEP=1 (keep the recordings on the host), AUDIT_HOST, LABEL, SELFTEST=1 (add the self-test)
+#   bash app/tests/audit/audit.sh <worktree> selftest      # only the made-up tracks with known errors
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 wt=$(cd "$1" && pwd); shift
 plans=(); n=${N:-0}
-for a in "$@"; do if [[ $a =~ ^[0-9]+$ ]]; then n=$a; else plans+=("$a"); fi; done
-if [ ${#plans[@]} -eq 0 ] && [ -z "${PLAN_FILES:-}" ]; then
+st_flag=""; [ "${SELFTEST:-0}" = 1 ] && st_flag="--selftest"
+for a in "$@"; do
+  if [[ $a =~ ^[0-9]+$ ]]; then n=$a
+  elif [ "$a" = selftest ]; then st_flag="--selftest"; PLAN_FILES=${PLAN_FILES:-none}
+  else plans+=("$a"); fi
+done
+[ "${PLAN_FILES:-}" = none ] && PLAN_FILES=""
+if [ ${#plans[@]} -eq 0 ] && [ -z "${PLAN_FILES:-}" ] && [ -z "$st_flag" ]; then
   plans=("afternoon coding lets go disco funky for 1h uptempo fun song" "techno warehouse 1 hour")
 fi
 H=${AUDIT_HOST:-thinkcenteradmin@100.84.185.87}
@@ -26,7 +33,7 @@ out=${OUT:-/tmp/claude-1000/s/231332898058/scratchpad/audit/$id}
 label=${LABEL:-"$name @ $commit"}
 R=/tmp/$id
 mkdir -p "$out"
-printf '%s\n' "${plans[@]}" > "$out/plans.txt"
+printf '%s\n' "${plans[@]+"${plans[@]}"}" > "$out/plans.txt"
 
 echo "audit $id: $label, port $port, ${#plans[@]} plan(s), n=$n"
 ssh -o BatchMode=yes "$H" "mkdir -p $R/audit $R/out $R/data $R/plans"
@@ -37,10 +44,10 @@ pf_args=""
 for f in ${PLAN_FILES:-}; do scp -q "$f" "$H:$R/plans/$(basename "$f")"; pf_args="$pf_args --plan-file /plans/$(basename "$f")"; done
 
 rc=0
-args=$(printf '%q ' "$id" "$R" "$port" "$IMAGE_APP" "$SRC_DATA" "$n" "${PARALLEL:-3}" "$pf_args" "${KEEP:-0}" "$label")
+args=$(printf '%q ' "$id" "$R" "$port" "$IMAGE_APP" "$SRC_DATA" "$n" "${PARALLEL:-3}" "$pf_args" "${KEEP:-0}" "$label" "$st_flag")
 ssh -o BatchMode=yes "$H" "bash -s -- $args" <<'REMOTE' || rc=1
 set -euo pipefail
-id=$1 R=$2 port=$3 IMAGE_APP=$4 SRC=$5 n=$6 par=$7 pf_args=$8 keep=$9 label=${10}
+id=$1 R=$2 port=$3 IMAGE_APP=$4 SRC=$5 n=$6 par=$7 pf_args=$8 keep=$9 label=${10} st_flag=${11}
 cleanup() {
   docker rm -f "$id-app" "$id-run" >/dev/null 2>&1 || true
 }
@@ -74,7 +81,7 @@ for i in $(seq 1 60); do curl -fs -o /dev/null "http://127.0.0.1:$port/api/dj/st
 curl -fs "http://127.0.0.1:$port/api/dj/status"; echo
 docker run --rm --name "$id-run" --network host -v "$R/audit":/audit:ro -v "$R/out":/out -v "$R/plans":/plans:ro \
   djpro-audit-runner python /audit/run_audit.py --base "http://127.0.0.1:$port" --out /out \
-  --plan-list /plans/plans.txt $pf_args --n "$n" --parallel "$par" --label "$label"
+  --plan-list /plans/plans.txt $pf_args --n "$n" --parallel "$par" --label "$label" $st_flag
 REMOTE
 scp -q "$H:$R/out/report.md" "$H:$R/out/report.json" "$out/" 2>/dev/null || true
 scp -q "$H:$R/out/plan-*.json" "$out/" 2>/dev/null || true

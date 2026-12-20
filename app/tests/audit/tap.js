@@ -42,12 +42,53 @@ registerProcessor('audit-tap', AuditTap);`;
 const DECK_DEC = 2;            // decks at half the context rate (Nyquist 11-12 kHz): transients, kicks, levels
 const MASTER_DEC = 1;          // master at full rate: clicks need the top end
 
+/** A made-up track for the self-test, with a KNOWN beat: kick on every beat
+ * (with a short attack click), hats on the 8ths, a clap on 2 and 4, optional
+ * rolling 16th bassline (acid) and an optional silent intro. The analysis it
+ * reports puts the beats `gridShiftMs` away from where they really sound, so
+ * the audit can be checked against a known error. */
+function synthTrack(spec, sr) {
+    const bpm = spec.bpm, beat = 60 / bpm, dur = spec.duration || 210, n = Math.floor(dur * sr);
+    const x = new Float32Array(n);
+    let seed = spec.seed || 1;
+    const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647 * 2 - 1; };
+    const silentUntil = (spec.silentBars || 0) * 4 * beat;
+    const add = (t0, len, f) => { const i0 = Math.floor(t0 * sr); for (let i = 0; i < len * sr && i0 + i < n; i++) if (i0 + i >= 0) x[i0 + i] += f(i / sr); };
+    for (let k = 0; k * beat < dur; k++) {
+        const t = k * beat + (spec.audioOffset || 0);
+        if (t < silentUntil) continue;
+        let ph = 0;
+        add(t, 0.25, u => { const f = 50 + 90 * Math.exp(-u * 30); ph += 2 * Math.PI * f / sr; return 0.8 * Math.sin(ph) * Math.exp(-u * 12); });
+        add(t, 0.002, () => 0.5 * rnd());                                   // the kick's attack click
+        for (const h of [0, 0.5]) add(t + h * beat, 0.03, u => 0.12 * rnd() * Math.exp(-u * 150));
+        if (k % 2 === 1) add(t, 0.12, u => 0.25 * rnd() * Math.exp(-u * 30));
+        if (spec.acid) for (const q of [0.25, 0.5, 0.75]) { let p2 = 0; add(t + q * beat, 0.09, u => { p2 += 2 * Math.PI * 55 / sr; return 0.5 * ((p2 / Math.PI) % 2 - 1) * Math.exp(-u * 20); }); }
+    }
+    // high-pass the made-up noise a little: a running difference on the hat/clap band is enough
+    const pcm = new Int16Array(n);
+    for (let i = 0; i < n; i++) pcm[i] = Math.max(-32767, Math.min(32767, Math.round(x[i] * 0.6 * 32767)));
+    const hdr = new DataView(new ArrayBuffer(44));
+    const w = (o, str) => { for (let i = 0; i < str.length; i++) hdr.setUint8(o + i, str.charCodeAt(i)); };
+    w(0, 'RIFF'); hdr.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt '); hdr.setUint32(16, 16, true);
+    hdr.setUint16(20, 1, true); hdr.setUint16(22, 1, true); hdr.setUint32(24, sr, true); hdr.setUint32(28, sr * 2, true);
+    hdr.setUint16(32, 2, true); hdr.setUint16(34, 16, true); w(36, 'data'); hdr.setUint32(40, n * 2, true);
+    const url = URL.createObjectURL(new Blob([hdr.buffer, pcm.buffer], { type: 'audio/wav' }));
+    const shift = (spec.gridShiftMs || 0) / 1000;
+    const beats = [];
+    for (let k = 0; k * beat < dur; k++) beats.push(k * beat + (spec.audioOffset || 0) + shift);
+    return { url, analysis: { bpm, beats, downbeats: beats.filter((_, i) => i % 4 === 0), duration: dur, replay_gain: -7,
+                              bar_seconds: 4 * beat, phrases: beats.filter((_, i) => i % 32 === 0) } };
+}
+
 async function run(A, B, opts) {
     const o = Object.assign({ post: 12, timeout: 240 }, opts);
     const C = window.DJCore;
     const events = [], log = [], seeks = [], windows = [], errors = [];
     const grids = new Map();
+    const synth = new Map();
+    if (o.synth) for (const [entry, spec] of [[A, o.synth.A], [B, o.synth.B]]) synth.set(entry.track_id, synthTrack(spec, 44100));
     const loadGrid = async entry => {
+        if (synth.has(entry.track_id)) return synth.get(entry.track_id).analysis;
         if (grids.has(entry.track_id)) return grids.get(entry.track_id);
         const r = await fetch(`/api/dj/tracks/${entry.track_id}`);
         const a = r.ok ? await r.json() : null;
@@ -57,7 +98,8 @@ async function run(A, B, opts) {
     let ctx = null;
     const engine = new window.DJEngine({
         emit: (type, f) => events.push(Object.assign({ type, t: ctx ? ctx.currentTime : 0, wall: performance.now() }, f)),
-        onState: () => {}, loadGrid,
+        onState: () => {}, loadGrid, keyLock: o.keyLock !== false,
+        streamUrl: o.synth ? (entry => synth.has(entry.track_id) ? synth.get(entry.track_id).url : `/api/stream/${entry.track_id}`) : undefined,
     });
     engine.unlock();
     ctx = engine.ctx;
