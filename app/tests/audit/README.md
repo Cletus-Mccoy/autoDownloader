@@ -120,11 +120,13 @@ Score = 100 minus penalties (floor 0). T0/T1 = the engine's transition start/end
   The incoming "lands" (median of the first 8 s after T1) more than 5 LU quieter:
   5 + 2 per LU. A bump (95th percentile during the mix) > 2.5 LU above both
   tracks alone: 3 + 3 per LU. Incoming louder by > 4 LU: 3 + 2 per LU.
-- **Bass**: low band (< 120 Hz, 400 ms) of outA and outB. Each deck's "solo"
-  level = A before T0, B after T1. "Doubled" = both within 6 dB of their solo
-  level at once: 3 per bar (max 25). Master low end (90th percentile during the
-  mix) more than 3 dB over either track alone: 2 per dB. No bass at all for
-  >= 2 bars mid-mix: 5.
+- **Bass**: low band (< 120 Hz, 400 ms windows) of each deck after its EQ and
+  fader (out) against the same deck before them (raw), at the same moment, so a
+  breakdown in either track is not taken for a cut bass. "Doubled" = both decks'
+  bass through within 6 dB of their own full bass at once: 3 per bar (max 25).
+  Otherwise "two basslines at once" = both within 6 dB of each other and their
+  sum more than 2.5 dB over the louder one for >= 2 bars: 2 per bar (max 15).
+  No bass at all (the sum 20 dB under the tracks' own) for >= 2 bars mid-mix: 5.
 - **Abruptness**: every knob jump the engine applied (tick to tick: fader
   > 0.3, EQ > 9 dB, filter > 1.3 octaves, echo send > 0.3), against the step
   and hold points of the plan's curves (+-100 ms). An unplanned jump costs 8

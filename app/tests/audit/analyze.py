@@ -647,36 +647,48 @@ def analyze_one(base):
     res["level"] = lvl
 
     # ── bass ──
+    # Each deck's bass after its EQ and fader against its own bass before them, at the
+    # same moment: a breakdown in either track is not mistaken for a bass that was cut.
     bass = {}
     lowM = low_band(xm, srm)
     lm_pre, lm_post = med(T0 - 10, T0 - 0.5, lowM, tl[:len(lowM)]), med(T1 + 1, T1 + 11, lowM, tl[:len(lowM)])
     durm = (tl[:len(lowM)] >= T0) & (tl[:len(lowM)] <= T1)
     if durm.any() and np.isfinite(lm_pre):
-        exc = float(np.percentile(lowM[durm], 90)) - max(lm_pre, lm_post if np.isfinite(lm_post) else lm_pre)
-        bass["master_low_excess_db"] = round(exc, 1)
-        if exc > 3:
-            penalize(min(15, 2 * exc), f"low end +{exc:.1f} dB over either track alone", "bass")
-    xa, sra, sa = rec.tap("outA", T0 - 12, T1 + 14)
-    xb, srb, sb = rec.tap("outB", T0 - 12, T1 + 14)
-    if len(xa) > sra and len(xb) > srb:
-        la, lb = low_band(xa, sra), low_band(xb, srb)
-        ta_ = sa + 0.2 + np.arange(len(la)) * HOP
-        tb_ = sb + 0.2 + np.arange(len(lb)) * HOP
-        soloA = med(T0 - 10, T0 - 0.5, la, ta_)
-        soloB = med(T1 + 1, T1 + 11, lb, tb_)
-        grid = np.arange(T0, T1, HOP)
-        if len(grid) and np.isfinite(soloA) and np.isfinite(soloB):
-            va, vb = np.interp(grid, ta_, la), np.interp(grid, tb_, lb)
-            both = (va > soloA - 6) & (vb > soloB - 6)
-            hole = (va < soloA - 15) & (vb < soloB - 15)
-            dbl = both.sum() * HOP / bar_wall
-            hol = max([r[0] for r in runs(hole, HOP)], default=0) / bar_wall
-            bass.update({"doubled_bars": round(float(dbl), 1), "hole_bars": round(float(hol), 1),
-                         "soloA_db": round(soloA, 1), "soloB_db": round(soloB, 1)})
-            if dbl >= 1:
-                penalize(min(25, 3 * dbl), f"bass doubled for {dbl:.0f} bar{'s' if dbl >= 1.5 else ''} (both basslines near full)", "bass")
-            if hol >= 2 and tech not in NO_GRID | {"echo_out"}:
-                penalize(5, f"no bass at all for {hol:.0f} bars mid-mix", "bass")
+        bass["master_low_excess_db"] = round(float(np.percentile(lowM[durm], 90)) -
+                                             max(lm_pre, lm_post if np.isfinite(lm_post) else lm_pre), 1)
+    sig = {}
+    for k in ("outA", "outB", "rawA", "rawB"):
+        x_, sr_, s_ = rec.tap(k, T0 - 1, T1 + 1)
+        sig[k] = (x_, sr_, s_)
+    if all(len(v[0]) > v[1] for v in sig.values()):
+        n = min(len(v[0]) for v in sig.values())
+        sr_ = sig["outA"][1]
+        lv = {k: low_band(v[0][:n], sr_) for k, v in sig.items()}
+        lsum = low_band(sig["outA"][0][:n] + sig["outB"][0][:n], sr_)
+        tt = sig["outA"][2] + 0.2 + np.arange(len(lsum)) * HOP
+        inmix = (tt >= T0) & (tt <= T1)
+        ref = max(np.median(lv["rawA"][inmix]), np.median(lv["rawB"][inmix])) if inmix.any() else -99
+        fullA = (lv["outA"] > lv["rawA"] - 6) & (lv["rawA"] > ref - 20)
+        fullB = (lv["outB"] > lv["rawB"] - 6) & (lv["rawB"] > ref - 20)
+        both = fullA & fullB & inmix
+        dbl = both.sum() * HOP / bar_wall
+        loud = np.maximum(lv["outA"], lv["outB"])
+        comparable = inmix & (np.minimum(lv["outA"], lv["outB"]) > loud - 6) & (loud > ref - 20)
+        piled = float(np.median((lsum - loud)[comparable])) if comparable.sum() >= 5 else 0.0
+        piled_bars = comparable.sum() * HOP / bar_wall
+        hole = inmix & (lsum < ref - 20)
+        hol = max([r[0] for r in runs(hole[inmix], HOP)], default=0) / bar_wall
+        bass.update({"doubled_bars": round(float(dbl), 1), "piled_bars": round(float(piled_bars), 1),
+                     "piled_db": round(piled, 1), "hole_bars": round(float(hol), 1)})
+        if dbl >= 1:
+            penalize(min(25, 3 * dbl), f"bass doubled for {dbl:.0f} bar{'s' if dbl >= 1.5 else ''} (both basslines through at full)", "bass")
+        elif piled_bars >= 2 and piled > 2.5:
+            penalize(min(15, 2 * piled_bars), f"two basslines at once for {piled_bars:.0f} bars (+{piled:.1f} dB low end)", "bass")
+        if hol >= 2 and tech not in NO_GRID | {"echo_out"}:
+            a_gone = float(np.median(lv["rawA"][hole])) < ref - 20 if hole.any() else False
+            b_cut = float(np.median((lv["outB"] - lv["rawB"])[hole])) < -12 if hole.any() else False
+            why = (" (the outgoing has no bass there and the incoming bass is still cut)" if a_gone and b_cut else "")
+            penalize(5, f"no bass at all for {hol:.0f} bars mid-mix{why}", "bass")
     res["bass"] = bass
 
     # ── steps and clicks ──

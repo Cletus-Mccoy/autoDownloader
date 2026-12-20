@@ -89,6 +89,10 @@ SELFTEST = [
     ("s6-quiet-intro", "bass_swap", 8, 124, 124, 124, 0, 0, 8, {"silentBars": 20}),
     # s3 again without key lock (vinyl style: pitch follows tempo, no time-stretch in the browser)
     ("s7-bassswap-stretch30-vinyl", "bass_swap", 8, 124, 120, 122, 10, -20, 8, {"keyLock": False}),
+    # only the outgoing deck stretched (an echo out runs at the incoming's tempo): with and without key lock
+    ("s8-echo-outgoing-stretched", "echo_out", 4, 124, 120, 120, 0, 0, 8, {}),
+    ("s9-echo-outgoing-stretched-vinyl", "echo_out", 4, 124, 120, 120, 0, 0, 8, {"keyLock": False}),
+    ("s10-blend-outgoing-stretched", "blend", 8, 126, 120, 120, 0, 0, 8, {}),
 ]
 
 
