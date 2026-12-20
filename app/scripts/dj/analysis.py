@@ -17,7 +17,9 @@ tracks whose grid is irregular (meter changes, breaks without drums).
 
 import numpy as np
 
-ANALYSIS_VERSION = 1           # bump when results change, so the nightly step redoes them
+ANALYSIS_VERSION = 2           # bump when results change, so the nightly step redoes them
+                               # 2: beats repaired like the player does, regular 4/4 downbeats,
+                               #    beats placed below the 20 ms frame (refine_beats)
 SAMPLE_RATE = 44100
 BEATS_PER_BAR = 4
 BARS_PER_PHRASE = 8
@@ -86,6 +88,267 @@ def downbeat_indices(beats, downbeats):
     return idx, regular
 
 
+# ── beat repair (the player's dropExtraBeats + fillBeatGaps, dj_core.js) ──
+EXTRA_BEAT = 0.6        # an interval shorter than this many local beats holds a beat the model made up
+OFF_GRID = 0.15         # a beat this far off whole beats on both sides is one too
+
+
+def _local_periods(beats):
+    iv = np.diff(beats)
+    whole = float(np.median(iv))
+    plain = np.where((iv >= EXTRA_BEAT * whole) & (iv <= 1.5 * whole), iv, np.nan)
+    out = np.empty(len(iv))
+    for i in range(len(iv)):
+        near = plain[max(0, i - 16):i + 17]
+        near = near[~np.isnan(near)]
+        out[i] = float(np.median(near)) if len(near) >= 4 else whole
+    return out
+
+
+def drop_extra_beats(beats):
+    """The beats without the ones the model made up (a hi-hat or vocal chop just
+    after a real beat): the same rule as the player's dropExtraBeats, so the
+    analysis counts bars on the grid the player plays."""
+    beats = [float(b) for b in beats]
+    n = len(beats)
+    if n < 4:
+        return beats
+    period = _local_periods(np.asarray(beats))
+
+    def T(i):
+        return period[min(max(i, 0), n - 2)]
+
+    def g(i):
+        return (beats[i + 1] - beats[i]) / T(i)
+
+    def off(i):
+        return abs(g(i) - round(g(i))) > OFF_GRID
+    contested = [(i > 0 and g(i - 1) < EXTRA_BEAT) or (i < n - 1 and g(i) < EXTRA_BEAT)
+                 or (0 < i < n - 1 and off(i - 1) and off(i)) for i in range(n)]
+    if not any(contested):
+        return beats
+    DROP, HOLE, FIT = 0.3, 0.5, 12.0
+    keep = [not c for c in contested]
+    i = 0
+    while i < n:
+        if not contested[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and contested[j + 1]:
+            j += 1
+        nodes = ([i - 1] if i > 0 else []) + list(range(i, j + 1)) + ([j + 1] if j < n - 1 else [])
+        start_anchor, end_anchor = i > 0, j < n - 1
+        cost, came = [float("inf")] * len(nodes), [-1] * len(nodes)
+        for a in range(len(nodes)):
+            begin = (0.0 if a == 0 else float("inf")) if start_anchor else a * DROP
+            if begin < cost[a]:
+                cost[a], came[a] = begin, -1
+            if cost[a] == float("inf"):
+                continue
+            for b in range(a + 1, len(nodes)):
+                span = (beats[nodes[b]] - beats[nodes[a]]) / T(nodes[a])
+                if span < EXTRA_BEAT:
+                    continue
+                whole = max(1, round(span))
+                c = cost[a] + FIT * (span - whole) ** 2 + HOLE * (whole - 1) + DROP * (b - a - 1)
+                if c < cost[b]:
+                    cost[b], came[b] = c, a
+        best, best_cost = -1, float("inf")
+        for b in range(len(nodes)):
+            if end_anchor and b != len(nodes) - 1:
+                continue
+            c = cost[b] + (0 if end_anchor else (len(nodes) - 1 - b) * DROP)
+            if c < best_cost:
+                best, best_cost = b, c
+        b = best
+        while b >= 0:
+            keep[nodes[b]] = True
+            b = came[b]
+        i = j + 1
+    return [t for t, k in zip(beats, keep) if k]
+
+
+def fill_beat_gaps(beats):
+    """Missed beats put back: an interval over 1.5x the local median beat is split
+    evenly (the player's fillBeatGaps)."""
+    beats = [float(b) for b in beats]
+    if len(beats) < 3:
+        return beats
+    iv = np.diff(beats)
+    out = [beats[0]]
+    for i, x in enumerate(iv):
+        med = float(np.median(iv[max(0, i - 8):i + 9]))
+        parts = max(2, int(round(x / med))) if x > 1.5 * med else 1
+        out.extend(beats[i] + x * k / parts for k in range(1, parts))
+        out.append(beats[i + 1])
+    return out
+
+
+def repair_beats(beats):
+    return fill_beat_gaps(drop_extra_beats(beats))
+
+
+# ── regular 4/4 bars ────────────────────────────────────────────────────
+SEGMENT_BARS = 8        # the bar phase may change only on these block borders (never more often)
+SWITCH_COST = 4.0       # votes a phase change has to win by (a dropped beat in a breakdown is real; noise is not)
+LIFT_WEIGHT = 0.5       # an energy lift (a kick or bass coming in) votes for its beat, this much at most
+LOW_BAND_HZ = 150.0     # the kick and bass band whose lifts vote for bar one
+WALTZ_SHARE = 0.6       # this share of model bars 3 beats long: not 4/4, the model's bars are kept
+
+
+def _nearest_index(beats, t):
+    i = int(np.searchsorted(beats, t))
+    if i <= 0:
+        return 0
+    if i >= len(beats):
+        return len(beats) - 1
+    return i if beats[i] - t < t - beats[i - 1] else i - 1
+
+
+def model_downbeat_indices(beats, downbeats):
+    """Beat index of each model downbeat that sits on a beat (within a quarter beat)."""
+    beats = np.asarray(beats, dtype=float)
+    if len(beats) < 2:
+        return []
+    beat = float(np.median(np.diff(beats)))
+    idx = []
+    for d in downbeats:
+        i = _nearest_index(beats, float(d))
+        if abs(beats[i] - d) < 0.25 * beat and (not idx or i > idx[-1]):
+            idx.append(i)
+    return idx
+
+
+def is_four_four(model_idx):
+    """False when the model clearly hears 3-beat bars (a waltz)."""
+    steps = np.diff(model_idx)
+    if len(steps) < 8:
+        return True
+    return float(np.mean(steps == 3)) < WALTZ_SHARE
+
+
+def energy_lifts(beat_energy):
+    """0..1 per beat: how much the energy rises at that beat against the 4 before.
+    A kick or bass entering lands on bar one far more often than elsewhere."""
+    e = np.asarray(beat_energy, dtype=float)
+    if len(e) < 8 or e.max() <= 0:
+        return np.zeros(len(e))
+    lift = np.zeros(len(e))
+    for i in range(4, len(e)):
+        lift[i] = max(0.0, e[i] - e[i - 4:i].mean())
+    top = np.percentile(lift, 99)
+    return np.clip(lift / top, 0, 1) if top > 0 else lift
+
+
+def bar_phases(n_beats, model_idx, lifts=None):
+    """The bar phase (0..3: downbeat = beat index % 4 == phase) per SEGMENT_BARS
+    block, chosen by votes (model downbeats, energy lifts), with a phase change
+    costing SWITCH_COST: a Viterbi path over the blocks. Returns a phase per beat."""
+    block = SEGMENT_BARS * BEATS_PER_BAR
+    blocks = max(1, -(-n_beats // block))
+    votes = np.zeros((blocks, BEATS_PER_BAR))
+    for i in model_idx:
+        votes[i // block, i % BEATS_PER_BAR] += 1.0
+    if lifts is not None and len(lifts):
+        for i, v in enumerate(lifts[:n_beats]):
+            votes[i // block, i % BEATS_PER_BAR] += LIFT_WEIGHT * v
+    score = votes[0].copy()
+    back = np.zeros((blocks, BEATS_PER_BAR), dtype=int)
+    for b in range(1, blocks):
+        stay = score
+        move = score.max() - SWITCH_COST
+        back[b] = np.where(stay >= move, np.arange(BEATS_PER_BAR), int(score.argmax()))
+        score = np.maximum(stay, move) + votes[b]
+    path = [int(score.argmax())]
+    for b in range(blocks - 1, 0, -1):
+        path.append(int(back[b, path[-1]]))
+    path.reverse()
+    return [path[i // block] for i in range(n_beats)]
+
+
+def regular_downbeat_indices(beats, downbeats, beat_energy=None):
+    """(indices into beats of the downbeats, trust 0..1).
+
+    4/4 music: every 4th beat, on the bar phase the evidence picks (bar_phases);
+    trust = the share of model downbeats on that grid. Not 4/4 (is_four_four):
+    the model's own downbeats and the share of 4-beat bars, as before."""
+    model = model_downbeat_indices(beats, downbeats)
+    if not is_four_four(model):
+        return downbeat_indices(beats, downbeats)
+    n = len(beats)
+    if n < BEATS_PER_BAR:
+        return np.array([], dtype=int), 0.0
+    lifts = energy_lifts(beat_energy) if beat_energy is not None and len(beat_energy) == n else None
+    phases = bar_phases(n, model, lifts)
+    idx, last = [], -BEATS_PER_BAR
+    for i in range(n):
+        # a phase change shortens or stretches one bar; never two downbeats closer than 2 beats
+        if i % BEATS_PER_BAR == phases[i] and i - last >= 2:
+            idx.append(i)
+            last = i
+    agree = sum(1 for i in model if i % BEATS_PER_BAR == phases[i])
+    trust = agree / len(model) if model else 0.0
+    return np.array(idx, dtype=int), float(trust)
+
+
+# ── sub-frame beat phase ────────────────────────────────────────────────
+# Beat This works in 20 ms frames; the audit measured analysed beats up to 35 ms
+# off the real onsets. Per 8-bar window the grid is shifted by the offset that
+# best fits the onset strength at the beats, smoothed across windows.
+ONSET_RATE = 1000.0     # onset envelope samples per second (1 ms steps)
+REFINE_MS = 30          # search +-30 ms
+REFINE_WINDOW = 32      # beats per window (8 bars)
+REFINE_GAIN = 1.15      # the best offset must beat no shift by this much, else no shift
+
+
+def onset_envelope(audio, sample_rate=SAMPLE_RATE, rate=ONSET_RATE):
+    """(rate, envelope): the positive change of the signal's level at 1 ms steps,
+    where a kick or snare starts. Feed it the low band for kick onsets."""
+    x = np.abs(np.asarray(audio, dtype=np.float64))
+    step = max(1, int(round(sample_rate / rate)))
+    usable = len(x) // step * step
+    if usable < 2 * step:
+        return rate, np.zeros(0)
+    level = x[:usable].reshape(-1, step).mean(axis=1)
+    # no smoothing: a centred one would move every onset a few ms early
+    env = np.maximum(0.0, np.diff(level, prepend=level[0]))
+    return sample_rate / step, env
+
+
+def refine_beats(beats, onsets):
+    """Beats moved by the per-window offset (+-REFINE_MS) that puts the most onset
+    strength on them; offsets median-smoothed over three windows and blended
+    linearly between window centres. onsets: (rate, envelope)."""
+    beats = np.asarray(beats, dtype=float)
+    rate, env = onsets
+    if len(beats) < 8 or len(env) == 0:
+        return beats
+    # a symmetric blur (no bias) so beats with frame jitter still count near their onset
+    k = np.arange(-12, 13)
+    kernel = np.exp(-0.5 * (k / 4.0) ** 2)
+    env = np.convolve(env, kernel / kernel.sum(), mode="same")
+    offsets = np.arange(-REFINE_MS, REFINE_MS + 1) / 1000.0
+    windows = range(0, len(beats), REFINE_WINDOW)
+    found, centres = [], []
+    for w in windows:
+        part = beats[w:w + REFINE_WINDOW]
+        idx = np.floor((part[:, None] + offsets[None, :]) * rate + 1e-9).astype(int)   # the bin the time falls in
+        valid = (idx >= 0) & (idx < len(env))
+        score = np.where(valid, env[np.clip(idx, 0, len(env) - 1)], 0.0).sum(axis=0)
+        zero = score[REFINE_MS]
+        best = int(score.argmax())
+        found.append(offsets[best] if score[best] > REFINE_GAIN * zero + 1e-12 else 0.0)
+        centres.append(float(part.mean()))
+    found = np.array(found)
+    if len(found) >= 3:
+        padded = np.concatenate([found[:1], found, found[-1:]])
+        found = np.median(np.stack([padded[:-2], padded[1:-1], padded[2:]]), axis=0)
+    shift = np.interp(beats, centres, found) if len(found) > 1 else np.full(len(beats), found[0])
+    out = beats + shift
+    return np.maximum.accumulate(out)          # never out of order
+
+
 def pick_phrase_offset(bar_energy):
     """Which bar (0..7) the 8-bar phrase grid starts on: (offset, confidence 0..1)."""
     bar_energy = np.asarray(bar_energy, dtype=float)
@@ -126,15 +389,34 @@ def sections(bar_energy, phrase_bars):
     return intro_end, outro_start
 
 
-def build_grid(beats, downbeats, beat_energy, duration):
+def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=None, onsets=None):
     """Everything on top of the beat grid. Pure numpy, no audio.
 
     beats / downbeats: times in seconds from the tracker. beat_energy: mean
-    energy from each beat to the next.
+    energy from each beat to the next. frames: (times, rms) of the signal, to
+    measure the energy of beats the repair puts back. low_frames: (times, rms)
+    of the low band (kick and bass): its lifts vote for bar one. onsets: (rate,
+    envelope) from onset_envelope, to place the beats below the 20 ms frame.
+
+    The beats are repaired as the player repairs them (repair_beats); 4/4 music
+    then gets a downbeat on every 4th beat (regular_downbeat_indices), and
+    downbeat_confidence says how many model downbeats agree with that grid.
     """
-    beats = np.asarray(beats, dtype=float)
+    raw = np.asarray(beats, dtype=float)
     beat_energy = np.asarray(beat_energy, dtype=float)
-    idx, regular = downbeat_indices(beats, downbeats)
+    beats = np.asarray(repair_beats(raw), dtype=float) if len(raw) >= 4 else raw
+    if len(beats) != len(raw) or not np.allclose(beats, raw):
+        if frames is not None:
+            beat_energy = per_beat_energy(beats, frames[0], frames[1], duration)
+        elif len(beat_energy) == len(raw) and len(raw):
+            # each repaired beat takes the energy of the analysed beat it falls in
+            beat_energy = beat_energy[np.clip(np.searchsorted(raw, beats + 1e-6) - 1, 0, len(raw) - 1)]
+    evidence = beat_energy
+    if low_frames is not None and len(low_frames[0]):
+        evidence = per_beat_energy(beats, low_frames[0], low_frames[1], duration)
+    idx, regular = regular_downbeat_indices(beats, downbeats, evidence)
+    if onsets is not None:
+        beats = refine_beats(beats, onsets)
     downbeats = beats[idx] if len(idx) else np.array([])
     ends = np.append(idx[1:], min(len(beats), idx[-1] + BEATS_PER_BAR)) if len(idx) else []
     bar_energy = np.array([beat_energy[a:b].mean() if b > a else 0.0 for a, b in zip(idx, ends)])
@@ -227,7 +509,10 @@ def analyze_signal(audio, tracker, sample_rate=SAMPLE_RATE):
     replay_gain = es.ReplayGain(sampleRate=sample_rate)(audio)
 
     times, rms = frame_rms(audio, sample_rate)
-    grid = build_grid(beats, downbeats, per_beat_energy(beats, times, rms, duration), duration)
+    low = es.LowPass(cutoffFrequency=LOW_BAND_HZ, sampleRate=sample_rate)(audio)
+    grid = build_grid(beats, downbeats, per_beat_energy(beats, times, rms, duration), duration,
+                      frames=(times, rms), low_frames=frame_rms(low, sample_rate),
+                      onsets=onset_envelope(audio, sample_rate))       # full band: no filter delay
     loud_rms = float(np.percentile(rms, 90)) if len(rms) else 0.0
     return {
         "version": ANALYSIS_VERSION,
