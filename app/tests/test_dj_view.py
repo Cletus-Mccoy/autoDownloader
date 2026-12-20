@@ -153,10 +153,24 @@ def test_dj_fx_in_a_browser(chrome):
     assert result.startswith("PASS"), result
 
 
+def test_dj_segue_and_file_end_in_a_browser(chrome):
+    """Full songs in the real engine: a segue gap (after the outgoing goes
+    silent, or after its file ends) starts the incoming at its play_from at
+    full level gap seconds later; a segue crossfade crosses equal-power in
+    seconds from mix_out with both decks at rate 1 and no level bump; a blend
+    or a brake whose outgoing file ends mid-mix finishes with no error, no
+    rescue and no seek of the incoming deck, the brake's drop on the beat.
+    About a minute and a half."""
+    result = _run_page(chrome, "dj_segue_test.html", 240)
+    print(result.replace(" | ", "\n"))
+    assert result.startswith("PASS"), result
+
+
 def test_fx_techniques_are_known_to_the_engine():
     core, engine = _asset("dj_core.js"), _asset("dj_engine.js")
     for name in ("spinback", "brake", "echo_throw", "scratch_in", "reverb_wash"):
         assert f"'{name}'" in core and f"case '{name}':" in core
+    assert "case 'segue':" in core and "segueWindow(" in core and "segueTick(" in engine
     assert "registerProcessor('dj-fx', DJFx);" in engine
     # every way out of a window drops its effect; stop drops them all
     assert engine.count("this.dropFx(") >= 6 and "this.dropAllFx();" in engine

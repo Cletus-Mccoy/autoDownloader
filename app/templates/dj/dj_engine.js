@@ -53,6 +53,11 @@ const FX_XFADE = 0.005;        // seconds the track hands over to its own brake 
 const FX_SEND_EARLY = 0.025;   // an echo or reverb send opens this long before its first beat: the attack is caught whole
 const FX_SEND_SHUT = 0.008;    // ... and is shut this long before the drop: the outgoing downbeat is not thrown
 const FX_RING_SECONDS = 8;     // what the FX worklet keeps of a deck's sound (a spinback reads back about a second)
+const SEGUE_SILENT_DB = -48;   // a song's ending is over when its sound stays below this (dBFS, raw) ...
+const SEGUE_SILENT_FOR = 0.8;  // ... for this many seconds, or its file ends
+const SEGUE_LEAD = 0.02;       // seconds before its start the incoming song gets play() (it takes a moment to sound)
+const END_FADE = 0.3;
+const END_LEFT = 1.0;          // seconds of mix left when the outgoing file ends: up to this it plays out as planned          // seconds the incoming deck takes to its own knobs when the outgoing file ends mid-mix
 const LAG_WINDOW = 3.0;        // seconds of the outgoing deck's recording its audio lag is measured over
 const LAG_MAX = 0.12;          // the most the heard beats may sit off the clock's (seconds, either way)
 
@@ -275,6 +280,9 @@ class Deck {
 
     /** Smoothed position; before the deck has settled, the raw reading. */
     pos(t) {
+        // a file that played to its end: where it would be now, so a mix that
+        // runs past the end keeps its clock (the grid points after it still come)
+        if (this.started && this.el.ended) { const v = this.tracker.at(t); if (Number.isFinite(v) && v >= this.el.currentTime) return v; }
         if (!this.started || this.el.paused || t < this.settleUntil) return this.el.currentTime;
         const p = this.tracker.at(t);
         return Number.isFinite(p) ? p : this.el.currentTime;
@@ -522,7 +530,7 @@ class DJEngine {
         const minPos = posA + (PREROLL + 0.5) * cur.rate;
         const make = () => C.transitionWindow(cur.entry, cur.grid, nxt.entry, nxt.grid, o);
         let tw = make();
-        if (tw.startOut < minPos) { o.startOut = C.skipPoint(cur.grid, minPos); tw = make(); }
+        if (tw.startOut < minPos && tw.technique !== 'segue') { o.startOut = C.skipPoint(cur.grid, minPos); tw = make(); }
         const old = this.tw;
         // The incoming deck already runs, muted and locked (pre-roll): when the
         // mix moves N bars, its entry moves N bars too, so it stays where it is
@@ -566,7 +574,8 @@ class DJEngine {
         cur.sample(t); nxt.sample(t);
         const posA = cur.pos(t);
         cur.note(t, posA);
-        if (cur.el.paused || !cur.started) { this.state(); return; }
+        // (a file that played to its end is paused too: a segue or a mix that runs past it goes on)
+        if ((cur.el.paused && !(cur.el.ended && tw && (tw.technique === 'segue' || tw.endedAt != null))) || !cur.started) { this.state(); return; }
 
         // Tempo of the outgoing deck, changed once per beat: drift back to its
         // own tempo after the last mix, then glide into the next mix's tempo.
@@ -589,6 +598,8 @@ class DJEngine {
             return;
         }
 
+        if (tw.technique === 'segue') { this.segueTick(t, posA); this.state(); return; }
+        if (tw.endedAt != null && !tw.virtual) { if (t >= tw.finishAt) this.finishTransition(t); this.state(); return; }   // the outgoing file ended mid-mix
         const toMix = (tw.startOut - posA) / cur.rate;
         if (!nxt.started && toMix <= PREROLL) {
             if (nxt.failed) return this.onDeckError(nxt, nxt.entry);
@@ -1199,7 +1210,13 @@ class DJEngine {
 
     onDeckEnded(d) {
         if (this.mode !== 'playing' || d !== this.cur) return;
+        const t = this.ctx.currentTime, tw = this.tw;
+        if (tw && tw.technique === 'segue') { tw.segue = tw.segue || { state: 'wait' }; tw.segue.endedAt = t; return; }   // segueTick goes on
+        // a cut or an FX whose mix point is (about) the file end: the mix still comes, on the grid
+        const atEnd = tw && !this.inTransition && this.nxt.started && (tw.technique === 'cut' || C.isFx(tw.technique)) && (tw.startOut - d.pos(t)) / d.rate <= END_LEFT;
+        if (tw && !tw.rescue && (this.inTransition || atEnd)) return this.endedMidMix(t);
         // Ran out before its mix (last track, or the next one never loaded).
+        if (this.nxt.started) this.nxt.el.pause();     // a muted pre-roll must not be heard before playNow seeks it
         this.emit('track_end', { track_id: d.entry.track_id, position: d.el.currentTime });
         const next = this.queue[this.idx + 1];
         if (!next) return this.finishSet();
@@ -1209,6 +1226,96 @@ class DJEngine {
         const d2 = this.cur; this.cur = nd; this.nxt = d2; d2.stop(); d2.clear();
         this.tw = null; this.inTransition = false; this.nxtReady = false; this.preloadToken = null;
         this.playNow(next, nd.entry === next ? nd.grid : null);
+    }
+
+    /** The outgoing file ended during its mix (the plan let it play to its
+     * end). A cut, an FX (its drop is on the grid) or a mix with at most
+     * END_LEFT seconds to go runs on, on the clock the deck would have had
+     * (Deck.pos goes on past the end). A longer mix would fade the incoming in
+     * over silence: it takes its own knobs over END_FADE instead and the mix
+     * ends now. No rescue, no restart of the incoming track. */
+    endedMidMix(t) {
+        const tw = this.tw, cur = this.cur, nxt = this.nxt;
+        tw.endedAt = t;
+        const left = (tw.endOut - cur.pos(t)) / cur.rate;
+        if (tw.technique === 'cut' || C.isFx(tw.technique) || left <= END_LEFT) { tw.virtual = true; return; }
+        tw.scheduled = tw.points.length;
+        for (const p of C.PARAMS) {
+            const ap = nxt.params[p], v = C.DEFAULTS[p];
+            holdAt(ap, t);
+            if (p === 'hp' || p === 'lp') ap.exponentialRampToValueAtTime(v, t + END_FADE); else ap.linearRampToValueAtTime(v, t + END_FADE);
+        }
+        tw.finishAt = t + END_FADE;
+    }
+
+    // ── segue ─────────────────────────────────────────────────────────────
+    /** A segue between full songs, run on the tick instead of the grid: the
+     * outgoing plays on to its natural ending (mix_out). bars > 0: from there
+     * the incoming starts at its play_from and the two cross over equal-power
+     * in `overlap` seconds. bars 0: the incoming starts `gap` seconds after the
+     * outgoing went silent (its recording below SEGUE_SILENT_DB for
+     * SEGUE_SILENT_FOR) or its file ended, at full level. Both at rate 1, no
+     * lock, no EQ; an end of file is part of the plan, never a rescue. */
+    segueTick(t, posA) {
+        const tw = this.tw, cur = this.cur, nxt = this.nxt, sg = tw.segue || (tw.segue = { state: 'wait' });
+        if (nxt.failed) return this.onDeckError(nxt, nxt.entry);
+        if (!this.nxtReady) return;                        // the outgoing plays on meanwhile
+        if (!sg.cued) {                                     // the incoming waits paused on its first sound
+            sg.cued = true;
+            nxt.setRate(1, t);
+            nxt.setKnobs(Object.assign({}, C.DEFAULTS, { fader: tw.bars > 0 ? 0 : 1 }), t);
+            nxt.el.currentTime = tw.startIn;
+        }
+        const ended = sg.endedAt != null || cur.el.ended || cur.el.currentTime >= (cur.el.duration || Infinity) - 0.02;
+        if (sg.state === 'wait' && (posA >= tw.startOut - 0.02 || ended)) {
+            this.inTransition = true; tw.startedEvent = true;
+            this.emit('transition_start', { track_id: cur.entry.track_id, next_track_id: nxt.entry.track_id, technique: 'segue', bars: tw.bars, position: posA });
+            if (tw.bars > 0 && !ended) {
+                const tIn = t + SEGUE_LEAD, n = Math.max(16, Math.ceil(tw.overlap * 200)), g = C.segueCurves(n);
+                for (const [d, c] of [[cur, g.out], [nxt, g.in]]) { holdAt(d.params.fader, t); d.params.fader.setValueAtTime(d === cur ? d.params.fader.value : 0, tIn - 0.001); d.params.fader.setValueCurveAtTime(c, tIn, tw.overlap); }
+                Object.assign(sg, { state: 'xfade', tIn, until: tIn + tw.overlap });
+                this.segueStart(t);
+            } else sg.state = 'tail';
+        }
+        if (sg.state === 'tail') {
+            // the gap counts from its last sound: found in its recording (a file
+            // that ended needs no wait for silence); no recording: from now
+            if (sg.silentAt == null) sg.silentAt = cur.ring ? this.silentSince(cur, t, ended ? 0.05 : SEGUE_SILENT_FOR) : ended ? t : null;
+            if (ended && sg.endSeen == null) sg.endSeen = sg.endedAt != null ? sg.endedAt : t;
+            if (sg.silentAt == null && ended && t > sg.endSeen + 0.5) sg.silentAt = sg.endSeen;   // nothing usable recorded
+            if (sg.silentAt != null && t >= sg.silentAt + tw.gap - SEGUE_LEAD) {
+                holdAt(cur.params.fader, t); cur.params.fader.linearRampToValueAtTime(0, t + 0.02);   // whatever is left of it (a hiss)
+                Object.assign(sg, { state: 'gap', tIn: t + SEGUE_LEAD, until: t + SEGUE_LEAD });
+                this.segueStart(t);
+            }
+        }
+        if ((sg.state === 'xfade' || sg.state === 'gap') && t >= sg.until + 0.02) this.finishTransition(t);
+    }
+
+    /** The incoming song starts (it was cued paused on its first sound). */
+    segueStart(t) {
+        const nxt = this.nxt, entry = nxt.entry;
+        nxt.started = true; nxt.seeks = 0; nxt.lastBeat = null; nxt.lastLock = null;
+        this.played.push(entry.track_id);
+        this.emit('track_start', { track_id: entry.track_id, position: this.tw.startIn });
+        nxt.el.play().catch(() => this.onDeckError(nxt, entry));
+    }
+
+    /** When the deck went silent (its recording below SEGUE_SILENT_DB for the
+     * last `quiet` seconds): the context time of its last sound, else null. */
+    silentSince(d, t, quiet = SEGUE_SILENT_FOR) {
+        const ring = d.ring, sr = this.ctx.sampleRate;
+        if (!ring) return null;
+        const n = Math.round(1.5 * sr), from = ring.end - n;
+        if (!ring.has(from, ring.end)) return null;
+        const { l, r } = ring.read(from, n), thr = Math.pow(10, SEGUE_SILENT_DB / 20), win = 256;
+        let last = -1;
+        for (let k = 0; k + win <= n; k += win) {
+            let e = 0; for (let j = k; j < k + win; j++) e += l[j] * l[j] + r[j] * r[j];
+            if (Math.sqrt(e / (2 * win)) > thr) last = k + win;
+        }
+        const quietFor = (n - Math.max(0, last)) / sr;
+        return quietFor >= quiet ? (from + Math.max(0, last)) / sr : null;
     }
 
     finishSet() {

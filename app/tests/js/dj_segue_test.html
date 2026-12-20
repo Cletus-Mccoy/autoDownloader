@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ segue and file-end test (real time)</title>
+<!-- The real engine plays made-up songs to their end. A segue with a gap: the
+     outgoing song fades to silence (or its file ends) and the incoming one
+     starts gap seconds later, at full level from its play_from. A segue
+     crossfade: from mix_out both cross over equal-power in seconds, both at
+     rate 1. Then a blend and a brake whose outgoing file ends in the middle of
+     the mix: no error, no rescue, the incoming deck is not sent back to its
+     start, the drop of the brake still lands on the beat. Each song is
+     stereo: the left channel is a ramp (the track position as a level, so a
+     seek shows as a jump), the right one a tone (or kicks). About a minute and
+     a half. Run with run_page.py (test_dj_view.py does). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const C = window.DJCore;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const ms = x => (x * 1000).toFixed(1);
+const dbr = (a, b) => 20 * Math.log10(Math.max(1e-9, a) / Math.max(1e-9, b));
+const sleep = t => new Promise(r => setTimeout(r, t));
+
+const RAMP = 0.02, SR = 44100;
+/** A stereo float WAV song: left = (RAMP x position - 0.45) x envelope, right =
+ *  a tone of `freq` (amp) x envelope, plus kicks on the beat when `kick`. The
+ *  envelope is 1 up to fadeFrom, falls to 0 at fadeTo, 0 after. */
+function song({ seconds, freq = 220, amp = 0.2, fadeFrom = Infinity, fadeTo = Infinity, bpm = 90, first = 0.2, kick = 0 }) {
+    const n = Math.floor(seconds * SR), L = new Float32Array(n), R = new Float32Array(n), beats = [];
+    const env = t => t < fadeFrom ? 1 : t >= fadeTo ? 0 : 1 - (t - fadeFrom) / (fadeTo - fadeFrom);
+    for (let k = 0; k < n; k++) { const t = k / SR, e = env(t); L[k] = (RAMP * t - 0.45) * e; R[k] = amp * Math.sin(2 * Math.PI * freq * t) * e; }
+    for (let b = first; b < seconds + 4; b += 60 / bpm) {
+        beats.push(b);
+        if (!kick || b > seconds - 0.1) continue;
+        const s0 = Math.round(b * SR);
+        for (let k = 0; k < SR * 0.08 && s0 + k < n; k++) { const t = k / SR; R[s0 + k] += kick * Math.sin(2 * Math.PI * 110 * t) * Math.exp(-t / 0.02) * env(b + t); }
+    }
+    const buf = new ArrayBuffer(44 + n * 8), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 8, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 3, true); v.setUint16(22, 2, true); v.setUint32(24, SR, true);
+    v.setUint32(28, SR * 8, true); v.setUint16(32, 8, true); v.setUint16(34, 32, true); str(36, 'data'); v.setUint32(40, n * 8, true);
+    const pcm = new Float32Array(buf, 44);
+    for (let k = 0; k < n; k++) { pcm[2 * k] = L[k]; pcm[2 * k + 1] = R[k]; }
+    // beats run on past the file end: a grid as an analysis gives it (the last bar may end after the audio)
+    const grid = { bpm, beats, downbeats: beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: seconds, replay_gain: -3 };
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), grid, seconds };
+}
+
+/** A recorder of mono taps (each [node, channel]); its last channel is the
+ *  context clock (a ConstantSource rising 1.0 per second), so every sample
+ *  carries its context time however many chunks a busy machine drops. */
+function recorder(ctx, taps) {
+    const clock = ctx.createConstantSource(), T0 = ctx.currentTime + 0.05, SPAN = 600;
+    clock.offset.value = 0; clock.offset.setValueAtTime(0, T0); clock.offset.linearRampToValueAtTime(SPAN, T0 + SPAN); clock.start();
+    taps = taps.concat([[clock, 0]]);
+    const merger = ctx.createChannelMerger(taps.length), proc = ctx.createScriptProcessor(1024, taps.length, taps.length), sink = ctx.createGain();
+    sink.gain.value = 0;
+    taps.forEach(([nd, ch], i) => { const sp = ctx.createChannelSplitter(2); nd.connect(sp); sp.connect(merger, ch || 0, i); });
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const chunks = [];
+    proc.onaudioprocess = e => { chunks.push(taps.map((_, i) => e.inputBuffer.getChannelData(i).slice())); };
+    return {
+        stop() { proc.onaudioprocess = null; },
+        get() {
+            const all = chunks.reduce((s, c) => s + c[0].length, 0);
+            const full = taps.map(() => new Float32Array(all));
+            let o = 0;
+            for (const c of chunks) { for (let i = 0; i < taps.length; i++) full[i].set(c[i], o); o += c[0].length; }
+            const ck = full[taps.length - 1];
+            let first = 0; while (first < all && !(ck[first] > 0)) first++;
+            const len = all - first, ch = full.map(x => x.subarray(first)), t = new Float64Array(len);
+            for (let i = 0; i < len; i++) t[i] = T0 + ch[taps.length - 1][i];
+            const at = x => { let lo = 0, hi = len; while (lo < hi) { const mid = (lo + hi) >> 1; if (t[mid] < x) lo = mid + 1; else hi = mid; } return lo; };
+            const rms = (c, from, to) => { let s2 = 0, k = 0; for (let i = at(from), j = at(to); i < j; i++) { s2 += ch[c][i] * ch[c][i]; k++; } return Math.sqrt(s2 / Math.max(1, k)); };
+            const mean = (c, from, to) => { let s = 0, k = 0; for (let i = at(from), j = at(to); i < j; i++) { s += ch[c][i]; k++; } return k ? s / k : NaN; };
+            const firstAbove = (c, from, to, thr) => { for (let i = at(from), j = at(to); i < j; i++) if (Math.abs(ch[c][i]) > thr) return t[i]; return null; };
+            const lastAbove = (c, from, to, thr) => { for (let j = at(from), i = at(to) - 1; i >= j; i--) if (Math.abs(ch[c][i]) > thr) return t[i]; return null; };
+            const finite = c => ch[c].every(Number.isFinite);
+            const peak = c => ch[c].reduce((p, x) => Math.max(p, Math.abs(x)), 0);
+            return { ch, t, at, rms, mean, firstAbove, lastAbove, finite, peak };
+        },
+    };
+}
+
+/** Play `plan` (two tracks) and record. Taps: 0 A ramp (trim), 1 A sound (trim),
+ *  2 B ramp (trim), 3 B sound (trim), 4 B sound after its fader, 5 A sound after
+ *  its fader, 6/7 master L/R. Stops `after` seconds past transition_end. */
+async function playMix(tag, plan, songs, { after = 1.5, maxSeconds = 40, watch = null } = {}) {
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(songs[e.track_id].grid),
+        streamUrl: e => songs[e.track_id].url,
+    });
+    engine.unlock();
+    const ctx = engine.ctx, dA = engine.decks[0], dB = engine.decks[1];
+    const rec = recorder(ctx, [[dA.trim, 0], [dA.trim, 1], [dB.trim, 0], [dB.trim, 1], [dB.fader, 1], [dA.fader, 1], [engine.analyser, 0], [engine.analyser, 1]]);
+    await engine.start(plan);
+    const t0w = performance.now(), seen = [];
+    while (performance.now() - t0w < maxSeconds * 1000) {
+        await sleep(20);
+        if (watch) watch(engine, seen);
+        const te = events.find(e => e.type === 'transition_end');
+        if (te && ctx.currentTime > te.t + after) break;
+        if (events.some(e => e.type === 'error' || e.type === 'set_end')) break;
+    }
+    await sleep(100);
+    rec.stop();
+    const R = rec.get();
+    log(`${tag}: events ${events.map(e => e.type + (e.track_id ? ':' + e.track_id : '') + (e.technique ? '/' + e.technique : '')).join(' ')}`);
+    ok(R.finite(6) && R.finite(7), `${tag}: no NaN on the master`);
+    const pk = Math.max(R.peak(6), R.peak(7));
+    ok(pk < 1, `${tag}: no clipping (peak ${pk.toFixed(3)})`);
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: transition started and ended`);
+    ok(!events.some(e => e.type === 'error') && !engine.lastRescue && !(engine.lastTransition && engine.lastTransition.rescued), `${tag}: no error, no rescue`);
+    ok(events.filter(e => e.type === 'track_start' && e.track_id === 2).length === 1, `${tag}: the incoming track started once`);
+    // the ramps pass the trim (replay gain): positions are read with it taken out
+    gains[0] = dA.trim.gain.value; gains[2] = dB.trim.gain.value;
+    const res = { R, events, engine, ts, te, seen };
+    return res;
+}
+const done = async res => { res.engine.stop(); await res.engine.ctx.close(); };
+
+/** Position of a deck from its ramp channel (only where its envelope is 1), its trim gain taken out. */
+const gains = { 0: 1, 2: 1 };
+const posOf = (R, c, x) => (R.mean(c, x - 0.01, x + 0.01) / gains[c] + 0.45) / RAMP;
+/** When the deck's ramp says it passed position p (first crossing). */
+function timeAtPos(R, c, p, from, to) {
+    for (let x = from; x < to; x += 0.005) if (posOf(R, c, x) >= p) return x;
+    return null;
+}
+/** Seek check on a ramp channel: positions every 50 ms from..to: worst backward step and worst forward jump. */
+function steps(R, c, from, to) {
+    let back = 0, jump = 0, prev = null;
+    for (let x = from; x < to; x += 0.05) {
+        const p = posOf(R, c, x);
+        if (prev != null) { back = Math.max(back, prev - p); jump = Math.max(jump, p - prev - 0.05); }
+        prev = p;
+    }
+    return { back, jump };
+}
+
+async function main() {
+    // ── segue, gap after silence: A fades out 12 -> 14 s, then silence until its file end at 20 s
+    {
+        const songs = { 1: song({ seconds: 20, freq: 220, fadeFrom: 12, fadeTo: 14 }), 2: song({ seconds: 20, freq: 330 }) };
+        const plan = { plan_id: 'sg', tracks: [
+            { track_id: 1, bpm: 90, play_from: 8, mix_out: 12, transition: { technique: 'segue', bars: 0, tempo: 90 } },
+            { track_id: 2, bpm: 90, play_from: 1.0, mix_out: 18, transition: null }] };
+        const res = await playMix('segue gap', plan, songs, { after: 1.0 });
+        const { R } = res;
+        const tSil = R.lastAbove(1, R.t[0], R.t[R.t.length - 1] - 0.01, 1e-5), tB = R.firstAbove(4, R.t[0], R.t[R.t.length - 1], 2e-3);
+        if (tSil && tB) {
+            const gap = tB - tSil, pB = posOf(R, 2, tB + 0.15) - 0.15;
+            const between = R.rms(7, tSil + 0.05, tB - 0.03), full = R.rms(4, tB + 0.2, tB + 0.6) / R.rms(3, tB + 0.2, tB + 0.6);
+            log(`segue gap: A silent at ${ms(tSil - res.ts.t)} ms after the segue start; B heard ${ms(gap)} ms later (want 1500), from position ${pB.toFixed(3)} s (play_from 1.0), at ${dbr(full, 1).toFixed(2)} dB of its own level; master between ${between.toExponential(1)}`);
+            ok(Math.abs(gap - 1.5) < 0.1, `segue gap: incoming starts 1.5 s after the silence (${ms(gap)} ms)`);
+            ok(Math.abs(pB - 1.0) < 0.06, `segue gap: incoming from its play_from (${pB.toFixed(3)})`);
+            ok(Math.abs(dbr(full, 1)) < 0.2, `segue gap: incoming at full level at once (${dbr(full, 1).toFixed(2)} dB)`);
+            ok(between < 1e-4, `segue gap: silence in the gap (${between.toExponential(1)})`);
+        } else ok(false, `segue gap: found the silence and the incoming start (${tSil}, ${tB})`);
+        await done(res);
+    }
+    // ── segue, gap after the file end: A sounds up to its last sample (13 s)
+    {
+        const songs = { 1: song({ seconds: 13, freq: 220 }), 2: song({ seconds: 20, freq: 330 }) };
+        const plan = { plan_id: 'sg', tracks: [
+            { track_id: 1, bpm: 90, play_from: 9, mix_out: 12.5, transition: { technique: 'segue', bars: 0, tempo: 90, fx: { gap_seconds: 1.0 } } },
+            { track_id: 2, bpm: 90, play_from: 2.0, mix_out: 18, transition: null }] };
+        const res = await playMix('segue gap at file end', plan, songs, { after: 1.0 });
+        const { R } = res;
+        const tEnd = R.lastAbove(0, R.t[0], R.t[R.t.length - 1] - 0.01, 1e-5), tB = R.firstAbove(4, R.t[0], R.t[R.t.length - 1], 2e-3);
+        if (tEnd && tB) {
+            const gap = tB - tEnd, pB = posOf(R, 2, tB + 0.15) - 0.15;
+            log(`segue gap at file end: A's last sample ${ms(tEnd - res.ts.t)} ms after the segue start; B heard ${ms(gap)} ms later (want 1000) from ${pB.toFixed(3)} s (play_from 2.0)`);
+            ok(Math.abs(gap - 1.0) < 0.1, `segue gap at file end: incoming 1.0 s after the end (${ms(gap)} ms)`);
+            ok(Math.abs(pB - 2.0) < 0.06, `segue gap at file end: incoming from its play_from (${pB.toFixed(3)})`);
+        } else ok(false, `segue gap at file end: found the end and the incoming start (${tEnd}, ${tB})`);
+        await done(res);
+    }
+    // ── segue crossfade: 4 s equal-power from mix_out, both at rate 1
+    {
+        const songs = { 1: song({ seconds: 24, freq: 220, bpm: 72 }), 2: song({ seconds: 24, freq: 330, bpm: 140 }) };
+        const plan = { plan_id: 'sg', tracks: [
+            { track_id: 1, bpm: 72, play_from: 8, mix_out: 12, transition: { technique: 'segue', bars: 2, tempo: 140, fx: { overlap_seconds: 4 } } },
+            { track_id: 2, bpm: 140, play_from: 1.0, mix_out: 20, transition: null }] };
+        const rates = [];
+        const res = await playMix('segue crossfade', plan, songs, { after: 1.0, watch: (e) => { if (e.inTransition) rates.push([e.decks[0].rate, e.decks[1].rate]); } });
+        const { R } = res;
+        const tMix = timeAtPos(R, 0, 12, R.t[0] + 0.1, R.t[R.t.length - 1]);
+        // the incoming fader: B after its fader over B before it, in 50 ms windows; the time it passes sin(45°) is 2 s in
+        let t707 = null, tA707 = null;
+        for (let x = R.t[0] + 0.1; x < R.t[R.t.length - 1] - 0.1 && (t707 == null || tA707 == null); x += 0.01) {
+            const gB = R.rms(4, x, x + 0.05) / Math.max(1e-9, R.rms(3, x, x + 0.05)), gA = R.rms(5, x, x + 0.05) / Math.max(1e-9, R.rms(1, x, x + 0.05));
+            if (t707 == null && gB >= Math.SQRT1_2) t707 = x + 0.025;
+            if (tA707 == null && tMix && x > tMix && gA <= Math.SQRT1_2) tA707 = x + 0.025;
+        }
+        if (tMix && t707 && tA707) {
+            const tIn = t707 - 2, pB = posOf(R, 2, tIn + 0.5) - 0.5;
+            log(`segue crossfade: A at mix_out ${ms(tMix - res.ts.t)} ms after the segue start; fade in from ${ms(tIn - tMix)} ms after it (A down to -3 dB ${ms(tA707 - t707)} ms off B up to -3 dB); B from ${pB.toFixed(3)} s`);
+            ok(Math.abs(tIn - tMix - 0.02) < 0.05, `segue crossfade: starts at mix_out (${ms(tIn - tMix)} ms)`);
+            ok(Math.abs(tA707 - t707) < 0.03, `segue crossfade: both cross -3 dB together (${ms(tA707 - t707)} ms)`);
+            ok(Math.abs(pB - 1.0) < 0.06, `segue crossfade: incoming from its play_from (${pB.toFixed(3)})`);
+            const ref = R.rms(7, tIn - 1.5, tIn - 0.1), wins = [];
+            for (let x = tIn - 1; x < tIn + 5; x += 0.25) wins.push(dbr(R.rms(7, x, x + 0.25), ref));
+            const worst = Math.max(...wins.map(Math.abs));
+            log(`segue crossfade: master per 250 ms vs before (dB): ${wins.map(x => x.toFixed(2)).join(' ')}`);
+            ok(worst < 1.0, `segue crossfade: no loudness bump or dip (worst ${worst.toFixed(2)} dB)`);
+            const rs = rates.flat(), rw = rs.length ? Math.max(...rs.map(x => Math.abs(x - 1))) : NaN;
+            ok(rates.length > 20 && rw < 1e-9, `segue crossfade: both decks at rate 1 (${rates.length} looks, worst ${rw})`);
+            const st = steps(R, 2, tIn + 0.3, res.te.t + 0.9);
+            ok(st.back < 0.01 && st.jump < 0.03, `segue crossfade: incoming plays straight on (back ${st.back.toFixed(3)}, jump ${st.jump.toFixed(3)})`);
+        } else ok(false, `segue crossfade: found the mix point and the fades (${tMix}, ${t707}, ${tA707})`);
+        await done(res);
+    }
+    // ── a blend whose outgoing file ends 0.6 s before the planned end: it plays out on the grid
+    // ── and one that ends 8 bars early: the incoming takes its own knobs at once, no seek back
+    for (const [tag, seconds, bars] of [['blend file end near', 19.0, 4], ['blend file end far', 16.0, 8]]) {
+        const songs = { 1: song({ seconds, freq: 0, amp: 0, kick: 0.45, bpm: 124, first: 0.3 }), 2: song({ seconds: 40, freq: 0, amp: 0, kick: 0.5, bpm: 124, first: 0.5 }) };
+        const gA = songs[1].grid, gB = songs[2].grid;
+        // mix_out: the downbeat `bars` bars before the one just after the file end (+0.6 s for the near case)
+        const after = gA.downbeats.findIndex(x => x > seconds + (bars === 4 ? 0.55 : 0));
+        const mixOut = gA.downbeats[after - bars];
+        const plan = { plan_id: 'end', tracks: [
+            { track_id: 1, bpm: 124, play_from: gA.downbeats[1], mix_out: mixOut + 0.01, transition: { technique: 'blend', bars, tempo: 124 } },
+            { track_id: 2, bpm: 124, play_from: gB.downbeats[2], mix_out: gB.downbeats[16], transition: null }] };
+        const res = await playMix(tag, plan, songs, { after: 1.5 });
+        const { R, te } = res;
+        const tEnd = R.lastAbove(0, R.t[0], R.t[R.t.length - 1] - 0.01, 1e-5);
+        if (tEnd && te) {
+            const st = steps(R, 2, res.ts.t + 0.5, te.t + 1.4);
+            const full = R.rms(4, te.t + 0.3, te.t + 1.3) / R.rms(3, te.t + 0.3, te.t + 1.3);
+            log(`${tag}: A's file ended ${ms(tEnd - res.ts.t)} ms into the mix, ${ms(gA.downbeats[after] - seconds)} ms before its planned end; mix ended ${ms(te.t - tEnd)} ms after the file end; B back ${st.back.toFixed(3)} s, jump ${st.jump.toFixed(3)} s; B after: ${dbr(full, 1).toFixed(2)} dB of its own level`);
+            ok(st.back < 0.01 && st.jump < 0.05, `${tag}: incoming not sent back or ahead (back ${st.back.toFixed(3)}, jump ${st.jump.toFixed(3)})`);
+            ok(Math.abs(dbr(full, 1)) < 0.3, `${tag}: incoming at its own level after the mix (${dbr(full, 1).toFixed(2)} dB)`);
+            const want = bars === 4 ? gA.downbeats[after] - seconds : 0.3;
+            ok(Math.abs(te.t - tEnd - want) < 0.15, `${tag}: the mix ends ${bars === 4 ? 'on its planned downbeat' : 'right after the file end'} (${ms(te.t - tEnd)} ms, want ${ms(want)})`);
+        } else ok(false, `${tag}: found the file end and transition_end`);
+        await done(res);
+    }
+    // ── a brake whose outgoing file ends during the brake: the drop still lands on the beat
+    {
+        // the file ends 0.5 s before the drop downbeat (bar 9), inside the 2-beat brake
+        const end = 0.3 + 9 * 240 / 124 - 0.5;
+        const songs = { 1: song({ seconds: end, freq: 0, amp: 0, kick: 0.45, bpm: 124, first: 0.3 }), 2: song({ seconds: 40, freq: 0, amp: 0, kick: 0.5, bpm: 124, first: 0.5 }) };
+        const gA = songs[1].grid, gB = songs[2].grid;
+        const drop = gA.downbeats[9], mixOut = gA.downbeats[7];
+        const plan = { plan_id: 'end', tracks: [
+            { track_id: 1, bpm: 124, play_from: gA.downbeats[1], mix_out: mixOut + 0.01, transition: { technique: 'brake', bars: 2, tempo: 124 } },
+            { track_id: 2, bpm: 124, play_from: gB.downbeats[4], mix_out: gB.downbeats[16], transition: null }] };
+        const res = await playMix('brake file end', plan, songs, { after: 1.5 });
+        const { R, te, engine } = res;
+        const F = engine.lastFx, tEnd = R.lastAbove(0, R.t[0], R.t[R.t.length - 1] - 0.01, 1e-5);
+        if (F && F.tDrop && tEnd) {
+            const kB = R.firstAbove(4, F.tDrop - 0.3, F.tDrop + 0.5, 0.05);
+            log(`brake file end: file ended ${ms(tEnd - F.t0)} ms into the brake (drop at ${ms(F.tDrop - F.t0)} ms); effect ${F.state}; B's first kick ${kB ? ms(kB - F.tDrop) : 'none'} ms off the drop time`);
+            ok(tEnd < F.tDrop - 0.1 && tEnd > F.t0, 'brake file end: the file did end during the brake');
+            ok(kB && Math.abs(kB - F.tDrop) < 0.012, `brake file end: incoming drops on the planned downbeat (${kB ? ms(kB - F.tDrop) : 'none'} ms)`);
+            const st = steps(R, 2, F.tDrop + 0.1, te.t + 1.4);
+            ok(st.back < 0.01 && st.jump < 0.05, `brake file end: incoming plays straight on (back ${st.back.toFixed(3)}, jump ${st.jump.toFixed(3)})`);
+        } else ok(false, `brake file end: effect and file end found (${F && F.state}, ${tEnd})`);
+        await done(res);
+    }
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>
