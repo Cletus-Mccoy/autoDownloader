@@ -19,7 +19,11 @@ STYLES = ("house", "disco", "funk_soul", "techno", "hard_techno", "trance", "hip
 # Techniques that need no shared beat grid: the incoming plays at its own tempo.
 # "segue": the song plays to its real end, then a crossfade over its fade-out or a
 # short gap after a hard ending (radio style); in time, not on the beat grid.
-NO_GRID = ("cut", "echo_out", "echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue")
+# "breakdown_swap" and "drop_in" use the beatless parts (critic.breakdown_spots): no
+# beat sounds on both decks at once, so no shared grid is needed either.
+NO_GRID = ("cut", "echo_out", "echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue",
+           "breakdown_swap", "drop_in")
+BREAKDOWN_MOVES = ("breakdown_swap", "drop_in")
 # Accents: the new no-grid moves with their own sound (the engine falls back to a cut).
 ACCENTS = ("echo_throw", "spinback", "brake", "scratch_in", "reverb_wash", "segue")
 
@@ -140,6 +144,16 @@ SEGUE = {
     "latin_live": (4.0, 0.8),
 }
 DEFAULT_SEGUE = (4.0, 1.0)
+
+
+# A club style whose tracks a DJ plays shorter than the phase's play target: hip hop
+# DJs play a track's best verse and hook (1-2 minutes at a party), not the whole song.
+PLAY_SCALE = {"hiphop": 0.6}
+
+
+def play_scale(style):
+    """How much of the phase's play target a track of this style gets (1.0: all)."""
+    return PLAY_SCALE.get(style, 1.0)
 
 
 def play_rule(style):
@@ -401,10 +415,21 @@ class Style:
     accents: tuple = ()   # (Move, share): put first now and then, even when a blend fits
     lengths: tuple = (8, 64)   # learned overlap lengths are kept inside this range
     variety: float = 0.0  # how often one of the next two fallbacks leads instead (no move every time)
+    breakdown: tuple = ()  # moves over the beatless parts (drop_in, breakdown_swap), only where they exist
 
 
 # Bars: 1 for a cut, spinback, brake, scratch-in or reverb wash (the change is on one
 # downbeat); 2 for an echo throw (its tail runs into the incoming); 4 for the long echo-out.
+# Over the beatless parts (critic.breakdown_spots; app/docs/dj-rulebook.md section 9):
+# a drop-in (the incoming starts on its drop where the outgoing's breakdown would drop)
+# and a breakdown swap (breakdown into breakdown, 4 bars; 2 in hard techno). Techno,
+# house, trance and EDM DJs use them a lot; drum and bass the drop-in.
+BREAKDOWN_4 = (_m("drop_in", 1, keys=ALL_KEYS), _m("breakdown_swap", 4, keys=("ok", "near")))
+BREAKDOWN_2 = (_m("drop_in", 1, keys=ALL_KEYS), _m("breakdown_swap", 2, keys=("ok", "near")))
+BREAKDOWN_DROP = (_m("drop_in", 1, keys=ALL_KEYS),)
+BREAKDOWN_PLACE = 1       # they join the style's order at this place (the critic decides from there) ...
+BREAKDOWN_LEAD = 0.5      # ... and lead this share of the time when one can be placed
+
 RULEBOOK = {
     # House, deep house: long phrase-matched blends over intro and outro, one bassline
     # at a time (bass swap on a phrase), filters on busy or off-key pairs.
@@ -419,7 +444,7 @@ RULEBOOK = {
         _m("bass_swap", 8, keys=ALL_KEYS),
     ), fallbacks=(
         _m("echo_throw", 2), _m("reverb_wash", 1, when=("calm",)), _m("cut", 1),
-    ), lengths=(8, 64)),
+    ), breakdown=BREAKDOWN_4, lengths=(8, 64)),
     # Disco, funk, disco house: tidy 8-16 bar mixes, rarely long; edits and cuts on
     # the phrase; scratches and spinbacks as accents where the energy jumps.
     "disco": Style("disco", (
@@ -451,7 +476,7 @@ RULEBOOK = {
         _m("chop", 8, keys=ALL_KEYS, min_conf=LOW_CONF),
     ), fallbacks=(
         _m("echo_throw", 2), _m("reverb_wash", 1), _m("cut", 1),
-    ), lengths=(8, 64)),
+    ), breakdown=BREAKDOWN_4, lengths=(8, 64)),
     # Hard / industrial techno, hardcore: fast. Chops and 8-bar swaps on matched beats,
     # hard cuts on the phrase; a clash hardly shows in a chop (no long overlap).
     "hard_techno": Style("hard_techno", (
@@ -461,7 +486,7 @@ RULEBOOK = {
         _m("chop", 16),
     ), fallbacks=(
         _m("cut", 1), _m("echo_throw", 2), _m("reverb_wash", 1),
-    ), lengths=(8, 16)),
+    ), breakdown=BREAKDOWN_2, lengths=(8, 16)),
     # Trance, progressive, euro: long harmonic blends; key matters most here.
     "trance": Style("trance", (
         _m("blend", 64, min_conf=LONG_CONF, when=("long_room",)),
@@ -473,15 +498,18 @@ RULEBOOK = {
         _m("bass_swap", 8, keys=ALL_KEYS),
     ), fallbacks=(
         _m("reverb_wash", 1), _m("echo_throw", 2), _m("cut", 1),
-    ), lengths=(16, 64)),
+    ), breakdown=BREAKDOWN_4, lengths=(16, 64)),
     # Hip hop, RnB: short. A quick 8-bar swap where tempos match, cuts on the one,
     # scratches, spinbacks and echo throws as the native moves.
     "hiphop": Style("hiphop", (
-        _m("bass_swap", 8),
-        _m("blend", 8, keys=("ok",)),
-        _m("loop_bass", 8),
-        _m("filter", 8, keys=ALL_KEYS),
+        # short: a 4-bar blend or swap on the one, or a cut into the next verse or hook;
+        # rapper over rapper is the worst sin (the critic counts vocal over vocal bars)
+        _m("blend", 4, keys=("ok",)),
+        _m("bass_swap", 4),
         _m("cut", 1, keys=ALL_KEYS),
+        _m("bass_swap", 8),
+        _m("filter", 8, keys=ALL_KEYS),
+        _m("loop_bass", 8),
     ), fallbacks=(
         _m("scratch_in", 1, unless=("calm",)), _m("echo_throw", 2),
         _m("spinback", 1, unless=("calm",), lead=("energy_up",)),
@@ -504,7 +532,7 @@ RULEBOOK = {
         _m("echo_throw", 2), _m("spinback", 1, lead=("energy_up",)), _m("cut", 1),
     ), accents=(
         (_m("spinback", 1, when=("energy_up",)), 0.15),
-    ), lengths=(8, 32)),
+    ), breakdown=BREAKDOWN_DROP, lengths=(8, 32)),
     # Pop, rock, commercial, latin: short mixes over the outro or a cut on the phrase;
     # songs have vocals almost throughout, so overlaps stay short.
     "pop": Style("pop", (
@@ -673,6 +701,11 @@ def moves(style, sit):
     return [(m.technique, m.bars) for m in _ordered(style_of(style).moves, sit)]
 
 
+def breakdown_moves(style, sit):
+    """Moves over beatless parts the style uses, best first: [(technique, bars)]."""
+    return [(m.technique, m.bars) for m in _ordered(style_of(style).breakdown, sit)]
+
+
 def fallbacks(style, sit):
     """No-grid moves for when no beat-matched move can be placed, best first."""
     return [(m.technique, m.bars) for m in _ordered(style_of(style).fallbacks, sit)]
@@ -687,6 +720,7 @@ def accents(style, sit):
 def allowed(style, sit):
     """Every technique the rulebook allows for this pair: the learner can only pick among these."""
     found = {t for t, _ in moves(style, sit)} | {t for t, _ in fallbacks(style, sit)}
+    found |= {t for t, _ in breakdown_moves(style, sit)}
     return found | {t for t, _, _ in accents(style, sit)}
 
 

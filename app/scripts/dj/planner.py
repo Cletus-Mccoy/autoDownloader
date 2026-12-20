@@ -48,6 +48,7 @@ import sys
 import time
 import uuid
 
+from . import critic
 from . import occasions
 from . import rulebook
 from .analysis import camelot_compatible
@@ -66,6 +67,7 @@ PLAY_NEUTRAL_SECONDS = 4 * 60      # no phase known
 MIN_PLAY_SECONDS = 150             # never mixed out before this, from where it started
 MAIN_BARS = 32                     # nor before this many bars after its intro: the first main part
 BREAKDOWN_DROP = 0.75              # the next 8 bars under this share of the last 16: a breakdown starts
+JUST_DROPPED = 0.8                 # what a mix-out under 8 bars after a drop (or re-entry) costs
 # Hard / industrial techno is mixed fast: short plays, chops (cutting back and forth
 # between the two beat-matched tracks on the bar), cuts on the phrase, short swaps.
 HARD_WORDS = rulebook.HARD_WORDS        # the words live in the rulebook (whole words only)
@@ -81,7 +83,7 @@ PREF_WEIGHT = 0.6                  # at most this much fit score from what earli
 LEARNED_LENGTHS = (8, 16, 32, 64)  # bar sizes a learned overlap length snaps to
 VOCALS = ("any", "less", "more")      # read and kept, not acted on: no vocal analysis yet (event "unsupported")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop",
-              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue")
+              "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue", "breakdown_swap", "drop_in")
 
 PLANS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS dj_plans (
@@ -945,17 +947,22 @@ def mix_points(track, phase=None):
         if earlier:
             mix_out = earlier[-1]
     hard = bool(phase and phase.get("hard"))
-    earliest = max(play_from + (MIN_PLAY_HARD_SECONDS if hard else MIN_PLAY_SECONDS),
+    scale = rulebook.play_scale(track_style(track))
+    earliest = max(play_from + (MIN_PLAY_HARD_SECONDS if hard else MIN_PLAY_SECONDS) * scale,
                    float(track.get("intro_end") or play_from) + (MAIN_BARS_HARD if hard else MAIN_BARS) * bar)
     options = [p for p in phrases if earliest - 1e-6 <= p < mix_out - 1e-6] + [mix_out]
     if mix_out < earliest:
         return play_from, mix_out           # a short track plays to its outro
-    target = play_from + play_target(phase)
+    target = play_from + play_target(phase) * scale
+    rises = critic.sections(track)["rises"] if track.get("bar_energy") else []
 
     def score(p):
         s = -abs(p - target) / (16 * bar)           # one point per 16 bars away from the target
         if _breakdown_after(track, p):
             s += 1.0
+        k = rulebook.bar_index(track, p)
+        if any(0 < k - r < 8 for r in rises):
+            s -= JUST_DROPPED                        # a DJ never leaves a track a few bars after its drop
         if p == mix_out:
             s += 0.5                                  # its own outro is a natural way out too
         return s
@@ -1512,7 +1519,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                 # the best candidates are asked how the transition would really go: a
                 # pair that cannot be beat-matched loses against one that can
                 prev_phase = event["phases"][last_index]
-                checked = [(s - (0.0 if _pair_technique(pairs, seq[-1], t, prev_phase) in BEAT_MATCHED
+                checked = [(s - (0.0 if _pair_technique(pairs, seq[-1], t, prev_phase) in SMOOTH
                                  else UNMATCHED), t) for s, t in options[:PAIR_CHECK]]
                 options = sorted(checked, key=lambda o: o[0], reverse=True) + options[PAIR_CHECK:]
             for s, t in options[:EXPAND]:
@@ -1567,7 +1574,7 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
             switching = bool(wanted[k] and prev["playlist"] not in wanted[k]
                              and not _related_genre(prev, wanted[k]))
             score += mix_score(prev, t, learner, switching, seq[k - 2] if k >= 2 else None, bool(phase.get("hard")))
-            if _pair_technique(pairs, prev, t, phases[places[k - 1]]) not in BEAT_MATCHED:
+            if _pair_technique(pairs, prev, t, phases[places[k - 1]]) not in SMOOTH:
                 score -= UNMATCHED
         return score
 
@@ -1782,6 +1789,8 @@ def entry_points(track):
 LOOPS = ("loop_blend", "loop_bass")
 BEAT_MATCHED = ("blend", "bass_swap", "filter", "chop") + LOOPS
 NO_GRID = rulebook.NO_GRID   # cut, echo-out and the accents: no shared grid, the incoming at its own tempo
+# the breakdown moves need no shared grid but are phrase-exact: the beam search counts them as good as matched
+SMOOTH = BEAT_MATCHED + rulebook.BREAKDOWN_MOVES
 LOOP_BARS = (8, 4)          # loop lengths tried, longest first
 LOOP_GLIDE_BARS = 4         # the engine ends its tempo glide this many bars before the loop region
 LOOP_GROOVE = 0.6           # the loop region's mean bar energy (1.0 = the track's loud level) must reach this
@@ -1897,6 +1906,7 @@ def groove_entry_for(track, entry, size, in_bar):
 
 
 RULE_STEP = 0.15         # what each place down the rulebook's order costs in the ranking
+CRITIC_WEIGHT = 1.0      # the transition critic's score (critic.py) counts this much (0: rules only)
 LEARNER_WEIGHT = 0.6     # a learner technique score (-1..1) counts this much ...
 LEARNER_CLEAR = 0.2      # ... and only from this size on: weaker evidence leaves the rulebook's order alone
 
@@ -1975,12 +1985,14 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         tags=rulebook.tags_for(phase_energy, step, room_from(entries[0]), (intro_end - entries[0]) / in_bar,
                                gap, direct, from_club=not out_full, same_style=out_style == in_style))
     allowed = rulebook.moves(style, sit)
+    place = min(rulebook.BREAKDOWN_PLACE, len(allowed))
+    allowed[place:place] = rulebook.breakdown_moves(style, sit)
     # a grid that is only fairly regular gets medium-length blends, never the long ones
     cap = 64 if conf >= CONFIDENT else 16
 
     # never longer than the outro/intro leaves room for (cut and echo need almost none)
     def fit(bars, room):
-        return max([b for b in (8, 16, 32, 64) if b <= max(room, 8) and b <= min(bars, cap)] or [8])
+        return max([b for b in (4, 8, 16, 32, 64) if b <= max(room, 8) and b <= min(bars, cap)] or [8])
     # how long DJs overlap in this playlist and tempo band (scanned mixes), once there
     # is enough of it: it replaces the rule's length for the beat-matched blends,
     # kept inside the style's range (rulebook.clamp_length)
@@ -1991,14 +2003,55 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         size = rulebook.clamp_length(style, size)
         allowed = [(tech, size if tech in ("blend", "bass_swap", "loop_blend") else bars) for tech, bars in allowed]
 
-    def place_no_grid(tech, bars, into):
-        start = next((s for s in starts if (end - s) / bar >= bars - 0.01), starts[-1])
-        into.setdefault((tech, bars), (start, groove_entry(inc, entries), None))
+    def judge(tech, bars, start, entry):
+        swap = 0.25 if tech == "bass_swap" and _window_level(out, start, bars) < BASSLESS else 0.5
+        return critic.critique(out, inc, tech, bars, start, entry, swap, style)[0] * CRITIC_WEIGHT
 
-    # where each option can run: the latest start that leaves the grid room for the
-    # whole mix, the earliest entry; a beat-matched one only on regular beats
+    def place_no_grid(tech, bars, into):
+        # the latest start with room, unless the critic hears a better one (not a few bars after a drop)
+        entry = groove_entry(inc, entries)
+        options = [s for s in starts if (end - s) / bar >= bars - 0.01] or starts[-1:]
+        best = max(enumerate(options), key=lambda o: (judge(tech, bars, o[1], entry), -o[0]))[1]
+        into.setdefault((tech, bars), (best, entry, None))
+
+    # the incoming's drop: entries that land it on the mix end (drop on the one)
+    entry_options = list(entries)
+    if inc.get("bar_energy") and rulebook.play_rule(in_style) != "full":
+        k_in = rulebook.bar_index(inc, entries[0])
+        drop = critic.drop_bar(inc, k_in + 1, k_in + LATE_ENTRY_BARS + 8)
+        if drop is not None:
+            for size in (8, 16, 32):
+                t = rulebook.bar_time(inc, drop - size)
+                if drop - size >= k_in and t >= entries[0] - 1e-6 and all(abs(t - e) > 0.05 for e in entry_options):
+                    entry_options.append(t)
+
+    # where each option can run: every start that leaves the grid room for the whole
+    # mix, every entry, a beat-matched one only on regular beats; the first such
+    # placement is the rule's, the critic may prefer another one
     placed = {}
+    regular_out, regular_in = {}, {}
+
+    def out_ok(s, size):
+        if (s, size) not in regular_out:
+            regular_out[(s, size)] = grid_regular(out, s - LEAD_BARS * bar, s + size * bar)
+        return regular_out[(s, size)]
+
+    def in_ok(e, size):
+        if (e, size) not in regular_in:
+            regular_in[(e, size)] = grid_regular(inc, e, e + (size + LEAD_BARS) * in_bar)
+        return regular_in[(e, size)]
+    spots = None
     for tech, bars in allowed:
+        if tech in critic.BREAKDOWN_MOVES:
+            if spots is None:
+                in_end = mix_points(inc)[1] - 2 * MIN_MIX_SECONDS
+                hi = min(float(out.get("mix_out") or end), end, mix_out + EARLY_BARS * bar)
+                spots = critic.breakdown_spots(out, inc, starts[-1], hi, entries[0], in_end)
+            if tech in spots:
+                spot = spots[tech]
+                size = spot[2] if len(spot) > 2 else bars
+                placed.setdefault((tech, size), (spot[0], spot[1], None))
+            continue
         if tech not in BEAT_MATCHED:
             place_no_grid(tech, bars, placed)
             continue
@@ -2016,15 +2069,22 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                     placed.setdefault((tech, size), (found[0], entry, found[1]))
                     break
             continue
-        for entry in entries:
+        candidates = []
+        for entry in entry_options:
             size = fit(bars, room_from(entry))
             entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar)
+            if not in_ok(entry, size):
+                continue
             fitting = [s for s in starts if (end - s) / bar >= size - 0.01] or starts[-1:]
-            start = next((s for s in fitting if grid_regular(out, s - LEAD_BARS * bar, s + size * bar)), None)
-            if start is not None and grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
-                placed.setdefault((tech, size), (start, entry, None))
-                break
-    matched = any(tech in BEAT_MATCHED for tech, _ in placed)
+            for s in fitting:
+                if out_ok(s, size):
+                    candidates.append((size, s, entry))
+        if candidates:
+            ranked_places = sorted(enumerate(candidates),
+                                   key=lambda c: (-judge(tech, c[1][0], c[1][1], c[1][2]), c[0]))
+            size, s, entry = ranked_places[0][1]
+            placed.setdefault((tech, size), (s, entry, None))
+    matched = any(tech in BEAT_MATCHED or tech in critic.BREAKDOWN_MOVES for tech, _ in placed)
     if not matched:
         # no beat-matched move fits (tempo, key, confidence or irregular beats in a
         # window): the style's no-grid moves, in its order, before any it lists anyway
@@ -2039,6 +2099,11 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             fallback.setdefault(k, v)
         placed = fallback
     allowed = list(placed)
+    # a DJ who has a breakdown to work with uses it often, not every time: then the
+    # breakdown moves lead (the critic still has its say)
+    breaks = [k for k in allowed if k[0] in critic.BREAKDOWN_MOVES]
+    if breaks and rng.random() < rulebook.BREAKDOWN_LEAD:
+        allowed = breaks + [k for k in allowed if k not in breaks]
     # loop_blend leads when the outgoing drops into a breakdown at the mix start (a blend
     # over a breakdown is weak, over the groove loop strong); loop_bass comes right after
     # the leader when the incoming has an intro of LOOP_BASS_INTRO_BARS to lay the bass loop under
@@ -2076,7 +2141,13 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
                "key_ok": key_ok, "phase": phase or "?", "style": style,
                "energy_step": round(step, 2)}
-    ranked = sorted(allowed, key=lambda tb: -allowed.index(tb) * RULE_STEP
+    # the critic's verdict on each placed move joins the rulebook's order and the learner
+    verdicts = {}
+    for tb in allowed:
+        s0, e0 = placed[tb][0], placed[tb][1]
+        swap = 0.25 if tb in bassless else 0.5
+        verdicts[tb] = critic.critique(out, inc, tb[0], tb[1], s0, e0, swap, style)
+    ranked = sorted(allowed, key=lambda tb: -allowed.index(tb) * RULE_STEP + CRITIC_WEIGHT * verdicts[tb][0]
                     + learner_bonus(_call(learner, "technique_score", tb[0], context)), reverse=True)
     technique, bars = ranked[0]
     explore = False
@@ -2094,6 +2165,13 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
               "play_from": round(float(entry), 3)}
     if loop_bars:
         result["loop_bars"] = int(loop_bars)
+    score, notes = verdicts[(technique, bars)]
+    if notes or score:
+        result["critic"] = {"score": score, "notes": notes[:6]}
+    if technique in BEAT_MATCHED and inc.get("bar_energy"):
+        k_in = rulebook.bar_index(inc, entry)
+        if critic.level(inc, k_in) < critic.QUIET and critic.drop_bar(inc, k_in + 1, k_in + bars) == k_in + int(bars):
+            result["shape"] = "intro_layer"     # the outgoing's groove carries the beatless intro to its drop
     fx = rulebook.fx_for(technique)
     if (technique, bars) in bassless:
         fx = {"swap_at": 0.25}              # bring the incoming low in after a quarter, not halfway
