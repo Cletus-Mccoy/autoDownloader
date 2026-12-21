@@ -42,6 +42,14 @@ SCRATCH_PATTERNS = scratch.PATTERN_NAMES      # HOOK(B7): the mirror of DJTricks
 CHOP_PATTERNS = ("stutter", "stutter_word", "wordloop", "chop332", "call", "pulse", "roll16")
 BIG = ("loop_roll", "acapella")      # big moments: at most one per BIG_GAP seconds
 BIG_GAP = 150.0                      # research: one big trick per 2-3 minutes
+# Showpieces spaced in set seconds against the perform ledger (what every step placed, a cue
+# juggle from moves.py too), not per placement run: a juggle 0-2 an hour (research 4.3), a
+# backspin out of a cut every few transitions at most (scratch.BACKSPIN_MIN_GAP x ~3 min).
+JUGGLE_MIN_S = 1800.0
+BACKSPIN_MIN_S = 720.0
+SPACED = {"juggle": JUGGLE_MIN_S, "backspin_in": BACKSPIN_MIN_S}
+# Scratches an hour at most where research allows only a few (research 6 table: pop / party 0-2).
+SCRATCH_PER_HOUR_MAX = {"pop": 2}
 ROUTINE_BEATS = 8                    # a scratch this long counts as big too
 KEY_OK = ("ok", "near")              # a vocal over another track: same key or a Camelot neighbour
 MAX_HOOK_GAP = 6.0                   # % tempo an acapella may be stretched (key lock)
@@ -207,7 +215,11 @@ STYLE_TRICKS = {
         Rule("loop_roll", 0.15, techniques=("cut", "bass_swap"), unless=("calm",), beats=8),
         Rule("scratch", 0.06, techniques=("cut", "echo_throw"), patterns=(("chirp", 1), ("baby", 1)), beats=2),
     ),
+    # Pop / party / open format: 0-2 scratches an hour (research 6 table), short and simple,
+    # never in the calm part (SCRATCH_PER_HOUR_MAX caps them in set time).
     "pop": (
+        Rule("scratch", 0.05, techniques=("cut", "echo_throw"), patterns=(("forward", 2), ("chirp", 1)),
+             unless=("calm",), level=0.7, beats=2),
         Rule("vocal_chop", 0.15, techniques=("cut", "bass_swap", "blend"), patterns=(("stutter", 1),), beats=2),
         Rule("acapella", 0.05, beats=32),
     ),
@@ -657,6 +669,20 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
     peak_drop = -1.0                           # the set's biggest drop so far (a rewind must be earned)
     last_fam, last_big, last_any = None, -1e9, -1e9
     counts = {"in_track": 0, "transition": 0}
+    ledger = getattr(busy, "__self__", None)     # perform's Ledger behind busy (busy_for_tricks), if any
+    shown = {n: [] for n in SPACED}              # set seconds of showpieces this run placed
+    scratch_at = []                              # set seconds of every scratch moment (hourly caps)
+
+    def spaced_out(name, t):
+        """True when a juggle or backspin at set second t comes too soon after another one
+        (this run's, or one on the ledger such as a cue juggle from moves.py)."""
+        gap = SPACED.get(name)
+        if gap is None:
+            return False
+        near = [x for x in shown[name] if abs(t - x) < gap]
+        if ledger is not None:
+            near += [sp for sp in ledger.spans if sp.kind == name and abs(t - sp.t0) < gap]
+        return bool(near)
     for i, entry in enumerate(tracks):
         if i >= len(sequence):
             break
@@ -706,7 +732,13 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
                         continue
                     if busy and busy(when, set_time + a["land"] - play_from, f"t{i}"):
                         continue
+                    if spaced_out(a["name"], when):
+                        continue                          # a juggle 0-2 an hour, across the whole set
                     entry["tricks"].append(a)
+                    if a["name"] in shown:
+                        shown[a["name"]].append(when)
+                    if family(a["name"]) == "scratch":
+                        scratch_at.append(when)
                     entry.setdefault("reasons", []).append(a["why"])
                     credit[a.get("slot", a["name"])] -= 1.0      # HOOK(B7): a juggle spends its scratch_fill slot
                     counts["in_track"] += 1
@@ -724,7 +756,9 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
             continue
         clock = set_time + mix_out - play_from + jump_shift(entry)
         placed = _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam,
-                                   last_big, clock, last_any, skip)
+                                   last_big, clock, last_any, skip, scratch_at)
+        if placed and spaced_out(placed["name"], clock):
+            placed = None
         if placed and busy:
             beat_s = _beat(track)
             t0 = clock + float(placed.get("at_beat") or 0.0) * beat_s
@@ -747,6 +781,10 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
             if placed.get("why"):
                 entry.setdefault("reasons", []).append(placed["why"])
             since[placed["name"]] = 0
+            if placed["name"] in shown:
+                shown[placed["name"]].append(clock)
+            if family(placed["name"]) == "scratch":
+                scratch_at.append(clock)
             counts["transition"] += 1
             last_fam, last_any = family(placed["name"]), clock
             if placed["name"] in BIG or placed.get("beats", 0) >= ROUTINE_BEATS:
@@ -757,7 +795,7 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
 
 
 def _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam, last_big, clock, last_any,
-                      skip=frozenset()):
+                      skip=frozenset(), scratch_at=()):
     """The trick for the transition tracks[i] -> tracks[i + 1], or None."""
     entry, transition = tracks[i], tracks[i]["transition"]
     out, inc = dict(sequence[i]), dict(sequence[i + 1])
@@ -781,6 +819,9 @@ def _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, sin
             continue                             # never the same trick twice in a row
         if rule.trick in BIG and clock - last_big < BIG_GAP:
             continue
+        cap = SCRATCH_PER_HOUR_MAX.get(style)
+        if rule.trick == "scratch" and cap is not None and sum(1 for x in scratch_at if clock - x < 3600.0) >= cap:
+            continue                             # pop / party: 0-2 scratches an hour
         due = rule.every and since[rule.trick] >= rule.every - 1 + (1 if calm else 0)
         if not due and rng.random() >= rule.share * scale:
             continue

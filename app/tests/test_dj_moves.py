@@ -463,3 +463,60 @@ def test_hook_key_reads_camelot_not_the_key_name():
     assert tricks._key_of({"key": "8A"}, track) == "8A"
     assert tricks._key_of({"key": "G major"}, track) == "3A"
     assert tricks._key_of(None, track) == "3A"
+
+
+def test_pop_party_scratches_0_to_2_an_hour():
+    """Research 6 table: pop / party sets get 0-2 scratches an hour, short and simple."""
+    from tests.test_dj_scratch import _place as s_place, _plan as s_plan, _seq as s_seq
+    total, hours = 0, 0.0
+    for seed in range(30):
+        seq = s_seq(30, "Pop Hits", bpm=124.0, energy=0.8)
+        plan = s_plan(seq, spacing=150.0, play_from=20.0, mix_out=170.0)
+        s_place(seq, plan, 0.85, seed=seed, in_track=False)
+        at = []
+        for p in plan[:-1]:
+            tr = p["transition"] or {}
+            mix = p["set_time"] + p["mix_out"] - p["play_from"]
+            n = sum(1 for t in tr.get("tricks") or [] if tricks.family(t["name"]) == "scratch")
+            n += 1 if tr.get("technique") == "scratch_in" and (tr.get("fx") or {}).get("scratch_beats") else 0
+            at += [mix] * n
+        for t in at:
+            assert sum(1 for x in at if t - 3600.0 < x <= t) <= tricks.SCRATCH_PER_HOUR_MAX["pop"], (seed, at)
+        total += len(at)
+        hours += plan[-1]["set_time"] / 3600.0
+    print(f"pop scratches {total} in {hours:.1f} h ({total / hours:.2f} an hour)")
+    assert 0 < total / hours <= 2.0
+
+
+def test_juggle_and_backspin_spaced_on_the_ledger():
+    """A beat juggle never lands within JUGGLE_MIN_S of a juggle already on the perform
+    ledger (a cue juggle from moves.py), and backspins keep BACKSPIN_MIN_S in set time."""
+    from tests.test_dj_scratch import _event, _plan as s_plan, _seq as s_seq, _track as s_track
+    from scripts.dj import planner
+    found = 0
+    for seed in range(20):
+        seq = [s_track(i + 1) for i in range(16)]
+        bar = seq[0]["bar_seconds"]
+        free = s_plan(seq, spacing=100 * bar, play_from=4 * bar, mix_out=104 * bar)
+        tricks.place_tricks(_event(0.85), seq, free, random.Random(f"tricks-{seed}"), {}, {}, phase_at=planner.phase_at)
+        js = [p["set_time"] + a["at"] - p["play_from"] for p in free for a in p.get("tricks") or [] if a["name"] == "juggle"]
+        assert all(b - a >= tricks.JUGGLE_MIN_S for a, b in zip(js, js[1:])), js
+        found += len(js)
+        # the same set with a cue juggle on the ledger at each of those moments: none placed near them
+        led = perform.Ledger()
+        for t in js:
+            led.add(t, t + 2 * bar, "t0", "juggle", "jump", big=True)
+        held = s_plan(seq, spacing=100 * bar, play_from=4 * bar, mix_out=104 * bar)
+        tricks.place_tricks(_event(0.85), seq, held, random.Random(f"tricks-{seed}"), {}, {}, phase_at=planner.phase_at,
+                            busy=led.busy_for_tricks)
+        js2 = [p["set_time"] + a["at"] - p["play_from"] for p in held for a in p.get("tricks") or [] if a["name"] == "juggle"]
+        assert all(abs(a - b) >= tricks.JUGGLE_MIN_S for a in js2 for b in js), (js, js2)
+    assert found, "no juggle placed to test the spacing with"
+    for seed in range(30):
+        seq = s_seq(16, "Hiphop RnB Rap", energy=0.8)
+        plan = s_plan(seq)
+        tricks.place_tricks(_event(0.85), seq, plan, random.Random(f"tricks-{seed}"), {}, {}, phase_at=planner.phase_at,
+                            in_track=False)
+        bs = [p["set_time"] + p["mix_out"] - p["play_from"] for p in plan[:-1]
+              for t in (p["transition"] or {}).get("tricks", []) if t["name"] == "backspin_in"]
+        assert all(b - a >= tricks.BACKSPIN_MIN_S for a, b in zip(bs, bs[1:])), bs
