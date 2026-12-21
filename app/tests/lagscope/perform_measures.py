@@ -31,7 +31,7 @@ TRICK_FAMILY = {"scratch": "scratch", "scratch_fill": "scratch", "scratch_in": "
                 "backspin_in": "stop", "echo_throw": "echo", "ping_pong": "echo", "echo_out": "echo",
                 "vocal_chop": "vocal", "word_cut": "vocal", "acapella": "vocal", "loop_roll": "roll", "pitch_roll": "roll",
                 "bass_kill": "kill", "eq_kill": "kill", "noise_riser": "riser", "ramp_delay": "riser"}
-MAKEUP = 0.9 * 10 ** (4 / 20)        # engine.volume 0.9 and makeup +4 dB before the compressor
+MAKEUP = 0.9 * 10 ** (7.3 / 20)      # engine.volume 0.9 and the trim into the master limiter (LIMITER_TRIM_DB)
 
 
 def _stat(v, scale=1000.0):

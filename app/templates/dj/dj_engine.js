@@ -140,6 +140,81 @@ registerProcessor('dj-fx', DJFx);`;
 /** Records a deck's raw sound into a ring buffer, sample frames numbered on the
  * AudioContext clock (frame = ctx time x sample rate). AudioWorklet where the
  * browser has it, else a ScriptProcessor. */
+/** The master limiter (AudioWorklet): what keeps the mix under -1 dBFS
+ * without a compressor's pumping and splatter. It looks LIMITER.lookahead
+ * ahead: the gain it needs for each peak (the sample and three points
+ * between samples, 4x: inter-sample peaks count too) is the smallest over
+ * the coming lookahead, held, then averaged over the lookahead, so it
+ * ramps down smoothly and is there in full when the peak passes. It comes
+ * back up after a hold, faster after a single hit, slower while it keeps
+ * working (program dependent). Stereo linked. The sound is delayed by the
+ * lookahead plus 8 samples (the interpolation), the same for everything:
+ * no timing between the decks moves. */
+const LIMITER = { lookahead: 0.003, hold: 0.015, releaseFast: 0.1, releaseSlow: 0.6, ceilingDb: -1 };
+const LIMITER_TRIM_DB = 7.3;   // the level into the limiter: the compressor's +4 dB plus its own makeup (it barely compressed), same integrated loudness (+-0.2 LU on four real mixes)
+const LIMITER_JS = `class DJLimiter extends AudioWorkletProcessor {
+  constructor(o) {
+    super();
+    const p = (o && o.processorOptions) || {};
+    this.L = Math.max(8, Math.round((p.lookahead || 0.003) * sampleRate));
+    this.H = Math.round((p.hold != null ? p.hold : 0.015) * sampleRate);
+    this.ceil = Math.pow(10, (p.ceilingDb != null ? p.ceilingDb : -1) / 20);
+    this.relFast = p.releaseFast || 0.1; this.relSlow = p.releaseSlow || 0.6;
+    this.T = 8;
+    const N = 4096; this.M = N - 1;
+    this.xl = new Float32Array(N); this.xr = new Float32Array(N);
+    this.rb = new Float64Array(N).fill(1);                 // the released gain, for the average over the lookahead
+    this.dqI = new Float64Array(N); this.dqV = new Float32Array(N); this.dh = 0; this.dt = 0;   // queue of the smallest requirement
+    this.n = 0; this.r = 1; this.sum = this.L; this.hold = 0; this.grAvg = 0; this.prevTp = 0;
+    this.k = [];                                            // 4x interpolation, 16 taps per point (Hann-windowed sinc)
+    for (let q = 1; q < 4; q++) {
+      const h = new Float32Array(16); let s = 0;
+      for (let j = 0; j < 16; j++) { const u = q / 4 - (j - 7), w = 0.5 * (1 + Math.cos(Math.PI * u / 8.5)); h[j] = Math.sin(Math.PI * u) / (Math.PI * u) * w; s += h[j]; }
+      for (let j = 0; j < 16; j++) h[j] /= s;
+      this.k.push(h);
+    }
+    this.hist = new Uint32Array(241); this.blocks = 0; this.minG = 1;
+    this.port.onmessage = e => { if (e.data === 'stats') this.port.postMessage({ hist: Array.from(this.hist), blocks: this.blocks, minG: this.minG, latency: this.L + this.T }); };
+  }
+  process(inputs, outputs) {
+    const inp = inputs[0], out = outputs[0], n = out[0].length;
+    const il = inp && inp.length ? inp[0] : null, ir = inp && inp.length > 1 ? inp[1] : il;
+    const ol = out[0], or = out.length > 1 ? out[1] : null;
+    const M = this.M, L = this.L, T = this.T, ceil = this.ceil, xl = this.xl, xr = this.xr, rb = this.rb, qI = this.dqI, qV = this.dqV;
+    const k1 = this.k[0], k2 = this.k[1], k3 = this.k[2];
+    const tRel = this.relFast + (this.relSlow - this.relFast) * Math.min(1, Math.max(0, this.grAvg / 4));
+    const a = 1 - Math.exp(-1 / (tRel * sampleRate));
+    let grBlock = 0;
+    for (let i = 0; i < n; i++) {
+      const w = this.n++, m = w - T;
+      xl[w & M] = il ? il[i] : 0; xr[w & M] = ir ? ir[i] : 0;
+      // the peak at m: the sample and the three points between it and the next
+      let y1l = 0, y2l = 0, y3l = 0, y1r = 0, y2r = 0, y3r = 0;
+      for (let j = 0; j < 16; j++) { const q = (m - 7 + j) & M, vl = xl[q], vr = xr[q]; y1l += k1[j] * vl; y2l += k2[j] * vl; y3l += k3[j] * vl; y1r += k1[j] * vr; y2r += k2[j] * vr; y3r += k3[j] * vr; }
+      const tp = Math.max(Math.abs(y1l), Math.abs(y2l), Math.abs(y3l), Math.abs(y1r), Math.abs(y2r), Math.abs(y3r));
+      const pk = Math.max(Math.abs(xl[m & M]), Math.abs(xr[m & M]), tp, this.prevTp);
+      this.prevTp = tp;
+      const req = pk > ceil ? ceil / pk : 1;
+      while (this.dt > this.dh && qV[(this.dt - 1) & M] >= req) this.dt--;
+      qI[this.dt & M] = m; qV[this.dt & M] = req; this.dt++;
+      while (qI[this.dh & M] < m - L) this.dh++;
+      const mn = qV[this.dh & M];
+      if (mn < this.r) { this.r = mn; this.hold = this.H; }
+      else if (this.hold > 0) this.hold--;
+      else this.r += (mn - this.r) * a;
+      this.sum += this.r - rb[(m - L) & M]; rb[m & M] = this.r;
+      if ((w & 65535) === 0) { let s = 0; for (let j = 0; j < L; j++) s += rb[(m - j) & M]; this.sum = s; }
+      const g = Math.min(1, this.sum / L), o = (m - L) & M;
+      ol[i] = xl[o] * g; if (or) or[i] = xr[o] * g;
+      if ((i & 15) === 0) { const gr = g < 1 ? -20 * Math.log10(g) : 0; this.hist[Math.min(240, Math.round(gr * 10))]++; grBlock += gr; if (g < this.minG) this.minG = g; }
+    }
+    this.blocks++;
+    this.grAvg += (grBlock / Math.ceil(n / 16) - this.grAvg) * (1 - Math.exp(-n / sampleRate));
+    return true;
+  }
+}
+registerProcessor('dj-limiter', DJLimiter);`;
+
 const RECORDER_JS = `class DJRecorder extends AudioWorkletProcessor {
   constructor(){ super(); this.n = 0; this.l = new Float32Array(2048); this.r = new Float32Array(2048); }
   process(inputs){
@@ -1158,15 +1233,20 @@ class DJEngine {
         if (!this.ctx) {
             const ctx = this.ctx = new (root.AudioContext || root.webkitAudioContext)({ latencyHint: 'playback' });
             this.volume = ctx.createGain(); this.volume.gain.value = 0.9;
-            this.makeup = ctx.createGain(); this.makeup.gain.value = C.dbToGain(4);   // replay gain pulls tracks down; win it back before the compressor
-            const comp = ctx.createDynamicsCompressor();
+            // replay gain pulls tracks down; win it back before the master's dynamics: the
+            // limiter (startLimiter, LIMITER_TRIM_DB) once its worklet is in, the old compressor
+            // (+4 dB into it) until then and where there is no AudioWorklet
+            this.makeup = ctx.createGain(); this.makeup.gain.value = C.dbToGain(4);
+            const comp = this.comp = ctx.createDynamicsCompressor();
             comp.threshold.value = -10; comp.knee.value = 6; comp.ratio.value = 4; comp.attack.value = 0.003; comp.release.value = 0.25;
-            this.volume.connect(this.makeup).connect(comp).connect(ctx.destination);
+            this.masterOut = ctx.createGain(); this.masterOut.connect(ctx.destination);
+            this.volume.connect(this.makeup).connect(comp).connect(this.masterOut);
             // The visualizer listens here: a side branch off the master, read only.
             // It changes nothing in what you hear and nothing in the mixing clock.
             this.analyser = ctx.createAnalyser();
             this.analyser.fftSize = 2048; this.analyser.smoothingTimeConstant = 0.72;
-            comp.connect(this.analyser);
+            this.masterOut.connect(this.analyser);
+            this.masterReady = this.startLimiter();
             const keyLock = this.hooks.keyLock !== false;
             // decks: 'stretch' (default where dj_stretch.js is loaded), 'buffer', or 'media'
             Deck.kind = this.hooks.decks || (root.DJStretch ? 'stretch' : 'buffer');
@@ -1197,6 +1277,24 @@ class DJEngine {
             this.plug('unlock');   // STEP0
         }
         if (this.ctx.state !== 'running') this.ctx.resume();
+    }
+
+    /** Swap the compressor for the limiter (LIMITER) once its worklet is loaded:
+     * before any track plays (start() waits for it). Stays on the compressor
+     * where there is no AudioWorklet or the module fails. */
+    startLimiter() {
+        const ctx = this.ctx;
+        if (this.hooks.master === 'compressor' || !ctx.audioWorklet || typeof AudioWorkletNode === 'undefined') return Promise.resolve(false);
+        const url = URL.createObjectURL(new Blob([LIMITER_JS], { type: 'text/javascript' }));
+        return ctx.audioWorklet.addModule(url).then(() => {
+            URL.revokeObjectURL(url);
+            const node = new AudioWorkletNode(ctx, 'dj-limiter', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: LIMITER });
+            this.makeup.disconnect();
+            this.makeup.gain.value = C.dbToGain(LIMITER_TRIM_DB);
+            this.makeup.connect(node).connect(this.masterOut);
+            this.limiter = node;
+            return true;
+        }).catch(() => { URL.revokeObjectURL(url); return false; });
     }
 
     /** A ring recorder on each deck's raw sound, for loops. Best effort: without
@@ -1275,6 +1373,7 @@ class DJEngine {
     /** Start a new set from a plan response. */
     async start(plan) {
         this.unlock();
+        if (this.masterReady) await this.masterReady;      // the limiter in place before the first sound
         this.stop(true);
         this.plan = plan; this.planId = plan.plan_id;
         this.queue = (plan.tracks || []).slice(); this.idx = 0; this.played = [];
@@ -2823,6 +2922,7 @@ class DJEngine {
 DJEngine.kickOffset = kickOffset;       // for tests
 DJEngine.kickOffsetOf = kickOffsetOf;
 DJEngine.kickBlocks = kickBlocks;
+DJEngine.LIMITER = LIMITER; DJEngine.LIMITER_JS = LIMITER_JS; DJEngine.LIMITER_TRIM_DB = LIMITER_TRIM_DB;
 // STEP0: plugins (DJEngine.use) and the classes the perform modules build on
 DJEngine.plugins = [];
 DJEngine.use = p => { if (p && DJEngine.plugins.indexOf(p) < 0) DJEngine.plugins.push(p); return p; };
