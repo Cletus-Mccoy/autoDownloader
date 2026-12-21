@@ -294,7 +294,7 @@ async function offlineTests() {
         const res = F.ROOMS.map(r => { const [l] = F.reverbIR(SR, r, 2.5); return [r, rt(l, SR)]; });
         log(`reverb rooms at decay 2.5 s: ${res.map(([r, t]) => `${r} ${t.toFixed(2)} s`).join(', ')}`);
         ok(res.every(([, t]) => t > 2.0 && t < 3.0), 'fx_reverb_rooms_decay');
-        const e = await unitRun(T0 + 7 * BS + 0.5, 'beat', ctx => kicks(ctx, 0.05, 0.5), [[{ type: 'reverb', beats: 2, tail_beats: 4, params: { room: 'hall', decay: 3, wet: 0.6 } }, T0]], { before: (ctx, unit) => { unit.dry.gain.value = 0; } });
+        const e = await unitRun(T0 + 7 * BS + 0.5, 'beat', ctx => kicks(ctx, 0.05, 0.5), [[{ type: 'reverb', beats: 2, tail_beats: 4, params: { room: 'hall', decay: 3, wet: 0.6 } }, T0]], { before: (ctx, unit) => { unit.dry.disconnect(); } });
         const x = e.ch(0), te = T0 + 6 * BS, dryEnd = 0, before = rmsIn(x, te - 1.5 * BS, te - 1.2 * BS), after = peakIn(x, te + 0.0005, te + 0.4);
         log(`reverb tail: ${db(before).toFixed(1)} dB 1.5 beats before tailEnd, ${db(after).toFixed(1)} dB after`);
         ok(before > 1e-4 && after < 1e-3, 'fx_reverb_tail_end');
@@ -305,7 +305,7 @@ async function offlineTests() {
         const burst = ctx => { const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = 440; g.gain.value = 0; g.gain.setValueAtTime(0.4, T0 + 0.05); g.gain.setValueAtTime(0, T0 + 0.35); o.connect(g); g.start = t => o.start(t); return g; };
         const oct = [];
         for (const shimmer of [0, 0.5]) {
-            const e = await unitRun(T0 + 6 * BS, 'beat', burst, [[{ type: 'reverb', beats: 2, tail_beats: 4, params: { room: 'hall', decay: 3, wet: 1, shimmer } }, T0]], { before: (ctx, unit) => { unit.dry.gain.value = 0; } });
+            const e = await unitRun(T0 + 6 * BS, 'beat', burst, [[{ type: 'reverb', beats: 2, tail_beats: 4, params: { room: 'hall', decay: 3, wet: 1, shimmer } }, T0]], { before: (ctx, unit) => { unit.dry.disconnect(); } });
             const x = e.ch(0);
             oct.push(goertzel(x, 880, T0 + 1.0, T0 + 2.0) / goertzel(x, 440, T0 + 1.0, T0 + 2.0));
         }
@@ -387,7 +387,9 @@ async function offlineTests() {
             return { units: [flU, gU] };
         });
         const fl = e.ch(0), g = e.ch(1);
-        let dev = 0; for (let i = Math.round(T0 * SR); i < Math.round((T0 + 8 * BS) * SR); i++) dev = Math.max(dev, Math.abs(fl[i] - 0.5));
+        // between the ramps (first and last beat) the DC sits at dry + copy (both 0.5 DC, coherent)
+        const dcAt = 0.5 * (F.makeupDry(0.4, 1) + 0.4);
+        let dev = 0; for (let i = Math.round((probe.truth(1) + 0.01) * SR); i < Math.round((probe.truth(7) - 0.01) * SR); i++) dev = Math.max(dev, Math.abs(fl[i] - dcAt));
         // the gate's closes on the real (stepping) grid: beat k + 0.25
         const errs = [];
         for (let k = 1; k < 7; k++) {
@@ -400,6 +402,24 @@ async function offlineTests() {
         ok(dev < 2e-3, 'fx_reaim_smooth (no jump when points are put again)');
         ok(Math.max(...errs) <= 0.001, 'fx_reaim_on_the_moving_grid');
     }
+    // equal loudness: a flanger or a reverb keeps the level a listener hears (per beat, broadband noise),
+    // entering and leaving over a beat instead of stepping
+    for (const [type, beats, tail, params] of [['flanger', 16, 0, {}], ['phaser', 16, 0, {}], ['reverb', 8, 4, {}]]) {
+        const noise = ctx => {
+            const b = ctx.createBuffer(2, ctx.length, SR);
+            for (let c = 0; c < 2; c++) { const d = b.getChannelData(c); let st = 777 + c; for (let i = 0; i < d.length; i++) { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; d[i] = 0.2 * (st / 2147483648 - 1); } }
+            const s = ctx.createBufferSource(); s.buffer = b; return s;
+        };
+        const e = await unitRun(T0 + (beats + tail + 3) * BS, 'beat', noise, [[{ type, beats, tail_beats: tail, params }, T0]]);
+        const x = e.ch(0), lv = [];
+        for (let k = -2; k < beats + tail + 2; k++) lv.push(db(rmsIn(x, T0 + k * BS, T0 + (k + 1) * BS)));
+        const ref = (lv[0] + lv[1]) / 2, rel = lv.map(v => v - ref), steps = rel.slice(1).map((v, i) => v - rel[i]);
+        const inMove = rel.slice(3, 2 + beats - 1);
+        const stepMax = Math.max(...steps.map(Math.abs)), levMax = Math.max(...inMove.map(Math.abs));
+        log(`${type} loudness per beat vs dry (dB, from beat -2): ${rel.map(v => v.toFixed(1)).join(' ')}; worst step ${stepMax.toFixed(2)} dB, worst level ${levMax.toFixed(2)} dB`);
+        ok(stepMax <= 1.0, `fx_${type}_no_loudness_step (${stepMax.toFixed(2)} dB)`);
+        ok(levMax <= 1.0, `fx_${type}_equal_loudness (${levMax.toFixed(2)} dB)`);
+    }
     // the rack in a made-up engine: bypass bit-identical, master unit, channel limit, busy unit, cleanup
     const fakeEngine = (ctx, names) => {
         const masterIn = ctx.createGain(), volume = ctx.createGain();
@@ -408,18 +428,30 @@ async function offlineTests() {
         return { ctx, decks, masterIn, volume };
     };
     {
-        const run = async withRack => render(3, async ctx => {
+        // none: no rack; idle: the rack and no move (it must make no node at all); spliced: every unit made
+        // and spliced in while the music plays (at 1.2 s), still no move: bit for bit the plain chain
+        const made = { n: 0 };
+        const run = async mode => render(3, async ctx => {
             const eng = fakeEngine(ctx, ['A', 'B']);
             const a = kicks(ctx, 0.1, 0.6), b = kicks(ctx, 0.2, 0.4);
             a.connect(eng.decks[0].fxPre); b.connect(eng.decks[1].fxPre);
             eng.decks[1].fader.gain.value = 0.7;
             a.start(0); b.start(0);
-            return withRack ? { rack: new F.FxRack(eng) } : {};
+            if (mode === 'none') return {};
+            for (const k of Object.getOwnPropertyNames(BaseAudioContext.prototype).filter(k => k.startsWith('create'))) {
+                const f = ctx[k].bind(ctx); ctx[k] = (...args) => { made.n++; return f(...args); };
+            }
+            made.n = 0;
+            const rack = new F.FxRack(eng);
+            const events = mode === 'spliced' ? [[1.2, () => { for (const d of eng.decks) { rack.unitFor(d, 'color'); rack.unitFor(d, 'beat'); } rack.unitFor('master'); }]] : [];
+            return { rack, events };
         });
-        const x0 = await run(false), x1 = await run(true);
-        let maxd = 0;
-        for (let c = 0; c < 2; c++) { const p = x0.ch(c), q = x1.ch(c); for (let i = 0; i < p.length; i++) maxd = Math.max(maxd, Math.abs(p[i] - q[i])); }
-        log(`bypass: max difference with the idle rack spliced in ${maxd.toExponential(2)}`);
+        const x0 = await run('none'), x1 = await run('idle'), idleNodes = made.n, x2 = await run('spliced'), splicedNodes = made.n;
+        const diff = (p0, p1) => { let m = 0; for (let c = 0; c < 2; c++) { const p = p0.ch(c), q = p1.ch(c); for (let i = 0; i < p.length; i++) m = Math.max(m, Math.abs(p[i] - q[i])); } return m; };
+        const maxd = Math.max(diff(x0, x1), diff(x0, x2));
+        log(`bypass: idle rack made ${idleNodes} nodes, difference ${diff(x0, x1).toExponential(2)}; all 5 units spliced in live (${splicedNodes} nodes), difference ${diff(x0, x2).toExponential(2)}`);
+        ok(idleNodes === 0, `fx_idle_rack_no_nodes (${idleNodes})`);
+        ok(splicedNodes === 15 && x2.rack.allUnits().length === 5, `fx_lazy_units_spliced (${splicedNodes} nodes)`);
         ok(maxd <= 1e-6, `fx_bypass_identical (${maxd.toExponential(2)})`);
     }
     {
@@ -564,7 +596,9 @@ async function engineRun(withRack) {
     });
     engine.unlock();
     const ctx = engine.ctx, [dA, dB] = engine.decks;
-    ok(!withRack || (engine.rack && engine.rack.units.A && engine.rack.master), `${tag}: the rack is built on unlock`);
+    ok(!withRack || (engine.rack && !engine.rack.allUnits().length), `${tag}: the rack is on after unlock, no unit made yet`);
+    // the recorder taps after the beat units: make them now (the echo and the gate would make them on arm)
+    if (withRack) { engine.rack.unitFor(dA, 'beat'); engine.rack.unitFor(dB, 'beat'); }
     // record: A trim, B trim, A after its beat unit, B after its beat unit
     // an AudioWorklet recorder: every block stamped with its context frame (a ScriptProcessor's times jitter by a render quantum)
     const merger = ctx.createChannelMerger(4), sink = ctx.createGain();
