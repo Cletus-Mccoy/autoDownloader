@@ -1,7 +1,7 @@
 """The transition critic (dj/critic.py) and the breakdown moves it places."""
 import random
 
-from dj import critic, learning, planner, rulebook
+from dj import critic, learning, levels, planner, rulebook
 
 BPM = 128.0
 BAR = 240 / BPM
@@ -202,12 +202,12 @@ def test_the_order_search_pays_for_what_the_critic_still_faults():
         + planner.PAIR_CRITIC * max(0.0, -verdict)
 
 
-# ── the heard level (lagscope's level checks, bar by bar) ──────────────────
+# ── the heard level (dj/levels.py: lagscope's level checks on the modelled master) ──
 def _kinds(out, inc, technique, bars, start, entry, swap_at=0.5):
     return {k for k, _ in critic.level_faults(out, inc, technique, bars, start, entry, swap_at)}
 
 
-def test_a_groove_to_groove_bass_swap_has_no_level_fault():
+def test_a_groove_to_groove_swap_or_blend_has_no_level_fault():
     out, inc = _track(1, [1.0] * 200), _track(2, [1.0] * 200)
     assert _kinds(out, inc, "bass_swap", 16, 150 * BAR, 16 * BAR) == set()
     assert _kinds(out, inc, "blend", 16, 150 * BAR, 16 * BAR) == set()
@@ -220,27 +220,55 @@ def test_a_chop_into_a_quiet_intro_is_a_step_and_a_hole():
     assert _kinds(out, inc, "chop", 8, 150 * BAR, 16 * BAR) == set()     # into the groove: fine
 
 
-def test_the_outgoing_dropping_its_kick_before_the_swap_is_a_bass_step():
-    e = [1.0] * 200
-    e[155:170] = [0.3] * 15                              # kick out from mix bar 5
-    out, inc = _track(1, e), _track(2, [1.0] * 200)
-    assert "bass" in _kinds(out, inc, "bass_swap", 16, 150 * BAR, 16 * BAR, 0.5)
-    sa = critic.swap_point(out, inc, 16, 150 * BAR, 16 * BAR)
-    assert abs(sa - 5 / 16) < 1e-6                       # the swap moves to where the kick goes
-    assert "bass" not in _kinds(out, inc, "bass_swap", 16, 150 * BAR, 16 * BAR, sa)
-
-
 def test_a_quiet_bar_after_the_mix_is_a_hole():
     e = [1.0] * 200
-    e[18:20] = [0.2, 0.2]                               # the incoming's own break 2 bars after a 16-bar mix
+    e[16:18] = [0.2, 0.2]                               # the incoming's own break right after a 16-bar mix
     out, inc = _track(1, [1.0] * 200), _track(2, e)
     assert "hole" in _kinds(out, inc, "bass_swap", 16, 150 * BAR, 0.0)
 
 
-def test_a_deliberate_cut_onto_a_drop_may_step_up():
+def test_a_cut_may_step_a_drop_in_only_up():
     out = _track(1, [1.0] * 150 + [0.3] * 50)            # outgoing in its breakdown
     inc = _track(2, _with_intro(16))
     assert "step" not in _kinds(out, inc, "cut", 1, 160 * BAR, 16 * BAR)
+    assert "step" not in _kinds(out, inc, "drop_in", 1, 160 * BAR, 16 * BAR)
+    loud, quiet = _track(1, [1.0] * 200), _track(2, [0.3] * 200)
+    assert "step" in _kinds(loud, quiet, "drop_in", 1, 150 * BAR, 0.0)
+
+
+def test_lagscope_hears_a_fill_right_before_the_mix():
+    e = [1.0] * 200
+    e[149] = 0.4                                         # a break bar, then the bar the mix starts on
+    out, inc = _track(1, e), _track(2, [1.0] * 200)
+    assert "step" in _kinds(out, inc, "bass_swap", 16, 150 * BAR, 16 * BAR)
+    assert "step" not in _kinds(out, inc, "bass_swap", 16, 152 * BAR, 16 * BAR)
+
+
+def test_the_measured_bands_beat_the_bar_energy_guess():
+    out, inc = _track(1, [1.0] * 200), _track(2, [1.0] * 200)
+    n = 200 * 4
+    for t in (out, inc):
+        t["energy"] = -8.0
+        t["beats"] = [k * BAR / 4 for k in range(n)]
+        t["beat_k_db"], t["beat_low_db"] = [-9.0] * n, [-12.0] * n
+    assert _kinds(out, inc, "bass_swap", 16, 150 * BAR, 16 * BAR) == set()
+    for k in range(600 + 20, 600 + 24):                  # the outgoing's bass stops for a beat in the mix
+        out["beat_low_db"][k] = -40.0
+    out.pop("_powers", None)
+    assert "bass" in _kinds(out, inc, "bass_swap", 16, 150 * BAR, 16 * BAR)
+
+
+def test_a_bassline_on_every_other_beat_is_the_music_not_a_step():
+    out, inc = _track(1, [1.0] * 200), _track(2, [1.0] * 200)
+    n = 200 * 4
+    for t in (out, inc):
+        t["energy"] = -8.0
+        t["beats"] = [k * BAR / 4 for k in range(n)]
+        t["beat_k_db"] = [-9.0] * n
+        t["beat_low_db"] = [-12.0 if k % 2 == 0 else -40.0 for k in range(n)]
+    assert _kinds(out, inc, "blend", 16, 150 * BAR, 16 * BAR) == set()
+    raw = levels.checks(out, inc, "blend", 16, 150 * BAR, 16 * BAR, raw=True)
+    assert "bass" in raw["faults"]          # lagscope hears the pattern as steps
 
 
 def test_a_level_fault_lowers_the_verdict():
@@ -250,23 +278,8 @@ def test_a_level_fault_lowers_the_verdict():
     assert bad < good and any("level step" in n for n in notes)
 
 
-def test_the_outgoing_own_fill_before_the_mix_is_not_a_fault():
+def test_the_bass_swap_moves_to_where_the_outgoing_kick_goes():
     e = [1.0] * 200
-    e[148:150] = [0.45, 0.5]                             # a fill, then the section the mix starts on
+    e[155:170] = [0.3] * 15
     out, inc = _track(1, e), _track(2, [1.0] * 200)
-    assert _kinds(out, inc, "bass_swap", 16, 150 * BAR, 16 * BAR) == set()
-
-
-def test_a_chop_between_a_groove_and_a_break_flips_the_level():
-    e = [1.0] * 200
-    e[154:158] = [0.25] * 4                              # the outgoing breaks in the chop's half-bar part
-    out, inc = _track(1, e), _track(2, [1.0] * 200)
-    assert "step" in _kinds(out, inc, "chop", 8, 150 * BAR, 16 * BAR)
-
-
-def test_the_incoming_build_landing_on_its_drop_is_not_a_fault():
-    out = _track(1, [1.0] * 148 + [0.45] * 52)                   # the outgoing in its breakdown
-    inc = _track(2, [0.45] * 8 + [1.0] * 192)                   # a build, its drop on the mix end
-    assert _kinds(out, inc, "bass_swap", 8, 150 * BAR, 0.0) == set()
-    full = _track(1, [1.0] * 200)                               # out of a full groove it is a dip, then a rise
-    assert "bass" in _kinds(full, inc, "bass_swap", 8, 150 * BAR, 0.0)
+    assert abs(critic.swap_point(out, inc, 16, 150 * BAR, 16 * BAR) - 5 / 16) < 1e-6

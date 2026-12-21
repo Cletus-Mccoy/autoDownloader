@@ -461,6 +461,25 @@ def test_plan_api(client, monkeypatch, tmp_path):
     assert nudged["event"]["phases"][0]["energy"] > body["event"]["phases"][0]["energy"]
 
 
+def test_head_plan_starts_the_set_and_the_rest_follows_on(client, monkeypatch, tmp_path):
+    import app as flask_module
+    monkeypatch.delenv("DJ_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("DJ_LLM_MODEL", raising=False)
+    monkeypatch.setattr(flask_module, "DATA_DIR", str(tmp_path))
+    lib, _ = _make_library(tmp_path)
+    monkeypatch.setitem(flask_module.app.config, "get_library",
+                        lambda: type("L", (), {"db_path": lib})())
+    for junk in (1, 9, "3", True):
+        assert client.post("/api/dj/plan", json={"text": "x", "head": junk}).status_code == 400
+    head = client.post("/api/dj/plan", json={"text": "house night, 45 minutes", "head": 3}).get_json()
+    assert head["partial"] is True and len(head["tracks"]) == 3
+    assert head["tracks"][0]["transition"] and head["tracks"][-1]["transition"] is None
+    rest = client.post("/api/dj/plan", json={"text": "house night, 45 minutes", "plan_id": head["plan_id"],
+                                             "played": [head["tracks"][0]["track_id"]]}).get_json()
+    assert "partial" not in rest and rest["tracks"][0]["track_id"] == head["tracks"][0]["track_id"]
+    assert len(rest["tracks"]) > 3
+
+
 def test_plan_api_without_analysis_is_409(client, monkeypatch, tmp_path):
     import app as flask_module
     monkeypatch.setattr(flask_module, "DATA_DIR", str(tmp_path))
