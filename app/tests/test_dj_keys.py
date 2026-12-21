@@ -235,3 +235,15 @@ def test_tricks_follow_the_keys():
     keys.plan_keys(_ctx(seq, tracks, pa))
     tracks[1]["tricks"] = [{"name": "echo_throw", "at": 120.0}]
     assert keys.check(_ctx(seq, tracks, pa)) == [] and tracks[1]["key_shift"] == 1
+
+
+def test_shift_keeps_the_stretcher_gentle():
+    # the incoming runs 3% fast in the mix: a shift down would make the stretcher work at 9%, so
+    # 3A (a semitone above 8A, fixed by -1 st... or by nothing else) stays unshifted; 1A (fixed by +1) is shifted
+    seq, tracks, pa = _set(["8A", "3A"], ["techno"] * 2, ["blend"], bars=32, bpms=[130.0, 126.2])
+    keys.plan_keys(_ctx(seq, tracks, pa))
+    assert keys._effective_pct(tracks[0]["transition"], tracks[1], -1) > keys.EFFECTIVE_STRETCH_MAX
+    assert "key_shift" not in tracks[1]
+    seq, tracks, pa = _set(["8A", "1A"], ["techno"] * 2, ["blend"], bars=32, bpms=[130.0, 126.2])
+    keys.plan_keys(_ctx(seq, tracks, pa))
+    assert tracks[1]["key_shift"] == 1 and keys._effective_pct(tracks[0]["transition"], tracks[1], 1) < 3

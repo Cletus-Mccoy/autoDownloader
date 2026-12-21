@@ -341,6 +341,40 @@ async function acapellaTest() {
     log(`acapella shifted: ${Object.entries(out).map(([st, o]) => `${st} st ${f2(o.fr)} Hz (${f2(o.cents)} c)`).join(', ')}; repeats on their grid samples`);
 }
 
+// ── a real track (optional): ?file=<audio>&beats=<analysis json or beat list>&rate=<r>&from=<s> ──
+async function realTest() {
+    const q = new URLSearchParams(location.search), file = q.get('file');
+    if (!file) return;
+    const get = (path, type) => new Promise((res, rej) => { const x = new XMLHttpRequest(); x.open('GET', path); x.responseType = type; x.onload = () => res(x.response); x.onerror = rej; x.send(); });
+    const data = await get(file, 'arraybuffer');
+    const b = await new OfflineAudioContext(2, SR, SR).decodeAudioData(data);
+    const tr = { chans: [b.getChannelData(0).slice(), b.getChannelData(b.numberOfChannels > 1 ? 1 : 0).slice()] };
+    const bj = q.get('beats') ? await get(q.get('beats'), 'json') : null;
+    const beats = Array.isArray(bj) ? bj : (bj && bj.beats) || [];
+    const rates = (q.get('rates') || q.get('rate') || '1.03').split(',').map(Number), from = +(q.get('from') || 60), secs = 40;
+    for (const r of rates) {
+        const rows = {};
+        for (const st of [0, 1, -1]) {
+            const f = Math.pow(2, st / 12);
+            const res = await render(S, SR, secs, [tr], (ctx, [d]) => { d.setAnchors(beats); if (st) d.setPitch(st, undefined, PO); d.setRate(r); d.start(0.2, from); });
+            const d = res.decks[0], ms = [], resid = [], bad = [];
+            for (const bt of beats) {
+                const s = Math.round(bt * SR), n = Math.round(d.contextTimeAt(bt, 0) * SR);
+                if (!(n > 0.5 * SR && n < res.out.length - 0.1 * SR)) continue;
+                const k = kickFit(res.out, tr.chans[0], s, n, f, Math.round(0.005 * SR), Math.round(0.025 * SR), Math.round(0.012 * SR));
+                const v = Math.abs(k.lag) / SR * 1000;
+                ms.push(v); resid.push(k.resDb);
+                if (v > 1) bad.push(`${f2(bt)}s:${f1(v)}ms/c${f2(k.corr)}`);
+            }
+            rows[st] = { med: median(ms), p90: ms.slice().sort((x, y) => x - y)[Math.floor(ms.length * 0.9)], max: maxOf(ms), res: median(resid), n: ms.length, bad };
+        }
+        log(`real track x${r} (WSOLA stretch at +-1 st ${f1(100 * (r / Math.pow(2, 1 / 12) - 1))}/${f1(100 * (r * Math.pow(2, 1 / 12) - 1))}%) from ${from} s, on its beat grid (offset from the timeline against the shifted file, median/p90/max, beats over 1 ms, median residual): `
+            + Object.entries(rows).map(([st, o]) => `${st} st ${f3(o.med)}/${f3(o.p90)}/${f3(o.max)} ms, ${o.bad.length}/${o.n} over 1 ms${o.bad.length ? ' [' + o.bad.slice(0, 4).join(' ') + ']' : ''}, ${f1(o.res)} dB`).join(' | '));
+        const eff = st => Math.abs(r / Math.pow(2, st / 12) - 1) * 100;
+        for (const st of [1, -1]) if (eff(st) <= 8) below(rows[st].max, Math.max(1.0, rows[0].max + 0.5), `real track x${r} ${st} st kick offset max (ms)`);
+    }
+}
+
 (async () => {
     const t0 = performance.now();
     const only = new URLSearchParams(location.search).get('only');
@@ -351,6 +385,7 @@ async function acapellaTest() {
     if (want('move')) await moveTest();
     if (want('acapella')) await acapellaTest();
     if (want('cpu')) await cpuTest();
+    if (want('real')) await realTest();
     log(`${checks} checks in ${Math.round((performance.now() - t0) / 1000)} s`);
     document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.join('; ')}` : 'PASS') + ' | ' + logs.join(' | ');
 })().catch(e => { document.getElementById('result').textContent = `FAIL error: ${e && e.stack || e}`; });

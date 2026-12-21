@@ -35,6 +35,8 @@ from . import rulebook
 KEY_SHIFT_MAX = 1                 # semitones; research 3.7 "about +-1 to 2 safe" (S), 1 for whole tracks (E)
 KEY_SHIFT_MAX_ACAPELLA = 2        # an acapella over drums only; research 3.6/3.7 (S "a semitone or two")
 MAX_STRETCH_FOR_SHIFT = 6.0       # % tempo stretch above which a deck is never key-shifted (contract 4.4, E)
+EFFECTIVE_STRETCH_MAX = 8.0       # % the stretcher works at with the shift: |rate / 2^(st/12) - 1|. Measured on 2 real
+                                  # tracks (dj_pitch_test ?file): kicks <= 0.16 ms off up to 8.4%; one beat 5.4 ms at 9.3% (M)
 LONG_OVERLAP_BARS = 16            # a clash is fixed only under an overlap this long; research 3.7 (E)
 NEAR_OVERLAP_BARS = 32            # 'near' keys (diagonal, unknown...) only under the longest blends (E)
 ENERGY_BOOST_PER_HOUR = 2         # research 3.8 "sparingly" (S), value (E); taste energy_boost_per_hour
@@ -255,6 +257,24 @@ def _stretch_pct(transition, inc):
     return abs(_num(transition.get("tempo"), bpm) / bpm - 1) * 100
 
 
+def _effective_pct(transition, inc, st):
+    """% the stretcher really stretches the incoming in the mix with a shift of st: |rate / f - 1|."""
+    bpm = _num(inc.get("bpm"), 0.0)
+    rate = _num((transition or {}).get("tempo"), bpm) / bpm if bpm > 0 else 1.0
+    return abs(rate / 2 ** (st / 12.0) - 1) * 100
+
+
+def _best_fix(a, b, transition, inc):
+    """The shift (+-1) that makes keys a and b mix, the better relation first, then the gentler
+    stretch; None when no shift in reach fixes it within EFFECTIVE_STRETCH_MAX."""
+    opts = []
+    for st in (-KEY_SHIFT_MAX, KEY_SHIFT_MAX):
+        moved = camelot_after(b, st)
+        if moved and rulebook.key_class(a, moved) == "ok" and _effective_pct(transition, inc, st) <= EFFECTIVE_STRETCH_MAX:
+            opts.append((_RANK[rulebook.key_relation(a, moved)], _effective_pct(transition, inc, st), st))
+    return min(opts)[2] if opts else None
+
+
 def _overlap_bars(transition):
     if not transition or transition.get("technique") in NO_OVERLAP:
         return 0
@@ -313,7 +333,7 @@ def plan_keys(ctx):
             continue
         # 1. a clash under a long melodic overlap: one semitone, when that fixes it
         if (cls == "clash" and overlap >= LONG_OVERLAP_BARS) or (cls == "near" and overlap >= NEAR_OVERLAP_BARS):
-            st = shift_for(a, b, KEY_SHIFT_MAX)
+            st = _best_fix(a, b, tr, inc)
             if st:
                 inc["key_shift"] = st
                 tr["key_fix"] = {"st": st, "from": rulebook.key_relation(a, b), "to": rulebook.key_relation(a, camelot_after(b, st))}
@@ -322,6 +342,7 @@ def plan_keys(ctx):
         # 2. an energy lift: the incoming of a cut or short blend enters a semitone up at a lift moment
         t_in = _num(inc.get("set_time"))
         if (style in KEY_LIFT_STYLES and overlap <= ENERGY_MAX_BLEND_BARS and _lift(ctx, i)
+                and _effective_pct(tr, inc, 1) <= EFFECTIVE_STRETCH_MAX
                 and rulebook.key_relation(a, b) in ("same", "relative") and _room_for_lift(lifts, t_in)):
             nxt = tracks[i + 1] if i + 1 < len(tracks) else None
             lifted = camelot_after(b, 1)
@@ -424,7 +445,8 @@ def check(ctx):
         st = t.get("key_shift") or 0
         if st:
             stretch = _stretch_pct(prev, t)
-            if abs(st) > KEY_SHIFT_MAX or not prev or stretch > MAX_STRETCH_FOR_SHIFT:
+            if (abs(st) > KEY_SHIFT_MAX or not prev or stretch > MAX_STRETCH_FOR_SHIFT
+                    or _effective_pct(prev, t, st) > EFFECTIVE_STRETCH_MAX + 1e-9):
                 notes.append(f"KEY_SHIFT: shift {st} on {t.get('track_id')} removed "
                              f"({'stretched %.1f%%' % stretch if stretch > MAX_STRETCH_FOR_SHIFT else 'over the limit or no mix in'})")
                 t.pop("key_shift", None)
