@@ -588,6 +588,33 @@ function fxSpec(technique, B, tempo, fx) {
     }
 }
 
+// HOOK(B5): quick-cut patterns of the chop (transition fx.chop; moves.py places
+// them, levels.py CHOP_PATTERNS mirrors them). The last beats of the mix as
+// [deck, beats] stays; before them the outgoing plays alone, after them the
+// incoming. Every switch is a fader step on a beat, never both decks at once.
+//   double: the incoming for one beat on the one of the last bar, back to the
+//           outgoing, then the incoming for good (research 3.4 "double cut")
+//   quick:  back and forth with stays of 2, then 1 beat (hardcore: 5 of 21
+//           Thunderdome transitions, stays of 1-4 beats, setstats 3)
+const CHOP_PATTERNS = {
+    double: () => [['in', 1], ['out', 3]],
+    quick: B => (B >= 2 ? [['in', 2], ['out', 2], ['in', 1], ['out', 1], ['in', 1], ['out', 1]]
+                        : [['in', 1], ['out', 1], ['in', 1], ['out', 1]]),
+};
+/** {out, in}: the fader curves of chop pattern `name` over B bars. */
+function chopPattern(name, B) {
+    const stays = CHOP_PATTERNS[name](B);
+    let b = B * BEATS_PER_BAR - stays.reduce((s, x) => s + x[1], 0);
+    const out = [[0, 1, 'step']], inn = [[0, 0, 'step']];
+    for (const [deck, beats] of stays) {
+        out.push([b / BEATS_PER_BAR, deck === 'in' ? 0 : 1, 'step']);
+        inn.push([b / BEATS_PER_BAR, deck === 'in' ? 1 : 0, 'step']);
+        b += beats;
+    }
+    out.push([B, 0, 'step']); inn.push([B, 1, 'step']);
+    return { out, in: inn };
+}
+
 /** Knob curves for both decks over a transition of `bars` bars. Every
  * keyframe sits on a whole bar, so changes land on downbeats. */
 function techniqueCurves(technique, bars, tempo, fx) {
@@ -687,6 +714,9 @@ function techniqueCurves(technique, bars, tempo, fx) {
         // Fast mixing (hard techno): both tracks run beat-matched and the faders
         // swap hard, one bar each for the first half, half a bar each after, so it
         // builds; the incoming track keeps the last downbeat. Never both at once.
+        // HOOK(B5): fx.chop picks a quick-cut pattern (moves.py, levels.py mirrors it)
+        const pat = fx && CHOP_PATTERNS[fx.chop] ? chopPattern(fx.chop, B) : null;
+        if (pat) { out.fader = pat.out; inn.fader = pat.in; break; }
         const outF = [], inF = [];
         let b = 0, inOn = true;
         while (b < B - 1e-9) {
@@ -982,6 +1012,7 @@ root.DJCore = {
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, LOUD_TARGET_DB, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
+    CHOP_PATTERNS, chopPattern,   // HOOK(B5)
     FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
     scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, SEGUE_GAP, BREAKDOWN_TECHNIQUES, isSegueLike,
 };
