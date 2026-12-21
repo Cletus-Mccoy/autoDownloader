@@ -640,13 +640,20 @@ def mix_made(B, view, od, idk, T0, T1, bw, t, w, edges, tt, L, LB, ref, ok, okb)
             res[name + "_at"] = round(float(tt[k + 1] - T0), 2)
             res[name + "_db_min"] = round(float(np.nanmin(np.where(m, st, np.inf))), 1)
             res[name + "_solo_at_max"] = None if not np.isfinite(solo[k]) else round(float(solo[k]), 1)
-    # holes: the master far under the level before the mix, where the dominant track itself is not that quiet
+    # holes: the master far under the level before the mix, excused only where the outgoing track,
+    # played on by itself, would be that quiet too (while it still plays: the louder of the two solos)
+    pos = B.series("pos" + od)
+    sel = np.isfinite(pos) & (t >= T0 - 14 * bw) & (t <= T1)
+    S_cont, _, _ = solo_beats(tid[od], t[sel], pos[sel], edges, bw, extend=True)
+    fo = np.interp(edges + bw / 2, t, np.nan_to_num(B.series("fader" + od)))
+    out_playing = (fo >= 0.05) & (edges <= T1)
+    shortfall = lambda x, d: x - typ[d] if typ[d] is not None else np.full(len(x), np.nan)
+    hole = deckkicks.mix_holes(L - ref, shortfall(S_cont, od), shortfall(S[idk], idk), out_playing) & (tt >= T0) & (tt <= T1 + 8 * bw)
     dk1 = np.where(np.nan_to_num(P[od]) >= np.nan_to_num(P[idk]), od, idk)
-    short = np.array([0.0 if (not np.isfinite(S[d][j]) or typ[d] is None) else min(0.0, S[d][j] - typ[d]) for j, d in enumerate(dk1)])
-    hole = ((L - ref) - short < -8) & (tt >= T0) & (tt <= T1 + 8 * bw)
     res["mix_hole_beats"] = int(np.nansum(hole))
     res["mix_hole_at"] = [round(float(x - T0), 2) for x in tt[hole]]
     res["mix_dominant"] = ["out" if d == od else "in" for d in dk1]
+    res["mix_out_solo_db"] = [None if not np.isfinite(v) or typ[od] is None else round(float(v - typ[od]), 1) for v in S_cont]
     res["mix_solo_db"] = [None if not np.isfinite(S[d][j]) else round(float(S[d][j] - (typ[d] or 0)), 1) for j, d in enumerate(dk1)]
     return res
 
@@ -751,25 +758,46 @@ def solo_filtered(tid):
     return _SOLO_CACHE[tid]
 
 
-def solo_beats(tid, pos_t, pos_p, edges, bw):
-    """Per beat window (context time): the solo track's K level and low-band level (dB) over the
-    source span the deck played in that window (from the engine's positions); NaN where unknown."""
+def solo_span(tid, p0, p1, valid, bw):
+    """The solo track's K and low-band level (dB) over source spans [p0, p1] (NaN where not valid;
+    silent past the end of the file: the track has ended there)."""
     f = solo_filtered(tid)
-    n = len(edges)
-    if f is None or len(pos_t) < 2:
-        return np.full(n, np.nan), np.full(n, np.nan), None
-    k, lo, sr, typ = f
-    p0, p1 = np.interp(edges, pos_t, pos_p), np.interp(edges + bw, pos_t, pos_p)
-    inside = (edges >= pos_t[0]) & (edges + bw <= pos_t[-1])
+    n = len(p0)
     K, LB = np.full(n, np.nan), np.full(n, np.nan)
+    if f is None:
+        return K, LB, None
+    k, lo, sr, typ = f
     for j in range(n):
-        if not inside[j] or not 0.3 * bw < p1[j] - p0[j] < 2.0 * bw:     # not playing, or a seek inside the beat
+        if not valid[j] or not 0.3 * bw < p1[j] - p0[j] < 2.0 * bw:     # not playing, or a seek inside the beat
             continue
         i0, i1 = int(p0[j] * sr), int(p1[j] * sr)
-        if 0 <= i0 < i1 <= len(k):
+        if i0 >= len(k):
+            K[j] = LB[j] = -120.0
+        elif 0 <= i0 < i1:
+            i1 = min(i1, len(k))
             K[j] = 10 * np.log10(np.mean(k[i0:i1].astype(np.float64) ** 2) + 1e-12)
             LB[j] = 10 * np.log10(np.mean(lo[i0:i1].astype(np.float64) ** 2) + 1e-12)
     return K, LB, typ
+
+
+def solo_beats(tid, pos_t, pos_p, edges, bw, extend=False):
+    """Per beat window (context time): the solo track's K level and low-band level (dB) over the
+    source span the deck played in that window (from the engine's positions); NaN where unknown.
+    extend: past the last position, the track played on by itself at its last speed."""
+    n = len(edges)
+    if solo_filtered(tid) is None or len(pos_t) < 2:
+        return np.full(n, np.nan), np.full(n, np.nan), None
+    p0, p1 = np.interp(edges, pos_t, pos_p), np.interp(edges + bw, pos_t, pos_p)
+    valid = (edges >= pos_t[0]) & (edges + bw <= pos_t[-1])
+    if extend:
+        m = min(20, len(pos_t) - 1)
+        speed = float(np.median(np.diff(pos_p[-m - 1:]) / np.maximum(np.diff(pos_t[-m - 1:]), 1e-6)))
+        if 0.5 < speed < 1.5:
+            late = edges + bw > pos_t[-1]
+            p0 = np.where(late & (edges > pos_t[-1]), pos_p[-1] + (edges - pos_t[-1]) * speed, p0)
+            p1 = np.where(late, pos_p[-1] + (edges + bw - pos_t[-1]) * speed, p1)
+            valid = valid | (late & (edges >= pos_t[0]))
+    return solo_span(tid, p0, p1, valid, bw)
 
 
 def deck_kicks(view, tm, w, beats_out, beats_in, rates, t0, t1, beat_wall):

@@ -233,3 +233,19 @@ def synthetic_markdown(rep):
           + (f"; {skipped} case(s) with fewer than 8 paired beats (the anchor fell in a break) not counted." if skipped else ".")]
     rep["pass"] = ok
     return "\n".join(L) + "\n"
+
+
+def mix_holes(level_rel, out_short, in_short, out_playing, limit=8.0):
+    """Which beats are holes the mix made. level_rel: the master per beat against its level before
+    the mix (dB). out_short / in_short: how far each track, played on by itself at that spot, sits
+    under its own full level (dB, <= 0; NaN unknown). The outgoing track's continuation is used
+    even after its fader is down: a hole is excused only when the DJ follows the outgoing's own
+    breakdown or ending. While the outgoing still plays, the louder of the two solos excuses
+    (both must be quiet). A loud outgoing left for a quiet incoming intro is a hole."""
+    o = np.asarray(out_short, dtype=float)
+    i = np.asarray(in_short, dtype=float)
+    both = np.where(np.isfinite(i), np.fmax(o, i), o)
+    excuse = np.where(np.asarray(out_playing, dtype=bool), both, o)
+    excuse = np.where(np.isfinite(excuse), np.minimum(excuse, 0.0), 0.0)
+    return (np.asarray(level_rel, dtype=float) - excuse) < -limit
+
