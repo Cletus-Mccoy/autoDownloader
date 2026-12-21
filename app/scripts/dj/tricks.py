@@ -197,7 +197,8 @@ STYLE_TRICKS = {
     # Techno: rare loop-and-build (2-4 a hour) at the peak or into a lift, short
     # shout loops; an acapella almost never.
     "techno": (
-        Rule("loop_roll", 0.12, techniques=("cut", "bass_swap"), unless=("calm",), beats=4),
+        # HOOK(B2): was 0.12; M setstats 1: loop rolls measured absent in the Awakenings techno set
+        Rule("loop_roll", 0.03, techniques=("cut", "bass_swap"), unless=("calm",), beats=4),
         Rule("vocal_chop", 0.06, patterns=(("pulse", 1), ("roll16", 1)), unless=("calm",), level=0.7, beats=4),
         Rule("acapella", 0.03, beats=32),
     ),
@@ -488,7 +489,8 @@ FILL_SCRATCH = ("transformer", "flare", "chirp", "tear", "baby", "forward", "fla
 # In-track tricks per hour at full energy, per style (research sections 1, 3, 4; the
 # critic's budget plus the moves dj_tricks.js adds). "house_edm": tech house / EDM playlists.
 BUDGET = {
-    "techno": {"echo_throw": 8, "bass_kill": 4, "filter_dip": 2, "loop_roll": 1.5, "noise_riser": 1, "gater": 1,
+    # HOOK(B2): techno loop_roll 1.5 -> 0.5 (M setstats 1: measured absent at Awakenings)
+    "techno": {"echo_throw": 8, "bass_kill": 4, "filter_dip": 2, "loop_roll": 0.5, "noise_riser": 1, "gater": 1,
                "slicer": 1, "flanger": 0.5, "ramp_delay": 0.5},
     # HOOK(B2): loop_roll 2 -> 1, gater and noise_riser 1 -> 1.5 (M setstats 1: hardcore gate / riser ~1-2 an hour each,
     # no DJ rolls above the records' own; the critic: not the same roll build all hour)

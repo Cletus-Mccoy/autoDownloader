@@ -2032,7 +2032,7 @@ LENGTH_SHARES = {
     "hardcore": {1: 0.52, 8: 0.08, 16: 0.07, 32: 0.33},       # Thunderdome: cut 52%, 17+ bars 33%
 }
 HOUR_ACCENT_MAX = 2      # an accent move (echo throw, spinback, reverb wash ...) this often an hour at most (fx.RECIPE_HOUR_MAX)
-LENGTH_PULL = 0.8        # what the whole gap between the measured share and the set's own share is worth (E)
+LENGTH_PULL = 1.5        # what the whole gap between the measured share and the set's own share is worth (E)
 HARDCORE_BPM = 160       # a hard pair this fast is mixed by the Thunderdome lengths, slower by Brutalismus'
 
 

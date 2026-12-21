@@ -954,8 +954,9 @@ class _Run:
                 continue                                          # VARIETY: not a third time in a row
             fresh = 1.0 if r.family != self.last_family else VARIETY_REPEAT
             if self.hour_count(r.name, t) >= recipe_hour_max(style, r.name):
-                capped.append((c, w * max(0.25, credit) * fresh))
-                continue                                          # RECIPE_HOUR_MAX: only when nothing else fits
+                if due(t):
+                    capped.append((c, w * max(0.25, credit) * fresh))
+                continue                                          # RECIPE_HOUR_MAX: only a due desert floor may break it
             out.append((c, w * max(0.25, credit) * fresh))
         return out or capped
 
@@ -1317,7 +1318,8 @@ def place_effects(ctx):
 # One recipe at most this often in any hour (coordinator 12-21, critic: an hp sweep five times an hour is a habit),
 # unless the allowed sets measured more of it (M setstats 1: Brutalismus echo throws ~12/h, 4 to 7 repeats each).
 RECIPE_HOUR_MAX = 2
-RECIPE_HOUR_MEASURED = {("hard_techno", "echo_throw"): 12}
+RECIPE_HOUR_MEASURED = {("hard_techno", "echo_throw"): 12,
+                        ("techno", "echo_throw"): 1}        # M setstats 1: Awakenings echo throw <=1/h
 
 
 def recipe_hour_max(style, name):
