@@ -1078,6 +1078,11 @@ def analyze_run(out):
         offs, so, si = kick_offsets(view, beatsO, beatsI, T0 - 2 * bar_wall, T1, beat_wall)
         kick_method = "lagscope onsets"
         dk_res = {}
+        def both_up(tt):
+            # both kicks heard whole: both faders up from just before the hit to past its attack. A cut or
+            # a chop steps the faders on the beat, so the deck going out loses that beat's kick (its channel
+            # holds only what came before the step, which the template then finds tens of ms early)
+            return all(min(fader_at[od](x), fader_at[idk](x)) >= 0.1 for x in (tt - 0.03, tt, tt + 0.06))
         if TM is not None:
             keylock = (raw.get("args") or {}).get("keylock", True)
             rates = [1.0, 1.0]
@@ -1093,7 +1098,8 @@ def analyze_run(out):
                 kick_method = f"lagscope onsets (deck channels failed: {str(ex)[:60]})"
             for kind in ("post", "raw"):
                 got = dk_res.get(kind)
-                if got and len(got["pairs"]) >= 3:
+                # after the faders only where both are heard whole; a cut or chop is read before them
+                if got and len(got["pairs"]) >= 3 and (kind == "raw" or sum(1 for tt, _ in got["pairs"] if both_up(tt)) >= 3):
                     offs, so, si = got["pairs"], got["so"], got["si"]
                     kick_method = f"deck channels ({'after EQ and fader' if kind == 'post' else 'before EQ'}) + track templates"
                     break
@@ -1110,7 +1116,8 @@ def analyze_run(out):
             except Exception as ex:         # fall back to the onsets, and say so
                 kick_method = f"lagscope onsets (kicktime failed: {str(ex)[:60]})"
         offs = [(tt, dd) for tt, dd in offs if not B.in_gap(tt, 0.1)]
-        heard = [(tt, dd) for tt, dd in offs if min(fader_at[od](tt), fader_at[idk](tt)) >= 0.1 and T0 <= tt <= T1]
+
+        heard = [(tt, dd) for tt, dd in offs if both_up(tt) and T0 <= tt <= T1]
         lock = [(tt, dd) for tt, dd in offs]          # every beat with both kicks, heard or not (pre-roll, cut)
         use = heard if len(heard) >= 3 else lock
         r = {"n": k + 1, "technique": w["technique"], "bars": bars, "tempo": w["tempo"], "out_deck": od,
@@ -1124,7 +1131,7 @@ def analyze_run(out):
         if dk_res:       # both channel kinds side by side, and each deck against where the engine believes its hits are
             r["deck_channels"] = {}
             for kind, got in dk_res.items():
-                hp = [d for tt, d in got["pairs"] if min(fader_at[od](tt), fader_at[idk](tt)) >= 0.1 and T0 <= tt <= T1 and not B.in_gap(tt, 0.1)]
+                hp = [d for tt, d in got["pairs"] if both_up(tt) and T0 <= tt <= T1 and not B.in_gap(tt, 0.1)]
                 r["deck_channels"][kind] = {"found_out_in": got["found"], "pairs": len(got["pairs"]),
                                             "heard_in_minus_out": deckkicks.stat_ms(hp),
                                             "all_in_minus_out": deckkicks.stat_ms([d for _, d in got["pairs"]]),
