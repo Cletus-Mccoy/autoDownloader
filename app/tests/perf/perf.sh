@@ -110,13 +110,20 @@ scp -q "$here/perf_sampler.sh" "$H:$R/"
 ssh -o BatchMode=yes "$H" "nohup bash $R/perf_sampler.sh $R/host.txt >/dev/null 2>&1 & echo \$! > $R/sampler.pid"
 start_iso=$(ssh -o BatchMode=yes "$H" 'date -u +%Y-%m-%dT%H:%M:%S')
 
+# EXTRA_PHASE="name|args": one more phase first (a resumed run)
+[ -n "${EXTRA_PHASE:-}" ] && phases=("$EXTRA_PHASE" "${phases[@]}")
 i=0
 while [ $i -lt ${#phases[@]} ]; do
   ph=${phases[$i]}; i=$((i + 1))
   name=${ph%%|*}; args=${ph#*|}
-  if [ -n "${PHASES:-}" ] && [[ " $PHASES " != *" ${name%-2} "* ]]; then continue; fi
+  if [ -n "${PHASES:-}" ] && [[ " $PHASES " != *" ${name%-2} "* ]] && [[ $ph != "${EXTRA_PHASE:-}" ]]; then continue; fi
   # the hourly cool-down: wait for the hour to turn rather than start a phase in :50-:59
   while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ "$(date +%M)" -ge 50 ]; do echo "  cool-down, waiting for the hour"; sleep 60; done
+  # a phase that stops itself at :45 starts only before :39 (room for planning plus a mix or two)
+  if [[ $mode == perform && $args == *--end-by-minute* ]]; then
+    while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ $((10#$(date +%M))) -ge 39 ]; do
+      echo "  $name waits for the hour (too close to the :45 stop)"; sleep 60; done
+  fi
   # a phase that cannot stop itself (replays, Skip sets: about 20 min) starts only before :28 in perform mode
   if [[ $mode == perform && $args != *--end-by-minute* ]]; then
     while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ $((10#$(date +%M))) -ge 28 ]; do
