@@ -60,6 +60,11 @@ NO_SHIFT_STYLES = ("classical", "jazz", "ambient", "latin_live", "country", "roc
 # Techniques with no shared musical overlap (cuts, breakdown moves, accents): no clash to fix.
 NO_OVERLAP = tuple(rulebook.NO_GRID)
 
+# Tricks that play a track's audio as read from the file (dj_tricks.js renders them ahead): on a
+# key-shifted deck they would sound in the old key. An acapella takes the shift (opts.semitones,
+# HOOK(B6)); the others make the check drop the shift (the tricks stay, the shift was only a fix).
+PITCHED_READS = ("loop_roll", "pitch_roll", "slicer", "vocal_chop", "word_cut", "censor", "acapella")
+
 _RANK = {"same": 0, "relative": 0, "adjacent": 1, "boost": 2, "diagonal": 2, "unknown": 3, "clash": 4}
 
 
@@ -363,11 +368,57 @@ def plan_keys(ctx):
     return {k: v for k, v in counts.items() if v}
 
 
+def _tricks_vs_keys(ctx, notes):
+    """Tricks placed after this step that read a track's audio (PITCHED_READS) must sound in the key
+    that track is heard in: an acapella gets the shift of the deck it is sung over (key_shift on the
+    trick); any other such trick on a shifted track, or over a shifted incoming, drops the shift."""
+    tracks = ctx.tracks
+
+    def drop(i, why):
+        t = tracks[i]
+        if t.get("key_shift"):
+            notes.append(f"KEY_SHIFT_TRICK: shift on {t.get('track_id')} removed ({why})")
+            t.pop("key_shift", None)
+            if i > 0 and tracks[i - 1].get("transition"):
+                tracks[i - 1]["transition"].pop("key_fix", None)
+
+    for i, t in enumerate(tracks):
+        moves = sorted(t.get("key_moves") or [], key=lambda m: _num(m.get("at")))
+        for a in t.get("tricks") or []:                       # in-track: the track's own audio
+            if a.get("name") not in PITCHED_READS:
+                continue
+            if t.get("key_shift"):
+                drop(i, f"{a.get('name')} at {a.get('at')} reads it unshifted")
+            if moves and any(_num(m.get("at")) <= _num(a.get("at")) for m in moves):
+                notes.append(f"KEY_MOVE_TRICK: move on {t.get('track_id')} removed ({a.get('name')} after it)")
+                t.pop("key_moves", None)
+                moves = []
+        tr = t.get("transition")
+        if not tr or i + 1 >= len(tracks):
+            continue
+        inc = tracks[i + 1]
+        for a in tr.get("tricks") or []:
+            name = a.get("name")
+            if name not in PITCHED_READS:
+                continue
+            s_in, s_out = inc.get("key_shift") or 0, total_shift(t)
+            if name == "acapella":                             # the out's hook sung over the incoming
+                if s_in:
+                    a["key_shift"] = s_in
+                continue
+            if s_in:
+                drop(i + 1, f"{name} in the mix into it")
+            if s_out:
+                drop(i, f"{name} in the mix out of it")
+
+
 def check(ctx):
     """The keys rules (contract 4.4): |shift| <= 1, none on the first track or on a deck stretched
     over 6%, heard key moves only on a downbeat at a peak, <= 2 key lifts an hour (the first in an
-    hour stay). Removes what breaks a hard limit; returns the notes."""
+    hour stay); tricks that read a shifted track's audio (an acapella takes the shift). Removes what
+    breaks a hard limit; returns the notes."""
     notes, lifts = [], []
+    _tricks_vs_keys(ctx, notes)
     for i, t in enumerate(ctx.tracks):
         prev = ctx.tracks[i - 1].get("transition") if i > 0 else None
         st = t.get("key_shift") or 0

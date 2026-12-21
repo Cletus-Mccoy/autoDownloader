@@ -216,3 +216,22 @@ def test_place_keeps_compatible_sets_unchanged():
     before = copy.deepcopy(tracks)
     assert keys.plan_keys(_ctx(seq, tracks, pa)) == {}
     assert tracks == before
+
+
+def test_tricks_follow_the_keys():
+    # an acapella over a shifted incoming takes its shift; a loop roll on a shifted track drops the shift
+    seq, tracks, pa = _set(["8A", "1A", "1A"], ["techno"] * 3, ["blend", "blend"])
+    keys.plan_keys(_ctx(seq, tracks, pa))
+    assert tracks[1]["key_shift"] == 1 and tracks[2]["key_shift"] == 1
+    tracks[0]["transition"]["tricks"] = [{"name": "acapella", "at_beat": 128, "deck": "out", "bars": 8}]
+    tracks[2]["tricks"] = [{"name": "loop_roll", "at": 120.0}]
+    notes = keys.check(_ctx(seq, tracks, pa))
+    assert tracks[0]["transition"]["tricks"][0]["key_shift"] == 1
+    assert "key_shift" not in tracks[2] and "key_fix" not in tracks[1]["transition"]
+    assert tracks[1]["key_shift"] == 1
+    assert any(n.startswith("KEY_SHIFT_TRICK") for n in notes)
+    # effects on the deck's output (echo, filter) do not care
+    seq, tracks, pa = _set(["8A", "1A"], ["techno"] * 2, ["blend"])
+    keys.plan_keys(_ctx(seq, tracks, pa))
+    tracks[1]["tricks"] = [{"name": "echo_throw", "at": 120.0}]
+    assert keys.check(_ctx(seq, tracks, pa)) == [] and tracks[1]["key_shift"] == 1
