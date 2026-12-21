@@ -89,7 +89,8 @@ def chrome_rss():
             continue
         try:
             cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
-            if not cmd or b"chrom" not in cmd[0]:
+            # children of the zygote start as /proc/self/exe: count every process with a chrome --type too
+            if not cmd or (b"chrom" not in cmd[0] and not any(c.startswith(b"--type=") for c in cmd)):
                 continue
             kind = next((c.split(b"=", 1)[1].decode() for c in cmd if c.startswith(b"--type=")), "browser")
             rss = next(int(ln.split()[1]) for ln in open(f"/proc/{pid}/status") if ln.startswith("VmRSS:"))
