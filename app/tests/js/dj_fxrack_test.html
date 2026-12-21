@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ FX rack test (dj_fx.js)</title>
+<!-- The FX rack (dj-perform-contract.md sections 2.3 and 6, builder B1).
+     Part 1, OfflineAudioContext (sample-exact, a tick every 40 ms through
+     suspend(), as the engine ticks): every effect type measured against its
+     beat grid at 128 bpm: echo repeats, ping pong sides, spiral glide, delay,
+     gate edges, pump dips, filter sweeps (both ways) and resonance, flanger
+     and phaser LFO cycles, crush bits, noise level, reverb tails and rooms,
+     tape stop rate, pitch in cents, roll and masher on the grid, the master
+     unit, the channel limit, busy units, stop and skip cleanup, no clipping,
+     bypass bit-identical, CPU per unit and the tick cost.
+     Part 2, the real engine in real time: two kick tracks mixed with the rack
+     loaded and with no rack (kick offsets and the post-rack timing the same),
+     then a planned transition echo and a planned track gate. About 70 s. -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_fx.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const sleep = t => new Promise(r => setTimeout(r, t));
+const F = window.DJFx;
+const SR = 48000, BPM = 128, BS = 60 / BPM;     // 0.46875 s a beat: grid times fall between samples
+const ms = x => (x * 1000).toFixed(3);
+const pct = (arr, q) => { const s = arr.slice().sort((a, b) => a - b); return s.length ? s[Math.min(s.length - 1, Math.floor(q * s.length))] : NaN; };
+const db = x => 20 * Math.log10(Math.max(1e-12, x));
+
+/** Render `seconds` offline. setup(ctx) -> {units, rack, events: [[time, fn]], ...}. Every 40 ms (and at
+ * each event) the units tick inside suspend(), like the engine's tick; tick times are measured. */
+async function render(seconds, setup, channels = 2) {
+    const ctx = new OfflineAudioContext(channels, Math.round(seconds * SR), SR);
+    await F.loadWorklets(ctx);
+    const env = (await setup(ctx)) || {};
+    const units = env.units || [], ticks = [];
+    const at = new Map();
+    const q = t => Math.round(t * SR / 128) * 128;
+    for (let t = 0.04; t < seconds - 0.02; t += 0.04) at.set(q(t), at.get(q(t)) || []);
+    for (const [t, fn] of env.events || []) { const k = q(t); at.set(k, (at.get(k) || []).concat([fn])); }
+    for (const [frame, fns] of at) {
+        if (frame <= 0 || frame >= seconds * SR - 256) continue;
+        ctx.suspend(frame / SR).then(() => {
+            for (const fn of fns) fn(ctx.currentTime);
+            const a = performance.now();
+            for (const u of units) u.tick(ctx.currentTime);
+            if (env.rack) env.rack.tick(ctx.currentTime);
+            ticks.push(performance.now() - a);
+            ctx.resume();
+        });
+    }
+    const t0 = performance.now();
+    const buf = await ctx.startRendering();
+    env.renderMs = performance.now() - t0;
+    env.buf = buf; env.ticks = ticks; env.ch = c => buf.getChannelData(Math.min(c, buf.numberOfChannels - 1));
+    return env;
+}
+/** A unit in a fresh context: src(ctx) -> unit -> destination; moves [[move, t0]] armed at time 0 (or at `armAt`). */
+async function unitRun(seconds, kind, src, moves, extra) {
+    return render(seconds, async ctx => {
+        const unit = new F.FxUnit(ctx, { name: 'A', kind });
+        const s = src ? src(ctx) : null;
+        if (s) s.connect(unit.input);
+        unit.output.connect(ctx.destination);
+        const env = { units: [unit], unit, handles: [], events: [] };
+        if (extra && extra.before) extra.before(ctx, unit, env);
+        for (const [move, t0, armAt] of moves) {
+            const arm = () => env.handles.push(unit.arm(move, F.gridClock(t0, BS)));
+            if (armAt) env.events.push([armAt, arm]); else arm();
+        }
+        if (s && s.start) s.start(0);
+        return env;
+    });
+}
+const impulse = (ctx, times, amp = 0.9) => {
+    const b = ctx.createBuffer(1, ctx.length, SR);
+    for (const t of times) b.getChannelData(0)[Math.round(t * SR)] = amp;
+    const s = ctx.createBufferSource(); s.buffer = b; return s;
+};
+const dc = (ctx, v) => { const s = ctx.createConstantSource(); s.offset.value = v; return s; };
+const sine = (ctx, f, a) => { const o = ctx.createOscillator(); o.frequency.value = f; const g = ctx.createGain(); g.gain.value = a; o.connect(g); g.start = t => o.start(t); return g; };
+/** A kick (70 Hz, fast decay) on every beat and a hat on the offbeats, from t0, peak about `amp`. */
+const kicks = (ctx, t0, amp = 0.5) => {
+    const b = ctx.createBuffer(2, ctx.length, SR);
+    for (let c = 0; c < 2; c++) {
+        const d = b.getChannelData(c);
+        let st = 12345 + c;
+        for (let t = t0; t < ctx.length / SR - 0.2; t += BS) {
+            const k0 = Math.round(t * SR), h0 = Math.round((t + BS / 2) * SR);
+            for (let k = 0; k < 0.15 * SR; k++) d[k0 + k] += amp * 0.8 * Math.exp(-k / SR / 0.05) * Math.sin(2 * Math.PI * 70 * k / SR);
+            for (let k = 0; k < 0.03 * SR; k++) { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; d[h0 + k] += amp * 0.25 * Math.exp(-k / SR / 0.008) * (st / 2147483648 - 1); }
+        }
+    }
+    const s = ctx.createBufferSource(); s.buffer = b; return s;
+};
+/** Onset near `t` (s) in a channel: first sample over `rel` x the window's peak. */
+function onsetNear(x, t, win = 0.003, rel = 0.2) {
+    const a = Math.max(0, Math.round((t - win) * SR)), b = Math.min(x.length, Math.round((t + win) * SR));
+    let peak = 0; for (let i = a; i < b; i++) peak = Math.max(peak, Math.abs(x[i]));
+    if (peak < 1e-6) return { t: NaN, peak };
+    for (let i = a; i < b; i++) if (Math.abs(x[i]) > rel * peak) return { t: i / SR, peak };
+    return { t: NaN, peak };
+}
+const peakIn = (x, t0, t1) => { let p = 0; for (let i = Math.max(0, Math.round(t0 * SR)); i < Math.min(x.length, Math.round(t1 * SR)); i++) p = Math.max(p, Math.abs(x[i])); return p; };
+const rmsIn = (x, t0, t1) => { let s = 0, n = 0; for (let i = Math.round(t0 * SR); i < Math.round(t1 * SR); i++) { s += x[i] * x[i]; n++; } return Math.sqrt(s / Math.max(1, n)); };
+/** Frequency from rising zero crossings (interpolated) between t0 and t1. */
+function freqIn(x, t0, t1) {
+    const cr = [];
+    for (let i = Math.round(t0 * SR) + 1; i < Math.round(t1 * SR); i++) if (x[i - 1] < 0 && x[i] >= 0) cr.push(i - 1 + x[i - 1] / (x[i - 1] - x[i]));
+    return cr.length > 2 ? (cr.length - 1) * SR / (cr[cr.length - 1] - cr[0]) : NaN;
+}
+
+// ── part 1: offline ──────────────────────────────────────────────────────
+async function offlineTests() {
+    const T0 = 1.0;
+    const allTicks = [];
+
+    // echo: repeats on the beat value (first through the plain delay, the rest round the cycle)
+    {
+        const beat = 0.75, d = beat * BS;
+        const e = await unitRun(4, 'beat', ctx => impulse(ctx, [T0]), [[{ type: 'echo', beats: 1, tail_beats: 4, params: { beat, feedback: 0.5, wet: 0.5 } }, T0]]);
+        const x = e.ch(0), errs = [], peaks = [];
+        for (let k = 1; k <= 6; k++) { const o = onsetNear(x, T0 + k * d); errs.push(Math.abs(o.t - (T0 + k * d))); peaks.push(o.peak); }
+        const p90 = pct(errs, 0.9);
+        log(`echo 3/4: repeat onset errors ${errs.map(ms).join(' ')} ms; peaks ${peaks.map(p => p.toFixed(3)).join(' ')}`);
+        ok(errs.every(Number.isFinite) && p90 <= 0.001, `fx_echo_first_repeat_ms (p90 ${ms(p90)} ms)`);
+        ok(peaks[0] > peaks[1] && peaks[1] > peaks[2] && peaks[2] > peaks[3], 'fx_echo_repeats_decay');
+        const tailEnd = T0 + (1 + 4) * BS;
+        const after = peakIn(x, tailEnd + 0.0005, 4);
+        log(`echo tail: peak after tailEnd ${db(after).toFixed(1)} dB; ticks ${e.ticks.length}, live graphs at the end ${e.unit.liveGraphs()}`);
+        ok(after < 1e-3, `fx_tail_end_beat (after the tail ${db(after).toFixed(1)} dB)`);
+        ok(e.unit.liveGraphs() === 0, 'fx_echo_freed_after_tail');
+        allTicks.push(...e.ticks);
+    }
+    // echo with a beat value change on a beat (auto) and a re-aim when the tempo moves
+    {
+        const e = await unitRun(4, 'beat', ctx => impulse(ctx, [T0, T0 + 2 * BS]), [[{ type: 'echo', beats: 4, tail_beats: 2, params: { beat: 1, feedback: 0.3, wet: 0.5 }, auto: [[2, 'beat', 0.5, 'step']] }, T0]]);
+        const x = e.ch(0), o1 = onsetNear(x, T0 + BS), o2 = onsetNear(x, T0 + 2 * BS + 0.5 * BS);
+        log(`echo auto beat 1 -> 1/2 on beat 2: ${ms(o1.t - T0 - BS)} / ${ms(o2.t - T0 - 2.5 * BS)} ms`);
+        ok(Math.abs(o1.t - T0 - BS) <= 0.001 && Math.abs(o2.t - T0 - 2.5 * BS) <= 0.001, 'fx_echo_auto_beat');
+    }
+    // ping pong: L on 1, 3, 5 x the beat value, R on 2, 4
+    {
+        const beat = 0.5, d = beat * BS;
+        const e = await unitRun(4, 'beat', ctx => impulse(ctx, [T0]), [[{ type: 'ping_pong', beats: 1, tail_beats: 4, params: { beat, feedback: 0.6, wet: 0.5 } }, T0]]);
+        const L = e.ch(0), R = e.ch(1);
+        let good = true; const errs = [];
+        for (let k = 1; k <= 5; k++) {
+            const side = k % 2 ? L : R, other = k % 2 ? R : L, o = onsetNear(side, T0 + k * d);
+            errs.push(Math.abs(o.t - T0 - k * d));
+            if (!(o.peak > 5 * peakIn(other, T0 + k * d - 0.002, T0 + k * d + 0.004))) good = false;
+        }
+        log(`ping pong 1/2: onset errors ${errs.map(ms).join(' ')} ms, sides alternate ${good}`);
+        ok(good && pct(errs, 0.9) <= 0.001, `fx_pingpong_lr (p90 ${ms(pct(errs, 0.9))} ms)`);
+    }
+    // spiral: the repeat time glides from 1 beat towards 1/4 over 4 beats
+    {
+        const e = await unitRun(5, 'beat', ctx => impulse(ctx, [T0]), [[{ type: 'spiral', beats: 4, tail_beats: 2, params: { beat: 1, beat_to: 0.25, feedback: 0.7, wet: 0.5 } }, T0]]);
+        const x = e.ch(0), times = [];
+        let t = T0 + 0.004;
+        for (let k = 0; k < 6; k++) {         // successive repeats: next onset after the last
+            let i = Math.round((t + 0.05) * SR), thr = 0.02 * peakIn(x, t + 0.05, t + 1.2);
+            while (i < x.length && Math.abs(x[i]) < Math.max(thr, 1e-4)) i++;
+            if (i >= x.length) break;
+            times.push(i / SR); t = i / SR;
+        }
+        const gaps = times.map((v, i) => v - (i ? times[i - 1] : T0));
+        // the delay glides 1 -> 1/4 beat exponentially over 4 beats: the click comes out when the elapsed time equals the delay then
+        let x0 = 1; for (let k = 0; k < 50; k++) x0 = Math.pow(0.25, x0 / 4);
+        log(`spiral gaps ${gaps.map(g => (g / BS).toFixed(3)).join(' ')} beats (first expected ${x0.toFixed(3)})`);
+        ok(gaps.length >= 4 && Math.abs(gaps[0] / BS - x0) < 0.01 && gaps.every((g, i) => !i || g < gaps[i - 1]), 'fx_spiral_glide');
+    }
+    // delay: one repeat only
+    {
+        const e = await unitRun(3, 'beat', ctx => impulse(ctx, [T0]), [[{ type: 'delay', beats: 1, tail_beats: 2, params: { beat: 0.75, wet: 0.6 } }, T0]]);
+        const x = e.ch(0), o = onsetNear(x, T0 + 0.75 * BS), second = peakIn(x, T0 + 1.5 * BS - 0.01, T0 + 1.5 * BS + 0.02);
+        ok(Math.abs(o.t - T0 - 0.75 * BS) <= 0.001 && second < 0.01 * o.peak, `fx_delay_single (${ms(o.t - T0 - 0.75 * BS)} ms)`);
+    }
+    // gate: edges on the grid (down ends on the edge, up starts on it), 1/4 then 1/8 from beat 1 (auto)
+    {
+        const e = await unitRun(3, 'beat', ctx => dc(ctx, 0.5), [[{ type: 'gate', beats: 2, params: { step: 0.25, duty: 0.5 }, auto: [[1, 'step', 0.125, 'step']] }, T0]]);
+        const x = e.ch(0), h = e.handles[0], errs = [];
+        for (const b of h.gateCloses) {          // first sample at 0 after the edge's ramp
+            const tt = T0 + b * BS; let i = Math.round((tt - 0.006) * SR);
+            while (x[i] > 1e-4) i++;
+            errs.push(Math.abs(i / SR - tt));
+        }
+        for (const b of h.gateOpens) {           // last sample at 0 before it rises
+            const tt = T0 + b * BS; let i = Math.round((tt + 0.006) * SR);
+            while (x[i] > 1e-4) i--;
+            errs.push(Math.abs(i / SR - tt));
+        }
+        log(`gate: ${h.gateCloses.length} closes, ${h.gateOpens.length} opens, edge errors p90 ${ms(pct(errs, 0.9))} max ${ms(Math.max(...errs))} ms; open after ${(peakIn(x, T0 + 2 * BS + 0.006, T0 + 2 * BS + 0.2)).toFixed(3)}`);
+        ok(h.gateCloses.length === 12 && errs.length > 20 && pct(errs, 0.9) <= 0.001 && Math.max(...errs) <= 0.001, `fx_gate_edges_ms (p90 ${ms(pct(errs, 0.9))} ms)`);
+        ok(Math.abs(x[Math.round((T0 + 2 * BS + 0.01) * SR)] - 0.5) < 1e-4 && Math.abs(x[Math.round((T0 - 0.01) * SR)] - 0.5) < 1e-6, 'fx_gate_dry_whole_outside');
+        // no step faster than MIN_RAMP: the largest sample-to-sample change
+        let jump = 0; for (let i = 1; i < x.length; i++) jump = Math.max(jump, Math.abs(x[i] - x[i - 1]));
+        ok(jump <= 0.5 / (F.MIN_RAMP * SR) * 1.05, `fx_gate_ramps_5ms (largest step ${jump.toFixed(4)})`);
+    }
+    // pump: the dip starts on every beat
+    {
+        const e = await unitRun(3.5, 'beat', ctx => dc(ctx, 0.5), [[{ type: 'pump', beats: 4, params: { depth_db: 6, release: 0.6, every: 1 } }, T0]]);
+        const x = e.ch(0), errs = [];
+        let minv = 1;
+        for (let b = 0; b < 4; b++) {
+            const tt = T0 + b * BS; let i = Math.round((tt - 0.004) * SR);
+            while (x[i] > 0.4999) i++;
+            errs.push(Math.abs((i - 1) / SR - tt));
+            for (let k = Math.round(tt * SR); k < Math.round((tt + 0.02) * SR); k++) minv = Math.min(minv, x[k]);
+        }
+        log(`pump: dip starts ${errs.map(ms).join(' ')} ms off the beat, dip to ${db(minv / 0.5).toFixed(1)} dB`);
+        ok(pct(errs, 0.9) <= 0.001, `fx_pump_on_beat_ms (p90 ${ms(pct(errs, 0.9))} ms)`);
+        ok(Math.abs(db(minv / 0.5) + 6) < 0.6, 'fx_pump_depth_db');
+    }
+    // filter: exponential sweeps land where the grid says (both ways), resonance, LFO cycle
+    {
+        const env = (x, t, f) => rmsIn(x, t - 0.5 / f, t + 0.5 / f) * Math.SQRT2;
+        const crossing = (x, f, a, b, level, rising) => {      // time the envelope passes `level`, 0.1 ms steps
+            for (let t = a; t < b; t += 0.0001) { const v = env(x, t, f); if (rising ? v >= level : v <= level) return t; }
+            return NaN;
+        };
+        // LP 250 -> 16000 over 4 beats: a 2 kHz sine is at -3 dB on beat 2
+        let e = await unitRun(4, 'color', ctx => sine(ctx, 2000, 0.5), [[{ type: 'filter', beats: 4, params: { mode: 'lp', from: 250, to: 16000, q: Math.SQRT1_2 } }, T0]]);
+        const c1 = crossing(e.ch(0), 2000, T0 + 0.2, T0 + 4 * BS, 0.5 * Math.SQRT1_2, true);
+        // HP 2000 -> 20 (down) over 4 beats: a 1 kHz sine passes -3 dB at beat 4 log(2)/log(100)
+        e = await unitRun(4, 'color', ctx => sine(ctx, 1000, 0.5), [[{ type: 'filter', beats: 4, params: { mode: 'hp', from: 2000, to: 20, q: Math.SQRT1_2 } }, T0]]);
+        const bHp = 4 * Math.log(2) / Math.log(100), c2 = crossing(e.ch(0), 1000, T0 + 0.02, T0 + 2 * BS, 0.5 * Math.SQRT1_2, true);
+        const after = env(e.ch(0), T0 + 4 * BS + 0.01, 1000);
+        log(`filter: LP up -3 dB ${ms(c1 - T0 - 2 * BS)} ms from beat 2; HP down ${ms(c2 - T0 - bHp * BS)} ms from beat ${bHp.toFixed(3)}; dry after the end ${after.toFixed(4)}`);
+        ok(Math.abs(c1 - T0 - 2 * BS) <= 0.002 && Math.abs(c2 - T0 - bHp * BS) <= 0.002 && Math.abs(after - 0.5) < 0.005, 'fx_filter_endpoints');
+        e = await unitRun(4, 'color', ctx => sine(ctx, 2000, 0.25), [[{ type: 'filter', beats: 4, params: { mode: 'lp', from: 250, to: 16000, q: 8 } }, T0]]);
+        const res = peakIn(e.ch(0), T0, T0 + 4 * BS) / 0.25;
+        ok(res > 4, `fx_filter_resonance (peak x${res.toFixed(1)} at q 8)`);
+        // LFO filter, cycle 2 beats: the LFO itself, tapped
+        e = await unitRun(4, 'color', null, [[{ type: 'filter', beats: 8, params: { mode: 'lp', from: 300, to: 3000, cycle: 2 } }, T0]], {});
+        ok(e.handles[0] && e.handles[0].lfo, 'fx_filter_lfo_built');
+    }
+    // flanger and phaser: the LFO period is `cycle` beats
+    for (const [type, cycle] of [['flanger', 8], ['phaser', 16]]) {
+        const e = await render(T0 + cycle * BS * 2.2, async ctx => {
+            const unit = new F.FxUnit(ctx, { name: 'A', kind: 'beat' });
+            const h = unit.arm({ type, beats: Math.round(cycle * 2), params: { cycle } }, F.gridClock(T0, BS));
+            h.lfo.connect(ctx.destination);                     // the LFO itself (the unit's input is silent)
+            return { units: [unit], h };
+        });
+        const x = e.ch(0), cr = [];
+        for (let i = Math.round(T0 * SR) + 2; i < x.length; i++) if (x[i - 1] < 0 && x[i] >= 0) cr.push((i - 1 + x[i - 1] / (x[i - 1] - x[i])) / SR);
+        const per = cr.length > 1 ? (cr[cr.length - 1] - cr[0]) / (cr.length - 1) : NaN;
+        log(`${type}: LFO period ${(per / BS).toFixed(4)} beats (cycle ${cycle})`);
+        ok(Math.abs(per / BS - cycle) / cycle < 0.002, `fx_${type}_cycle_beats`);
+    }
+    // crush: the bits and the sample-rate reduction
+    {
+        const e = await unitRun(2, 'color', ctx => sine(ctx, 441, 0.9), [[{ type: 'crush', beats: 2, params: { bits: 4, down: 4 } }, 0.5]]);
+        const x = e.ch(0), vals = new Set(); let runs = 0, same = 0;
+        for (let i = Math.round(0.6 * SR); i < Math.round(1.3 * SR); i++) { vals.add(Math.round(x[i] * 1e6)); if (i > Math.round(0.6 * SR) && x[i] !== x[i - 1]) { runs++; } else same++; }
+        const runLen = (Math.round(0.7 * SR)) / Math.max(1, runs);
+        log(`crush 4 bits, /4: ${vals.size} levels, mean hold ${runLen.toFixed(2)} samples`);
+        ok(vals.size <= 17 && vals.size >= 12 && runLen >= 3.5, 'fx_crush_bits');
+    }
+    // noise riser: level at its peak, cut on the one
+    {
+        const lv = 0.12, beats = 8;
+        const e = await unitRun(T0 + beats * BS + 0.5, 'color', null, [[{ type: 'noise', beats, params: { shape: 'riser', from: 200, to: 8000, level: lv } }, T0]]);
+        const x = e.ch(0), end = T0 + beats * BS, w0 = end - 0.03, w1 = end - 0.006;
+        const lvl = e.handles[0] ? 1 : 0;
+        // the exponential rise: level at the window's middle, relative to the end
+        const expect = lv * Math.pow(0.03, ((end - F.MIN_RAMP) - (w0 + w1) / 2 < 0 ? 0 : ((end - F.MIN_RAMP - (w0 + w1) / 2) / (beats * BS - F.MIN_RAMP))));
+        const got = rmsIn(x, w0, w1), after = peakIn(x, end + 0.0005, end + 0.4);
+        log(`noise riser: RMS ${db(got).toFixed(2)} dB, expected ${db(expect).toFixed(2)} dB (level ${db(lv).toFixed(1)} dB at the end); after the one ${db(after).toFixed(1)} dB`);
+        ok(lvl && Math.abs(db(got) - db(expect)) < 1.5, `fx_noise_level_db (${(db(got) - db(expect)).toFixed(2)} dB off)`);
+        ok(after < 2e-4, 'fx_noise_cut_on_the_one');
+    }
+    // reverb: rooms decay as told; the tail is silent from tailEnd on
+    {
+        const rt = (ch, sr) => {     // -60 dB point from the backward-integrated energy (-5..-35 dB fit x2)
+            const n = ch.length, e = new Float64Array(n); let s = 0;
+            for (let i = n - 1; i >= 0; i--) { s += ch[i] * ch[i]; e[i] = s; }
+            const tot = e[0]; let a = -1, b = -1;
+            for (let i = 0; i < n; i++) { const d = 10 * Math.log10(e[i] / tot); if (a < 0 && d <= -5) a = i; if (d <= -35) { b = i; break; } }
+            return 2 * (b - a) / sr;
+        };
+        const res = F.ROOMS.map(r => { const [l] = F.reverbIR(SR, r, 2.5); return [r, rt(l, SR)]; });
+        log(`reverb rooms at decay 2.5 s: ${res.map(([r, t]) => `${r} ${t.toFixed(2)} s`).join(', ')}`);
+        ok(res.every(([, t]) => t > 2.0 && t < 3.0), 'fx_reverb_rooms_decay');
+        const e = await unitRun(T0 + 7 * BS + 0.5, 'beat', ctx => kicks(ctx, 0.05, 0.5), [[{ type: 'reverb', beats: 2, tail_beats: 4, params: { room: 'hall', decay: 3, wet: 0.6 } }, T0]], { before: (ctx, unit) => { unit.dry.gain.value = 0; } });
+        const x = e.ch(0), te = T0 + 6 * BS, dryEnd = 0, before = rmsIn(x, te - 1.5 * BS, te - 1.2 * BS), after = peakIn(x, te + 0.0005, te + 0.4);
+        log(`reverb tail: ${db(before).toFixed(1)} dB 1.5 beats before tailEnd, ${db(after).toFixed(1)} dB after`);
+        ok(before > 1e-4 && after < 1e-3, 'fx_reverb_tail_end');
+    }
+    // tape stop: the pitch falls like the brake program (rate 1 - u)
+    {
+        const beats = 4, sec = beats * BS;
+        const e = await unitRun(T0 + sec + 0.6, 'beat', ctx => sine(ctx, 1000, 0.5), [[{ type: 'tape_stop', beats }, T0]]);
+        const x = e.ch(0), fr = [0.2, 0.4, 0.6].map(u => [u, freqIn(x, T0 + u * sec - 0.02, T0 + u * sec + 0.02)]);
+        const back = rmsIn(x, T0 + sec + 0.05, T0 + sec + 0.3) * Math.SQRT2;
+        log(`tape stop: ${fr.map(([u, f]) => `u ${u}: ${f.toFixed(0)} Hz (want ${(1000 * (1 - u)).toFixed(0)})`).join(', ')}; dry back after ${back.toFixed(3)}`);
+        ok(fr.every(([u, f]) => Math.abs(f / (1000 * (1 - u)) - 1) < 0.05), 'fx_tape_stop_rate');
+        ok(Math.abs(back - 0.5) < 0.01, 'fx_tape_stop_back_on_the_one');
+    }
+    // pitch: +12 and -5 semitones held, in cents; a riser glides to +12 by the end
+    {
+        const cents = (f, want) => 1200 * Math.log2(f / want);
+        const res = [];
+        for (const st of [12, -5]) {
+            const e = await unitRun(3, 'beat', ctx => sine(ctx, 440, 0.4), [[{ type: 'pitch', beats: 4, params: { st, glide: 0 } }, 0.5]]);
+            res.push([st, cents(freqIn(e.ch(0), 0.7, 0.5 + 4 * BS - 0.05), 440 * Math.pow(2, st / 12))]);
+        }
+        log(`pitch: ${res.map(([st, c]) => `${st} st ${c.toFixed(2)} cents off`).join(', ')}`);
+        ok(res.every(([, c]) => Math.abs(c) <= 10), 'fx_pitch_st');
+        const e = await unitRun(3.5, 'beat', ctx => sine(ctx, 440, 0.4), [[{ type: 'pitch', beats: 4, params: { st: 12 } }, 0.5]]);
+        const fEnd = freqIn(e.ch(0), 0.5 + 4 * BS - 0.25, 0.5 + 4 * BS - 0.01), fStart = freqIn(e.ch(0), 0.52, 0.62);
+        log(`pitch riser: ${fStart.toFixed(0)} Hz -> ${fEnd.toFixed(0)} Hz`);
+        ok(fStart < 470 && fEnd > 780, 'fx_pitch_riser');
+    }
+    // roll and masher: rendered by DJTricks from the deck's audio, every repeat on the grid
+    {
+        const burstTrack = (ctx, t0) => {     // a decaying 1 kHz burst on every beat (its attack is the onset)
+            const b = ctx.createBuffer(2, ctx.length, SR);
+            for (let c = 0; c < 2; c++) { const d = b.getChannelData(c); for (let t = t0; t < ctx.length / SR - 0.1; t += BS) { const k0 = Math.round(t * SR); for (let k = 0; k < 0.02 * SR; k++) d[k0 + k] = 0.8 * Math.exp(-k / SR / 0.004) * Math.sin(2 * Math.PI * 1000 * k / SR + 0.3); } }
+            return b;
+        };
+        for (const [type, params, want] of [['roll', { hp_to: 0 }, [0, 0.5, 1, 1.5, 2, 2.25, 2.5, 2.75, 3, 3.125, 3.25, 3.375, 3.5, 3.625, 3.75, 3.875]],
+                                            ['masher', { order: 'masher' }, [0, 0.5, 1, 1.5, 2, 2.5, 3]]]) {
+            const e = await render(4, async ctx => {
+                const buf = burstTrack(ctx, T0 - 2 * BS), ins = DJTricks.createInsert(ctx);
+                const src = ctx.createBufferSource(); src.buffer = buf;
+                src.connect(ins.input); ins.output.connect(ctx.destination);
+                const deck = { insert: ins, src: buf, name: 'A', bpm: BPM, sourceTimeAt: t => t, contextTimeAt: f => f };
+                const unit = new F.FxUnit(ctx, { name: 'A', kind: 'beat', trickDeck: () => deck });
+                const h = unit.arm({ type, beats: 4, params }, F.gridClock(T0, BS));
+                src.start(0);
+                return { units: [unit], h };
+            });
+            const x = e.ch(0), errs = [];
+            for (const b of want) {
+                const tt = T0 + b * BS; let i = Math.round((tt - 0.0008) * SR);
+                while (Math.abs(x[i]) < 0.03 && i < Math.round((tt + 0.003) * SR)) i++;
+                errs.push(Math.abs(i / SR - tt));
+            }
+            log(`${type}: ${want.length} repeats, onset errors p90 ${ms(pct(errs, 0.9))} max ${ms(Math.max(...errs))} ms (handle ${!!e.h})`);
+            ok(e.h && pct(errs, 0.9) <= 0.001 && Math.max(...errs) <= 0.002, `fx_${type}_on_grid_ms`);
+        }
+    }
+    // the rack in a made-up engine: bypass bit-identical, master unit, channel limit, busy unit, cleanup
+    const fakeEngine = (ctx, names) => {
+        const masterIn = ctx.createGain(), volume = ctx.createGain();
+        masterIn.connect(volume).connect(ctx.destination);
+        const decks = names.map(name => { const d = { name, fxPre: ctx.createGain(), fader: ctx.createGain(), fxPost: ctx.createGain() }; d.fxPre.connect(d.fader).connect(d.fxPost).connect(masterIn); return d; });
+        return { ctx, decks, masterIn, volume };
+    };
+    {
+        const run = async withRack => render(3, async ctx => {
+            const eng = fakeEngine(ctx, ['A', 'B']);
+            const a = kicks(ctx, 0.1, 0.6), b = kicks(ctx, 0.2, 0.4);
+            a.connect(eng.decks[0].fxPre); b.connect(eng.decks[1].fxPre);
+            eng.decks[1].fader.gain.value = 0.7;
+            a.start(0); b.start(0);
+            return withRack ? { rack: new F.FxRack(eng) } : {};
+        });
+        const x0 = await run(false), x1 = await run(true);
+        let maxd = 0;
+        for (let c = 0; c < 2; c++) { const p = x0.ch(c), q = x1.ch(c); for (let i = 0; i < p.length; i++) maxd = Math.max(maxd, Math.abs(p[i] - q[i])); }
+        log(`bypass: max difference with the idle rack spliced in ${maxd.toExponential(2)}`);
+        ok(maxd <= 1e-6, `fx_bypass_identical (${maxd.toExponential(2)})`);
+    }
+    {
+        let st = null, drops = null, busyDrop = null, stateMid = null;
+        const e = await render(5, async ctx => {
+            const eng = fakeEngine(ctx, ['A', 'B', 'C']);
+            const s = impulse(ctx, [T0 + 0.5]);
+            s.connect(eng.masterIn); s.start(0);
+            const rack = new F.FxRack(eng);
+            const clk = F.gridClock(T0, BS);
+            const hm = rack.arm('master', { type: 'echo', beats: 4, tail_beats: 4, params: { beat: 1, wet: 0.5, feedback: 0.4 } }, clk);
+            const ha = rack.arm(eng.decks[0], { type: 'filter', beats: 4, params: { mode: 'hp', from: 20, to: 500 } }, clk);
+            const hc = rack.arm(eng.decks[2], { type: 'gate', beats: 4 }, clk);            // a third channel: refused
+            const hb = rack.arm(eng.decks[0], { type: 'noise', beats: 2 }, F.gridClock(T0 + BS, BS));   // A's colour unit busy
+            st = { hm: !!hm, ha: !!ha, hc: !!hc, hb: !!hb };
+            return { rack, events: [[T0 + 2 * BS, t => { stateMid = rack.readState(t); }], [T0 + 5 * BS, () => { drops = rack.dropped; }]] };
+        });
+        const x = e.ch(0), o = onsetNear(x, T0 + 0.5 + BS);
+        log(`rack: master echo repeat ${ms(o.t - T0 - 0.5 - BS)} ms; armed ${JSON.stringify(st)}; dropped ${drops}; state mid ${JSON.stringify(stateMid && { A: stateMid.decks.A.color && stateMid.decks.A.color.type, master: stateMid.master && stateMid.master.type, on: stateMid.master && stateMid.master.on })}`);
+        ok(st.hm && Math.abs(o.t - T0 - 0.5 - BS) <= 0.001, 'fx_master_unit');
+        ok(st.ha && !st.hc, 'fx_third_channel_dropped');
+        ok(!st.hb, 'fx_drop_when_busy');
+        ok(drops === 2 && stateMid && stateMid.master && stateMid.master.on && stateMid.decks.A.color.type === 'filter' && stateMid.decks.C.beat === null
+           && stateMid.master.knobs.beat === 1 && stateMid.master.wet > 0.4, 'fx_read_state');
+    }
+    // a tail may ring under the next move (two graphs), not a third
+    {
+        let r = null;
+        await unitRun(4, 'beat', null, [], { before: (ctx, unit, env) => {
+            const a = unit.arm({ type: 'echo', beats: 1, tail_beats: 8 }, F.gridClock(T0, BS));
+            const b = unit.arm({ type: 'echo', beats: 1, tail_beats: 8 }, F.gridClock(T0 + BS, BS));
+            const c = unit.arm({ type: 'delay', beats: 1, tail_beats: 8 }, F.gridClock(T0 + 2 * BS, BS));
+            r = [!!a, !!b, !!c, unit.liveGraphs()];
+        } });
+        ok(r[0] && r[1] && !r[2] && r[3] === 2, `fx_tail_under_next_move (${r})`);
+    }
+    // stop (no tails) and skip (tails, from the next beat): faded, freed
+    {
+        let afterStop = null;
+        const e = await unitRun(4, 'beat', ctx => kicks(ctx, 0.1, 0.5), [[{ type: 'echo', beats: 8, tail_beats: 4, params: { wet: 0.5 } }, T0]], { before: (ctx, unit, env) => {
+            env.events.push([T0 + 2.02 * BS, t => unit.stop(t, false)], [T0 + 2.02 * BS + 0.1, () => { afterStop = unit.liveGraphs(); }]);
+        } });
+        let liveSkip = null, tailOk = null, stopAt = null;
+        const e2 = await unitRun(5, 'beat', ctx => impulse(ctx, [T0 + 1.5 * BS]), [[{ type: 'echo', beats: 8, tail_beats: 2, params: { beat: 0.5, wet: 0.5, feedback: 0.7 } }, T0]], { before: (ctx, unit, env) => {
+            env.events.push([T0 + 1.7 * BS, t => {      // skip: stop on the next beat with tails (as FxRack.stopAll(true))
+                stopAt = T0 + 2 * BS; unit.stop(stopAt, true);
+            }], [T0 + 4.2 * BS, () => { liveSkip = unit.liveGraphs(); }]);
+        } });
+        const y = e2.ch(0), ringing = peakIn(y, T0 + 2.1 * BS, T0 + 2.9 * BS), silent = peakIn(y, T0 + 4 * BS + 0.002, 5);
+        tailOk = ringing > 0.01 && silent < 1e-3;
+        log(`stop: graphs after ${afterStop}; skip: tail ${ringing.toFixed(3)} then ${db(silent).toFixed(1)} dB, graphs after ${liveSkip}`);
+        ok(afterStop === 0 && liveSkip === 0 && tailOk, 'fx_cleanup_stop_skip');
+    }
+    // no clipping: every type at its defaults on a loud groove (peak 0.5) stays under -1 dBFS, no NaN
+    {
+        const peaks = [];
+        for (const type of F.TYPES) {
+            if (type === 'roll' || type === 'masher') continue;      // rendered copies of the deck (no gain added)
+            const kind = F.UNIT_OF[type] || 'beat';
+            const e = await unitRun(4.5, kind, ctx => kicks(ctx, 0.05, 0.5), [[{ type, beats: 4, params: {} }, T0]]);
+            const x = e.ch(0); let p = 0, nan = false;
+            for (let i = 0; i < x.length; i++) { const v = x[i]; if (v !== v) nan = true; p = Math.max(p, Math.abs(v)); }
+            peaks.push([type, nan ? NaN : p]);
+        }
+        log(`peaks (input 0.5): ${peaks.map(([t, p]) => `${t} ${db(p).toFixed(1)}`).join(', ')} dBFS`);
+        ok(peaks.every(([, p]) => Number.isFinite(p) && p <= 0.891), 'fx_no_clip');
+    }
+    // CPU: render time of 8 s with one unit busy, against an idle unit
+    {
+        const cost = {};
+        const base = await unitRun(8, 'beat', ctx => kicks(ctx, 0.05, 0.5), []);
+        for (const type of F.TYPES) {
+            if (type === 'roll' || type === 'masher') continue;
+            const kind = F.UNIT_OF[type] || 'beat';
+            const e = await unitRun(8, kind, ctx => kicks(ctx, 0.05, 0.5), [[{ type, beats: 14, tail_beats: 2, params: type === 'reverb' ? { decay: 4 } : {} }, 0.3]]);
+            cost[type] = Math.max(0, e.renderMs - base.renderMs) / 8;     // ms of work per second of sound
+        }
+        const worst = Math.max(...Object.values(cost));
+        log(`CPU per active unit, ms per second of sound: ${Object.entries(cost).map(([k, v]) => `${k} ${v.toFixed(1)}`).join(', ')} (idle render ${(base.renderMs / 8).toFixed(1)})`);
+        ok(worst < 60, `fx_cpu_per_unit (worst ${worst.toFixed(1)} ms/s = ${(worst / 10).toFixed(1)} % of one core)`);
+    }
+    const tm = pct(allTicks, 0.5), tp = pct(allTicks, 0.99);
+    log(`unit tick: median ${tm.toFixed(3)} ms, p99 ${tp.toFixed(3)} ms over ${allTicks.length} ticks`);
+}
+
+// ── part 2: the real engine ──────────────────────────────────────────────
+/** A WAV of kicks (sharp or soft) on a grid; `toneFrom`: from there no kicks, a steady 1 kHz tone instead. */
+function shapedTrack(bpm, firstBeat, seconds, shape, toneFrom, sr = 44100) {
+    const n = Math.floor(seconds * sr), data = new Int16Array(n), beats = [];
+    for (let b = firstBeat, i = 0; b < seconds - 0.2; b += 60 / bpm, i++) {
+        beats.push(b);
+        if (toneFrom && b >= toneFrom - 0.15) continue;
+        const s0 = Math.round(b * sr), amp = i % 4 === 0 ? 24000 : 16000;
+        for (let k = 0; k < sr * 0.12; k++) {
+            const x = k / sr;
+            data[s0 + k] += Math.round(shape === 'soft'
+                ? amp * Math.min(1, x / 0.008) * Math.exp(-Math.max(0, x - 0.008) / 0.04) * Math.cos(2 * Math.PI * 70 * x)
+                : amp * Math.exp(-x / 0.006) * Math.cos(2 * Math.PI * 140 * x));
+        }
+    }
+    if (toneFrom) for (let k = Math.round(toneFrom * sr); k < n; k++) data[k] += Math.round(6000 * Math.sin(2 * Math.PI * 1000 * k / sr));
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    new Int16Array(buf, 44).set(data);
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+function onsets(samples, times, thr = 0.15, gap = 0.08) {
+    const out = []; let last = -1, hole = -1;
+    for (let i = 0; i < samples.length; i++) {
+        if (i && times[i] - times[i - 1] > 2.5 / 44100) hole = times[i];
+        if (Math.abs(samples[i]) > thr && times[i] - last > gap && times[i] - hole > 0.0005) { out.push(times[i]); last = times[i]; }
+        if (Math.abs(samples[i]) > thr) last = times[i];
+    }
+    return out;
+}
+
+async function engineRun(withRack) {
+    const tag = withRack ? 'rack' : 'no rack';
+    const E = window.DJEngine;
+    E.plugins.length = 0;
+    if (withRack) E.use(F.plugin);
+    const A = shapedTrack(124, 0.3, 40, 'sharp'), B = shapedTrack(120, 0.5, 40, 'soft', 17.0);
+    const grid = (t, bpm) => ({ version: 4, grid_confidence: 0.8, grid_error_ms: 0.1, bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const toneBar = gB.downbeats.find(x => x >= 17.6);
+    const plan = { plan_id: 'test', event: { title: 'test' }, tracks: [
+        { track_id: 1, title: 'A', bpm: 124, set_time: 0, energy: 0.4, play_from: gA.downbeats[0], mix_out: gA.downbeats[5] + 0.01,
+          transition: { bars: 4, technique: 'bass_swap', tempo: 122,
+                        effects: withRack ? [{ type: 'echo', unit: 'beat', deck: 'out', at_beat: 12, beats: 4, tail_beats: 'phrase', params: { beat: 0.75, feedback: 0.55, wet: 0.4 }, recipe: 'echo_out' }] : undefined } },
+        { track_id: 2, title: 'B', bpm: 120, set_time: 10, energy: 0.6, play_from: gB.downbeats[2], mix_out: gB.downbeats[16], transition: null,
+          effects: withRack ? [{ type: 'gate', deck: 'self', at: toneBar, beats: 4, params: { step: 0.25, duty: 0.5 } }] : undefined },
+    ] };
+    const events = [];
+    const engine = new E({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, decks: 'stretch',
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx, [dA, dB] = engine.decks;
+    ok(!withRack || (engine.rack && engine.rack.units.A && engine.rack.master), `${tag}: the rack is built on unlock`);
+    // record: A trim, B trim, A after its beat unit, B after its beat unit
+    const merger = ctx.createChannelMerger(4), proc = ctx.createScriptProcessor(1024, 4, 1), sink = ctx.createGain();
+    sink.gain.value = 0;
+    const postA = withRack ? engine.rack.units.A.beat.output : dA.fxPost, postB = withRack ? engine.rack.units.B.beat.output : dB.fxPost;
+    dA.trim.connect(merger, 0, 0); dB.trim.connect(merger, 0, 1); postA.connect(merger, 0, 2); postB.connect(merger, 0, 3);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    proc.channelCount = 4; proc.channelCountMode = 'explicit'; proc.channelInterpretation = 'discrete';
+    const r = [[], [], [], []], recT = [];
+    proc.onaudioprocess = e => {
+        const ch = [0, 1, 2, 3].map(c => e.inputBuffer.getChannelData(c));
+        for (let i = 0; i < ch[0].length; i++) { for (let c = 0; c < 4; c++) r[c].push(ch[c][i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+    await engine.start(plan);
+    const t0 = performance.now();
+    let echoSeen = null, gateEdges = null, gateH = null; const kickPred = {};
+    while (performance.now() - t0 < (withRack ? 34000 : 26000)) {
+        await sleep(40);
+        if (withRack) {
+            const s = engine.rack.readState(ctx.currentTime);
+            if (!echoSeen && s.decks.A.beat && s.decks.A.beat.on && s.decks.A.beat.type === 'echo') echoSeen = s.decks.A.beat;
+            // B's last kicks and the gate's edges, each read off B's clock less than 0.45 s ahead (as the lanes are put on it):
+            // after the mix B's tempo drifts back, so a time read seconds ahead would be stale
+            const now = ctx.currentTime, pB = dB.started ? dB.pos(now) : 0;
+            if (engine.cur === dB) for (const x of [13.5, 14, 14.5, 15, 15.5, 16, 16.5]) if (!(x in kickPred) && x - pB > 0.05 && (x - pB) / dB.rate < 0.45) kickPred[x] = engine.deckTimeAt(dB, x);
+            const gh = engine.rack.units.B.beat.handles.find(h => h.type === 'gate');
+            if (gh) {
+                gateH = gh; gateEdges = gateEdges || { close: {}, open: {} };
+                for (const [k, list] of [['close', gh.gateCloses], ['open', gh.gateOpens]]) for (const b of list) {
+                    const tt = gh.clock.beatTime(b);
+                    if (!(b in gateEdges[k]) && tt - now > 0.03 && tt - now < 0.45) gateEdges[k][b] = tt;
+                }
+            }
+        } else if (events.some(e => e.type === 'transition_end') && performance.now() - t0 > 16000) break;
+    }
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: the mix ran`);
+    const res = {};
+    if (ts && te) {
+        const oa = onsets(r[0], recT, 0.01, 0.2).filter(t => t >= ts.t && t <= te.t);
+        const ob = onsets(r[1], recT, 0.01, 0.2).filter(t => t >= ts.t - 0.3 && t <= te.t + 0.3);
+        const d = oa.map(a => { let m = null; for (const b of ob) if (m == null || Math.abs(b - a) < Math.abs(m)) m = b - a; return m; }).filter(x => x != null && Math.abs(x) < 0.05);
+        const abs = d.map(Math.abs).sort((x, y) => x - y), med = d.slice().sort((x, y) => x - y)[d.length >> 1];
+        res.med = med; res.worst = abs[abs.length - 1];
+        log(`${tag}: incoming kick minus outgoing over ${d.length} beats: median ${ms(med)} ms, worst ${ms(res.worst)} ms`);
+        ok(d.length >= 12 && Math.abs(med) < 0.0005 && res.worst < 0.001, `${tag}: kicks together`);
+        // the deck's kicks after its units (post fader) land where they land before them: the rack adds no delay
+        const pre = onsets(r[0], recT, 0.05, 0.2).filter(t => t > recT[0] + 1 && t < ts.t - 0.5);
+        const post = onsets(r[2], recT, 0.05, 0.2).filter(t => t > recT[0] + 1 && t < ts.t - 0.5);
+        const dd = pre.map(a => { let m = null; for (const b of post) if (m == null || Math.abs(b - a) < Math.abs(m)) m = b - a; return m; }).filter(x => x != null && Math.abs(x) < 0.05);
+        res.post = dd.length ? Math.max(...dd.map(Math.abs)) : NaN;
+        log(`${tag}: deck A kicks after the beat unit vs at the trim, worst ${ms(res.post)} ms over ${dd.length}`);
+        ok(dd.length >= 6 && res.post <= 1e-6, `${tag}: no delay through the rack`);
+    }
+    if (withRack) {
+        log(`rack in the engine: echo on A seen ${!!echoSeen} (${echoSeen && JSON.stringify(echoSeen.knobs)}), armed ${engine.rack.armed}, dropped ${engine.rack.dropped} ${engine.rack.drops.join('; ')}, plugin errors ${engine.pluginErrors || 0}`);
+        ok(echoSeen && echoSeen.knobs.beat === 0.75, 'engine: the transition echo plays on the outgoing beat unit');
+        const tailBeats = F.phraseTail(16);
+        ok(echoSeen && Math.abs((echoSeen.tailEnd - echoSeen.t1) / ((echoSeen.t1 - echoSeen.t0) / 4) - tailBeats) < 0.05, `engine: tail 'phrase' ends on the phrase line (${tailBeats} beats)`);
+        // the gate on B's tone, as recorded, against the times it was put on
+        if (gateEdges) {
+            const x = r[3], errs = [], signed = [];
+            const at = t => { let lo = 0, hi = recT.length - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (recT[m] < t) lo = m; else hi = m; } return lo; };
+            // the recorder's own offset: B's last kicks (at the trim) against the times B's timeline gave for them
+            const kOn = onsets(r[1], recT, 0.01, 0.2);
+            const offs = Object.values(kickPred).map(tp => { const o = kOn.find(v => v > tp - 0.01 && v < tp + 0.12); return o == null ? NaN : o - tp; }).filter(Number.isFinite).sort((a, b) => a - b);
+            const L = offs.length ? offs[offs.length >> 1] : 0;
+            log(`engine: recorder offset from ${offs.length} of B's kicks: ${offs.map(ms).join(' ')} ms`);
+            const quiet = (i, dir) => { for (let k = 0; k < 60; k++) if (Math.abs(x[i + dir * k]) > 0.002) return false; return true; };
+            for (const tc0 of Object.values(gateEdges.close)) {     // closed from: the first sample of a silent run
+                const tc = tc0 + L; let i = at(tc - 0.02); const end = at(tc + 0.02);
+                while (i < end && !quiet(i, 1)) i++;
+                if (i < end) { signed.push(recT[i] - tc); errs.push(Math.abs(recT[i] - tc)); }
+            }
+            for (const to0 of Object.values(gateEdges.open)) {      // open from: the last sample of a silent run
+                const to = to0 + L; let i = at(to + 0.02); const end = at(to - 0.02);
+                while (i > end && !quiet(i, -1)) i--;
+                if (i > end) { signed.push(recT[i] - to); errs.push(Math.abs(recT[i] - to)); }
+            }
+            log(`engine gate on B: ${errs.length} edges measured, median signed ${ms(pct(signed, 0.5))} ms, p90 ${ms(pct(errs, 0.9))} ms, max ${ms(Math.max(...errs))} ms`);
+            ok(offs.length >= 4 && errs.length >= 20 && pct(errs, 0.9) <= 0.001, 'engine: track gate edges on the grid (real time, against B\'s kicks)');
+        } else ok(false, 'engine: the track gate was armed');
+        const ts2 = engine.rack.tickStats();
+        log(`plugin tick in the engine: median ${ts2.median.toFixed(3)} ms, p99 ${ts2.p99.toFixed(3)} ms, max ${ts2.max.toFixed(2)} ms over ${ts2.n}`);
+        ok(ts2.median <= 0.5 && ts2.p99 <= 2, 'engine: plugin tick cost (R3)');
+        ok(!engine.pluginErrors, `engine: no plugin errors (${engine.lastPluginError || ''})`);
+        // skip / stop clean up: stop() fades and frees every graph
+        engine.stop();
+        await sleep(200);
+        let live = 0; for (const u of engine.rack.allUnits()) live += u.liveGraphs();
+        ok(live === 0, `engine: stop frees every graph (${live})`);
+    }
+    await ctx.close();
+    E.plugins.length = 0;
+    return res;
+}
+
+async function main() {
+    await offlineTests();
+    const a = await engineRun(false);
+    const b = await engineRun(true);
+    if (a.med != null && b.med != null) {
+        log(`kick offset with the rack minus without: median ${ms(b.med - a.med)} ms, worst ${ms(b.worst - a.worst)} ms`);
+        ok(Math.abs(b.med - a.med) <= 0.0003 && b.worst - a.worst <= 0.0003, 'engine: kick timing unchanged with the rack (within 0.3 ms)');
+    }
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>
