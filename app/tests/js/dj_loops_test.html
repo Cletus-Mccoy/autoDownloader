@@ -139,20 +139,22 @@ function offsets(a, b) {
 }
 
 const TEMPO = 122, BAR = 240 / TEMPO;
-const SILENT_FROM = 24;         // A's kicks stop at beat 24 = downbeat 6 = one bar before its mix at downbeat 7
-const ampA = i => (i >= SILENT_FROM ? 0 : 14000 + 2000 * (i % 7));
+// A's kicks stop one bar before its mix (mix at downbeat 7: from beat 24 = downbeat 6)
+const ampFor = mixBar => i => (i >= 4 * (mixBar - 1) ? 0 : 14000 + 2000 * (i % 7));
 
 /** One mix with a loop technique. `mode`: 'normal', 'skip' (Skip once the loop
- *  is armed, before its downbeat), 'noarm' (the tempo changes inside the loop's bars). */
-async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 'normal', bFrom = 2 }) {
+ *  is armed, before its downbeat), 'noarm' (the tempo changes inside the loop's bars),
+ *  'jump' (Skip early: the track beat-jumps towards the planned mix, the loop is cut
+ *  from what plays after the jump). `mixBar`: A's mix downbeat, `seconds`: track length. */
+async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 'normal', bFrom = 2, mixBar = 7, seconds = 45 }) {
     const tag = `${technique} ${bars}/${loopBars}${keyLock ? ' key lock' : ''}${mode !== 'normal' ? ' ' + mode : ''}`;
-    const A = kickTrack(124, 0.3, 45, ampA, 2000, 3000), B = kickTrack(120, 0.5, 45, i => (i % 4 === 0 ? 30000 : 18000));
-    const grid = (t, bpm) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 45, replay_gain: -3 });
+    const A = kickTrack(124, 0.3, seconds, ampFor(mixBar), 2000, 3000), B = kickTrack(120, 0.5, seconds, i => (i % 4 === 0 ? 30000 : 18000));
+    const grid = (t, bpm) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: seconds, replay_gain: -3 });
     const gA = grid(A, 124), gB = grid(B, 120);
     const plan = { plan_id: 'loops', tracks: [
-        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[7] + 0.01,
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[0], mix_out: gA.downbeats[mixBar] + 0.01,
           transition: { bars, technique, tempo: TEMPO, loop_bars: loopBars } },
-        { track_id: 2, bpm: 120, play_from: gB.downbeats[bFrom], mix_out: gB.downbeats[bFrom + 18], transition: null },
+        { track_id: 2, bpm: 120, play_from: gB.downbeats[bFrom], mix_out: gB.downbeats[bFrom + bars + 10], transition: null },
     ] };
     const events = [];
     let atStart = null, atEnd = null;
@@ -175,8 +177,8 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
     const rec = await recorder(ctx, [dA.trim, dB.trim, hp2]);
     await engine.start(plan);
     const t0 = performance.now();
-    let skipped = null, forced = false, srcGainMid = null, ended = false;
-    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 60000) {
+    let skipped = null, forced = false, srcGainMid = null, ended = false, jumped = null;
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 100000) {
         await sleep(20);
         const tw = engine.tw;
         if (!tw) continue;
@@ -186,6 +188,10 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
             lp.node.addEventListener('ended', () => { ended = true; });
             skipped = { lp, at: ctx.currentTime, accepted: engine.skip(), loopT0: lp.t0 };
             skipped.tw = engine.tw;
+        }
+        if (mode === 'jump' && !jumped && posA > gA.downbeats[1] + 0.2) {
+            jumped = { accepted: engine.skip(), bars: engine.lastJump && engine.lastJump.bars, to: engine.lastJump && engine.lastJump.to,
+                       region: tw.loop && tw.loop.regionStart };
         }
         if (mode === 'noarm' && !forced && tw.loop && posA > tw.loop.regionStart + 0.5) {
             engine.cur.rateSince = ctx.currentTime;          // as if the tempo moved inside the loop's bars
@@ -239,6 +245,12 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
         engine.stop(); await ctx.close(); return;
     }
 
+    if (mode === 'jump') {
+        const J = jumped || {};
+        const want = gA.downbeats[mixBar - loopBars - 2];
+        log(`${tag}: skip jumped ${J.bars} bars to ${J.to != null ? J.to.toFixed(3) : 'none'} s (loop bars from ${J.region != null ? J.region.toFixed(3) : 'n/a'} s)`);
+        ok(J.accepted && J.to != null && Math.abs(J.to - want) < 1e-3, `${tag}: the skip jumps to a bar before the loop's bars (${J.to} vs ${want.toFixed(3)})`);
+    }
     // ── a mix over a loop ──
     const L = atStart && atStart.loop;
     log(`${tag}: loop at the mix start: ${atStart && atStart.state}${atStart && atStart.loop && atStart.loop.why ? ' (' + atStart.loop.why + ')' : ''}; shift found by loopShift ${L && L.shift != null ? ms(L.shift) + ' ms' : 'n/a'}`);
@@ -370,6 +382,8 @@ async function main() {
     // moves with it (re-aiming B back that far would need a spot before its file start).
     await loopMix({ technique: 'loop_blend', bars: 8, loopBars: 4, mode: 'skip', bFrom: 2 });
     await loopMix({ technique: 'loop_blend', bars: 4, loopBars: 4, mode: 'noarm' });
+    // an 8-bar loop records 9 bars before the mix, more than the skip's usual 8-bar lead
+    await loopMix({ technique: 'loop_blend', bars: 16, loopBars: 8, mode: 'jump', mixBar: 20, seconds: 75 });
 }
 
 main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {

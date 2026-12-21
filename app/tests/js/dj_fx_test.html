@@ -454,7 +454,10 @@ async function main() {
             let worst = 0, n = 0, v0 = null; const shown = [];
             // the ramp value at the cue: from the first open stretch, where the pattern position is known
             const pts = [];
-            for (let u = 0.002; u < p.dur - 0.002; u += 0.002) {
+            // a render that ran past the start (busy machine) skips its late part: only the rest is heard
+            const skipped = F.lateStart || 0;
+            if (skipped) log(`${tag}: rendered late, the first ${ms(skipped)} ms skipped`);
+            for (let u = 0.002 + skipped; u < p.dur - 0.002; u += 0.002) {
                 const a = S.scratchAt(p, u);
                 if (a.gate < 1 || S.scratchAt(p, u - 0.003).gate < 1 || S.scratchAt(p, u + 0.003).gate < 1) continue;
                 if (sfx && Math.abs(a.rate) < 0.4) continue;   // vinyl: a slow record is quieter and duller

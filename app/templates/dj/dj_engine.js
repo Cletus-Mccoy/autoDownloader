@@ -2001,6 +2001,9 @@ class DJEngine {
         const n = Math.round((lp.regionEnd - lp.regionStart) / rate * sr);
         const margin = Math.round(LOOP_ALIGN * sr) + 512;
         const f0 = Math.round(at(lp.regionStart) * sr);
+        // a beat jump inside the bars (or their margin): the recording there is of the old spot
+        const jmp = this.lastJump;
+        if (jmp && jmp.deck === cur && jmp.at * sr > f0 - margin) { lp.why = 'jumped into the loop bars'; return; }
         // the recorder hands its frames over in blocks (~50 ms): bars already
         // played but not delivered yet are waited for while there is time
         if (n >= sr && cur.ring.has(f0 - margin, Math.min(cur.ring.end, f0 + n + margin)) && cur.ring.end < f0 + n + margin
@@ -2193,7 +2196,11 @@ class DJEngine {
         const node = ctx.createBufferSource(), gain = ctx.createGain();
         node.buffer = buf; gain.gain.value = fx.level = spec.level * d.trim.gain.value;
         node.connect(gain).connect(this.volume);
-        node.start(fx.t0);
+        // the render can take long on a busy machine: when its start has passed, skip what
+        // is late so the rest of the strokes (and the drop) still land on their beats
+        const late = Math.max(0, ctx.currentTime + 0.005 - fx.t0);
+        node.start(fx.t0 + late, late);
+        fx.lateStart = late;
         Object.assign(fx, { nodes: [node, gain], sources: [node], wet: gain, end: fx.tDrop + 0.1 });
     }
 
@@ -2440,7 +2447,7 @@ class DJEngine {
         const at = d.el.seekAt(when, to);
         if (at === false) return null;
         d.hist = []; d.lastBeat = null;
-        const jump = { bars, from, to, at };
+        const jump = { bars, from, to, at, deck: d };
         this.lastJump = jump;
         this.emit('beat_jump', { track_id: d.entry && d.entry.track_id, position: from, value: to, bars });
         return jump;
@@ -2471,7 +2478,10 @@ class DJEngine {
         const k = db.findIndex(x => x >= soon);
         const kMix = db.findIndex(x => x >= tw.startOut - 0.05);
         if (k < 0 || kMix < 0) return null;
-        return Math.max(0, kMix - SKIP_LEAD_BARS - k);
+        // a loop mix records its bars before the mix (an 8-bar loop: 9 bars): land a bar
+        // before them, so the loop is cut from what plays after the jump
+        const lp = tw.loop, lead = lp ? Math.max(SKIP_LEAD_BARS, Math.ceil(C.beatPhase(db, tw.startOut) - C.beatPhase(db, lp.regionStart) - 1e-6) + 1) : SKIP_LEAD_BARS;
+        return Math.max(0, kMix - lead - k);
     }
 
     /** A new plan from a nudge. Its first track is the one playing now: keep it
