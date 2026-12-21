@@ -54,3 +54,13 @@ def test_a_spike_only_the_master_has_is_one_click_at_its_time():
     rec = Rec({"master": (m, SR, 0.0), "rawA": (_halved(a), SR / 2, 0.0), "rawB": (_halved(np.zeros_like(a)), SR / 2, 0.0)})
     found = analyze.clicks(rec, 18, 42)
     assert len(found) == 1 and abs(found[0] - 30.0) < 0.002
+
+
+def test_a_hat_heard_through_the_masters_latency_is_no_click():
+    # the master behind the deck by a lookahead (the old compressor: 6 ms)
+    hats = np.arange(20.0, 40.0, 0.4)
+    a = _deck(45, hats)
+    d = int(0.006 * SR)
+    m = np.concatenate([np.zeros(d), a[:-d]])
+    rec = Rec({"master": (m, SR, 0.0), "rawA": (_halved(a), SR / 2, 0.0), "rawB": (_halved(np.zeros_like(a)), SR / 2, 0.0)})
+    assert analyze.clicks(rec, 18, 42) == []

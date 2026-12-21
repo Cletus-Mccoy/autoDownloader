@@ -367,6 +367,29 @@ async function main() {
         } else ok(false, `brake file end: effect and file end found (${F && F.state}, ${tEnd})`);
         await done(res);
     }
+    // ── the master limiter (DJEngine.LIMITER_JS), offline: a fixed delay, quiet sound untouched,
+    // ── a hot one (bass and hard clicks 12 dB over) kept under the -1 dBFS ceiling between samples too
+    {
+        const sr = 44100, n = sr * 3, oc = new OfflineAudioContext(2, n, sr), b = oc.createBuffer(2, n, sr), L = b.getChannelData(0), Rr = b.getChannelData(1);
+        for (let i = 0; i < n; i++) {
+            const t = i / sr, v = t >= 1 ? 2.5 * Math.sin(2 * Math.PI * 55 * t) + ((i % 11025) < 6 ? 1.5 * (i % 2 ? 1 : -1) : 0) : 0;
+            L[i] = v; Rr[i] = -v * 0.9;
+        }
+        L[22050] = Rr[22050] = 0.05;      // a quiet impulse at 0.5 s
+        await oc.audioWorklet.addModule(URL.createObjectURL(new Blob([window.DJEngine.LIMITER_JS], { type: 'text/javascript' })));
+        const node = new AudioWorkletNode(oc, 'dj-limiter', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2], processorOptions: window.DJEngine.LIMITER });
+        const s = oc.createBufferSource(); s.buffer = b; s.connect(node).connect(oc.destination); s.start(0);
+        const out = await oc.startRendering(), oL = out.getChannelData(0), oR = out.getChannelData(1);
+        const lat = Math.round(window.DJEngine.LIMITER.lookahead * sr) + 8;
+        let at = 0, pk = 0; for (let i = 0; i < sr; i++) if (Math.abs(oL[i]) > Math.abs(oL[at])) at = i;
+        const K = [];
+        for (let q = 1; q < 4; q++) { const h = []; let sm = 0; for (let j = 0; j < 16; j++) { const u = q / 4 - (j - 7), w = 0.5 * (1 + Math.cos(Math.PI * u / 8.5)); h.push(Math.sin(Math.PI * u) / (Math.PI * u) * w); sm += h[j]; } K.push(h.map(v => v / sm)); }
+        for (const x of [oL, oR]) for (let i = sr + 7; i + 9 < n; i++) { pk = Math.max(pk, Math.abs(x[i])); for (const h of K) { let y = 0; for (let j = 0; j < 16; j++) y += h[j] * x[i - 7 + j]; pk = Math.max(pk, Math.abs(y)); } }
+        const dbtp = 20 * Math.log10(pk);
+        log(`limiter: quiet impulse out at ${at - 22050} samples (latency ${lat}), gain ${(oL[at] / 0.05).toFixed(5)}; hot part true peak ${dbtp.toFixed(2)} dBTP`);
+        ok(at - 22050 === lat && Math.abs(oL[at] / 0.05 - 1) < 1e-4, `limiter: a fixed delay of ${lat} samples, quiet sound untouched (${at - 22050}, ${(oL[at] / 0.05).toFixed(5)})`);
+        ok(dbtp <= -0.95 && dbtp > -2.5, `limiter: 12 dB over held at the -1 dBFS ceiling, inter-sample peaks too (${dbtp.toFixed(2)} dBTP)`);
+    }
 }
 
 main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {

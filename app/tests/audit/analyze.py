@@ -386,7 +386,10 @@ def clicks(rec, t0, t1):
             if len(x) > sr * 0.05:
                 r, p, fr = spikes(x, sr, s, 6000)
                 j = int(round((t - s) * sr / fr))
-                if r[max(0, j - 4): j + 5].max(initial=0) > 5:
+                # the master sounds after the decks by its own latency (the limiter's
+                # lookahead 3.2 ms, the old compressor's 6 ms): look that far back too
+                back = int(round(0.012 * sr / fr))
+                if r[max(0, j - back): j + 5].max(initial=0) > 5:
                     musical = True
         if not musical and (not found or t - found[-1] > 0.05):
             found.append(round(t, 3))
