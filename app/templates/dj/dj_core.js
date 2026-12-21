@@ -42,6 +42,7 @@ const DEFAULT_REPLAY_GAIN = -7;
 // two tracks' grooves could meet up to 6 dB apart; trimming the loud parts to one
 // level makes a bass swap or a blend change the sound, not the loudness.
 const LOUD_TARGET_DB = -20;
+const ATTACK_GRID_VERSION = 4;  // analysis version from which a grid's beats sit on the hits' attacks
 
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const dbToGain = db => Math.pow(10, db / 20);
@@ -292,6 +293,10 @@ function normalizeGrid(analysis, track) {
         camelot: a.camelot || (track && track.camelot) || null,
         key: a.key ? `${a.key}${a.scale === 'minor' ? 'm' : ''}` : null,
         synthetic: !(analysis && Array.isArray(analysis.beats) && analysis.beats.length >= 2),
+        // analysis v4 and later put every beat on its hit's attack (the same
+        // measurement the kick timing tests use): the grid is where the kick
+        // sounds, nothing needs to be guessed on top of it
+        onAttack: (a.version || 0) >= ATTACK_GRID_VERSION && Array.isArray(a.beats) && a.beats.length >= 2,
     };
 }
 
@@ -390,13 +395,15 @@ function nudgeRate(base, errSec, opts) {
 
 const LOCK_STEP = 0.1;         // seconds between rate decisions of the phase lock
 const LOCK_SLEW = 0.004;       // the most the incoming rate moves per decision (4% a second)
+const LOCK_DEAD_EXACT = 0.0001; // the lock's dead band (s) when both decks' positions are read back exact (stretch decks; nudgeRate's 3 ms is for the others)
 
 /** One decision of the phase lock, made every LOCK_STEP seconds whatever the
  * beat grid does (a hole in the grid must not freeze the rate): the nudged
  * rate, moved at most LOCK_SLEW from the rate the deck runs at now, so a
- * correction is a smooth glide and never a jump. */
-function lockRate(current, base, errSec, beatWall) {
-    const target = nudgeRate(base, errSec, { horizon: 2 * beatWall });
+ * correction is a smooth glide and never a jump. `deadband` (s) overrides
+ * nudgeRate's 3 ms (stretch decks hold much tighter). */
+function lockRate(current, base, errSec, beatWall, deadband) {
+    const target = nudgeRate(base, errSec, deadband != null ? { horizon: 2 * beatWall, deadband } : { horizon: 2 * beatWall });
     return clampRate(clamp(target, current - LOCK_SLEW, current + LOCK_SLEW));
 }
 
@@ -968,7 +975,7 @@ root.DJCore = {
     BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, MAX_RATE_DEV, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
     beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint,
     clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
-    LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
+    LOCK_STEP, LOCK_SLEW, LOCK_DEAD_EXACT, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, LOUD_TARGET_DB, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,

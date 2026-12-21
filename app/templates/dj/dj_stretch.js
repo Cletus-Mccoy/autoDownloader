@@ -13,7 +13,11 @@
  *   - a frame that holds a transient (kick, hat, click) is placed so that the
  *     transient sounds exactly at the output sample n where p(n) = its file
  *     position. Every frame holding it agrees, so a kick is one clean copy
- *     at the right sample: no flam, no drift, no pre-echo.
+ *     at the right sample: no flam, no drift, no pre-echo;
+ *   - given the track's beats (setAnchors: a grid that sits on the kicks'
+ *     attacks), a frame holding a beat locks to the beat itself: the kick is
+ *     then on time even where the transient detector misses it (a soft or
+ *     rolling kick under a bassline).
  * The node owns the whole file, so frames may read ahead: there is no
  * algorithmic latency. Output sample n is the file around p(n), always.
  *
@@ -107,6 +111,7 @@ function djStretchProcessor() {
             this.acc = []; this.ring = [];
             for (let c = 0; c < this.nch; c++) { this.acc.push(new Float32Array(N)); this.ring.push(new Float32Array(RING)); }
             this.src = null; this.L = 0;
+            this.anchors = null;                     // the track's beats (file samples, ascending), or null
             this.tl = DJStretchTimeline();
             this.qNext = 0;
             this.stats = { frames: 0, anchored: 0, searched: 0 };
@@ -127,7 +132,7 @@ function djStretchProcessor() {
             const reply = (extra) => this.port.postMessage(Object.assign({ type: 'ack', id: d.id }, extra || {}));
             if (d.type === 'load') {
                 this.reset();
-                this.src = d.channels; this.L = d.channels[0].length;
+                this.src = d.channels; this.L = d.channels[0].length; this.anchors = null;
                 const nb = Math.ceil(this.L / 64) + 8;
                 this.ef = new Float32Array(nb).fill(-1); this.eh = new Float32Array(nb); this.el = new Float32Array(nb);
                 this.riseC = new Float32Array(nb).fill(-1);
@@ -161,10 +166,13 @@ function djStretchProcessor() {
             } else if (d.type === 'read') {        // a copy of part of the track (tricks: scratches, chops)
                 const a = Math.max(0, Math.floor(d.from)), b = Math.min(this.L, a + Math.max(0, Math.floor(d.n)));
                 reply({ channels: this.src && b > a ? this.src.map(c => c.slice(a, b)) : [], from: a });
+            } else if (d.type === 'anchors') {
+                this.anchors = d.list && d.list.length ? d.list : null;
+                reply();
             } else if (d.type === 'stats') {
                 reply({ stats: this.stats, trace: this.trace });
             } else if (d.type === 'unload') {
-                this.reset(); this.src = null; this.L = 0; this.ef = this.eh = this.el = this.riseC = this.d4 = this.onPos = this.onStr = null;
+                this.reset(); this.src = null; this.L = 0; this.anchors = null; this.ef = this.eh = this.el = this.riseC = this.d4 = this.onPos = this.onStr = null;
                 reply();
             }
         }
@@ -247,10 +255,26 @@ function djStretchProcessor() {
             return pos;
         }
 
+        // the beat (setAnchors) nearest the middle of a frame starting at file sample a, or -1
+        pickAnchor(a, lo, hi) {
+            const A = this.anchors;
+            let i0 = 0, i1 = A.length;
+            while (i0 < i1) { const m = (i0 + i1) >> 1; if (A[m] < lo) i0 = m + 1; else i1 = m; }
+            let best = -1, bestScore = 0;
+            for (let i = i0; i < A.length && A[i] <= hi; i++) {
+                const s = Math.round(A[i]);
+                let score = this.win[s - a];
+                if (s === this.lastAnchor) score *= 1.5;      // keep the beat the previous frames locked to
+                if (score > bestScore) { bestScore = score; best = s; }
+            }
+            return best;
+        }
+
         // the transient a frame starting at file sample a should lock to, or -1
         pickOnset(a) {
             const N = this.N, lo = Math.max(0, a + Math.round(N * 0.05)), hi = Math.min(this.L - 1, a + Math.round(N * 0.95));
             if (hi <= lo) return -1;
+            if (this.anchors) { const s = this.pickAnchor(a, lo, hi); if (s >= 0) return s; }
             let best = -1, bestScore = 0;
             for (let b = Math.floor(lo / 64); b <= Math.floor(hi / 64); b++) {
                 const s = this.onset(b);
@@ -473,6 +497,13 @@ class StretchDeck {
         return this._post({ type: 'rate', id, at, r: ratio });
     }
     setRatio(ratio, when) { return this.setRate(ratio, when); }
+
+    // The track's beats (file seconds, ascending), from a grid that sits on the kicks' attacks:
+    // a frame holding one locks to it (null: transients only). Send after load(); load() clears them.
+    setAnchors(beats) {
+        const list = beats && beats.length ? Float64Array.from(beats, b => b * this.sampleRate) : null;
+        return this._post({ type: 'anchors', list }, list ? [list.buffer] : []);
+    }
     get rate() { return this._rate; }
 
     // Silence from context time `when` on (sample-exact gate).

@@ -315,6 +315,56 @@ async function technoTest(sr, bpmTo, fileTrack) {
     log(`  frame offset from the timeline (between transients): median ${f2(devs[devs.length >> 1] / sr * 1000)} ms, 95% ${f2(devs[Math.floor(devs.length * 0.95)] / sr * 1000)} ms, max ${f2(devs[devs.length - 1] / sr * 1000)} ms`);
 }
 
+// hard to hear the kick in: a soft kick (8 ms rise, 60 Hz) under a loud rolling
+// 16th bassline with sharp attacks and 16th hats, so the transient detector
+// locks to the bass and hats. Given the beats (setAnchors), every frame that
+// holds a kick locks to the kick itself.
+function softKickTrack(sr, bpm, seconds) {
+    const n = Math.round(seconds * sr), L = new Float32Array(n), kicks = [];
+    const beat = 60 / bpm * sr;
+    let seed = 777; const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff) * 2 - 1;
+    for (let k = 0; k * beat + 0.3 * sr < n; k++) {
+        const s = 900 + Math.round(k * beat); kicks.push(s);
+        for (let i = 0; i < 0.2 * sr && s + i < n; i++) {
+            const t = i / sr;
+            L[s + i] += 0.5 * Math.min(1, t / 0.008) * Math.exp(-Math.max(0, t - 0.008) / 0.06) * Math.cos(2 * Math.PI * 60 * t);
+        }
+        for (let q = 0; q < 4; q++) {
+            const b = s + Math.round((q + 0.5) * beat / 4) - Math.round(beat / 8), fb = [41, 55, 49, 62][q];
+            for (let i = 0; i < beat / 4 - 10 && b + i < n; i++) {
+                const v = 0.35 * Math.exp(-i / sr / 0.05) * (2 * ((fb * i / sr) % 1) - 1);     // a saw: sharp attack, rich
+                L[b + i] += v;
+            }
+            const h = s + Math.round(q * beat / 4) + Math.round(beat / 16); let prev = 0;
+            for (let i = 0; i < 0.03 * sr && h + i < n; i++) { const w = rnd(), v = 0.3 * (w - prev) * Math.exp(-i / sr / 0.01); prev = w; L[h + i] += v; }
+        }
+    }
+    return { chans: [L, L.slice()], kicks };
+}
+
+async function anchorTest(sr, rate) {
+    const tr = softKickTrack(sr, 128, 50), seconds = 40;
+    const measure = async useAnchors => {
+        const res = await render(sr, seconds, [tr], async (ctx, [d]) => {
+            if (useAnchors) d.setAnchors(tr.kicks.map(k => k / sr));
+            d.setRate(rate); d.start(0.2, 0);
+        });
+        const d = res.decks[0], ms = [];
+        for (const s of tr.kicks) {
+            const n = Math.round(d.contextTimeAt(s / sr, 0) * sr);
+            if (!(n > 0.3 * sr && n < res.out.length - 0.1 * sr)) continue;
+            // the kick's first 25 ms against the file (the bass and hats are in both, at their own places)
+            ms.push(Math.abs(lagAt(res.out, tr.chans[0], s, n, Math.round(0.002 * sr), Math.round(0.025 * sr), Math.round(0.012 * sr)).lag) / sr * 1000);
+        }
+        ms.sort((a, b) => a - b);
+        return { med: ms[ms.length >> 1], max: ms[ms.length - 1], n: ms.length };
+    };
+    const off = await measure(false), on = await measure(true);
+    log(`soft kick under a rolling bass, x${rate}: kick offset without beats median ${f3(off.med)} ms, max ${f3(off.max)} ms; locked to the beats median ${f3(on.med)} ms, max ${f3(on.max)} ms (${on.n} kicks)`);
+    below(on.max, 0.5, `soft kick x${rate} locked to the beats: kick offset max ms`);
+    below(on.med, Math.max(0.05, off.med), `soft kick x${rate}: the beats bring the kicks closer (median ms)`);
+}
+
 async function cpuTest(sr) {
     const seconds = 60, tracks = [technoTrack(sr, 128, 64), technoTrack(sr, 126, 64), technoTrack(sr, 130, 64)];
     const res = await render(sr, seconds, tracks, async (ctx, decks) => {
@@ -359,6 +409,7 @@ async function loadFileTrack(path, sr) {
     if (want('pitch')) { await pitchTest(44100); await rampTest(44100); }
     if (want('identity')) { await identityTest(44100); await stopEndTest(44100); }
     if (want('techno')) { await technoTest(44100, 130); await technoTest(44100, 124); }
+    if (want('anchors')) { await anchorTest(44100, 1.035); await anchorTest(44100, 0.9965); }
     const file = new URLSearchParams(location.search).get('file');
     if (file) {
         const ft = await loadFileTrack(file, 44100);

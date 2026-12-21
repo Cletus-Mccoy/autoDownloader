@@ -49,6 +49,30 @@ function clickTrack(bpm, firstBeat, seconds, sr = 22050, pad = 0, padHz = 330) {
     return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
 }
 
+/** A WAV like clickTrack, the kick shaped `sharp` (full level at once, short)
+ * or `soft` (rises over 8 ms, long body): two kicks whose energy peaks sit
+ * ~6 ms apart while their attacks (the grid, as analysis v4 places it) agree. */
+function shapedTrack(bpm, firstBeat, seconds, shape, sr = 44100) {
+    const n = Math.floor(seconds * sr), data = new Int16Array(n), beats = [];
+    for (let b = firstBeat, i = 0; b < seconds - 0.2; b += 60 / bpm, i++) {
+        beats.push(b);
+        const s0 = Math.round(b * sr), amp = i % 4 === 0 ? 24000 : 16000;
+        for (let k = 0; k < sr * 0.12; k++) {
+            const x = k / sr;
+            data[s0 + k] += Math.round(shape === 'soft'
+                ? amp * Math.min(1, x / 0.008) * Math.exp(-Math.max(0, x - 0.008) / 0.04) * Math.cos(2 * Math.PI * 70 * x)
+                : amp * Math.exp(-x / 0.006) * Math.cos(2 * Math.PI * 140 * x));
+        }
+    }
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    new Int16Array(buf, 44).set(data);
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+
 /** Onset times (context seconds) in one recorded channel. */
 function onsets(samples, times, thr = 0.15, gap = 0.08) {
     const out = []; let last = -1, hole = -1;
@@ -60,6 +84,120 @@ function onsets(samples, times, thr = 0.15, gap = 0.08) {
         if (Math.abs(samples[i]) > thr) last = times[i];
     }
     return out;
+}
+
+/** The low cut's timing: Web Audio's lowshelf at -26 dB leaves a kick's body
+ * ~2 ms early; the deck's delay after the EQ follows the low knob and puts it
+ * back. Checked on the filter itself (offline render: a 60 Hz kick through
+ * the shelf, then through the shelf and the deck's delay, cross-correlated
+ * with the dry kick) and on a live deck (the delay it sets). */
+async function eqCompensation() {
+    const sr = 48000, n = sr;
+    const render = async (db, delay) => {
+        const off = new OfflineAudioContext(1, n, sr), b = off.createBuffer(1, n, sr), x = b.getChannelData(0);
+        for (let k = 0; k < 0.25 * sr; k++) { const t = k / sr; x[k + 0.2 * sr] = Math.exp(-t / 0.05) * Math.sin(2 * Math.PI * 60 * t) * Math.min(1, t / 0.002); }
+        const src = off.createBufferSource(); src.buffer = b;
+        const lo = Object.assign(off.createBiquadFilter(), { type: 'lowshelf' }); lo.frequency.value = 200; lo.gain.value = db;
+        const dl = off.createDelay(0.01); dl.delayTime.value = delay;
+        src.connect(lo).connect(dl).connect(off.destination); src.start();
+        return { y: await off.startRendering(), x };
+    };
+    // the lag (s, + = later) where y matches x best, refined between samples
+    const lagOf = (x, y) => {
+        let best = 0, bv = -Infinity; const c = L => { let v = 0; for (let k = 0.15 * sr; k < 0.5 * sr; k++) v += x[k] * y[k + L]; return v; };
+        const vals = {};
+        for (let L = -300; L <= 300; L++) { vals[L] = c(L); if (vals[L] > bv) { bv = vals[L]; best = L; } }
+        const y0 = vals[best - 1], y2 = vals[best + 1], d = y0 - 2 * bv + y2;
+        return (best + (d < 0 ? 0.5 * (y0 - y2) / d : 0)) / sr;
+    };
+    const cut = await render(-26, 0), dry = cut.x;
+    const lagCut = lagOf(dry, cut.y.getChannelData(0));
+    // the delay a live deck sets at that cut
+    const engine = new window.DJEngine({ emit: () => {}, onState: () => {}, loadGrid: () => Promise.resolve(null) });
+    engine.unlock();
+    const d = engine.decks[0];
+    d.low.gain.value = -26;
+    await new Promise(r => setTimeout(r, 100));
+    d.compensateEq(engine.ctx.currentTime);
+    await new Promise(r => setTimeout(r, 1500));
+    const set = d.eqComp.delayTime.value;
+    const fixed = await render(-26, set);
+    const lagFixed = lagOf(dry, fixed.y.getChannelData(0));
+    log(`low cut -26 dB: kick body ${(lagCut * 1000).toFixed(2)} ms off without the delay, ${(lagFixed * 1000).toFixed(2)} ms with the deck's ${(set * 1000).toFixed(2)} ms`);
+    ok(lagCut < -0.0015, `the shelf moves the kick body early (${(lagCut * 1000).toFixed(2)} ms)`);
+    ok(Math.abs(lagFixed) < 0.0003, `the deck's delay puts it back on the beat (${(lagFixed * 1000).toFixed(2)} ms)`);
+    d.low.gain.value = 0;
+    await new Promise(r => setTimeout(r, 100));
+    d.compensateEq(engine.ctx.currentTime);
+    await new Promise(r => setTimeout(r, 1500));
+    ok(d.eqComp.delayTime.value < 5e-5, `no delay with the low knob at 0 dB (${(d.eqComp.delayTime.value * 1000).toFixed(3)} ms)`);
+    engine.stop();
+    await engine.ctx.close();
+}
+
+/** Analysis v4 grids (each beat on its kick's attack) on exact decks, with
+ * two differently shaped kicks: the incoming attacks must land on the
+ * outgoing attacks (the engine trusts the grids; correlating the two kicks'
+ * energy put them 2-7 ms apart on real tracks), and the phase error the
+ * engine reports must be the offset heard. `decks`: 'stretch' (the only deck
+ * kind whose grids are trusted; buffer decks keep the heard correction). */
+async function attackMix(decks) {
+    const tag = `attack grids (${decks} decks)`;
+    const A = shapedTrack(124, 0.3, 40, 'sharp'), B = shapedTrack(120, 0.5, 40, 'soft');
+    const grid = (t, bpm) => ({ version: 4, bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const plan = { plan_id: 'test', event: { title: 'test' }, tracks: [
+        { track_id: 1, title: 'A', bpm: 124, set_time: 0, energy: 0.4, play_from: gA.downbeats[0], mix_out: gA.downbeats[5] + 0.01,
+          transition: { bars: 4, technique: 'bass_swap', tempo: 122 } },
+        { track_id: 2, title: 'B', bpm: 120, set_time: 10, energy: 0.6, play_from: gB.downbeats[2], mix_out: gB.downbeats[14], transition: null },
+    ] };
+    const events = [];
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, decks,
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx;
+    const merger = ctx.createChannelMerger(2), proc = ctx.createScriptProcessor(1024, 2, 2), sink = ctx.createGain();
+    sink.gain.value = 0;
+    engine.decks[0].trim.connect(merger, 0, 0); engine.decks[1].trim.connect(merger, 0, 1);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const rec = [[], []], recT = [];
+    proc.onaudioprocess = e => {
+        const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.getChannelData(1);
+        for (let i = 0; i < a.length; i++) { rec[0].push(a[i]); rec[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+    await engine.start(plan);
+    const t0 = performance.now(), errs = [], corr = [];
+    let trusted = null;
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 30000) {
+        await new Promise(r => setTimeout(r, 50));
+        if (engine.inTransition && engine.lastPhaseError != null) { errs.push([ctx.currentTime, engine.lastPhaseError]); if (trusted == null) trusted = engine.gridsTrusted(); }
+        if (engine.tw && engine.nxt.started) corr.push(engine.tw.audioCorr || 0);
+    }
+    await new Promise(r => setTimeout(r, 300));
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: the mix ran`);
+    ok(trusted === true, `${tag}: the engine trusts the grids (exact decks, attack grids) during the mix`);
+    if (!ts || !te) { engine.stop(); await ctx.close(); return; }
+    // attacks: the first sample over 1% of full scale after a quiet stretch (the recording is before the faders, no pad)
+    const oa = onsets(rec[0], recT, 0.01, 0.2).filter(t => t >= ts.t && t <= te.t);
+    const ob = onsets(rec[1], recT, 0.01, 0.2).filter(t => t >= ts.t - 0.3 && t <= te.t + 0.3);
+    const pairs = oa.map(a => { let m = null; for (const b of ob) if (m == null || Math.abs(b - a) < Math.abs(m)) m = b - a; return [a, m]; }).filter(([, x]) => x != null && Math.abs(x) < 0.05);
+    const d = pairs.map(p => p[1]);
+    const abs = d.map(Math.abs).sort((x, y) => x - y), med = v => { const s = v.slice().sort((x, y) => x - y); return s.length ? s[s.length >> 1] : NaN; };
+    const heard = med(d), said = med(errs.map(e => e[1]));
+    log(`${tag}: per beat (s after the mix start: ms) ${pairs.map(([a, x]) => `${(a - ts.t).toFixed(2)}:${(x * 1000).toFixed(2)}`).join(' ')}`);
+    log(`${tag}: engine phase error (s after the mix start: ms) ${errs.filter((e, i) => i % 4 === 0).map(([t, e]) => `${(t - ts.t).toFixed(2)}:${(e * 1000).toFixed(2)}`).join(' ')}`);
+    log(`${tag}: incoming attack minus outgoing over ${d.length} beats: median ${(heard * 1000).toFixed(2)} ms, worst ${(abs[abs.length - 1] * 1000).toFixed(2)} ms; engine phase error median ${(said * 1000).toFixed(2)} ms; audio correction max ${(Math.max(...corr.map(Math.abs)) * 1000).toFixed(2)} ms`);
+    ok(d.length >= 12, `${tag}: both decks' kicks found in the mix (${d.length})`);
+    ok(Math.abs(heard) < 0.0005 && abs[abs.length - 1] < 0.001, `${tag}: attacks together from the first beat: median ${(heard * 1000).toFixed(2)} ms, worst ${(abs[abs.length - 1] * 1000).toFixed(2)} ms`);
+    ok(corr.every(c => c === 0), `${tag}: no correction on top of attack grids`);
+    ok(Math.abs(said - heard) < 0.0005, `${tag}: the reported phase error is the offset heard (${(said * 1000).toFixed(2)} vs ${(heard * 1000).toFixed(2)} ms)`);
+    engine.stop();
+    await ctx.close();
 }
 
 /** `holes`: the analysis is like a real one: the outgoing grid misses a beat
@@ -693,6 +831,8 @@ function kickOffsets() {
 async function main() {
     kickOffsets();
     await plannedTricks();
+    await eqCompensation();
+    await attackMix('stretch');
     await mix(false);
     await mix(true);
     await mix(true, false, null);

@@ -27,6 +27,7 @@ deck.stop(t3);                                 // silent from t3, sample-exact
 | `start(when, offset = 0)` | file second `offset` is heard at context time `when` (rounded to the nearest sample). If already playing it is a `seek`. |
 | `seek(when, offset)` | jump. The jump is a crossfade one frame long (46 ms at 44.1 kHz) centred on `when`; the timeline jumps exactly at `when`. A beat-exact loop (seek back by whole bars on the bar line) sounds seamless: both sides put their downbeat on the same sample. |
 | `setRate(ratio, when?)` / `setRatio` | tempo ratio (new bpm / file bpm), 0.5..2, from `when` on. Without `when`: as soon as safely possible (`currentTime + minLeadSeconds + 20 ms`). |
+| `setAnchors(beats)` | the track's beats (file seconds, ascending) from a grid that sits on the kicks' attacks; a frame holding one locks to it, so every kick is on time even where the transient detector misses it. `null` clears. Send after `load`; `load` clears them. |
 | `stop(when)` | sample-exact silence from `when`; `start` again afterwards is fine. |
 | `sourceTimeAt(t)` | file second heard at context time `t` (NaN when silent). |
 | `contextTimeAt(src, after = currentTime)` | context time at which file second `src` will be heard (first time after `after`), with everything scheduled so far. |
@@ -60,6 +61,8 @@ heard-lag measurement is needed for a stretch deck.
   holding it agree, so a kick is one clean copy on the right sample: no flam,
   no pre-echo, no drift. An error d in where the transient was found moves it
   by only d * (1 - 1/rate).
+- Given beats (`setAnchors`), a frame holding a beat locks to the beat nearest its
+  middle instead of a detected transient (the engine passes an analysis v4 grid).
 - The node owns the whole file, so frames read ahead freely: no latency.
 - rate 1 is bit-exact passthrough (every frame continues the last exactly).
 - Analysis (energies, transients, a 4x-averaged copy for the search) is done
