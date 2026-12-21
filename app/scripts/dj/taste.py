@@ -146,3 +146,16 @@ DESERT_GUARD_MIN = 10            # the floor places one fitting effect once this
 VOCAL_STYLES = ("house", "deep_house", "pop", "hiphop", "latin_club", "afro", "disco", "reggae", "full", "open_format")
 KICK_HEAVY = ("techno", "hard_techno", "hardcore", "house", "deep_house", "tech_house", "trance", "dnb", "afro",
               "latin_club", "pop", "open_format")
+
+# Set-level overuse (perform.set_checks): the largest share one performance family (an fx family, a trick
+# family, "layer", "jump", ...) may take of everything performed in a genre's part of the set, before it reads
+# as a one-trick DJ. OVERUSE_SHARE (E) for the rest.
+OVERUSE_SHARE_BY_STYLE = {
+    "hard_techno": (0.95, "M"),  # Brutalismus: the echo throw was the only DJ-attributable effect (setstats 1)
+    "hardcore": (0.5, "M"),      # Thunderdome: echo, filter, gate, riser, spinback each ~1-3/h, none dominant
+    "techno": (0.6, "M"),        # Awakenings: the extra layer ~14/h dominates what the DJ adds (setstats 2)
+    "hiphop": (0.5, "E"),        # scratches 6-12/h next to echo outs 6-10/h (research 6.1)
+    "open_format": (0.5, "E"),
+}
+OVERUSE_MIN_ITEMS = 6            # judge a genre's share only from this many performed items on (E)
+VARIETY_RUN = 3                  # at the peak: the same recipe this many times in a row reads as a loop (E)

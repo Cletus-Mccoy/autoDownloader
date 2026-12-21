@@ -812,6 +812,7 @@ class _Run:
         self.counts = {"placed": 0, "track": 0, "transition": 0, "floor": 0, "refused": 0}
         self.last_trans_family = None
         self.last_family = None
+        self.recent = []
         self.recipe_times = {}
         self.extra_wet = _other_wet(ctx)
         self.activity = self._activity()
@@ -878,6 +879,7 @@ class _Run:
     def commit(self, it, floor=False):
         self.placed.append(it)
         self.last_family = it.family
+        self.recent.append(it.recipe)
         self.recipe_times.setdefault(it.recipe, []).append(it.t0)
         self.credit[it.family] = self.credit.get(it.family, 0.0) - 1.0
         bisect.insort(self.activity, it.t0)
@@ -913,6 +915,8 @@ class _Run:
             # the desert floor borrows at most one effect ahead of a family's budget
             if (credit < 1.0 and not (credit >= 0.0 and due(t))) or not self.recipe_ok(r.name, t):
                 continue
+            if self.recent[-(taste.VARIETY_RUN - 1):] == [r.name] * (taste.VARIETY_RUN - 1):
+                continue                                          # VARIETY: not a third time in a row
             fresh = 1.0 if r.family != self.last_family else VARIETY_REPEAT
             out.append((c, w * max(0.25, credit) * fresh))
         return out
@@ -1269,3 +1273,111 @@ def plan_stats(ctx):
         "longest_dry_min": round(max(b - a for a, b in zip(marks, marks[1:])) / 60.0, 1),
         "faults": rules,
     }
+
+
+# ── set-level taste (perform.set_checks, HOOK(B2)) ──────────────────────────
+
+def performed(ctx):
+    """Everything performed on top of the set, from the whole ledger (effects, layers, in-track tricks and
+    scratches, jumps and whatever the other steps add) plus what only the plan holds (transition tricks,
+    effect-like transition techniques, jumps): [(set time, family, name, track index)], in time order."""
+    out, seen = [], set()
+
+    def add(t, fam, name, i):
+        key = (round(t, 1), name, i)
+        if key not in seen:
+            seen.add(key)
+            out.append((t, fam, name, i))
+    for s in ctx.ledger.spans:
+        name = (s.ref or {}).get("recipe") if (s.ref or {}).get("owner") == "fx" else s.kind
+        add(s.t0, s.family, name or s.kind, s.track)
+    n = min(len(ctx.tracks), len(ctx.sequence))
+    accents = rulebook.ACCENTS + ("echo_out",)
+    for i in range(n):
+        t = ctx.tracks[i]
+        for j in t.get("jumps") or []:
+            if j.get("at") is not None:
+                add(ctx.set_time(i, float(j["at"])), "jump", "jump", i)
+        tr = t.get("transition") or {}
+        if not tr or i + 1 >= n:
+            continue
+        start = ctx.set_time(i, float(t.get("mix_out") or 0))
+        beat = 60.0 / float(tr.get("tempo") or ctx.sequence[i].get("bpm") or 120)
+        for k in tr.get("tricks") or []:
+            add(start + float(k.get("at_beat") or 0) * beat, tricks.family(k.get("name")), k.get("name"), i)
+        if tr.get("technique") in accents:
+            add(start, tricks.family(tr["technique"]), tr["technique"], i)
+    return sorted(out)
+
+
+def _track_at(ctx, t):
+    n = min(len(ctx.tracks), len(ctx.sequence))
+    k = 0
+    for i in range(n):
+        if float(ctx.tracks[i].get("set_time") or 0) <= t:
+            k = i
+    return k
+
+
+def set_notes(ctx):
+    """Set-level taste over the whole performance (contract 4.4 "set"):
+    NO_FX_DESERT (a peak block of a desert-prone style this long with nothing performed), FX_OVERUSE (one
+    family over its genre's share, taste.OVERUSE_SHARE_BY_STYLE), FX_RESTRAINT (calm phases over
+    CALM_DENSITY_SHARE of the peak density), FX_VARIETY (the same recipe VARIETY_RUN times in a row at the peak)."""
+    n = min(len(ctx.tracks), len(ctx.sequence))
+    if not n:
+        return []
+    notes = []
+    items_ = performed(ctx)
+    styles = [_track_style(ctx, i) for i in range(n)]
+    energy = [ctx.phase(i).get("energy") for i in range(n)]
+    peak = [e is not None and e >= rulebook.PEAK_ENERGY for e in energy]
+    calm = [e is not None and e < rulebook.CALM_ENERGY for e in energy]
+    # NO_FX_DESERT: a gap counts where it runs through peak tracks of a desert-prone style
+    t0 = float(ctx.tracks[0].get("set_time") or 0)
+    last = ctx.tracks[n - 1]
+    t1 = float(last.get("set_time") or 0) + float(last.get("mix_out") or 0) - float(last.get("play_from") or 0)
+    marks = [t0] + [x[0] for x in items_ if t0 <= x[0] <= t1] + [t1]
+    for a, b in zip(marks, marks[1:]):
+        if b - a < taste.NO_FX_DESERT_MIN * 60:
+            continue
+        span = [i for i in range(n) if float(ctx.tracks[i].get("set_time") or 0) < b
+                and float(ctx.tracks[i].get("set_time") or 0) + float(ctx.tracks[i].get("mix_out") or 0)
+                - float(ctx.tracks[i].get("play_from") or 0) > a]
+        hot = [i for i in span if peak[i] and styles[i] in taste.DESERT_STYLES]
+        if hot and len(hot) * 2 >= len(span):
+            notes.append(f"NO_FX_DESERT: {(b - a) / 60:.0f} min with nothing performed from {a / 60:.1f} min "
+                         f"({styles[hot[0]]}, peak)")
+    # FX_OVERUSE per genre
+    by_style = {}
+    for t, fam, name, i in items_:
+        by_style.setdefault(styles[i] if 0 <= i < n else styles[_track_at(ctx, t)], []).append(fam)
+    for style, fams in sorted(by_style.items()):
+        if len(fams) < taste.OVERUSE_MIN_ITEMS:
+            continue
+        top = max(set(fams), key=fams.count)
+        share = fams.count(top) / len(fams)
+        limit = taste.OVERUSE_SHARE_BY_STYLE.get(style, (taste.OVERUSE_SHARE, "E"))[0]
+        if share > limit + 1e-9:
+            notes.append(f"FX_OVERUSE: {style}: {top} is {share:.0%} of {len(fams)} performed moves ({limit:.0%} allowed)")
+    # FX_RESTRAINT: calm against peak density, all performance counted
+    secs = lambda flags: sum(max(0.0, float(ctx.tracks[i].get("mix_out") or 0) - float(ctx.tracks[i].get("play_from") or 0))
+                             for i in range(n) if flags[i])
+    count = lambda flags: sum(1 for x in items_ if 0 <= x[3] < n and flags[x[3]])
+    cs, ps = secs(calm), secs(peak)
+    if cs >= 600 and ps >= 600:
+        c, p = count(calm) / cs * 3600, count(peak) / ps * 3600
+        if c > taste.CALM_DENSITY_SHARE * p + 1e-9 and c > 1:
+            notes.append(f"FX_RESTRAINT: calm phases {c:.1f}/h against {p:.1f}/h at the peak "
+                         f"({taste.CALM_DENSITY_SHARE:.0%} allowed)")
+    # FX_VARIETY: the same recipe (or trick) VARIETY_RUN times in a row at the peak
+    run, prev = 0, None
+    for t, fam, name, i in items_:
+        if not (0 <= i < n and peak[i]):
+            run, prev = 0, None
+            continue
+        run = run + 1 if name == prev else 1
+        prev = name
+        if run == taste.VARIETY_RUN:
+            notes.append(f"FX_VARIETY: {name} {taste.VARIETY_RUN} times in a row at {t / 60:.1f} min")
+    return notes
