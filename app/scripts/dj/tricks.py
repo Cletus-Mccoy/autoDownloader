@@ -535,7 +535,8 @@ def add_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at=N
     return place_tricks(event, sequence, tracks, rng, hooks, vocals, phase_at, in_track=False)["transition"]
 
 
-def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at=None, in_track=True):
+def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at=None, in_track=True,
+                 skip=(), busy=None):
     """The one placement step for performance tricks, after the set is built:
     walking the set in time, each track gets its in-track tricks (track["tricks"])
     and then its transition its trick (transition["tricks"], or the scratch_in's
@@ -544,8 +545,12 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
     In-track tricks come from an hourly budget per style scaled by the phase
     energy (credit carried over), on the critic's section boundaries; transition
     tricks from STYLE_TRICKS with the hip hop scratch promise.
+    skip: trick names placed elsewhere (perform.py: the FX-like ones go to fx.py);
+    busy(t0, t1, deck): True refuses a slot (set seconds; deck "t<i>" = track i's deck),
+    so tricks never land on what perform's earlier steps placed.
     Returns {"in_track": n, "transition": n}."""
     hooks, vocals = hooks or {}, vocals or {}
+    skip = frozenset(skip or ())
     since = {t: 0 for t in TRICKS}             # transitions since each transition trick was last played
     credit = {}
     last_fam, last_big, last_any = None, -1e9, -1e9
@@ -566,6 +571,8 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
             if style == "house" and any(w in str(track.get("playlist") or "").lower().replace("_", " ") for w in EDM_WORDS):
                 style = "house_edm"
             budget = BUDGET.get(style) if track.get("bar_energy") else None
+            if budget and skip:
+                budget = {n: r for n, r in budget.items() if n not in skip}
             calm = energy is not None and energy < rulebook.CALM_ENERGY
             if budget:
                 share = energy_share(phase) * max(0.0, mix_out - play_from) / 3600.0
@@ -589,6 +596,8 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
                         continue
                     if any(abs(a["at"] - b["at"]) < 2 * float(track.get("bar_seconds") or 2) for b in entry["tricks"]):
                         continue
+                    if busy and busy(when, set_time + a["land"] - play_from, f"t{i}"):
+                        continue
                     entry["tricks"].append(a)
                     entry.setdefault("reasons", []).append(a["why"])
                     credit[a["name"]] -= 1.0
@@ -604,7 +613,12 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
             continue
         clock = set_time + mix_out - play_from
         placed = _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam,
-                                   last_big, clock, last_any)
+                                   last_big, clock, last_any, skip)
+        if placed and busy:
+            beat_s = _beat(track)
+            t0 = clock + float(placed.get("at_beat") or 0.0) * beat_s
+            if busy(t0, t0 + float(placed.get("beats") or 4) * beat_s, f"t{i}"):
+                placed = None
         for t in since:
             since[t] += 1
         if placed:
@@ -631,7 +645,8 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
     return counts
 
 
-def _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam, last_big, clock, last_any):
+def _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam, last_big, clock, last_any,
+                      skip=frozenset()):
     """The trick for the transition tracks[i] -> tracks[i + 1], or None."""
     entry, transition = tracks[i], tracks[i]["transition"]
     out, inc = dict(sequence[i]), dict(sequence[i + 1])
@@ -645,6 +660,8 @@ def _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, sin
     calm = "calm" in tags
     scale = CALM_SCALE if calm else PEAK_SCALE if "peak" in tags else 1.0
     for rule in STYLE_TRICKS.get(style, ()):
+        if rule.trick in skip:
+            continue
         if calm and not rule.calm_patterns:
             continue
         if any(t not in tags for t in rule.when) or any(t in tags for t in rule.unless):
