@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # The Resident DJ's "how good is it, and what does it cost" run: one command.
 #
-#   bash app/tests/perf/perf.sh [full|quick]            (quick = a short dry run of every phase kind)
+#   bash app/tests/perf/perf.sh [full|quick|perform|perform-quick]   (quick = a short dry run of every phase kind;
+#        perform = B9's run: 6 styles x 8 transitions + the rated 7 + a stripped 2-deck baseline)
 #   env: PERF_HOST (ssh target), BASE (player url seen from the host, default http://100.84.185.87:8099),
 #        THROTTLE=1 (analysis containers djpro-full-* to 0.2 CPU during the run, back to 1 after),
 #        KICKTIME_DIR (a local app/ holding scripts/dj/kicktime.py: the grid agent's template detector;
 #        default ~/platform-work/autoDownloader-dj-grid/app when it exists), OUT (local report dir),
-#        PHASES (only these phase names, space separated), IGNORE_COOLDOWN=1
+#        PHASES (only these phase names, space separated), IGNORE_COOLDOWN=1,
+#        PLAYER (the player's container name for its request log and CPU, default djviz-test), BASE_REF (perform mode)
 #
 # Phases (full): quality = the 7 mixes Rainer rated (replayed exactly) + 4 fresh sets planned by the
 # current planner; load = 20-transition sets (Skip) with visuals off / Auto / Studio / the decks view,
@@ -28,7 +30,32 @@ kt=${KICKTIME_DIR:-$HOME/platform-work/autoDownloader-dj-grid/app}
 P7=1860-1915,1915-1783,1783-1910,1910-1940,1940-1331,1282-1344,1344-1756
 
 # name | lagscope args (plan texts with _ for spaces: lagscope turns them back)
-if [ "$mode" = quick ]; then
+if [ "$mode" = perform ]; then
+  # B9 (dj-perform-contract.md 6): fresh sets per style with every perform step, the rated 7, and the same
+  # techno set with the perform parts stripped (2 decks, no FX) for the browser cost ratio. Decks view on in both
+  # techno phases so the ratio compares the engine, not the view. BASE_REF (a player on 5ca0153) adds the
+  # regression gate: 8 techno + 8 house transitions there, compared with b-strip-techno and q-house.
+  phases=(
+    "b-strip-techno|--plan techno_warehouse_1_hour --transitions 8 --secure --decks-view --strip-perform"
+    "q-techno|--plan techno_warehouse_1_hour --transitions 8 --secure --decks-view"
+    "q-hardtechno|--plan hard_techno_1_hour --transitions 8 --secure"
+    "q-hardcore|--plan hardcore_rave_1_hour --transitions 8 --secure"
+    "q-hiphop|--plan hip_hop_party_1_hour --transitions 8 --secure"
+    "q-deephouse|--plan deep_house_dinner_1_hour --transitions 8 --secure"
+    "q-pop|--plan pop_party_1_hour --transitions 8 --secure"
+    "q-rated|--replay /data/plan-rainer.json --notes /data/notes.json --pairs $P7 --secure"
+  )
+  if [ -n "${BASE_REF:-}" ]; then
+    phases+=("r-ref-techno|--plan techno_warehouse_1_hour --transitions 8 --secure"
+             "r-ref-house|--plan house_party_1_hour --transitions 8 --secure"
+             "b-strip-house|--plan house_party_1_hour --transitions 8 --secure --strip-perform")
+  fi
+elif [ "$mode" = perform-quick ]; then
+  phases=(
+    "b-strip-techno|--plan techno_warehouse_1_hour --transitions 2 --secure --decks-view --strip-perform"
+    "q-techno|--plan techno_warehouse_1_hour --transitions 3 --secure --decks-view"
+  )
+elif [ "$mode" = quick ]; then
   phases=(
     "q-rated|--replay /data/plan-rainer.json --notes /data/notes.json --pairs 1910-1940 --secure"
     "q-fresh-techno|--plan techno_warehouse_1_hour --transitions 2 --secure"
@@ -86,16 +113,17 @@ for ph in "${phases[@]}"; do
   while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ "$(date +%M)" -ge 50 ]; do echo "  cool-down, waiting for the hour"; sleep 60; done
   echo "== $name: $args"
   t0=$(date +%s)
-  OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 \
+  base=${BASE:-http://100.84.185.87:8099}; [[ $name == r-ref-* ]] && base=$BASE_REF
+  BASE="$base" OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 \
     bash "$ls_sh" $args --label "$name" > "$out/$name.log" 2>&1 || echo "  $name: lagscope exit $? (see $out/$name.log)"
   echo "$name $t0 $(date +%s)" >> "$out/phases.txt"
-  grep -h "^\*\*Acceptance\|^Performance" "$out/$name/report.md" 2>/dev/null | cut -c1-300 || true
+  grep -h "^\*\*Acceptance\|^Performance\|^Effects armed" "$out/$name/report.md" 2>/dev/null | cut -c1-300 || true
 done
 
-ssh -o BatchMode=yes "$H" "kill \$(cat $R/sampler.pid) 2>/dev/null; docker logs --since $start_iso djviz-test 2>&1 | awk '\$6 ~ /(GET|POST)\$/ {m=\"GET\"; if (\$6 ~ /POST\$/) m=\"POST\"; print \$1, m, \$7}' > $R/requests.txt || true"
+ssh -o BatchMode=yes "$H" "kill \$(cat $R/sampler.pid) 2>/dev/null; docker logs --since $start_iso ${PLAYER:-djviz-test} 2>&1 | awk '\$6 ~ /(GET|POST)\$/ {m=\"GET\"; if (\$6 ~ /POST\$/) m=\"POST\"; print \$1, m, \$7}' > $R/requests.txt || true"
 for d in "$out"/*/; do n=$(basename "$d"); [ -f "$d/report.json" ] && scp -q "$d/report.json" "$H:$R/$n.json"; done
 scp -q "$out/phases.txt" "$H:$R/"
-ssh -o BatchMode=yes "$H" "cd $R && python3 perf_report.py --dir $R --mode $mode > perf-report.md"
+ssh -o BatchMode=yes "$H" "cd $R && python3 perf_report.py --dir $R --mode $mode --player ${PLAYER:-djviz-test} > perf-report.md"
 scp -q "$H:$R/perf-report.md" "$H:$R/host.txt" "$H:$R/requests.txt" "$out/"
 ssh -o BatchMode=yes "$H" "docker run --rm -v /tmp:/t alpine rm -rf /t/$id"
 echo "report: $out/perf-report.md"

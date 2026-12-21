@@ -38,6 +38,7 @@ for p in (os.path.join(HERE, "..", "audit"), "/audit"):
         break
 import analyze  # noqa: E402  (the audit's measurements: onset envelopes, sound_beats, clicks)
 import deckkicks  # noqa: E402  (per-deck channels + each track's own template)
+import perform_measures  # noqa: E402  (B9: layer lock, effects, clipping, the plan's performance)
 
 PREROLL = 4.0
 BLOCK = ("/api/dj/event", "/api/dj/notes")
@@ -124,6 +125,8 @@ async def play(a):
                                                 "--disable-backgrounding-occluded-windows"])
         ctx = await browser.new_context(viewport={"width": 1400, "height": 900})
         page = await ctx.new_page()
+        if a.strip_perform:   # the 2-deck baseline: plans without effects, layers, key shifts and jumps
+            await page.add_init_script("window.__lagscopeStrip = true;")
         if a.inject_dip:      # TEST ONLY: a known level fault in each mix (value,beats,at)
             v, nb, at = (float(x) for x in a.inject_dip.split(","))
             await page.add_init_script(f"window.__lagscopeInject = {{ value: {v}, beats: {nb}, at: {at} }};")
@@ -275,8 +278,15 @@ async def play(a):
                 acc["notes"].append("metrics failed: " + str(e)[:80])
 
         def merge(d):
-            for k in ("media", "seeks", "longtasks", "ticks", "events", "windows", "notes", "tickGaps", "loads"):
-                acc[k] += d.get(k) or []
+            for k in ("media", "seeks", "longtasks", "ticks", "events", "windows", "notes", "tickGaps", "loads", "plansSeen", "pitch", "layerRows"):
+                acc.setdefault(k, []).extend(d.get(k) or [])
+            if d.get("fx") is not None:
+                acc["fx"] = d["fx"]
+            for k, v in (d.get("peaks") or {}).items():
+                acc.setdefault("peaks", {}).setdefault(k, []).extend(v)
+            if d.get("perf"):
+                acc["perf_last"] = d["perf"]
+                acc.setdefault("rack_tick_ms", []).extend((d["perf"].get("rackTick") or [])[-50:])
             if d.get("wall") is not None:
                 acc["frames"].append([d["wall"], d.get("frames"), (d.get("heap") or [None])[0]])
             if d.get("firstSoundWall") is not None:
@@ -366,6 +376,11 @@ async def play(a):
             # measurement, and its solo levels for the mix-made level rule
             acc["_tracks"] = {}
             ids = {tid for w in acc["windows"] for tid in (w.get("outTrack"), w.get("inTrack")) if tid is not None}
+            ids |= {r[5] for r in acc.get("layerRows") or [] if r[5] is not None and r[3] in ("loop", "track")}   # layer sources
+            try:      # vocal activity (stems pass) for the tails-over-vocal check
+                acc["hooks_manifest"] = await ev(page, "fetch('/dj/hooks/manifest.json').then(r => r.ok ? r.text() : null).catch(() => null)", timeout=60)
+            except Exception as ex:
+                acc["notes"].append(f"no hooks manifest: {str(ex)[:60]}")
             for tid in sorted(ids):
                 try:
                     acc["_tracks"][tid] = await ev(page, deckkicks.TRACK_JS, tid, timeout=180)
@@ -995,10 +1010,12 @@ def analyze_run(out):
         if TM is not None:
             keylock = (raw.get("args") or {}).get("keylock", True)
             rates = [1.0, 1.0]
+            # a key shift pitches the hit itself (resampled), with or without key lock (B9)
+            rates = [2 ** (perform_measures.pitch_at(raw, dk, T0) / 12) for dk in (od, idk)]
             if not keylock:       # vinyl: the hit itself is squeezed; with key lock the stretcher keeps it as it is
                 sel_w = (t >= T0) & (t <= T1)
-                rates = [float(np.nanmedian(B.series("rate" + dk)[sel_w])) if np.isfinite(B.series("rate" + dk)[sel_w]).any() else 1.0
-                         for dk in (od, idk)]
+                rates = [r0 * (float(np.nanmedian(B.series("rate" + dk)[sel_w])) if np.isfinite(B.series("rate" + dk)[sel_w]).any() else 1.0)
+                         for r0, dk in zip(rates, (od, idk))]
             try:
                 dk_res = deck_kicks(view, TM, w, beatsO, beatsI, rates, T0 - 2 * bar_wall, T1, beat_wall)
             except Exception as ex:
@@ -1230,6 +1247,7 @@ def analyze_run(out):
             rep["listener_notes"] = json.load(open(notes_arg)) if os.path.exists(notes_arg) else json.loads(notes_arg)
         except (OSError, ValueError):
             pass
+    rep["perform"] = perform_block(B, raw)
     meds = [r["kick_med_ms"] for r in trans if r.get("kick_med_ms") is not None]
     if meds:
         run["summary"] = {"transitions": len(trans), "kick_med_ms_median": round(float(np.median(meds)), 1),
@@ -1240,6 +1258,81 @@ def analyze_run(out):
                           "pass_5ms": sum(1 for m in meds if m < 5), "measured": len(meds),
                           "pass": sum(1 for r in trans if r.get("pass"))}
     return rep
+
+
+def perform_block(B, raw):
+    """B9's measures (dj-perform-contract.md section 6); each part on its own so one failing leaves the rest."""
+    res = {}
+
+    def beats_of(tid):
+        return None if SOLO is None or f"beats_{tid}" not in SOLO.files else np.asarray(SOLO[f"beats_{tid}"], dtype=float)
+
+    parts = {"layer_lock": lambda: perform_measures.layer_lock(B, raw, KT, TM, beats_of) if TM is not None else None,
+             "fx": lambda: perform_measures.fx_measures(B, raw, perform_measures.vocal_spans(
+                 raw.get("hooks_manifest"), {w.get(k) for w in raw.get("windows") or [] for k in ("outTrack", "inTrack")})),
+             "clipping": lambda: perform_measures.clipping(raw),
+             "plan": lambda: perform_measures.perform_summary(raw),
+             "ticks": lambda: perform_measures.tick_costs(raw)}
+    for k, fn in parts.items():
+        try:
+            v = fn()
+        except Exception as ex:
+            v = {"error": f"{type(ex).__name__}: {str(ex)[:120]}"}
+        if isinstance(v, tuple):
+            res[k], res[k + "_skipped"] = v
+        elif v is not None:
+            res[k] = v
+    fx = [f for f in res.get("fx") or [] if isinstance(f, dict)]
+    lk = [l for l in res.get("layer_lock") or [] if isinstance(l, dict) and "pass" in l]
+    clip = res.get("clipping") or {}
+    rep_err = [abs(f["repeat_error_ms"]) for f in fx if f.get("repeat_error_ms") is not None]
+    gate = [f["gate_edges"]["max_abs_ms"] for f in fx if (f.get("gate_edges") or {}).get("n")]
+    sync = rep_err + gate
+    res["verdict"] = {
+        "fx_armed": len(fx), "fx_failing": sum(1 for f in fx if f.get("fails")),
+        "fx_sync_p90_ms": round(float(np.percentile(sync, 90)), 2) if sync else None,
+        "fx_sync_max_ms": round(float(max(sync)), 2) if sync else None,
+        "fx_sync_pass": None if not sync else bool(np.percentile(sync, 90) <= 1 and max(sync) <= 2),
+        "layers_measured": len(lk), "layers_pass": sum(1 for l in lk if l["pass"]),
+        "clip_pass": None if not clip else bool((clip.get("out") or {}).get("over_0999", 0) == 0
+                                                and (clip.get("masterIn") or {}).get("max_dbfs", -99) <= -1),
+    }
+    return res
+
+
+def perform_markdown(p):
+    if not p:
+        return []
+    v = p.get("verdict") or {}
+    L = ["## Performance (B9)", "",
+         f"Effects armed {v.get('fx_armed')}, with a fault {v.get('fx_failing')}; sync from the sound p90 {v.get('fx_sync_p90_ms')} ms, "
+         f"max {v.get('fx_sync_max_ms')} ms (target p90 <= 1, max <= 2): {v.get('fx_sync_pass')}. "
+         f"Layers measured {v.get('layers_measured')}, locked {v.get('layers_pass')}. Clipping pass: {v.get('clip_pass')} {json.dumps(p.get('clipping'))}.",
+         f"Ticks: {json.dumps(p.get('ticks'), default=str)}", ""]
+    pl = p.get("plan") or {}
+    if pl and "error" not in pl:
+        L += [f"Plan ({pl.get('style')}, {pl.get('hours')} h, {pl.get('tracks')} tracks): per hour {json.dumps(pl.get('per_hour'))}; "
+              f"double drops {pl.get('double_drops')}, scratches {pl.get('scratches')}, key shifts {pl.get('key_shifts')}, "
+              f"key moves {pl.get('key_moves')}, jumps {pl.get('jumps')}; against taste {json.dumps(pl.get('vs_target'))}.", ""]
+    if p.get("layer_lock") and isinstance(p["layer_lock"], list):
+        L += ["| layer | deck | role | host | pitch st | beats | paired | median | p90 | max | drift/32 bars | engine phase | pass |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for l in p["layer_lock"]:
+            o = l.get("offset") or {}
+            L.append(f"| {l['layer']} | {l['deck']} | {l.get('role')} | {l['host']} {l['host_track']} | {l['layer_pitch_st']} | {l['beats']} | {l['paired']} | "
+                     f"{o.get('median_ms', '-')} | {o.get('p90_abs_ms', '-')} | {o.get('max_abs_ms', '-')} | {l.get('drift_ms_per_32_bars', '-')} | "
+                     f"{(l.get('engine_phase_err_ms') or {}).get('median_ms', '-')} | {l.get('pass', '-')} |")
+        L += [""]
+    if p.get("fx") and isinstance(p["fx"], list):
+        L += ["| t0 | deck | type | beats | wet peak | repeat err | gate max | tail after end | over vocal | lows vs kick | step on/off | comp GR | faults |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for f in p["fx"]:
+            L.append(f"| {f.get('t0')} | {f.get('deck')} | {f.get('type')} | {f.get('beats')} | {f.get('wet_peak_db', '-')} | {f.get('repeat_error_ms', '-')} | "
+                     f"{(f.get('gate_edges') or {}).get('max_abs_ms', '-')} | {f.get('tail_after_end_db', '-')} | {f.get('tail_over_vocal_db', '-')} | "
+                     f"{f.get('tail_lows_vs_other_kick_db', '-')} | {f.get('master_step_on_db', '-')}/{f.get('master_step_off_db', '-')} | "
+                     f"{f.get('comp_extra_gr_db', '-')} | {'; '.join(f.get('fails') or []) or f.get('note', '')} |")
+        L += [""]
+    return L
 
 
 def markdown(rep):
@@ -1304,6 +1397,7 @@ def markdown(rep):
         L += ["", "All stalls: " + "; ".join(f"{s['deck']} {s['type']} {s['ms']:.0f} ms at t={s['t']:.1f} rs={s['rs']} fader={s['fader']}" for s in r["stalls"][:20])]
     if r.get("console"):
         L += ["", "Console: " + " / ".join(r["console"])]
+    L += [""] + perform_markdown(rep.get("perform"))
     return "\n".join(L) + "\n"
 
 
@@ -1351,6 +1445,7 @@ def main():
     ap.add_argument("--pairs", default="", help="with --replay: only these pairs, e.g. 1860-1915,1915-1783")
     ap.add_argument("--lead", type=float, default=28.0, help="with --replay: seconds of track A before its mix")
     ap.add_argument("--notes", default="", help="JSON {\"A-B\": \"listener note\"} to print next to the verdicts")
+    ap.add_argument("--strip-perform", action="store_true", help="the 2-deck baseline: play plans without effects, layers, key shifts and jumps")
     ap.add_argument("--inject-dip", default="", help="TEST ONLY: hold the incoming deck at VALUE for BEATS beats, AT of the way into each mix, e.g. 0.3,2,0.7")
     ap.add_argument("--synthetic", default="", help="check the per-deck kick measurement: two track ids, e.g. 1860,1915 (needs --secure, --kicktime)")
     ap.add_argument("--offsets", default="0,5,15", help="with --synthetic: grid offsets in ms, each optionally @rate for deck B, e.g. 0,5,15,5@1.03")

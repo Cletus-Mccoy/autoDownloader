@@ -34,7 +34,7 @@ if [ -n "${KICKTIME_DIR:-}" ] && [ -z "${KICKTIME_HOST_DIR:-}" ]; then   # a loc
   tar -C "$KICKTIME_DIR" -czf - scripts/dj | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/kicktime"
   KICKTIME_HOST_DIR=$R/kicktime
 fi
-tar -C "$here" -czf - lagscope.py probe.js deckkicks.py | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/lagscope"
+tar -C "$here" -czf - lagscope.py probe.js deckkicks.py perform_measures.py | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/lagscope"
 tar -C "$here/../audit" -czf - analyze.py Dockerfile | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/audit"
 args=$(printf '%q ' "$@")
 rc=0

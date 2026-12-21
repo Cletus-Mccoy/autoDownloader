@@ -18,13 +18,14 @@ const TAP_JS = `class LagTap extends AudioWorkletProcessor {
     super();
     this.dec = o.processorOptions.dec;
     this.cap = Math.ceil(sampleRate / this.dec * 0.25);
-    this.buf = new Float32Array(this.cap + 256); this.n = 0; this.acc = 0; this.k = 0; this.bufFrame = null;
+    this.buf = new Float32Array(this.cap + 256); this.n = 0; this.acc = 0; this.k = 0; this.bufFrame = null; this.aligned = false;
   }
   process(inputs) {
     const inp = inputs[0];
     const l = inp && inp.length ? inp[0] : null, r = inp && inp.length > 1 ? inp[1] : l;
     const len = l ? l.length : 128;
     for (let i = 0; i < len; i++) {
+      if (!this.aligned) { if ((currentFrame + i) % this.dec) continue; this.aligned = true; }   // every tap on the same frames: taps subtract exactly
       if (this.k === 0 && this.bufFrame === null) this.bufFrame = currentFrame + i;
       this.acc += l ? (l[i] + r[i]) * 0.5 : 0;
       if (++this.k === this.dec) { this.buf[this.n++] = this.acc / this.dec; this.acc = 0; this.k = 0; }
@@ -33,7 +34,20 @@ const TAP_JS = `class LagTap extends AudioWorkletProcessor {
     return true;
   }
 }
-registerProcessor('lag-tap', LagTap);`;
+registerProcessor('lag-tap', LagTap);
+class PeakTap extends AudioWorkletProcessor {
+  constructor() { super(); this.n = 0; this.pk = 0; this.f0 = null; this.out = []; }
+  process(inputs) {
+    const inp = inputs[0];
+    if (this.f0 === null) this.f0 = currentFrame;
+    for (let c = 0; inp && c < inp.length; c++) { const x = inp[c]; for (let i = 0; i < x.length; i++) { const v = x[i] < 0 ? -x[i] : x[i]; if (v > this.pk) this.pk = v; } }
+    this.n += 128;
+    if (this.n >= 2048) { this.out.push(this.f0, this.pk); this.n = 0; this.pk = 0; this.f0 = null;
+      if (this.out.length >= 64) { this.port.postMessage(this.out); this.out = []; } }
+    return true;
+  }
+}
+registerProcessor('peak-tap', PeakTap);`;
 
 const S = window.__lagscope = {
     engine: null, ctx: null, t0wall: performance.now(),
@@ -41,6 +55,21 @@ const S = window.__lagscope = {
     taps: {}, tapped: false, tickGaps: [], loads: [], frames: 0, firstSoundWall: null, firstSoundCtx: null,
 };
 const now = () => (S.ctx ? S.ctx.currentTime : null);
+S.plansSeen = []; S.pitch = []; S.layerRows = []; S.fx = []; S.peaks = {};
+// --strip-perform (the 2-deck baseline): the plan without effects, layers, key shifts and jumps
+const PERFORM_TRACK = ['effects', 'layers', 'key_shift', 'key_moves', 'jumps'], PERFORM_TR = ['effects', 'layers'];
+S.capturePlan = (plan, how) => {
+    try {
+        if (window.__lagscopeStrip && plan && Array.isArray(plan.tracks)) {
+            for (const tr of plan.tracks) {
+                for (const k of PERFORM_TRACK) delete tr[k];
+                if (tr.transition) { for (const k of PERFORM_TR) delete tr.transition[k]; if (tr.transition.shape === 'double_drop') delete tr.transition.shape; }
+            }
+        }
+        if (plan && Array.isArray(plan.tracks)) S.plansSeen.push({ how, t: now(), plan: JSON.parse(JSON.stringify(plan)) });
+    } catch (err) { S.notes.push('plan capture failed: ' + err); }
+};
+const pitchOf = d => { const el = d && d.el; return el ? (el._pitch != null ? el._pitch : (el.pitch || 0)) : 0; };
 const ranges = tr => { const o = []; try { for (let i = 0; i < tr.length; i++) o.push([+tr.start(i).toFixed(2), +tr.end(i).toFixed(2)]); } catch (e) { /* none */ } return o; };
 
 // 1. Find the engine: wrap the class the view constructs.
@@ -60,6 +89,8 @@ Object.defineProperty(window, 'DJEngine', {
                 super(hooks);
                 S.engine = this;
             }
+            start(plan) { S.capturePlan(plan, 'start'); return super.start(plan); }
+            applyPlan(plan) { S.capturePlan(plan, 'apply'); return super.applyPlan(plan); }
         };
     },
 });
@@ -178,6 +209,19 @@ function startTaps(engine) {
         for (const [name, nodes, dec] of plan) tap(name, nodes, dec);
         // HOOK(B3): layer decks C and D (dj_decks.js) appear later, only for a plan with layers: the same raw and post taps,
         // added on the next drain (rawC, postC, rawD, postD). Stored like the others; per-deck analysis of them is B9's.
+        S.tapFx = () => {
+            const r = engine.rack;
+            if (!r || !r.units) return;
+            for (const n of Object.keys(r.units)) if (!S.taps['fxin' + n]) { tap('fxin' + n, [r.units[n].beat.input], 2); tap('fxout' + n, [r.units[n].beat.output], 2); }
+            if (r.master && !S.taps.fxinM) { tap('fxinM', [r.master.input], 2); tap('fxoutM', [r.master.output], 2); }
+            const peak = (name, node) => {
+                if (S.peaks[name] || !node) return;
+                const pn = new AudioWorkletNode(ctx, 'peak-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
+                S.peaks[name] = []; pn.port.onmessage = ev => { S.peaks[name].push(...ev.data); };
+                node.connect(pn); pn.connect(sink);
+            };
+            peak('out', engine.analyser); peak('masterIn', engine.masterIn);
+        };
         S.tapLater = () => { for (const d of engine.decks.slice(2)) if (!S.taps['raw' + d.name]) { tap('raw' + d.name, [d.trim], 2); tap('post' + d.name, [d.fader], 2); } };
     });
 }
@@ -204,10 +248,46 @@ function wrapTick(engine) {
         for (const d of e.decks.slice(0, 2)) {   // HOOK(B3): A and B only; layer decks C/D would shift the columns of tickCols
             row.push(d.started ? d.pos(t) : null, d.el.currentTime, d.rate, d.params.fader.value, d.lag, d.lagN, d.el.readyState == null ? null : d.el.readyState, d.el.paused ? 1 : 0, d.params.low.value);
         }
+        for (const d of e.decks) {                // key shifts as they happen (any deck)
+            const st = pitchOf(d), last = S.lastPitch ? S.lastPitch[d.name] : undefined;
+            if (st !== last) { (S.lastPitch = S.lastPitch || {})[d.name] = st; S.pitch.push([t, d.name, st]); }
+        }
+        if (e.layers && typeof e.layers.readState === 'function' && (!S.lastLayerT || t - S.lastLayerT >= 0.25)) {
+            S.lastLayerT = t;
+            try {
+                for (const L of e.layers.readState(t) || []) {
+                    const host = e.decks.find(x => x.name === L.host), ld = e.decks.find(x => x.name === L.deck);
+                    S.layerRows.push([t, L.deck, L.id, L.kind, L.role, L.track_id, L.state, L.host, host && host.entry ? host.entry.track_id : null,
+                                      L.phaseErrMs, L.gain, pitchOf(ld), ld && ld.started ? ld.pos(t) : null]);
+                }
+            } catch (err) { /* layers busy */ }
+        }
+        if (e.rack && !e.rack.__lagscope) wrapRack(e.rack);
         row.push(e.cur.name, e.inTransition ? 1 : 0, e.inTransition || (e.nxt && e.nxt.started) ? (e.lastPhaseError == null ? null : e.lastPhaseError) : null,
                  e.audioOffset, tw ? (tw.audioCorr || 0) : null, tw && tw.rescue ? 1 : 0);
         S.ticks.push(row);
     };
+}
+
+// Every effect the rack arms: when it plays and how (its handle's times are read again at each drain: a stop moves them).
+function wrapRack(rack) {
+    rack.__lagscope = true;
+    const arm = rack.arm.bind(rack);
+    S.fxHandles = [];
+    rack.arm = (deck, move, clock) => {
+        const h = arm(deck, move, clock);
+        const rec = { deck: deck === 'master' ? 'master' : (deck && deck.name) || String(deck), type: move && move.type, recipe: move && move.recipe,
+                      unit: h && h.unit ? h.unit.kind : null, armed: now(), dropped: !h, params: move && move.params, tail_beats: move && move.tail_beats };
+        S.fx.push(rec);
+        if (h) S.fxHandles.push([rec, h]);
+        return h;
+    };
+}
+function fxRefresh() {
+    for (const [rec, h] of S.fxHandles || []) {
+        Object.assign(rec, { t0: h.t0, t1: h.t1, tailEnd: h.tailEnd, beats: h.beats, tail: h.tail, beatSec: h.beatSec0, stopped: !!h.stopped,
+                             p: h.p ? JSON.parse(JSON.stringify(h.p)) : null });
+    }
 }
 
 S.tickCols = ['t', 'wall', 'tickMs', ...['A', 'B'].flatMap(d => ['pos', 'el', 'rate', 'fader', 'lag', 'lagN', 'rs', 'paused', 'low'].map(c => c + d)),
@@ -232,7 +312,17 @@ const b64 = pcm => { let s = ''; const bytes = new Uint8Array(pcm.buffer); for (
 S.drain = () => {
     const out = { taps: {} };
     if (S.tapLater && S.engine && S.engine.decks && S.engine.decks.length > 2) { try { S.tapLater(); } catch (err) { S.notes.push('layer taps failed: ' + err); } }   // HOOK(B3)
-    for (const k of ['media', 'seeks', 'longtasks', 'ticks', 'events', 'windows', 'notes', 'tickGaps', 'loads']) { out[k] = S[k]; S[k] = []; }
+    if (S.tapFx && S.engine && S.engine.rack) { try { S.tapFx(); } catch (err) { S.notes.push('fx taps failed: ' + err); } }
+    for (const k of ['media', 'seeks', 'longtasks', 'ticks', 'events', 'windows', 'notes', 'tickGaps', 'loads', 'plansSeen', 'pitch', 'layerRows']) { out[k] = S[k]; S[k] = []; }
+    fxRefresh(); out.fx = S.fx;          // the whole list each time (times move on a stop); the driver keeps the last
+    out.peaks = {}; for (const k of Object.keys(S.peaks)) { out.peaks[k] = S.peaks[k]; S.peaks[k] = []; }
+    try {
+        const e2 = S.engine;
+        out.perf = { pluginErrors: e2 && e2.pluginErrors || 0,
+                     rackTick: e2 && e2.rack && e2.rack.tickMs ? e2.rack.tickMs.slice(-400) : null, rackDropped: e2 && e2.rack ? e2.rack.dropped : null,
+                     rackDrops: e2 && e2.rack ? (e2.rack.drops || []).slice(-10) : null,
+                     layers: e2 && e2.layers && e2.layers.stats ? e2.layers.stats() : null, nDecks: e2 && e2.decks ? e2.decks.length : 0 };
+    } catch (err) { /* stats are optional */ }
     if (S.injected) { out.injected = S.injected; S.injected = []; }
     out.frames = S.frames; out.wall = performance.now(); out.firstSoundWall = S.firstSoundWall; out.firstSoundCtx = S.firstSoundCtx;
     try { const m = performance.memory; if (m) out.heap = [m.usedJSHeapSize, m.totalJSHeapSize]; } catch (e) { /* not Chrome */ }

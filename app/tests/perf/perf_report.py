@@ -71,10 +71,71 @@ def host_summary(hrows, t0, t1):
             "cpu_busy_pct": round(100 * busy, 1), "mem_free_min_gb": round(min(x[4] for x in r) / 1e6, 1)}
 
 
+def perform_rows(reps, cl, fmt):
+    """B9's rows (dj-perform-contract.md 6): layer lock, FX sync, tails, clipping, ticks, browser cost, the plans."""
+    P = {n: r.get("perform") or {} for n, r in reps.items()}
+    if not any(P.values()):
+        return []
+    L = []
+    lk = [l for p in P.values() for l in (p.get("layer_lock") or []) if isinstance(l, dict) and "pass" in l]
+    if lk:
+        meds = [abs(l["offset"]["median_ms"]) for l in lk]
+        mx = [l["offset"]["max_abs_ms"] for l in lk]
+        dr = [abs(l.get("drift_ms_per_32_bars") or 0) for l in lk]
+        L.append(f"| Third and fourth deck in time with the main deck | {sum(1 for l in lk if l['pass'])} of {len(lk)} layers locked; "
+                 f"typical {round(st.median(meds), 2)} ms, worst beat {max(mx)} ms, drift {max(dr)} ms per 32 bars | median <= 1, max <= 2, drift <= 0.5 ms |")
+    else:
+        L.append("| Third and fourth deck in time with the main deck | no layer measured | median <= 1, max <= 2 ms |")
+    fx = [f for p in P.values() for f in (p.get("fx") or []) if isinstance(f, dict)]
+    sync = [abs(f["repeat_error_ms"]) for f in fx if f.get("repeat_error_ms") is not None] + \
+           [f["gate_edges"]["max_abs_ms"] for f in fx if (f.get("gate_edges") or {}).get("n")]
+    if sync:
+        s = sorted(sync)
+        L.append(f"| Echo repeats and gate cuts on the beat | p90 {s[int(0.9 * (len(s) - 1))]} ms, worst {max(s)} ms over {len(s)} effects | p90 <= 1, max <= 2 ms |")
+    L.append(f"| Effects with a fault (tail too long, over a vocal, bass over a kick, level jump, squash) | "
+             f"{sum(1 for f in fx if f.get('fails'))} of {len(fx)} | 0 |")
+    clip = [(n, p.get("clipping") or {}) for n, p in P.items()]
+    over = sum((c.get("out") or {}).get("over_0999", 0) for _, c in clip)
+    mi = [(c.get("masterIn") or {}).get("max_dbfs") for _, c in clip if (c.get("masterIn") or {}).get("max_dbfs") is not None]
+    L.append(f"| Clipping | {over} blocks above 0.999 at the output; mixer bus peak {fmt(max(mi) if mi else None, ' dBFS')} | 0; <= -1 dBFS |")
+    tk = [p.get("ticks") or {} for p in P.values()]
+    rt = [t["rack_tick_p99_ms"] for t in tk if t.get("rack_tick_p99_ms") is not None]
+    lt = [t["layers_tick_p99_ms"] for t in tk if t.get("layers_tick_p99_ms") is not None]
+    pe = sum(t.get("plugin_errors") or 0 for t in tk)
+    L.append(f"| Engine work per tick (FX rack / layers, p99) | {fmt(max(rt) if rt else None, ' ms')} / {fmt(max(lt) if lt else None, ' ms')}; plugin errors {pe} | <= 2 ms; 0 |")
+    b, q = cl.get("b-strip-techno") or {}, cl.get("q-techno") or {}
+    if b.get("cpu_pct_total") and q.get("cpu_pct_total"):
+        ratio = round(q["cpu_pct_total"] / b["cpu_pct_total"], 2)
+        L.append(f"| Browser CPU with every deck and effect vs plain 2 decks | {ratio}x ({q['cpu_pct_total']}% vs {b['cpu_pct_total']}%) | <= 1.5x |")
+    mem = [(c.get("browser_rss_mb") or {}).get("max") for n, c in cl.items() if n.startswith("q-") and c]
+    mem = [m for m in mem if m]
+    if mem:
+        L.append(f"| Browser memory with the extra decks | {max(mem)} MB at most | <= 1500 MB |")
+    for ref, mine in (("r-ref-techno", "b-strip-techno"), ("r-ref-house", "b-strip-house")):
+        if ref in reps and mine in reps:
+            a_, b_ = reps[ref]["run"].get("summary") or {}, reps[mine]["run"].get("summary") or {}
+            if a_.get("kick_med_ms_median") is not None and b_.get("kick_med_ms_median") is not None:
+                d1 = round(b_["kick_med_ms_median"] - a_["kick_med_ms_median"], 2)
+                d2 = round(b_["kick_max_ms_max"] - a_["kick_max_ms_max"], 2)
+                L.append(f"| 2-deck timing vs before ({ref[6:]}) | median {d1:+} ms, worst {d2:+} ms | each <= +0.3 ms |")
+    for n, p in P.items():
+        pl = p.get("plan") or {}
+        if not pl or "error" in pl or not n.startswith("q-"):
+            continue
+        ph = pl.get("per_hour") or {}
+        off = [f"{k} {ph.get(k, 0)}/h ({v})" for k, v in (pl.get("vs_target") or {}).items() if v != "in"]
+        L.append(f"| What the DJ did in {n[2:]} ({pl.get('style')}) | "
+                 f"{', '.join(f'{k} {v}' for k, v in ph.items() if v)}; double drops {pl.get('double_drops')}, scratches {pl.get('scratches')}, "
+                 f"key shifts {pl.get('key_shifts')}, jumps {pl.get('jumps')}; top family {pl.get('largest_family')} {pl.get('largest_family_share')}; "
+                 f"repeats in a row {pl.get('effect_repeats_in_a_row')} | inside the style's range{'; outside: ' + ', '.join(off) if off else ''} |")
+    return L
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
     ap.add_argument("--mode", default="full")
+    ap.add_argument("--player", default="djviz-test")
     a = ap.parse_args()
     D = a.dir
     phases = []
@@ -110,7 +171,7 @@ def main():
     # ── load: server (djviz-test), host, browser (runner containers) per load phase ──
     srv, hst, brw = {}, {}, {}
     for n, t0, t1 in phases:
-        srv[n] = summarize(cont.get("djviz-test", []), t0, t1)
+        srv[n] = summarize(cont.get(a.player, []), t0, t1)
         hst[n] = host_summary(hrows, t0, t1)
         runner = [rows for name, rows in cont.items() if name.startswith("djpro-lagscope-")]
         rr = [x for rows in runner for x in rows if t0 <= x[0] <= t1]
@@ -154,6 +215,7 @@ def main():
                      f"browser memory {fmt((c.get('browser_rss_mb') or {}).get('max'), ' MB')} (JS heap {fmt((c.get('heap_mb') or {}).get('max'), ' MB')}) | smooth, steady |")
             if c.get("rss_slope_mb_per_track") is not None:
                 L.append(f"| Memory growth per track ({label}) | {c['rss_slope_mb_per_track']} MB | about 0 (no leak) |")
+    L += perform_rows(reps, cl, fmt)
     L += ["", f"Kick offsets measured with: {', '.join(f'{k} ({v})' for k, v in methods.items())}.", "",
           "## Details", ""]
     for n, t0, t1 in phases:
