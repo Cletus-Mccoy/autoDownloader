@@ -234,8 +234,11 @@ async def play(a):
                 await ev(page, "window.__lagscope.engine && window.__lagscope.engine.stop(true)")
             except Exception:
                 pass
-            await page.fill("#dj-text", a.plan)
-            await page.click("#dj-start")
+            try:
+                await page.fill("#dj-text", a.plan, timeout=10000)
+                await page.click("#dj-start", timeout=10000)
+            except Exception as ex:           # still busy: try again on the next round, do not end the run
+                acc["notes"].append(f"start again failed: {str(ex)[:60]}")
             return True
 
         async def open_views():
@@ -340,7 +343,10 @@ async def play(a):
                 if await retry_start("plan request failed: " + plan_failed[-1]):
                     continue
             if state.get("mode") not in ("playing", None) and time.time() - start_tries[1] > 45:
-                if state.get("mode") == "idle" and await retry_start("engine still idle 45 s after Start"):
+                busy = await ev(page, "(() => { const b = document.getElementById('dj-start'); return !!(b && b.disabled); })()")
+                if busy and time.time() - start_tries[1] < 240:
+                    continue                  # Start is greyed out: the plan is still being made
+                if state.get("mode") == "idle" and not busy and await retry_start("engine still idle 45 s after Start"):
                     continue
                 acc["notes"].append(f"engine mode {state.get('mode')}")
                 break
@@ -626,6 +632,8 @@ def mix_made(B, view, od, idk, T0, T1, bw, t, w, edges, tt, L, LB, ref, ok, okb)
                                  ("mix_bus_step", made(np.diff(bus), solo_st), solo_st, ok),
                                  ("mix_bus_bass_step", made(np.diff(busb), solo_sb), solo_sb, okb)):
         m = mask & np.isfinite(st)
+        if name in ("mix_step", "mix_bass_step"):      # per step, at the start of its later beat (s from T0)
+            res[name + "_per_beat"] = [[round(float(tt[j + 1] - T0), 2), round(float(st[j]), 1)] for j in np.nonzero(m)[0]]
         if m.any():
             k = int(np.nanargmax(np.where(m, np.abs(st), -1)))
             res[name + "_db_max"] = round(float(st[k]), 1)
@@ -637,6 +645,7 @@ def mix_made(B, view, od, idk, T0, T1, bw, t, w, edges, tt, L, LB, ref, ok, okb)
     short = np.array([0.0 if (not np.isfinite(S[d][j]) or typ[d] is None) else min(0.0, S[d][j] - typ[d]) for j, d in enumerate(dk1)])
     hole = ((L - ref) - short < -8) & (tt >= T0) & (tt <= T1 + 8 * bw)
     res["mix_hole_beats"] = int(np.nansum(hole))
+    res["mix_hole_at"] = [round(float(x - T0), 2) for x in tt[hole]]
     res["mix_dominant"] = ["out" if d == od else "in" for d in dk1]
     res["mix_solo_db"] = [None if not np.isfinite(S[d][j]) else round(float(S[d][j] - (typ[d] or 0)), 1) for j, d in enumerate(dk1)]
     return res
@@ -1074,7 +1083,14 @@ def analyze_run(out):
         r["level_faults_raw"] = raw_faults
         inj = [x for x in raw.get("injected") or [] if T0 - 1 <= x["t0"] <= T1 + 1]
         if inj:
-            r["injected_dip"] = {"at_s": round(inj[0]["t0"] - T0, 2), "beats_s": round(inj[0]["t1"] - inj[0]["t0"], 2), "value": inj[0]["value"]}
+            d0, d1 = inj[0]["t0"] - T0, inj[0]["t1"] - T0
+            near = lambda x: d0 - beat_wall - 0.05 <= x <= d1 + beat_wall + 0.05
+            steps = [v for x, v in r.get("mix_step_per_beat") or [] if near(x)]
+            bsteps = [v for x, v in r.get("mix_bass_step_per_beat") or [] if near(x)]
+            holes = [x for x in r.get("mix_hole_at") or [] if near(x)]
+            r["injected_dip"] = {"at_s": round(d0, 2), "len_s": round(d1 - d0, 2), "value": inj[0]["value"],
+                                 "mix_steps_there": steps, "mix_bass_steps_there": bsteps, "mix_holes_there": holes,
+                                 "caught": bool(any(abs(v) > 2.5 for v in steps) or any(abs(v) > 6 for v in bsteps) or holes)}
         if r.get("mix_step_db_max") is not None and (r.get("mix_solo_known_share") or 0) >= 0.5:
             r["level_rule"] = "mix-made (the part of each master step the dominant track's solo step does not explain)"
             mf = []

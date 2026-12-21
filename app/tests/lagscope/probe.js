@@ -53,7 +53,9 @@ Object.defineProperty(window, 'DJEngine', {
             constructor(hooks) {
                 const emit = hooks.emit;
                 hooks = Object.assign({}, hooks, {
-                    emit: (type, f) => { S.events.push(Object.assign({ type, t: now(), wall: performance.now() }, f || {})); return emit(type, f); },
+                    emit: (type, f) => { S.events.push(Object.assign({ type, t: now(), wall: performance.now() }, f || {}));
+                                         if (type === 'transition_start' && S.injectDip) { try { S.injectDip(); } catch (err) { S.notes.push('inject failed: ' + err); } }
+                                         return emit(type, f); },
                 });
                 super(hooks);
                 S.engine = this;
@@ -152,6 +154,17 @@ function startTaps(engine) {
             d.injGain = g;
         }
         S.injected = [];
+        // at each mix's start: the incoming deck held at inj.value for inj.beats beats, inj.at of the way into the mix
+        S.injectDip = () => {
+            const e = engine, tw = e.tw, t = ctx.currentTime;
+            if (!tw || !e.nxt || !e.nxt.injGain || !tw.durationWall) return;
+            const b = e.cur.grid && e.cur.grid.beats, n = b ? b.length : 0;
+            const beat = n > 8 ? (b[n >> 1] - b[(n >> 1) - 4]) / 4 / (e.cur.rate || 1) : 0.47;
+            const t0 = t + inj.at * tw.durationWall, t1 = t0 + inj.beats * beat, g = e.nxt.injGain.gain;
+            g.setValueAtTime(1, t0 - 0.001); g.linearRampToValueAtTime(inj.value, t0 + 0.005);
+            g.setValueAtTime(inj.value, t1 - 0.005); g.linearRampToValueAtTime(1, t1);
+            S.injected.push({ t0, t1, deck: e.nxt.name, value: inj.value, at: t });
+        };
     }
     plan.push(['postA', [inj ? dA.injGain : dA.fader], 2], ['postB', [inj ? dB.injGain : dB.fader], 2]);
     return ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP_JS], { type: 'text/javascript' }))).then(() => {
@@ -176,16 +189,7 @@ function wrapTick(engine) {
         const e = engine, t = e.ctx.currentTime, tw = e.tw;
         if (tw && tw !== lastTw) {
             lastTw = tw;
-            const inj = window.__lagscopeInject;
-            if (inj && e.nxt.injGain && tw.durationWall) {
-                // the incoming deck held at inj.value for inj.beats beats, inj.at of the way into the mix
-                const b = e.cur.grid && e.cur.grid.beats, n = b ? b.length : 0;
-                const beat = n > 8 ? (b[n >> 1] - b[(n >> 1) - 4]) / 4 / (e.cur.rate || 1) : 0.47;
-                const t0 = t + inj.at * tw.durationWall, t1 = t0 + inj.beats * beat, g = e.nxt.injGain.gain;
-                g.setValueAtTime(1, t0 - 0.001); g.linearRampToValueAtTime(inj.value, t0 + 0.005);
-                g.setValueAtTime(inj.value, t1 - 0.005); g.linearRampToValueAtTime(1, t1);
-                S.injected.push({ t0, t1, deck: e.nxt.name, value: inj.value, at: t });
-            }
+
             S.windows.push({ t, technique: tw.technique, bars: tw.bars, tempo: tw.tempo, startOut: tw.startOut, endOut: tw.endOut,
                              startIn: tw.startIn, endIn: tw.endIn, durationWall: tw.durationWall, outDeck: e.cur.name,
                              outTrack: e.cur.entry && e.cur.entry.track_id, inTrack: e.nxt.entry && e.nxt.entry.track_id,
