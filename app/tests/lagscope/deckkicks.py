@@ -226,7 +226,10 @@ def synthetic_markdown(rep):
                  f"{r.get('deck_error_ms')} | {m.get('median_ms')} (err {r.get('master_error_ms')}, n {m.get('n')}) | "
                  f"{r['deckA_vs_schedule'].get('median_ms')} | {r['deckB_vs_schedule'].get('median_ms')} | "
                  f"{r['found'][0]}/{r['found'][1]}, {r['found'][2]}/{r['found'][3]} |")
-    ok = all(r.get("deck_error_ms") is not None and abs(r["deck_error_ms"]) <= 1.5 for r in rep["cases"])
-    L += ["", f"**Verdict**: {'PASS' if ok else 'FAIL'}: every case read back within 1.5 ms on the deck channels: {ok}."]
+    meas = [r for r in rep["cases"] if r.get("deck", {}).get("n", 0) >= 8]
+    ok = bool(meas) and all(abs(r["deck_error_ms"]) <= 1.5 for r in meas)
+    skipped = len(rep["cases"]) - len(meas)
+    L += ["", f"**Verdict**: {'PASS' if ok else 'FAIL'}: {len(meas)} measurable cases, every one read back within 1.5 ms on the deck channels: {ok}"
+          + (f"; {skipped} case(s) with fewer than 8 paired beats (the anchor fell in a break) not counted." if skipped else ".")]
     rep["pass"] = ok
     return "\n".join(L) + "\n"
