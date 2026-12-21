@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# The Resident DJ's "how good is it, and what does it cost" run: one command.
+#
+#   bash app/tests/perf/perf.sh [full|quick]            (quick = a short dry run of every phase kind)
+#   env: PERF_HOST (ssh target), BASE (player url seen from the host, default http://100.84.185.87:8099),
+#        THROTTLE=1 (analysis containers djpro-full-* to 0.2 CPU during the run, back to 1 after),
+#        KICKTIME_DIR (a local app/ holding scripts/dj/kicktime.py: the grid agent's template detector;
+#        default ~/platform-work/autoDownloader-dj-grid/app when it exists), OUT (local report dir),
+#        PHASES (only these phase names, space separated), IGNORE_COOLDOWN=1
+#
+# Phases (full): quality = the 7 mixes Rainer rated (replayed exactly) + 4 fresh sets planned by the
+# current planner; load = 20-transition sets (Skip) with visuals off / Auto / Studio / the decks view,
+# and Rainer's own path (plain http: buffer decks) with visuals and decks view. While it runs, the host
+# is sampled every 5 s (docker stats of every container, load, CPU, memory); afterwards the player's
+# request log is counted. perf_report.py turns it all into perf-report.md (a plain table for Rainer and
+# the details). Everything heavy runs in containers on the host; the PC only drives.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+ls_sh="$here/../lagscope/lagscope.sh"
+mode=${1:-full}
+H=${PERF_HOST:-thinkcenteradmin@100.84.185.87}
+export LAGSCOPE_HOST=$H
+id="djpro-perf-$(date +%m%d%H%M%S)"
+R=/tmp/$id
+out=${OUT:-/tmp/claude-1000/s/231332898058/scratchpad/perf/$id}
+mkdir -p "$out"
+kt=${KICKTIME_DIR:-$HOME/platform-work/autoDownloader-dj-grid/app}
+P7=1860-1915,1915-1783,1783-1910,1910-1940,1940-1331,1282-1344,1344-1756
+
+# name | lagscope args (plan texts with _ for spaces: lagscope turns them back)
+if [ "$mode" = quick ]; then
+  phases=(
+    "q-rated|--replay /data/plan-rainer.json --notes /data/notes.json --pairs 1910-1940 --secure"
+    "q-fresh-techno|--plan techno_warehouse_1_hour --transitions 2 --secure"
+    "l-auto-decks|--plan hard_techno_1_hour --transitions 3 --secure --visuals-mode auto --decks-view"
+    "l-rainer-path|--plan techno_warehouse_1_hour --transitions 2 --visuals-mode auto"
+  )
+else
+  phases=(
+    "q-rated|--replay /data/plan-rainer.json --notes /data/notes.json --pairs $P7 --secure"
+    "q-fresh-techno|--plan techno_warehouse_1_hour --transitions 8 --secure"
+    "q-fresh-hardtechno|--plan hard_techno_1_hour --transitions 8 --secure"
+    "q-fresh-hiphop|--plan hip_hop_party_1_hour --transitions 8 --secure"
+    "q-fresh-deephouse|--plan deep_house_dinner_1_hour --transitions 8 --secure"
+    "l-visuals-off|--plan techno_warehouse_1_hour --transitions 20 --secure"
+    "l-visuals-auto|--plan techno_warehouse_1_hour --transitions 20 --secure --visuals-mode auto"
+    "l-visuals-studio|--plan techno_warehouse_1_hour --transitions 20 --secure --visuals-mode studio"
+    "l-decks-view|--plan techno_warehouse_1_hour --transitions 20 --secure --decks-view"
+    "l-rainer-path|--plan techno_warehouse_1_hour --transitions 12 --visuals-mode auto --decks-view"
+  )
+fi
+
+echo "perf $id ($mode), ${#phases[@]} phases, report in $out"
+ssh -o BatchMode=yes "$H" "mkdir -p $R/kicktime"
+kt_env=""
+if [ -f "$kt/scripts/dj/kicktime.py" ]; then
+  tar -C "$kt" -czf - scripts/dj | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/kicktime" && kt_env="$R/kicktime"
+  echo "kick offsets: kicktime template detector from $kt"
+else
+  echo "kick offsets: lagscope's onset detector (no kicktime.py found)"
+fi
+scp -q "$here/perf_report.py" "$H:$R/"
+
+restore() {
+  ssh -o BatchMode=yes "$H" "[ -f $R/sampler.pid ] && kill \$(cat $R/sampler.pid) 2>/dev/null; true" || true
+  if [ "${THROTTLE:-0}" = 1 ]; then
+    ssh -o BatchMode=yes "$H" 'for c in djpro-full-0 djpro-full-1 djpro-full-2; do docker update --cpus 1 $c >/dev/null 2>&1 || true; done' || true
+    echo "analysis containers back to 1 CPU"
+  fi
+}
+trap 'set +e; restore' EXIT
+if [ "${THROTTLE:-0}" = 1 ]; then
+  ssh -o BatchMode=yes "$H" 'for c in djpro-full-0 djpro-full-1 djpro-full-2; do docker update --cpus 0.2 $c >/dev/null 2>&1 || true; done'
+  echo "analysis containers at 0.2 CPU for the run"
+fi
+
+# the host sampler: every 5 s every container's docker stats, load, CPU and memory (perf_sampler.sh, no packages)
+scp -q "$here/perf_sampler.sh" "$H:$R/"
+ssh -o BatchMode=yes "$H" "nohup bash $R/perf_sampler.sh $R/host.txt >/dev/null 2>&1 & echo \$! > $R/sampler.pid"
+start_iso=$(ssh -o BatchMode=yes "$H" 'date -u +%Y-%m-%dT%H:%M:%S')
+
+for ph in "${phases[@]}"; do
+  name=${ph%%|*}; args=${ph#*|}
+  if [ -n "${PHASES:-}" ] && [[ " $PHASES " != *" $name "* ]]; then continue; fi
+  # the hourly cool-down: wait for the hour to turn rather than start a phase in :50-:59
+  while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ "$(date +%M)" -ge 50 ]; do echo "  cool-down, waiting for the hour"; sleep 60; done
+  echo "== $name: $args"
+  t0=$(date +%s)
+  OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 \
+    bash "$ls_sh" $args --label "$name" > "$out/$name.log" 2>&1 || echo "  $name: lagscope exit $? (see $out/$name.log)"
+  echo "$name $t0 $(date +%s)" >> "$out/phases.txt"
+  grep -h "^\*\*Acceptance\|^Performance" "$out/$name/report.md" 2>/dev/null | cut -c1-300 || true
+done
+
+ssh -o BatchMode=yes "$H" "kill \$(cat $R/sampler.pid) 2>/dev/null; docker logs --since $start_iso djviz-test 2>&1 | awk '\$6 ~ /(GET|POST)\$/ {m=\"GET\"; if (\$6 ~ /POST\$/) m=\"POST\"; print \$1, m, \$7}' > $R/requests.txt || true"
+for d in "$out"/*/; do n=$(basename "$d"); [ -f "$d/report.json" ] && scp -q "$d/report.json" "$H:$R/$n.json"; done
+scp -q "$out/phases.txt" "$H:$R/"
+ssh -o BatchMode=yes "$H" "cd $R && python3 perf_report.py --dir $R --mode $mode > perf-report.md"
+scp -q "$H:$R/perf-report.md" "$H:$R/host.txt" "$H:$R/requests.txt" "$out/"
+ssh -o BatchMode=yes "$H" "docker run --rm -v /tmp:/t alpine rm -rf /t/$id"
+echo "report: $out/perf-report.md"
