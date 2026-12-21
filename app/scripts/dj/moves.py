@@ -498,6 +498,17 @@ def _set_len(tracks):
     return float(last.get("set_time") or 0.0) + float(last.get("mix_out") or 0.0) - float(last.get("play_from") or 0.0)
 
 
+MIN_SOUNDING = 60.0     # s a record still sounds after a skip cuts its breakdown short (set flow: no 20 s plays)
+
+
+def _sounds_long_enough(entry, jump):
+    """True when the record still plays MIN_SOUNDING seconds with this jump added (a skip
+    jumps forward: the record plays shorter, and the set times after it move up)."""
+    from . import perform        # perform imports this module: at call time only
+    play = float(entry.get("mix_out") or 0.0) - float(entry.get("play_from") or 0.0)
+    return play + perform.jump_shift({"jumps": (entry.get("jumps") or []) + [jump]}) >= MIN_SOUNDING
+
+
 def _clear(ctx, i, jumps):
     """True when the jumps keep clear of what was booked on the track's deck before."""
     track = ctx.sequence[i]
@@ -595,7 +606,7 @@ def plan_moves(ctx):
                 found = _skip(track, entry, rng, SKIP_BREAKDOWN[style] * scale, ctx.hooks, ctx.vocals)
             if not found and style in EXTEND:
                 found = _extend(track, entry, rng, EXTEND[style] * scale, style, ctx.hooks, ctx.vocals)
-        if found and _clear(ctx, i, [found]):
+        if found and _clear(ctx, i, [found]) and _sounds_long_enough(entry, found):
             t0 = set_at(ctx, i, found["at"])
             entry.setdefault("reasons", []).append(found.pop("why"))
             entry["jumps"] = sort_jumps((entry.get("jumps") or []) + [found])

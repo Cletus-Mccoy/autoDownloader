@@ -55,6 +55,7 @@ from . import critic
 from . import levels
 from . import occasions
 from . import rulebook
+from . import setflow
 from . import taste
 from . import perform
 from . import tricks as dj_tricks
@@ -966,9 +967,10 @@ def play_target(phase):
     if not phase:
         return PLAY_NEUTRAL_SECONDS
     e = min(1.0, max(0.0, float(phase.get("energy", 0.5))))
+    scale = float(phase.get("play_scale") or 1.0)      # setflow.stretch_plays: a thin crate plays longer
     if phase.get("hard"):
-        return PLAY_HARD_CALM_SECONDS + (PLAY_HARD_PEAK_SECONDS - PLAY_HARD_CALM_SECONDS) * e
-    return PLAY_CALM_SECONDS + (PLAY_PEAK_SECONDS - PLAY_CALM_SECONDS) * e
+        return scale * (PLAY_HARD_CALM_SECONDS + (PLAY_HARD_PEAK_SECONDS - PLAY_HARD_CALM_SECONDS) * e)
+    return scale * (PLAY_CALM_SECONDS + (PLAY_PEAK_SECONDS - PLAY_CALM_SECONDS) * e)
 
 
 def _breakdown_after(track, at):
@@ -986,7 +988,7 @@ def _breakdown_after(track, at):
 def mix_points(track, phase=None):
     """(play_from, mix_out), remembered on the track per phase energy and hardness
     (_mix_points: the planner asks for the same track thousands of times)."""
-    key = (phase.get("energy"), bool(phase.get("hard")), phase.get("name")) if phase else None
+    key = (phase.get("energy"), bool(phase.get("hard")), phase.get("name"), phase.get("play_scale")) if phase else None
     memo = track.setdefault("_mix_points", {})
     if key not in memo:
         memo[key] = _mix_points(track, phase)
@@ -1060,6 +1062,12 @@ def song_points(track, rule):
         return 0.0, max(1.0, mix_out)
     play_from = float(track.get("mix_in") or 0.0)
     return play_from, float(track.get("mix_out") or track.get("duration") or 0.0)
+
+
+def least_play(track, phase=None):
+    """The shortest a record that comes in late may play before its mix-out (mix_points' floor)."""
+    hard = bool(phase and phase.get("hard"))
+    return (MIN_PLAY_HARD_SECONDS if hard else MIN_PLAY_SECONDS) * rulebook.play_scale(track_style(track))
 
 
 def playable_seconds(track, phase=None):
@@ -1290,7 +1298,7 @@ def fit_score(track, phase, prefs=None):
     # the tempo rides with the phases (the bands sit at the phase's energy): a pull to
     # the band's middle, so a set walks its tempo up into the peak instead of drifting
     if hi > lo and bpm:
-        centre = (lo + hi) / 2
+        centre = phase.get("bpm_aim") or (lo + hi) / 2      # setflow.shape_peaks: the tempo climbs
         score -= TEMPO_PULL * min(abs(bpm * k - centre) / centre * 100 for k in (0.5, 1.0, 2.0))
     return score
 
@@ -1395,7 +1403,7 @@ UNMATCHED = 1.5       # what a pair costs when the transition cannot be beat-mat
 def _points(cache, track, phase):
     """mix_points(track, phase), remembered in `cache` for one search (the search
     asks for the same track and phase thousands of times)."""
-    key = ("points", track["track_id"], phase.get("energy"), bool(phase.get("hard")))
+    key = ("points", track["track_id"], phase.get("energy"), bool(phase.get("hard")), phase.get("play_scale"))
     if key not in cache:
         cache[key] = mix_points(track, phase)
     return cache[key]
@@ -1523,6 +1531,8 @@ def _reserved_for_peak(event, candidates):
 def _song(t):
     """A record as a listener knows it: artist and title, case and spacing ignored (B2: one song kept
     as two files played twice in an hour)."""
+    if "_song" in t:                      # setflow.mark_songs: remixes, uploads, two playlists
+        return t["_song"]
     title = " ".join(str(t.get("title") or "").lower().split())
     if not title:
         return ("#", t.get("track_id"))
@@ -1542,7 +1552,9 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     rng = rng or random.Random()
     avoid = set(event.get("avoid") or [])
     banned = set(exclude)
-    candidates = [t for t in pool if t["playlist"] not in avoid and t["track_id"] not in banned]
+    setflow.mark_songs(pool)
+    gone = {_song(t) for t in pool if t["track_id"] in banned}      # a played song never comes back as another file
+    candidates = [t for t in pool if t["playlist"] not in avoid and t["track_id"] not in banned and _song(t) not in gone]
     target = event["minutes"] * 60
     noise = {t["track_id"]: rng.uniform(-0.15, 0.15) for t in candidates}   # sets differ night to night
     learned = {t["track_id"]: _call(learner, "track_score", t["track_id"]) for t in candidates}
@@ -1618,6 +1630,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                 s = own[t["track_id"]]
                 if seq:
                     s += mix_score(seq[-1], t, learner, switching, before, hard)
+                    s -= setflow.flow_cost(seq, t, phase, work_bpm)
                 options.append((s, t))
             if not options:
                 finished.append((score, seq, elapsed, last_index))
@@ -1682,6 +1695,7 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
                              and not _related_genre(prev, wanted[k]))
             score += mix_score(prev, t, learner, switching, seq[k - 2] if k >= 2 else None, bool(phase.get("hard")))
             score -= _pair_cost(pairs, prev, t, phases[places[k - 1]])
+            score -= setflow.flow_cost(seq[:k], t, phase, work_bpm)
         return score
 
     def fits(k, t):
@@ -2602,8 +2616,8 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
         nxt = sequence[i + 1] if i + 1 < len(sequence) else None
         phase = phase_at(event, clock)
         play_from, mix_out = mix_points(t, phase)
-        if entry is not None:
-            play_from = entry
+        if entry is not None:       # a late entry (on the drop) picks its mix-out again from there (setflow)
+            play_from, mix_out = setflow.points_from(t, phase, entry, mix_out, _mix_points, least_play(t, phase))
         elif i == 0 and taste.starts_hot(event):
             play_from = _hot_first_start(t, play_from, mix_out)
         transition, entry = None, None
@@ -2783,6 +2797,13 @@ SHORT_SET_SECONDS = 180    # a set this much shorter than asked says why
 HEAD_TRACKS = 5      # most tracks a head plan (plan(head=...)) holds
 
 
+def _in_crate(track, phase):
+    """setflow.stretch_plays: the track is of the phase's own playlists and in its tempo band."""
+    lo, hi = phase.get("bpm") or (0, 1e9)
+    bpm = work_bpm(track)
+    return track["playlist"] in phase["genres"] and any(lo * 0.97 <= bpm * k <= hi * 1.03 for k in (0.5, 1.0, 2.0))
+
+
 def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, previous=None,
          learner=None, llm=None, ask=ask_llm, seed=None, head=None):
     """The whole planner: request in, contract response out. `head`: only the
@@ -2796,6 +2817,9 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     rng = random.Random(seed)
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))
     mark_hard_phases(event, " ".join(str(x or "") for x in (text, nudge)))
+    setflow.shape_peaks(event)
+    setflow.stretch_plays(event, pool, playable_seconds, _in_crate)
+    setflow.aim_tempos(event, pool, _in_crate, work_bpm)
 
     by_id = {t["track_id"]: t for t in pool}
     played = list(played or [])
@@ -2824,12 +2848,21 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         sequence = sequence + more[1:]
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
     if tracks and not head:
+        tucked = setflow.tuck_tail(event, sequence, work_bpm, keep_first=bool(start))
+        if tucked:                  # slower leftovers at the end go where they fit the climb (setflow)
+            sequence = tucked
+            tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
         sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
         n_before = len(sequence)
         sequence, tracks = mend_levels(event, sequence, tracks, learner, seed, elapsed)
         slack = LEVEL_DROP_SLACK if len(sequence) < n_before else 0.0     # a skipped record, not a thin pool
         if _runs(event, tracks):
             sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
+        # a shaped set ends on its anthem, not on a drain (setflow)
+        sequence, tracks = setflow.end_on_top(
+            event, sequence, tracks, lambda q, b: _rebuild_dropped(event, q, b, len(q) - 1, learner, seed, elapsed), _set_end)
+        for entry, t in zip(tracks, sequence):       # the tempo the set is planned at (a half-time read folded)
+            entry["bpm_work"] = round(float(work_bpm(t)), 2)
         last = tracks[-1]
         end = last["set_time"] + last["mix_out"] - last["play_from"]
         if end < event["minutes"] * 60 - SHORT_SET_SECONDS - slack:
