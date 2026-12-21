@@ -19,7 +19,7 @@ import numpy as np
 
 from . import bands
 
-ANALYSIS_VERSION = 5           # bump when results change, so the nightly step redoes them
+ANALYSIS_VERSION = 6           # bump when results change, so the nightly step redoes them
                                # 2: beats repaired like the player does, regular 4/4 downbeats,
                                #    beats placed below the 20 ms frame (refine_beats)
                                # 3: every beat on its kick's attack (lock_grid), times to 0.1 ms,
@@ -1030,7 +1030,7 @@ def per_beat_energy(beats, times, rms, duration):
 
 
 # ── re-lock a stored analysis ───────────────────────────────────────────
-REGRID_FROM = (2, 3, 4)         # stored versions whose beats only need lock_grid to become current
+REGRID_FROM = (2, 3, 4, 5)         # stored versions whose beats only need lock_grid to become current
 
 
 def regrid(data, audio, sample_rate=SAMPLE_RATE):
