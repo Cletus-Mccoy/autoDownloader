@@ -1604,3 +1604,20 @@ def test_one_song_kept_as_two_files_plays_once():
         songs = [planner._song(t) for t in seq]
         assert len(songs) == len(set(songs)), text
     assert planner._song({"track_id": 1, "title": ""}) != planner._song({"track_id": 2, "title": ""})
+
+
+def test_a_peak_request_mixes_early_and_by_the_measured_lengths():
+    """B2 (critic 12-21: first mix at 3.7 min, every overlap 16 bars): a peak request's opening record
+    starts late enough that the first mix comes at about FIRST_MIX_SECONDS; techno at the peak never plays
+    one length (4+ bars) three times in a row and cuts about as often as the measured share."""
+    pool = _real_pool()
+    for seed in range(3):
+        ev, tracks = _evening(pool, "techno set 1h go loco", seed=seed)
+        first = tracks[0]
+        assert float(first["mix_out"]) - float(first["play_from"]) <= planner.FIRST_MIX_SECONDS + 60, seed
+        bars = [t["transition"]["bars"] for t in tracks[:-1]]
+        assert not any(b >= 4 and bars[k - 1] == bars[k - 2] == b for k, b in enumerate(bars) if k >= 2), bars
+    calm = _evening(pool, "deep house dinner 90 minutes", seed=0)[1]
+    assert float(calm[0]["mix_out"]) - float(calm[0]["play_from"]) > planner.FIRST_MIX_SECONDS + 60
+    assert planner._length_bucket(1) == 1 and planner._length_bucket(24) == 32
+    assert planner._length_ref("hard_techno", {"bpm": 175}, {"bpm": 172}) is planner.LENGTH_SHARES["hardcore"]
