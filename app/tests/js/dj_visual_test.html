@@ -23,6 +23,7 @@
 <script src="../../templates/dj/dj_engine.js"></script>
 <script src="../../templates/dj/dj_scenes_wonder.js"></script>
 <script src="../../templates/dj/dj_scenes_curio.js"></script>
+<script src="../../templates/dj/dj_scenes_motion.js"></script>
 <script src="../../templates/dj/dj_scenes.js"></script>
 <script src="../../templates/dj/dj_visual.js"></script>
 </head>
@@ -36,6 +37,8 @@ const fails = [], logs = [];
 let checks = 0;
 const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
 const log = s => logs.push(s);
+// scene packs loaded above (the racing pack: its shaders compile and draw during the mix, and its frame cost is logged)
+const PACKED = (window.DJScenePacks || []).reduce((n, p) => n + (Array.isArray(p) ? p.length : 0), 0);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const frac = x => x - Math.floor(x);
 const hueDist = (a, b) => { const d = Math.abs(a - b) % 1; return Math.min(d, 1 - d); };
@@ -397,6 +400,26 @@ async function mixWithVisuals() {
             ok(seen.length > 1, `auto: more than one level over the skips (${seen.join(',')})`);
             ok(levels.slice(1).every(l => l === 'flow' || l === 'upgraded'), 'auto: a skip never lands on classic');
         } finally { Math.random = realRandom; }
+
+        // ── racing scenes (kind 'race'): picked in fast, driving moods, almost never in calm ones ──
+        const nRace = vis.glx.scenes.filter(sc => sc.kind === 'race').length;
+        if (nRace) {
+            Math.random = seeded(77);
+            try {
+                const picks = (bpm, e) => {
+                    const sb = vis.bpm, se = vis.eSm; let n = 0;
+                    vis.bpm = bpm; vis.eSm = e;
+                    for (let i = 0; i < 40; i++) { vis.switchScene('upgraded'); if (vis.glx.scenes[vis.tr.to].kind === 'race') n++; }
+                    vis.bpm = sb; vis.eSm = se;
+                    return n;
+                };
+                const techno = picks(140, 0.85), dnb = picks(174, 0.75), calm = picks(112, 0.35), house = picks(122, 0.55);
+                log(`racing scenes (${nRace}) in 40 picks: hard techno 140 ${techno}, drum and bass 174 ${dnb}, calm 112 ${calm}, house 122 ${house}`);
+                ok(techno >= 15 && dnb >= 15, `racing scenes come often at high-energy techno and drum and bass (${techno}, ${dnb} of 40)`);
+                ok(calm <= 1 && house <= 2, `racing scenes stay out of calm and mid-energy sets (${calm}, ${house} of 40)`);
+                ok(V.raceFit(140, 0.85) > 1 && V.raceFit(87, 0.8) > 1 && V.raceFit(100, 0.4) < 0.1, 'raceFit: techno and half-time DnB yes, calm no');
+            } finally { Math.random = realRandom; }
+        }
     }
     rec = false;
 
@@ -439,11 +462,12 @@ async function mixWithVisuals() {
         const music = { time: 1, beat: 0.5, pulse: 0.5, bar: 0.3, bass: 0.5, mid: 0.4, high: 0.3, level: 0.5, energy: 0.8, hue: 0.6, minor: 0, speed: 1 };
         const fx = { fb: 0.5, zoom: 1.01, rot: 0.01, chroma: 0.005, flash: 0, glitch: 0, mirror: false };
         for (let i = 0; i < vis.glx.scenes.length; i++) {
-            const t = performance.now();
-            for (let k = 0; k < 5; k++) { vis.glx.render({ a: i, seedA: 0.3, b: null, prog: 0, trans: 0, fx, music, spec: vis.spec, wave: vis.wave }); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
-            cost.push([vis.glx.scenes[i].name, (performance.now() - t) / 5]);
+            const ts = [];
+            for (let k = 0; k < 7; k++) { const t = performance.now(); vis.glx.render({ a: i, seedA: 0.3, b: null, prog: 0, trans: 0, fx, music, spec: vis.spec, wave: vis.wave }); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); ts.push(performance.now() - t); }
+            ts.sort((x, y) => x - y);
+            cost.push([vis.glx.scenes[i].name, ts[3]]);
         }
-        log(`scene cost per frame at ${vis.cg.width}x${vis.cg.height}: ${cost.map(([n, ms]) => n + ' ' + ms.toFixed(1)).join(', ')} ms`);
+        log(`scene cost per frame (median of 7) at ${vis.cg.width}x${vis.cg.height}: ${cost.map(([n, ms]) => n + ' ' + ms.toFixed(1)).join(', ')} ms`);
     }
     engine.stop();
     await ctx.close();
