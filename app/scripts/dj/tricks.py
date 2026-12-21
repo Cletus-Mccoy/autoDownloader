@@ -203,7 +203,9 @@ STYLE_TRICKS = {
     ),
     # Hard techno / hardstyle: kick rolls 1/2 -> 1/4 -> 1/8 into drops every few tracks, shout loops.
     "hard_techno": (
-        Rule("loop_roll", 0.25, techniques=("cut", "bass_swap", "chop"), beats=4),
+        # HOOK(B2): was 0.25 (5-9 rolls an hour at 44-48 hard mixes, now ~1-2); M setstats 1: no DJ rolls above the
+        # records' own in Thunderdome or Brutalismus, the critic: never the same build all hour
+        Rule("loop_roll", 0.05, techniques=("cut", "bass_swap", "chop"), beats=4),
         Rule("vocal_chop", 0.1, patterns=(("roll16", 1), ("pulse", 1)), level=0.75, beats=4),
     ),
     # Trance: minimal tricks; one acapella moment over a long intro.
@@ -488,8 +490,10 @@ FILL_SCRATCH = ("transformer", "flare", "chirp", "tear", "baby", "forward", "fla
 BUDGET = {
     "techno": {"echo_throw": 8, "bass_kill": 4, "filter_dip": 2, "loop_roll": 1.5, "noise_riser": 1, "gater": 1,
                "slicer": 1, "flanger": 0.5, "ramp_delay": 0.5},
-    "hard_techno": {"echo_throw": 8, "bass_kill": 6, "loop_roll": 2, "slicer": 2, "pitch_roll": 1, "gater": 1,
-                    "noise_riser": 1},
+    # HOOK(B2): loop_roll 2 -> 1, gater and noise_riser 1 -> 1.5 (M setstats 1: hardcore gate / riser ~1-2 an hour each,
+    # no DJ rolls above the records' own; the critic: not the same roll build all hour)
+    "hard_techno": {"echo_throw": 8, "bass_kill": 6, "loop_roll": 1, "slicer": 2, "pitch_roll": 1, "gater": 1.5,
+                    "noise_riser": 1.5},
     "house": {"filter_dip": 3, "echo_throw": 2, "bass_kill": 1, "ping_pong": 1, "vocal_chop": 1, "word_cut": 1},
     "house_edm": {"filter_dip": 2, "echo_throw": 2, "loop_roll": 2, "gater": 2, "noise_riser": 2, "slicer": 1,
                   "vocal_chop": 1, "word_cut": 1, "bass_kill": 1},

@@ -940,7 +940,7 @@ class _Run:
         """Candidates whose family has credit (or the desert floor is due), weighted by the style's taste.
         reserve: families the coming transition wants: in the track they need one credit more."""
         weights = STYLE_RECIPES.get(style) or {}
-        out = []
+        out, capped = [], []
         for c in cands:
             r = RECIPES[c[0]]
             w = weights.get(c[0], 0.0)
@@ -953,8 +953,11 @@ class _Run:
             if self.makes_run(r.name, t):
                 continue                                          # VARIETY: not a third time in a row
             fresh = 1.0 if r.family != self.last_family else VARIETY_REPEAT
+            if self.hour_count(r.name, t) >= recipe_hour_max(style, r.name):
+                capped.append((c, w * max(0.25, credit) * fresh))
+                continue                                          # RECIPE_HOUR_MAX: only when nothing else fits
             out.append((c, w * max(0.25, credit) * fresh))
-        return out
+        return out or capped
 
     # in-track moments ────────────────────────────────────────────
     def track_moments(self, i):
@@ -1254,6 +1257,10 @@ class _Run:
             finally:
                 self.credit = saved
 
+    def hour_count(self, name, t):
+        """How often `name` is already placed within an hour either side of set time t (RECIPE_HOUR_MAX)."""
+        return sum(1 for p in self.placed if p.recipe == name and abs(p.t0 - t) < 3600.0)
+
     def makes_run(self, name, t):
         """VARIETY_RUN in time order: placing `name` at set time t would make a run of one recipe."""
         timed = sorted(((p.t0, p.recipe) for p in self.placed), key=lambda x: x[0])
@@ -1306,6 +1313,16 @@ def place_effects(ctx):
 
 
 # ── the check (contract 4.4) ───────────────────────────────────────────────
+
+# One recipe at most this often in any hour (coordinator 12-21, critic: an hp sweep five times an hour is a habit),
+# unless the allowed sets measured more of it (M setstats 1: Brutalismus echo throws ~12/h, 4 to 7 repeats each).
+RECIPE_HOUR_MAX = 2
+RECIPE_HOUR_MEASURED = {("hard_techno", "echo_throw"): 12}
+
+
+def recipe_hour_max(style, name):
+    return RECIPE_HOUR_MEASURED.get((style, name), RECIPE_HOUR_MAX)
+
 
 PLAIN_TECHNIQUES = ("bass_swap", "blend")
 SAME_VARIANT_MAX = 2     # the same transition variant at most this often in a row on a dancefloor (vary_cuts)
@@ -1423,7 +1440,9 @@ def performed_times(ctx):
         tr = t.get("transition") or {}
         if tr and i + 1 < min(len(ctx.tracks), len(ctx.sequence)):
             start = ctx.set_time(i, float(t.get("mix_out") or 0))
-            if tr.get("technique") in accents:
+            # a quick cut and a double drop are heard performance too (taste: lead decision 12-21), as the
+            # desert floor's own memory (_activity: the ledger) already counts them
+            if tr.get("technique") in accents or (tr.get("fx") or {}).get("chop") or tr.get("shape") == "double_drop":
                 out.append(start)
             beat = 60.0 / float(tr.get("tempo") or ctx.sequence[i].get("bpm") or 120)
             out += [start + float(k.get("at_beat") or 0) * beat for k in (tr.get("tricks") or []) + (tr.get("layers") or [])]

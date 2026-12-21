@@ -38,6 +38,7 @@ The output format is the contract the DJ view plays (see /api/dj/plan).
 """
 
 import bisect
+import collections
 import json
 import math
 import os
@@ -2023,6 +2024,33 @@ def groove_entry_for(track, entry, size, in_bar):
 
 PRUNE_PLACES = 4         # placements per move the whole critic hears (the rest: heard level only)
 QUICK_PLACES = 3         # placements per move the order search's estimate tries
+# Measured transition lengths (setstats 2026-12-20, rulebook.PRO): share of mixes per length bucket
+# (1: a cut or a 1-2 bar no-grid move; 8: 3-8 bars; 16: 9-16; 32: 17 and longer). M setstats 4.
+LENGTH_SHARES = {
+    "techno": {1: 0.47, 8: 0.05, 16: 0.22, 32: 0.26},          # Awakenings: cut 47%, 17-32 bars 26%, 5-8 only 5%
+    "industrial": {1: 0.6, 8: 0.1, 16: 0.3},                  # Brutalismus: 3 of 5 cuts, swaps of 9-10 bars
+    "hardcore": {1: 0.52, 8: 0.08, 16: 0.07, 32: 0.33},       # Thunderdome: cut 52%, 17+ bars 33%
+}
+HOUR_ACCENT_MAX = 2      # an accent move (echo throw, spinback, reverb wash ...) this often an hour at most (fx.RECIPE_HOUR_MAX)
+LENGTH_PULL = 0.8        # what the whole gap between the measured share and the set's own share is worth (E)
+HARDCORE_BPM = 160       # a hard pair this fast is mixed by the Thunderdome lengths, slower by Brutalismus'
+
+
+def _length_bucket(bars):
+    b = int(bars or 0)
+    return 1 if b <= 2 else 8 if b <= 8 else 16 if b <= 16 else 32
+
+
+def _length_ref(style, out, inc):
+    """The measured length shares a pair is pulled towards, or None (other styles keep their rulebook)."""
+    if style == "techno":
+        return LENGTH_SHARES["techno"]
+    if style == "hard_techno":
+        fast = max(float(out.get("bpm") or 0), float(inc.get("bpm") or 0)) >= HARDCORE_BPM
+        return LENGTH_SHARES["hardcore" if fast else "industrial"]
+    return None
+
+
 RULE_STEP = 0.15         # what each place down the rulebook's order costs in the ranking
 REPEAT = 0.3             # what a third same move in a row costs (not the style's everyday move)
 # The everyday move (a techno bass swap) a third time in a row outside calm phases: at the same length it
@@ -2118,8 +2146,13 @@ def _level_repair(ranked, placed, verdicts, level_only, places, critique, extra=
 
 def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
                       play_from=None, hard=False, phase_energy=None, recent=(), quick=False, recent_bars=(),
-                      front=False):
+                      front=False, lengths=(), hour=()):
     """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
+
+    `hour`: the techniques of the set's transitions in the last hour (an accent move such as an echo
+    throw or a spinback at most fx.RECIPE_HOUR_MAX times an hour, as the effects).
+    `lengths`: the bars of every transition so far in the set; in a lively techno, hard techno or hardcore
+    phase the choice leans towards the measured length shares (LENGTH_SHARES, setstats).
 
     `mix_out`: where the planner mixes `out` out (mix_points; long tracks earlier
     than the analysed point); `play_from`: where `out` itself started. The
@@ -2394,6 +2427,16 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             if tb != (recent[-1], recent_bars[-1]) and tb not in placed:
                 place_no_grid(tb[0], tb[1], placed)
                 allowed.append(tb)
+    # the measured length shares (LENGTH_SHARES): a set short of cuts gets a cut on the phrase among the options
+    # (techno only at the peak: outside it techno keeps its long blends, rulebook TECHNO_PEAK_CUT_SHARE)
+    ref = _length_ref(style, out, inc) if (not quick and phase_energy is not None and float(phase_energy) >= (
+        rulebook.PEAK_ENERGY if style == "techno" else LIVELY_ENERGY)) else None
+    done = collections.Counter(_length_bucket(b) for b in lengths)
+    want = (lambda b: ref.get(b, 0.0) - done[b] / (len(lengths) + 1)) if ref else (lambda b: 0.0)
+    if ref and want(1) > 0.1 and ("cut", 1) not in placed:
+        place_no_grid("cut", 1, placed)
+        if ("cut", 1) in placed:
+            allowed.append(("cut", 1))
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
                "key_ok": key_ok, "phase": phase or "?", "style": style,
                "energy_step": round(step, 2)}
@@ -2429,6 +2472,12 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         if (lively and recent and tb[0] not in window and not _level_faulted(verdicts[tb][1])
                 and not (tb[0] in rulebook.BREAKDOWN_MOVES and recent[-1] in rulebook.BREAKDOWN_MOVES)):
             cost -= NOVELTY_FRONT if front else NOVELTY          # never towards a move the heard level faults, nor a second breakdown move
+        if tb[0] in rulebook.ACCENTS and tb[0] != "segue" and hour.count(tb[0]) >= HOUR_ACCENT_MAX:
+            cost += REPEAT_SAME                                   # the same showy exit all hour is a habit
+        if ref and not _level_faulted(verdicts[tb][1]):
+            cost -= LENGTH_PULL * want(_length_bucket(tb[1]))     # towards the measured length shares
+            if tb[1] >= 4 and len(recent_bars) >= 2 and recent_bars[-1] == recent_bars[-2] == tb[1]:
+                cost += REPEAT_DEFAULT                            # one length three times in a row is the machine tell
         return cost
     ranked = sorted(allowed, key=lambda tb: -allowed.index(tb) * RULE_STEP + CRITIC_WEIGHT * verdicts[tb][0]
                     + learner_bonus(_call(learner, "technique_score", tb[0], context))
@@ -2511,6 +2560,28 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
     return _build_from(event, sequence, learner, rng, [], 0, start_seconds, None, False)
 
 
+FIRST_MIX_SECONDS = 120   # a hot start mixes into the second record about this soon (coordinator 12-21: 1.5-2.5 min)
+
+
+def _hot_first_start(t, play_from, mix_out):
+    """Where the opening record of a peak request starts: on a phrase (8 bars) in its groove about
+    FIRST_MIX_SECONDS before its mix-out, so the first mix comes at ~2 min, not after a 4-min intro;
+    its own start when the record is that short already or no groove phrase is found."""
+    if mix_out - play_from <= FIRST_MIX_SECONDS + 30:
+        return play_from
+    energy = t.get("bar_energy") or []
+    k = rulebook.bar_index(t, mix_out - FIRST_MIX_SECONDS)
+    k -= k % 8
+    while k > 0:
+        at = rulebook.bar_time(t, k)
+        if at <= play_from + 1e-6:
+            break
+        if not energy or (k < len(energy) and energy[k] >= critic.QUIET):
+            return round(at, 3)
+        k -= 8
+    return play_from
+
+
 def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_explored, old=None, resume=None):
     """build_plan's walk from sequence[i0] on, after the built `tracks` (sequence[:i0]). With `old` (an
     earlier build of the same tracks from index `resume` on): once the walk reaches `resume` with the same
@@ -2533,6 +2604,8 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
         play_from, mix_out = mix_points(t, phase)
         if entry is not None:
             play_from = entry
+        elif i == 0 and taste.starts_hot(event):
+            play_from = _hot_first_start(t, play_from, mix_out)
         transition, entry = None, None
         if nxt:
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
@@ -2540,7 +2613,10 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
                                            hard=bool(phase.get("hard")), phase_energy=phase.get("energy"),
                                            recent=tuple(x["transition"]["technique"] for x in tracks[-NOVELTY_WINDOW:]),
                                            recent_bars=tuple(x["transition"]["bars"] for x in tracks[-NOVELTY_WINDOW:]),
-                                           front=i < FRONT_MIXES and taste.starts_hot(event))
+                                           front=i < FRONT_MIXES and taste.starts_hot(event),
+                                           lengths=tuple(x["transition"]["bars"] for x in tracks if x.get("transition")),
+                                           hour=tuple(x["transition"]["technique"] for x in tracks
+                                                      if x.get("transition") and float(x["set_time"]) > clock - 3600.0))
             mix_out = transition.pop("start")
             entry = transition.pop("play_from")
             last_explored = transition["explore"]
