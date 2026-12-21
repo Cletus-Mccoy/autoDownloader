@@ -379,13 +379,24 @@ GRID_EDGE = 32                 # beats whose tempo carries an intro or outro wit
 ATTACK_STEPS = 4               # re-centre the template on its attack until it stays put
 ATTACK_STARTS = (-0.05, -0.025, 0.0, 0.025, 0.05)   # s: where around the beat that starts
 ATTACK_RIVAL = 0.8             # a resting point this strong next to the attack counts as doubt about it
+ATTACK_OSCILLATION = 0.008     # s: a start stepping back and forth this close rests between the two
+ATTACK_STRETCH = 32            # beats: the attack is measured per stretch this long, the median kept
+ATTACK_STRETCH_WEAK = 0.5      # a stretch whose hit rises less than this share of the track's does not count
 ATTACK_SETTLED = 0.0005        # s: the attack has settled when a step moves it less
 ATTACK_WINDOW = 0.06           # s around the beat where the template's hit is looked for
 ATTACK_PRIOR = 0.025           # s: the hit is looked for this close to the beat (a gaussian weight)
 ATTACK_BANDS = ((20, 200), (200, 2000), (2000, 8000))   # Hz: kick body, mid, click
 ATTACK_BAND_SHARE = 0.01       # a band with less of the sound than this does not count to a hit's strength
+ATTACK_BAND_TIE = 0.8          # bands rising this share of the most are tied; the loudest of them times the hit
 ATTACK_SHARE = 0.25            # the attack starts this share of the way up the hit's rise
 ENVELOPE_LEAD = 0.0016         # s the envelope rises before the hit starts (synthetic kicks: 1.5-1.8)
+# the same per band of ATTACK_BANDS. Measured on synthetic hits that start at a
+# known sample, timed by the band named: low, a 909 kick 0.2 ms early with
+# ENVELOPE_LEAD; click band, a distorted kick needs 1.6 ms, a hat or a click on
+# a kick 0.8 ms: 1.2 ms puts both within 0.45 ms. (The lead depends on the
+# sound, not only the band: a snare or tom timed by the mid band reads 0.9 ms
+# late with ENVELOPE_LEAD; on the beat that times a grid the kick is the usual hit.)
+ATTACK_BAND_LEAD = (ENVELOPE_LEAD, ENVELOPE_LEAD, 0.0012)
 LOCK_SHARE_MIN = 0.3           # fewer matching beats than this share: no lock (refine_beats instead)
 GRID_TOLERANCE = 0.003         # s: a matching beat this close to the grid counts towards grid_confidence
 LOCK_MIN_CONFIDENCE = 0.3      # below this grid_confidence the lock is not used
@@ -480,20 +491,22 @@ def _rise_onset(env, k0, top_span, ms):
 def _template_attack(audio, times, sample_rate):
     """(seconds from the beat to the attack of the track's average hit, how
     strong that hit's rise is: the summed dB rise of the bands that carry
-    sound there). The
+    sound there, doubt). The
     sound around the beats is averaged (aligned, so only what comes with
     every beat stays) and split in ATTACK_BANDS. The hit is where the bands
     jump together the most (the sum of each band's level rise in dB, 8 ms
     after against 15 ms before), weighted towards the beat (the tracker is
     within a few tens of ms of the hit; further out lie the 16th notes); the
-    attack is ATTACK_SHARE of the way up the rise of the band that jumps the
-    most. (None, 0.0) without a clear rise."""
+    attack is ATTACK_SHARE of the way up the rise of the loudest band among
+    those that jump nearly the most (ATTACK_BAND_TIE). Third: the doubt (s),
+    how far another band, as good by rise and loudness, puts the start.
+    (None, 0.0, 0.0) without a clear rise."""
     w = int((ATTACK_WINDOW + 0.03) * sample_rate)
     audio = np.asarray(audio, dtype=np.float64)
     c = np.round(np.asarray(times) * sample_rate).astype(int)
     c = c[(c - w >= 0) & (c + w <= len(audio))]
     if len(c) < 8:
-        return None, 0.0
+        return None, 0.0, 0.0
     avg = np.zeros(2 * w)
     for b in range(0, len(c), 256):
         avg += audio[c[b:b + 256, None] + np.arange(-w, w)[None, :]].sum(axis=0)
@@ -521,16 +534,33 @@ def _template_attack(audio, times, sample_rate):
     score = rises.sum(axis=0) * np.exp(-0.5 * (t / ATTACK_PRIOR) ** 2)
     p = int(np.argmax(score))
     if score[p] <= 0:
-        return None, 0.0
-    onset = _rise_onset(envs[int(np.argmax(rises[:, p]))], lo + p, after, ms)
-    if onset is None:
-        return None, 0.0
+        return None, 0.0, 0.0
     # its strength: the bands' dB rises together (a hit jumps in all of them;
     # a bass swell only in the low band), leaving out a band that holds less
     # than ATTACK_BAND_SHARE of the sound there (a rise out of near silence)
     e = np.array(energy)[:, p]
     counts = e >= ATTACK_BAND_SHARE * max(float(e.sum()), 1e-20)
-    return (onset - w) / sample_rate + ENVELOPE_LEAD, float((rises[:, p] * counts).sum())
+    strength = float((rises[:, p] * counts).sum())
+    # which band times it: of the bands that rise nearly as much as the most
+    # (ATTACK_BAND_TIE), the loudest. Not simply the one that rises most: a
+    # kick whose click and mid jump by the same dB but start 4 ms apart would
+    # put the attack on either by a tenth of a dB, depending on which beats
+    # were averaged; their loudness rarely ties
+    top = float(rises[:, p].max())
+    tied = [b for b in range(len(envs)) if rises[b, p] >= ATTACK_BAND_TIE * top]
+    tied.sort(key=lambda b: -e[b])
+    starts = {}
+    for b in tied:
+        o = _rise_onset(envs[b], lo + p, after, ms)
+        if o is not None:
+            starts[b] = (o - w) / sample_rate + ATTACK_BAND_LEAD[b]
+    if tied[0] not in starts:
+        return None, 0.0, 0.0
+    onset = starts[tied[0]]
+    # doubt: a band as good by both measures that starts elsewhere
+    doubt = max([abs(starts[b] - onset) for b in tied[1:]
+                 if b in starts and e[b] >= ATTACK_BAND_TIE * e[tied[0]]] or [0.0])
+    return onset, strength, doubt
 
 
 def _fill_gaps(grid, anchored, edge=GRID_EDGE):
@@ -559,26 +589,36 @@ def _settled_attack(audio, times, sample_rate):
     around the beat the template is re-centred on its attack until that stays
     put (the hit picked near the beat is also the hit picked near itself); of
     the hits found that way the one with the strongest rise wins (a softer
-    hit next to the kick can be such a resting point too). spread (s): how
-    far a nearly as strong one (ATTACK_RIVAL) lies within ATTACK_WINDOW, the
-    doubt about where the hit starts. (None, None) when nothing settles."""
+    hit next to the kick can be such a resting point too). A start that keeps
+    stepping between two places close together (two bands timing the same
+    hit) rests between them instead of being dropped: dropping it once left
+    only a faint hit 60 ms away to win. spread (s): how far a nearly as
+    strong one (ATTACK_RIVAL) lies within ATTACK_WINDOW, or the template's
+    own doubt about the winner (_template_attack), the larger. (None, None)
+    when nothing settles."""
     times = np.asarray(times, dtype=float)
     found = []
     for start in ATTACK_STARTS:
-        total = start
+        total, seen = start, []
         for _ in range(ATTACK_STEPS):
-            step, strength = _template_attack(audio, times + total, sample_rate)
+            step, strength, doubt = _template_attack(audio, times + total, sample_rate)
             if step is None:
                 break
             total += step
+            seen.append((total, strength, doubt))
             if abs(step) < ATTACK_SETTLED:
-                found.append((strength, total))
+                found.append((strength, total, doubt))
                 break
+        else:
+            if len(seen) >= 2 and abs(seen[-1][0] - seen[-2][0]) <= ATTACK_OSCILLATION:
+                (t1, s1, d1), (t2, s2, d2) = seen[-2], seen[-1]
+                found.append((min(s1, s2), 0.5 * (t1 + t2), max(d1, d2, 0.5 * abs(t1 - t2))))
     if not found:
         return None, None
-    best, attack = max(found)
-    spread = max([abs(t - attack) for s_, t in found if s_ >= ATTACK_RIVAL * best and abs(t - attack) <= ATTACK_WINDOW] or [0.0])
-    return attack, spread
+    best, attack, doubt = max(found)
+    spread = max([abs(t - attack) for s_, t, _d in found
+                  if s_ >= ATTACK_RIVAL * best and abs(t - attack) <= ATTACK_WINDOW] or [0.0])
+    return attack, max(spread, doubt)
 
 
 def fit_grid(beats, kicks, match, half=GRID_HALF, edge=GRID_EDGE):
@@ -681,6 +721,44 @@ def off_spans(times, residual, span=16, least=8):
     return [[round(a, 2), round(b, 2), round(-float(np.median(ms)) * 1000.0, 1)] for a, b, ms, _j in out]
 
 
+def _stretch_attack(audio, positions, matched, group, sample_rate, grid=None):
+    """(attack, spread) over the track: _settled_attack on all matched units,
+    then re-measured on each ATTACK_STRETCH beats (16 units at least) on
+    their own (one re-centring from the track's attack), at the matched
+    places and, where a unit did not match, at the fitted grid (`grid`): a
+    part with another sound that the template does not match still has its
+    hits where the grid is laid. The attack is the median of the stretches (a
+    section with another hit, or a choice between two bands that flips with
+    the beats averaged, cannot steer it); spread adds how far the hit
+    strays from it for two stretches running to _settled_attack's spread. Stretches whose hit is
+    much weaker than the track's (a breakdown, ATTACK_STRETCH_WEAK) do not
+    count. With fewer than 3 stretches the track's own attack stands."""
+    if matched.sum() < 8:
+        return None, None
+    attack, spread = _settled_attack(audio, positions[matched], sample_rate)
+    if attack is None:
+        return None, None
+    _step, strength, _doubt = _template_attack(audio, positions[matched] + attack, sample_rate)
+    times = positions if grid is None else np.where(matched, positions, grid)
+    size = max(16, ATTACK_STRETCH // group)       # bars: 16 of them (the average needs 8 hits)
+    local = []
+    for i in range(0, len(times), size):
+        part = times[i:i + size]
+        part = part[np.isfinite(part)]
+        if len(part) < max(8, size // 2):
+            continue
+        step, s_, _d = _template_attack(audio, part + attack, sample_rate)
+        if step is not None and s_ >= ATTACK_STRETCH_WEAK * strength and abs(step) <= ATTACK_WINDOW:
+            local.append((i // size, attack + step))
+    if len(local) < 3:
+        return attack, spread
+    middle = float(np.median([a for _k, a in local]))
+    # how far the hit strays for two stretches running (64 beats): one odd
+    # stretch (the track's last beats, past its end) is not a part on other timing
+    stray = [min(abs(a - middle), abs(b - middle)) for (k, a), (k2, b) in zip(local, local[1:]) if k2 == k + 1]
+    return middle, max([spread] + stray)
+
+
 def fit_to_sound(beats, audio, sample_rate=SAMPLE_RATE, group=1):
     """The rounds of lock_grid, without its verdict: a dict with grid (fitted,
     at the template's zero), positions (each unit's matched place, NaN where
@@ -737,7 +815,7 @@ def fit_to_sound(beats, audio, sample_rate=SAMPLE_RATE, group=1):
     # the attack of the sound averaged at each unit's own matched place, not
     # at the smooth grid: hits scattered a few ms around the grid would
     # otherwise smear the average's rise and put the attack early
-    attack, spread = _settled_attack(audio, positions[matched], sample_rate) if matched.sum() >= 8 else (None, None)
+    attack, spread = _stretch_attack(audio, positions, matched, group, sample_rate, grid)
     return {"grid": grid, "positions": positions, "score": score, "residual": residual,
             "template": template, "pre": pre, "rate": rate, "attack": attack, "attack_spread": spread,
             "group": group, "beat_grid": grid if group == 1 else _spread_bars(grid, len(beats), group)}
