@@ -71,9 +71,32 @@ def value_at(points, bar, default):
 
 DEFAULTS = {"fader": 1.0, "low": 0.0, "mid": 0.0, "high": 0.0, "hp": HP_OFF, "lp": LP_OFF}
 
+# HOOK(B5): the chop's quick-cut patterns (transition fx.chop), as dj_core.js
+# CHOP_PATTERNS: the last beats of the mix as (deck, beats) stays.
+CHOP_PATTERNS = {
+    "double": lambda B: (("in", 1), ("out", 3)),
+    "quick": lambda B: ((("in", 2), ("out", 2), ("in", 1), ("out", 1), ("in", 1), ("out", 1)) if B >= 2
+                        else (("in", 1), ("out", 1), ("in", 1), ("out", 1))),
+}
 
-def curves(technique, bars, swap_at=None):
-    """(out, inn): knob -> [[bar, value, shape]], as dj_core.js techniqueCurves."""
+
+def chop_pattern(name, B):
+    """(out fader, in fader) of chop pattern `name` over B bars (dj_core.js chopPattern)."""
+    stays = CHOP_PATTERNS[name](B)
+    b = B * BEATS - sum(x[1] for x in stays)
+    of, inf = [[0, 1, "step"]], [[0, 0, "step"]]
+    for deck, beats in stays:
+        of.append([b / BEATS, 0 if deck == "in" else 1, "step"])
+        inf.append([b / BEATS, 1 if deck == "in" else 0, "step"])
+        b += beats
+    of.append([B, 0, "step"])
+    inf.append([B, 1, "step"])
+    return of, inf
+
+
+def curves(technique, bars, swap_at=None, chop=None):
+    """(out, inn): knob -> [[bar, value, shape]], as dj_core.js techniqueCurves
+    (chop: the transition's fx.chop pattern, HOOK(B5))."""
     B = max(1, int(round(bars)))
     mid = max(1, B // 2)
     q = max(1, int(round(B / 4)))
@@ -108,6 +131,8 @@ def curves(technique, bars, swap_at=None):
         out["fader"] = [[mid, 0, "step"]]
         inn["fader"] = [[0, 0, "step"], [q, 1, "lin"]]
         inn["low"] = [[0, KILL_DB, "step"], [mid, 0, "step"]]
+    elif technique == "chop" and chop in CHOP_PATTERNS:        # HOOK(B5)
+        out["fader"], inn["fader"] = chop_pattern(chop, B)
     elif technique == "chop":
         of, inf, b, on = [], [], 0.0, True
         while b < B - 1e-9:
@@ -143,11 +168,11 @@ def _band_gains(knob):
 
 
 @functools.lru_cache(maxsize=512)
-def knob_table(technique, bars, swap_at=None):
+def knob_table(technique, bars, swap_at=None, chop=None):
     """Per beat of the mix (beat centres): arrays (fader², low gain, rest gain) for
     the outgoing and the incoming deck, power gains."""
     B = max(1, int(round(bars)))
-    out, inn = curves(technique, B, swap_at)
+    out, inn = curves(technique, B, swap_at, chop)
     rows = []
     for deck in (out, inn):
         f, lo, re = [], [], []
@@ -293,7 +318,7 @@ def _compress(db):
 
 
 @functools.lru_cache(maxsize=512)
-def _gains(technique, bars, swap_at):
+def _gains(technique, bars, swap_at, chop=None):
     """Knob gains over the whole measured span (PRE before, the mix, POST after):
     fo, glo, gro, fi, gli, gri, and the mix length in beats."""
     n = mix_beats(technique, bars)
@@ -301,7 +326,7 @@ def _gains(technique, bars, swap_at):
     fo, glo, gro = np.ones(span), np.ones(span), np.ones(span)
     fi, gli, gri = np.zeros(span), np.ones(span), np.ones(span)
     if n:
-        (a, b, c), (d, e, f) = knob_table(technique, int(round(bars)), swap_at)
+        (a, b, c), (d, e, f) = knob_table(technique, int(round(bars)), swap_at, chop)
         s = slice(PRE, PRE + n)
         fo[s], glo[s], gro[s], fi[s], gli[s], gri[s] = a, b, c, d, e, f
     fo[PRE + n:], fi[PRE + n:] = 0.0, 1.0
@@ -319,11 +344,12 @@ def _full_bass(track):
     return v
 
 
-def master(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None, raw=False):
+def master(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None, raw=False, chop=None):
     """(master dB, bass dB, out bass power heard, in bass power heard, n) per beat from
     PRE beats before the mix to POST beats after it (index PRE = the mix start). From
     the tracks' steady levels (steady()); raw: their measured beats as they are."""
-    fo, glo, gro, fi, gli, gri, n = _gains(technique, int(round(bars)), swap_at if technique == "bass_swap" else None)
+    fo, glo, gro, fi, gli, gri, n = _gains(technique, int(round(bars)), swap_at if technique == "bass_swap" else None,
+                                           chop if technique == "chop" else None)     # HOOK(B5): chop pattern
     span = PRE + n + POST
     bo, bi = beat_index(out, start), beat_index(inc, entry)
     Ko, Lo = powers(out)[:2] if raw else steady(out)
@@ -344,20 +370,20 @@ def master(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None
     return m + g, 10 * np.log10(np.maximum(bass_o + bass_i, 1e-12)) + g, bass_o, bass_i, n
 
 
-def checks(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None, curve=False, raw=False):
+def checks(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None, curve=False, raw=False, chop=None):
     """lagscope's level checks on the modelled master: a dict with step (largest
     beat step, signed), step_min (worst drop), bass, bass_min, hole (beats),
     silence (beats), clash (beats with both basslines full), and `faults`: the
     kinds that fail as lagscope would fail them. On the steady levels: what the mix
     does, not the tracks' own beat pattern (raw: both, as lagscope hears it)."""
-    m, b, bo, bi, n = master(out, inc, technique, bars, start, entry, swap_at, loop_bars, raw)
+    m, b, bo, bi, n = master(out, inc, technique, bars, start, entry, swap_at, loop_bars, raw, chop)
     ref = sorted(m[:PRE].tolist())[PRE // 2]
     a, z = PRE - 1, PRE + n + STEP_AFTER + 1        # steps onto beats -1 .. n + STEP_AFTER
     st, sb = np.diff(m[a - 1:z]), np.diff(b[a - 1:z])
     i, k = int(np.argmax(np.abs(st))), int(np.argmax(np.abs(sb)))
     res = {"step": float(st[i]), "step_min": float(st.min()), "bass": float(sb[k]), "bass_min": float(sb.min())}
     # holes and silence as measured: a two-beat stop in the music is still a gap in the mix
-    mr = m if raw else master(out, inc, technique, bars, start, entry, swap_at, loop_bars, True)[0]
+    mr = m if raw else master(out, inc, technique, bars, start, entry, swap_at, loop_bars, True, chop)[0]
     ref_r = ref if raw else sorted(mr[:PRE].tolist())[PRE // 2]
     res["hole"] = int(np.count_nonzero(mr[PRE:] < ref_r - HOLE_DB))
     res["silence"] = int(np.count_nonzero(mr < ref_r - SILENCE_DB))

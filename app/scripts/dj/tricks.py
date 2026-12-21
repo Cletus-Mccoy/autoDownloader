@@ -50,6 +50,73 @@ MAX_HOOK_GAP = 6.0                   # % tempo an acapella may be stretched (key
 CALM_SCALE = 0.4
 PEAK_SCALE = 1.25
 
+# Loop halving into a build (research 3.5): a loop roll's repeats halve 1 - 1/2 - 1/4 - 1/8
+# beat in equal stages ending on the drop (S thomann, n1arash, TR 2.2); a 1-bar roll of a
+# hard track at the peak starts at 1/2 and ends on 1/16 in its last beat (S thomann: "from
+# 1 beat down to 1/32 right before the drop"). Equal stages of a whole number of beats, so
+# every stage holds whole repeats: the lengths are exact (dj_tricks.js loopRollPlan).
+ROLL_LADDER = (1, 0.5, 0.25, 0.125)             # beats (S)
+ROLL_LADDER_HARD = (0.5, 0.25, 0.125, 0.0625)   # beats (S thomann, E which tracks)
+# never on top of a track's own build that already halves (double build = amateur, research
+# 3.5): its bar energy rising this much over the 3 bars before its drop, still audible (E)
+OWN_BUILD_RISE = 0.15
+
+
+def roll_sizes(beats, hard_peak=False):
+    """The loop-halving ladder of a roll of `beats` beats (4, 8, 16): equal stages."""
+    return list(ROLL_LADDER_HARD if hard_peak and beats <= 4 else ROLL_LADDER)
+
+
+def own_build(track, k):
+    """True when the track builds into its bar k by itself (rising energy over the 3
+    bars before it, the build still audible): a roll on top would be a double build."""
+    e = track.get("bar_energy") or []
+    if not 4 <= k <= len(e):
+        return False
+    return float(e[k - 1]) - float(e[k - 4]) >= OWN_BUILD_RISE and float(e[k - 1]) >= critic.QUIET
+
+
+def drop_strength(track, k):
+    """How big the track's drop at bar k lands in the set: its energy (0..1, set-wide)
+    lifted by the step into the drop. Rewinds go only after the set's biggest so far."""
+    e = track.get("bar_energy") or []
+    step = float(e[k]) - float(e[k - 1]) if 1 <= k < len(e) else 0.0
+    return float(track.get("energy01") or 0.5) * (1.0 + max(0.0, step))
+
+
+def jump_shift(entry, file_t=None):
+    """Seconds the track's planned jumps (moves.py) add before file second `file_t`
+    (perform.jump_shift, plus: a juggle's jumps, one "group", count together once the
+    group's first jump is passed; their own `at`s lie before it)."""
+    total, head = 0.0, {}
+    for j in entry.get("jumps") or []:
+        try:
+            at, to = float(j["at"]), float(j["to"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        g = j.get("group")
+        if g:
+            head.setdefault(g, at)
+        if file_t is None or (head[g] if g else at) < file_t:
+            total += at - to
+    return total
+
+
+def jump_blocked(entry, a0, a1, bar):
+    """True when file seconds [a0, a1] of the track touch a planned jump: within a bar of
+    a jump point, or inside a part a forward jump skips (it never sounds)."""
+    for j in entry.get("jumps") or []:
+        try:
+            at, to = float(j["at"]), float(j["to"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if a0 < at + bar and a1 > at - bar or a0 < to + bar and a1 > to - bar:
+            return True
+        if to > at and a0 < to and a1 > at:
+            return True
+    return False
+
+
 # Hard-drop techniques: where the change lands (beats from the first downbeat), given bars and fx.
 FX_DROP = ("spinback", "brake", "echo_throw", "scratch_in", "reverb_wash")
 
@@ -235,6 +302,10 @@ def _pick(rng, weighted):
     return weighted[-1][0]
 
 
+def _frac(x):
+    return "1" if x >= 1 else f"1/{round(1 / x)}"
+
+
 def _pattern(value, beats):
     """A scratch pattern for the plan: a name, or a routine as [[name, beats], ...]
     filling `beats` (names given without beats share it equally)."""
@@ -247,7 +318,13 @@ def _pattern(value, beats):
 
 
 def _key_of(hook, track):
-    return (hook or {}).get("key") or track.get("camelot")
+    """The hook's Camelot key: its `camelot` field (the stems pass writes "key" as a
+    name like "G major", which key_class cannot read), else a Camelot "key", else the track's."""
+    h = hook or {}
+    for k in (h.get("camelot"), h.get("key")):
+        if rulebook._camelot(k):
+            return k
+    return track.get("camelot")
 
 
 def _tags(out, inc, phase_energy, edm):
@@ -309,9 +386,16 @@ def _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals):
         src_at = start + at * beat
         if src_at < float(out.get("_play_from") or 0.0):
             return None                                # the outgoing is not playing there yet
+        if out.get("bar_energy"):                      # its own build there: no double build
+            k = rulebook.bar_index(out, start + d * beat)
+            if any(own_build(out, r) for r in critic.sections(out)["rises"] if abs(r - k) <= 1):
+                return None
+        hard = style_is_fast(out) and "peak" in tags
         return {"name": "loop_roll", "at_beat": at, "beats": 4 * roll_bars, "drop_beat": d, "deck": "out",
                 "bpm": round(float(out["bpm"]), 2), "src_at": round(src_at, 3), "src_beat": round(beat, 5),
-                "level": round(level, 2), "why": f"{roll_bars}-bar loop roll of the outgoing into the drop"}
+                "sizes": roll_sizes(4 * roll_bars, hard), "hp_to": 2000,
+                "level": round(level, 2), "why": f"{roll_bars}-bar loop roll of the outgoing into the drop, halving "
+                                                 f"{'-'.join(_frac(x) for x in roll_sizes(4 * roll_bars, hard))}"}
 
     if rule.trick == "vocal_chop":
         # a word of the outgoing (or else the incoming) hook, chopped right before the drop / the mix end
@@ -399,7 +483,7 @@ BUDGET = {
     "funk_soul": {"echo_throw": 2, "scratch_fill": 1, "filter_dip": 1},
     "trance": {"filter_dip": 2, "noise_riser": 2, "gater": 2, "echo_throw": 1, "ramp_delay": 0.5},
     "hiphop": {"scratch_fill": 3, "echo_throw": 3, "vocal_chop": 2, "bass_kill": 2, "word_cut": 1, "censor": 1,
-               "rewind": 0.5},
+               "rewind": 0.5},          # rewinds: half of taste.REWIND_PER_HOUR, only when earned (place_tricks)
     "dnb": {"echo_throw": 4, "loop_roll": 2, "bass_kill": 2, "noise_riser": 1, "rewind": 1},
     "pop": {"echo_throw": 3, "vocal_chop": 2, "bass_kill": 1},
     "latin_club": {"echo_throw": 3, "vocal_chop": 2, "scratch_fill": 1},
@@ -440,7 +524,8 @@ def _slots(track, name, k_lo, k_hi, hooks=None):
                 and all(lvl(e - j) >= critic.LOUD for j in range(1, size + 1)) and lvl(e) >= critic.LOUD]
     if name in ("loop_roll", "noise_riser", "gater", "ramp_delay", "pitch_roll"):   # into a drop
         size = {"loop_roll": 2, "noise_riser": 8, "gater": 2, "ramp_delay": 2, "pitch_roll": 1}[name]
-        return [(r - size, 0.0) for r in rises if r - size >= k_lo]
+        return [(r - size, 0.0) for r in rises if r - size >= k_lo
+                and not (name in ("loop_roll", "pitch_roll") and own_build(track, r))]   # no double build
     if name == "scratch_fill":                             # the last bar of a 16-bar phrase in the groove
         base = s["rises"][0] if s["rises"] else 0
         return [(k, 0.0) for k in range(k_lo, k_hi + 1) if (k - base) % 16 == 15 and k < len(energy) and energy[k] >= critic.LOUD]
@@ -484,7 +569,7 @@ def _in_track(track, name, k, beat, rng, calm, hooks, vocals):
     elif name == "noise_riser":
         a.update(beats=32.0, level=0.12)
     elif name == "loop_roll":
-        a.update(beats=8.0, sizes=[1, 0.5, 0.25, 0.125], hp_to=2000)
+        a.update(beats=8.0, sizes=roll_sizes(8), hp_to=2000)
     elif name == "pitch_roll":
         a.update(beats=4.0, pitchUp=12)
     elif name == "gater":
@@ -526,6 +611,16 @@ def _in_track(track, name, k, beat, rng, calm, hooks, vocals):
     return a
 
 
+REWIND_AFTER_BARS = 8      # _slots: a rewind's pull-up comes 8 bars after its drop
+
+
+def earned(track, r, rises, peak_drop):
+    """True when the drop at bar r is the set's biggest so far (research 3.10: a rewind
+    must be earned): at least `peak_drop` (earlier tracks) and every earlier drop here."""
+    s = drop_strength(track, r)
+    return r in rises and s >= peak_drop - 1e-9 and all(s >= drop_strength(track, q) - 1e-9 for q in rises if q < r)
+
+
 def style_is_fast(track):
     return float(track.get("bpm") or 0) >= rulebook.HARD_TECHNO_BPM
 
@@ -553,6 +648,7 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
     skip = frozenset(skip or ())
     since = {t: 0 for t in TRICKS}             # transitions since each transition trick was last played
     credit = {}
+    peak_drop = -1.0                           # the set's biggest drop so far (a rewind must be earned)
     last_fam, last_big, last_any = None, -1e9, -1e9
     counts = {"in_track": 0, "transition": 0}
     for i, entry in enumerate(tracks):
@@ -581,16 +677,22 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
                 k_lo = rulebook.bar_index(track, play_from) + EDGE_BARS
                 k_hi = rulebook.bar_index(track, mix_out) - TAIL_BARS
                 found = []
+                rises = critic.sections(track)["rises"] if track.get("bar_energy") else []
                 for name in sorted(budget, key=lambda n: -credit[n]):
                     if credit[name] < 1.0 or (calm and name in LOUD_TRICKS):
                         continue
                     for k, beat in _slots(track, name, k_lo, k_hi, hooks):
+                        if name == "rewind" and not earned(track, k - REWIND_AFTER_BARS, rises, peak_drop):
+                            continue                  # research 3.10: only after the set's biggest drop so far
                         a = _in_track(track, name, k, beat, rng, calm, hooks, vocals)
                         if a:
                             found.append(a)
                             break
+                bar_s = float(track.get("bar_seconds") or 2)
                 for a in sorted(found, key=lambda x: x["at"]):
-                    when = set_time + a["at"] - play_from
+                    when = set_time + a["at"] - play_from + jump_shift(entry, a["at"])
+                    if jump_blocked(entry, a["at"], a["land"], bar_s):
+                        continue                          # never over a planned beat jump (moves.py)
                     if (family(a["name"]) == last_fam or when - last_any < SMALL_GAP
                             or (a["big"] and when - last_big < BIG_GAP)):
                         continue
@@ -607,11 +709,14 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
                         last_big = when
                     if family(a["name"]) == "scratch":
                         since["scratch"] = 0              # a scratch fill keeps the hip hop promise too
+        if track.get("bar_energy"):
+            k0, k1 = rulebook.bar_index(track, play_from), rulebook.bar_index(track, mix_out)
+            peak_drop = max([peak_drop] + [drop_strength(track, r) for r in critic.sections(track)["rises"] if k0 <= r <= k1])
         # the transition out of this track
         transition = entry.get("transition")
         if not transition or i + 1 >= len(sequence) or i + 1 >= len(tracks):
             continue
-        clock = set_time + mix_out - play_from
+        clock = set_time + mix_out - play_from + jump_shift(entry)
         placed = _transition_trick(event, sequence, tracks, i, phase, rng, hooks, vocals, since, last_fam,
                                    last_big, clock, last_any, skip)
         if placed and busy:

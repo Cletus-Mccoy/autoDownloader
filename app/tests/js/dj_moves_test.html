@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ performance moves test: jumps, juggles, double drop, quick cuts, loop halving</title>
+<!-- The performance moves (dj_moves.js, dj-perform-contract.md sections 3, 5, 6).
+     The real engine on stretch decks plays a made-up 128 bpm track A whose clicks
+     tell their bar by their level, with planned jumps: an extend (back 2 bars), a
+     repeat juggle over a bar (4 jumps on beats), a skip (forward 2 bars) and a jump
+     too close to the mix (refused); then a double drop into track B (126 bpm, its
+     drop 2 bars after its entry, A's 2 bars after the mix start). Measured from
+     the decks' own recorded output (before the faders): after every jump the beats
+     land on the grid within 1 ms and come from the bar jumped to; the jumps keep the
+     beat grid (each on a beat of the bar it leaves); the two drops' first kicks
+     within 2 ms of each other. Offline: the chop's quick-cut curves and the
+     loop-halving ladders the planner sends (stage lengths and repeat onsets exact
+     to the sample). About 50 s. -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_fx.js"></script>
+<script src="../../templates/dj/dj_decks.js"></script>
+<script src="../../templates/dj/dj_moves.js"></script>
+<script src="../../templates/dj/dj_keys.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const sleep = t => new Promise(r => setTimeout(r, t));
+const C = window.DJCore, T = window.DJTricks;
+
+/** A WAV of sharp clicks on every beat; amp(bar) gives each bar's click level. */
+function barTrack(bpm, firstBeat, seconds, amp, sr = 44100) {
+    const n = Math.floor(seconds * sr), data = new Int16Array(n), beats = [];
+    for (let b = firstBeat, i = 0; b < seconds - 0.2; b += 60 / bpm, i++) {
+        beats.push(b);
+        const s0 = Math.round(b * sr), a = 32767 * amp(Math.floor(i / 4));
+        for (let k = 0; k < sr * 0.1 && s0 + k < n; k++) {
+            const x = k / sr;
+            data[s0 + k] += Math.round(a * Math.exp(-x / 0.006) * Math.cos(2 * Math.PI * 140 * x));
+        }
+    }
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    new Int16Array(buf, 44).set(data);
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+
+/** Onsets [{t, amp}] (context seconds, peak in the first 3 ms) in one recorded channel. */
+function onsets(samples, times, thr = 0.01, gap = 0.2) {
+    const out = []; let last = -1, hole = -1;
+    for (let i = 0; i < samples.length; i++) {
+        if (i && times[i] - times[i - 1] > 2.5 / 44100) hole = times[i];
+        const a = Math.abs(samples[i]);
+        if (a > thr && times[i] - last > gap && times[i] - hole > 0.0005) {
+            let peak = 0;
+            for (let k = i; k < Math.min(samples.length, i + 132); k++) peak = Math.max(peak, Math.abs(samples[k]));
+            out.push({ t: times[i], amp: peak });
+            last = times[i];
+        }
+        if (a > thr) last = times[i];
+    }
+    return out;
+}
+/** True when the recorder has every sample around context time t (it loses blocks when the page is busy). */
+function covered(times, t, half = 0.03) {
+    let lo = 0, hi = times.length - 1;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (times[m] < t - half) lo = m + 1; else hi = m; }
+    if (lo >= times.length || times[lo] > t - half + 0.001) return false;
+    for (let i = lo + 1; i < times.length && times[i] <= t + half; i++) if (times[i] - times[i - 1] > 2.5 / 44100) return false;
+    return times[times.length - 1] >= t + half;
+}
+const nearest = (list, t, win = 0.02) => { let m = null; for (const o of list) if (Math.abs(o.t - t) <= win && (!m || Math.abs(o.t - t) < Math.abs(m.t - t))) m = o; return m; };
+
+function offlineChecks() {
+    // the chop's quick-cut curves (HOOK(B5) in techniqueCurves; levels.py mirrors them)
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    const dbl = C.techniqueCurves('chop', 2, 140, { chop: 'double' });
+    ok(same(dbl.out.fader, [[0, 1, 'step'], [1, 0, 'step'], [1.25, 1, 'step'], [2, 0, 'step']])
+       && same(dbl.in.fader, [[0, 0, 'step'], [1, 1, 'step'], [1.25, 0, 'step'], [2, 1, 'step']]), 'moves_chop_double_curve');
+    const q2 = C.techniqueCurves('chop', 2, 170, { chop: 'quick' }), q1 = C.techniqueCurves('chop', 1, 170, { chop: 'quick' });
+    ok(same(q2.in.fader.map(p => p[0]), [0, 0, 0.5, 1, 1.25, 1.5, 1.75, 2]) && same(q1.in.fader.map(p => p[0]), [0, 0, 0.25, 0.5, 0.75, 1]), 'moves_chop_quick_curve');
+    let both = 0;
+    for (const c of [dbl, q2, q1]) for (let b = 0; b < 2; b += 1 / 32) {
+        const o = C.valueAt(c.out.fader, b, 1), i = C.valueAt(c.in.fader, b, 0);
+        if (Math.abs(o + i - 1) > 1e-9) both++;
+    }
+    ok(both === 0, `moves_chop_never_both (${both})`);
+    ok(same(C.techniqueCurves('chop', 4, 140, {}).out.fader, C.techniqueCurves('chop', 4, 140, { chop: 'nope' }).out.fader)
+       && C.techniqueCurves('chop', 4, 140).out.fader.length === 9, 'moves_chop_default_unchanged');
+    // loop halving: the ladders tricks.roll_sizes sends, as DJTricks plays them
+    const sr = 44100, src = { channels: [new Float32Array(sr * 20).map((_, k) => Math.sin(k / 7) * 0.3)], sampleRate: sr };
+    let worst = 0, stagesOk = true;
+    for (const [beats, sizes] of [[4, [1, 0.5, 0.25, 0.125]], [8, [1, 0.5, 0.25, 0.125]], [16, [1, 0.5, 0.25, 0.125]], [4, [0.5, 0.25, 0.125, 0.0625]]]) {
+        const bars = beats / 4, st = T.loopRollPlan(bars, { sizes });
+        stagesOk = stagesOk && st.length === 4 && st.every((s, i) => Math.abs(s.toBeat - s.fromBeat - beats / 4) < 1e-9 && s.size === sizes[i])
+                   && Math.abs(st[3].toBeat - beats) < 1e-9;
+        const bpm = 140, beatSec = 60 / bpm, when = 1.2345;
+        const r = T.renderLoopRoll(src, 2.0, beatSec, when, beatSec, bars, sr, { sizes });
+        const k0 = Math.round(when * sr);
+        let i = 0;
+        for (const s of r.stages) for (let b = s.fromBeat; b < s.toBeat - 1e-9; b += s.size) {
+            worst = Math.max(worst, Math.abs(r.onsets[i++] - (Math.round((when + b * beatSec) * sr) - k0)));
+        }
+        stagesOk = stagesOk && i === r.onsets.length && Math.round((when + beats * beatSec) * sr) === Math.round(r.end * sr);
+    }
+    ok(stagesOk, 'moves_loop_ladder_lengths_exact');
+    ok(worst === 0, `moves_loop_ladder_onsets_samples (${worst})`);
+}
+
+async function realtime() {
+    const E = window.DJEngine;
+    E.plugins.length = 0;
+    E.use(window.DJMoves.plugin);
+    const ampA = k => (k < 22 ? 0.1 + 0.015 * k : 0.95), ampB = k => (k < 6 ? 0.3 : 0.95);
+    const A = barTrack(128, 0.3, 64, ampA), B = barTrack(126, 0.4, 40, ampB);
+    const grid = (t, bpm, dur) => ({ version: 5, grid_confidence: 0.9, grid_error_ms: 0.1, bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: dur, replay_gain: -3 });
+    const gA = grid(A, 128, 64), gB = grid(B, 126, 40);
+    const bA = gA.beats, dA_ = gA.downbeats, bt = (bar, beat) => bA[bar * 4 + beat];
+    const jumps = [
+        { at: dA_[6], to: dA_[4], bars: -2, kind: 'extend' },
+        { at: bt(9, 0), to: bt(7, 0), beats: -8, kind: 'juggle', group: 'J1' },
+        { at: bt(7, 2), to: bt(7, 0), beats: -2, kind: 'juggle', group: 'J1' },
+        { at: bt(7, 1), to: bt(7, 0), beats: -1, kind: 'juggle', group: 'J1' },
+        { at: bt(7, 1), to: bt(10, 0), beats: 11, kind: 'juggle', group: 'J1' },
+        { at: dA_[12], to: dA_[14], bars: 2, kind: 'skip' },
+        { at: dA_[19], to: dA_[17], bars: -2, kind: 'extend' },         // inside PREROLL + 4 beats of the mix: refused
+    ];
+    const plan = { plan_id: 'moves', event: { title: 'moves' }, tracks: [
+        { track_id: 1, title: 'A', bpm: 128, set_time: 0, energy: 0.8, play_from: dA_[1], mix_out: dA_[20], jumps,
+          transition: { bars: 4, technique: 'bass_swap', tempo: 128, fx: { swap_at: 0.5 }, shape: 'double_drop', drop_beat: 8 } },
+        { track_id: 2, title: 'B', bpm: 126, set_time: 40, energy: 0.8, play_from: gB.downbeats[4], mix_out: gB.downbeats[14], transition: null },
+    ] };
+    const events = [];
+    const engine = new E({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, decks: 'stretch',
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx, [dA, dB] = engine.decks;
+    const merger = ctx.createChannelMerger(2), proc = ctx.createScriptProcessor(1024, 2, 2), sink = ctx.createGain();
+    sink.gain.value = 0;
+    dA.trim.connect(merger, 0, 0); dB.trim.connect(merger, 0, 1);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const r = [[], []], recT = [];
+    proc.onaudioprocess = e => {
+        const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.getChannelData(1);
+        for (let i = 0; i < a.length; i++) { r[0].push(a[i]); r[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+    const t0 = performance.now();
+    await engine.start(plan);
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 80000) await sleep(50);
+    await sleep(400);
+    const gainA = dA.trim.gain.value, gainB = dB.trim.gain.value;
+    engine.stop();
+    const st = window.DJMoves.stats(engine) || { log: [], errs: [] };
+    log(`jumps done ${st.done}, missed ${st.missed}, refused ${st.refused}; plugin errors ${engine.pluginErrors || 0}`);
+    ok(!engine.pluginErrors, `moves_no_plugin_errors (${engine.lastPluginError || ''})`);
+    ok(st.done === 6 && st.refused === 1 && st.missed === 0, `moves_all_jumps_played (${st.done}/${st.refused}/${st.missed})`);
+    ok(events.filter(e => e.type === 'beat_jump').length === 6, 'moves_beat_jump_events');
+    const oa = onsets(r[0], recT, 0.15 * 0.1 * gainA), ob = onsets(r[1], recT, 0.15 * 0.3 * gainB);   // A's quiet bars: a threshold under its quietest click
+    log(`recorded from ${recT.length ? recT[0].toFixed(3) : '?'} s, first beat of A at ${oa.length ? oa[0].t.toFixed(3) : '?'} s, jumps at ${st.log.map(j => j.when.toFixed(3)).join(' ')}`);
+    const beatA = 60 / 128;
+    const barOf = amp => { const a = amp / gainA; let best = -1, d = 1e9; for (let k = 0; k < 34; k++) { const x = Math.abs(ampA(k) - a); if (x < d) { d = x; best = k; } } return best; };
+    // the recorder hears the deck a fixed time after the context clock (its block and the deck's
+    // own path): measured once from A's beats before the first jump against the planned grid,
+    // then every jump must keep that same grid (1 ms)
+    const fold = x => x - beatA * Math.round(x / beatA);
+    const pre = st.log.length ? oa.filter(o => o.t < st.log[0].planned - 0.05 && o.t > st.log[0].planned - 16 * beatA).map(o => fold(o.t - st.log[0].planned)).sort((x, y) => x - y) : [];
+    const L = pre.length ? pre[pre.length >> 1] : 0;
+    const spread = pre.length ? Math.max(...pre.map(x => Math.abs(x - L))) : 0;
+    log(`heard lag ${(L * 1000).toFixed(3)} ms from ${pre.length} beats in the 4 bars before the first jump (spread ${(spread * 1000).toFixed(3)} ms)`);
+    ok(pre.length >= 12 && spread <= 0.001, `moves_steady_grid_before_jumps (${pre.length}, ${(spread * 1000).toFixed(3)} ms)`);
+    // after every jump: the next clean beats on the grid (1 ms) and from the bar jumped to
+    let worstLand = 0, worstGrid = 0, wrongBar = [], measured = 0, unmeasured = 0;
+    const landed = st.log;
+    landed.forEach((j, i) => {
+        const nextAt = i + 1 < landed.length ? landed[i + 1].when : Infinity;
+        const toBeat = Math.round(C.beatPhase(bA, j.to));
+        for (let n = 1; n <= 3; n++) {
+            const exp = j.when + L + n * beatA;
+            if (exp > nextAt - 0.03) break;                       // the next jump comes first
+            if (!covered(recT, exp)) { unmeasured++; continue; }
+            measured++;
+            const o = nearest(oa, exp);
+            if (!o) { wrongBar.push(`no beat ${n} after jump ${i}`); continue; }
+            worstLand = Math.max(worstLand, Math.abs(o.t - exp));
+            const want = Math.floor((toBeat + n) / 4);
+            if (barOf(o.amp) !== want) wrongBar.push(`jump ${i} beat ${n}: bar ${barOf(o.amp)} not ${want}`);
+        }
+        // the jump itself sits on the grid of what it leaves: a beat before it, one beat on
+        if (!j.group || i === 0 || landed[i - 1].group !== j.group) {
+            const before = nearest(oa, j.when + L - beatA);
+            if (!covered(recT, j.when + L - beatA)) unmeasured++;
+            else if (before) worstGrid = Math.max(worstGrid, Math.abs(before.t + beatA - L - j.when));
+            else wrongBar.push(`no beat before jump ${i}`);
+        }
+        worstGrid = Math.max(worstGrid, Math.abs(j.when - j.planned));
+    });
+    const jg = landed.filter(j => j.group === 'J1');
+    const stays = jg.slice(1).map((j, i) => (j.when - jg[i].when) / beatA);
+    log(`beats measured ${measured}, lost by the recorder ${unmeasured}`);
+    ok(measured >= 6, `moves_jumps_measured (${measured})`);
+    log(`landing beats worst ${(worstLand * 1000).toFixed(3)} ms; jumps on the grid worst ${(worstGrid * 1000).toFixed(3)} ms; juggle stays ${stays.map(x => x.toFixed(4)).join(' ')} beats`);
+    ok(worstLand <= 0.001, `moves_jump_on_downbeat_ms (${(worstLand * 1000).toFixed(3)})`);
+    ok(worstGrid <= 0.001, `moves_jump_keeps_grid_ms (${(worstGrid * 1000).toFixed(3)})`);
+    ok(!wrongBar.length, `moves_jump_lands_on_its_bar (${wrongBar.slice(0, 4).join('; ')})`);
+    ok(jg.length === 4 && stays.length === 3 && [2, 1, 1].every((s, i) => Math.abs(stays[i] - s) * beatA <= 0.001), `moves_juggle_beats_ms (${stays.map(x => x.toFixed(4))})`);
+    // the double drop: both drops' first kicks together
+    const ts = events.find(e => e.type === 'transition_start');
+    const dropOf = (list, from) => { for (let i = 4; i < list.length; i++) if (list[i].t > from && list[i].amp > 1.6 * Math.max(...list.slice(i - 4, i).map(o => o.amp))) return list[i]; return null; };
+    const kA = ts && dropOf(oa, ts.t - 1), kB = ts && dropOf(ob, ts.t - 1);
+    const dd = kA && kB ? Math.abs(kA.t - kB.t) : Infinity;
+    const barA20 = ts && nearest(oa, kA ? kA.t - 2 * 4 * beatA : 0);
+    log(`double drop: A ${kA && kA.t.toFixed(4)} B ${kB && kB.t.toFixed(4)}: ${(dd * 1000).toFixed(3)} ms apart; A's drop ${barA20 ? ((kA.t - barA20.t) / beatA).toFixed(4) : '?'} beats after the mix start`);
+    ok(dd <= 0.002, `moves_double_drop_ms (${(dd * 1000).toFixed(3)})`);
+    ok(kA && barOf(kA.amp) === 22 && barA20 && barOf(barA20.amp) === 20 && Math.abs(kA.t - barA20.t - 8 * beatA) <= 0.001,
+       `moves_double_drop_on_drop_beat (A's drop from bar ${barA20 && barOf(barA20.amp)})`);
+    await ctx.close();
+    E.plugins.length = 0;
+}
+
+async function main() {
+    offlineChecks();
+    await realtime();
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>
