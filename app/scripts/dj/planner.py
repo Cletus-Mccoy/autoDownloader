@@ -1519,6 +1519,15 @@ def _reserved_for_peak(event, candidates):
     return peak, {t["track_id"] for t in hottest}
 
 
+def _song(t):
+    """A record as a listener knows it: artist and title, case and spacing ignored (B2: one song kept
+    as two files played twice in an hour)."""
+    title = " ".join(str(t.get("title") or "").lower().split())
+    if not title:
+        return ("#", t.get("track_id"))
+    return (" ".join(str(t.get("artist") or "").lower().split()), title)
+
+
 def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=0.0, exclude=(), prefs=None,
                  max_tracks=None):
     """Beam search for an order that fills event['minutes'].
@@ -1570,9 +1579,10 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             switching = bool(seq and wanted and seq[-1]["playlist"] not in wanted
                              and not _related_genre(seq[-1], wanted))
             used = {t["track_id"] for t in seq}
+            songs = {_song(t) for t in seq}       # the same record twice in the library (two files) plays once
             recent = {t["artist"] for t in seq[-ARTIST_GAP:]}
             free = [t for t in candidates
-                    if t["track_id"] not in used and not (t["artist"] and t["artist"] in recent)]
+                    if t["track_id"] not in used and _song(t) not in songs and not (t["artist"] and t["artist"] in recent)]
             # the phase's own playlists while any are left: a big tempo jump inside the
             # genre (echo or cut) beats a track from a genre nobody asked for. But when
             # nothing left inside can be mixed in from here (over 6 %), a record of a
@@ -1711,7 +1721,8 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
             inside = here["playlist"] in wanted[i]
             lo = work_bpm(seq[i - 1]) if i else None
             hi = work_bpm(seq[i + 1]) if i + 1 < n else None
-            options = [t for t in spare if (t["playlist"] in wanted[i]) == inside
+            others = {_song(x) for j, x in enumerate(seq) if j != i}
+            options = [t for t in spare if (t["playlist"] in wanted[i]) == inside and _song(t) not in others
                        and (inside or allowed_at(t, i))
                        and (lo is None or tempo_gap(lo, work_bpm(t)) <= 6)
                        and (hi is None or tempo_gap(work_bpm(t), hi) <= 6)]
@@ -2547,20 +2558,21 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
     return tracks
 
 
-def _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds):
-    """The set with sequence[k] and sequence[k + 1] swapped: rebuilt from track k - 1 (whose transition
-    changes) until the walk joins the old build again, then the old build moved in time."""
+def _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds, m=None):
+    """The set with sequence[k] and sequence[m] (default k + 1, m > k) swapped: rebuilt from track k - 1
+    (whose transition changes) until the walk joins the old build again, then the old build moved in time."""
+    m = k + 1 if m is None else m
     seq2 = list(sequence)
-    seq2[k], seq2[k + 1] = seq2[k + 1], seq2[k]
+    seq2[k], seq2[m] = seq2[m], seq2[k]
     j = max(0, k - 1)
     prefix = [dict(x) for x in tracks[:j]]
     if j == 0:
         built = _build_from(event, seq2, learner, random.Random(seed), [], 0, start_seconds, None, False,
-                            old=tracks, resume=k + 3)
+                            old=tracks, resume=m + 2)
     else:
         built = _build_from(event, seq2, learner, random.Random(seed), prefix, j, float(tracks[j]["set_time"]),
                             float(tracks[j]["play_from"]), bool((tracks[j - 1].get("transition") or {}).get("explore")),
-                            old=tracks, resume=k + 3)
+                            old=tracks, resume=m + 2)
     return seq2, built
 
 
@@ -2578,6 +2590,12 @@ def _runs(event, tracks):
                 float(phase_at(event, tracks[i]["set_time"]).get("energy") or 0) >= LIVELY_ENERGY:
             out.append(i)
     return out
+
+
+def _steps_ok(old, new):
+    """A repair never makes the set's biggest tempo step worse than 6 % or than it already was."""
+    big = lambda seq: max((tempo_gap(work_bpm(a), work_bpm(b)) for a, b in zip(seq, seq[1:])), default=0.0)
+    return big(new) <= max(6.0, big(old)) + 1e-6
 
 
 def _plan_verdict(tracks):
@@ -2607,13 +2625,79 @@ def vary_runs(event, sequence, tracks, learner, seed, start_seconds=0.0):
             seq2, built = _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds)
             v = _plan_verdict(built)
             r2 = _runs(event, built)
-            if v[0] <= base[0] and v[1] >= base[1] - VARY_SLACK and len(r2) < len(runs):
+            if v[0] <= base[0] and v[1] >= base[1] - VARY_SLACK and len(r2) < len(runs) and _steps_ok(sequence, seq2):
                 best = (seq2, built, r2)
                 break
         if not best:
             runs = runs[1:]
             continue
         sequence, tracks, runs = best
+    return sequence, tracks
+
+
+def _rebuild_dropped(event, sequence, tracks, d, learner, seed, start_seconds):
+    """The set without sequence[d] (d >= 1): rebuilt from track d - 1, whose transition changes."""
+    seq2 = sequence[:d] + sequence[d + 1:]
+    j = d - 1
+    prefix = [dict(x) for x in tracks[:j]]
+    if j == 0:
+        return seq2, _build_from(event, seq2, learner, random.Random(seed), [], 0, start_seconds, None, False)
+    return seq2, _build_from(event, seq2, learner, random.Random(seed), prefix, j, float(tracks[j]["set_time"]),
+                             float(tracks[j]["play_from"]),
+                             bool((tracks[j - 1].get("transition") or {}).get("explore")))
+
+
+def _set_end(tracks):
+    last = tracks[-1]
+    return float(last["set_time"]) + float(last["mix_out"]) - float(last["play_from"])
+
+
+LEVEL_TRIES = 16     # swaps the level repair tries per set (each rebuilds a window of the set once)
+LEVEL_DROP_SLACK = 60  # ... and a set may end this much past SHORT_SET_SECONDS for a skipped record (E)
+LEVEL_REACH = 3      # ... and how far away the track it trades the faulted incoming with may sit
+
+
+def _faulted_at(tracks):
+    """Indices of transitions whose critic heard a level fault (a hole, a step, a lost bassline)."""
+    return [i for i, t in enumerate(tracks[:-1])
+            if _level_faulted(((t.get("transition") or {}).get("critic") or {}).get("notes") or [])]
+
+
+def mend_levels(event, sequence, tracks, learner, seed, start_seconds=0.0):
+    """A transition the level check still faults (no move between those two tracks is clean, often late
+    in a short set when the pool runs thin) is mended by swapping two neighbouring tracks, when the set
+    gets fewer level faults and no more same-move runs; when no order is clean, by leaving the faulted
+    incoming out if the set still ends within SHORT_SET_SECONDS (+ LEVEL_DROP_SLACK) of the asked length (a hole is a fault, a run
+    of one move only a habit: the drop may add one run, which vary_runs gets a second go at). Returns (sequence, tracks)."""
+    tries = 0
+    todo = _faulted_at(tracks)
+    while todo and tries < LEVEL_TRIES:
+        f = todo[0]
+        base, runs = _plan_verdict(tracks), len(_runs(event, tracks))
+        best = None
+        n = len(sequence)
+        pairs = [(k, k + 1) for k in (f + 1, f, f - 1)]       # neighbours first, then the incoming trades places
+        pairs += [(f + 1, f + 1 + d) for d in range(2, LEVEL_REACH + 1)] + [(f + 1 - d, f + 1) for d in range(2, LEVEL_REACH + 1)]
+        for k, m in pairs:
+            if tries >= LEVEL_TRIES or k < 1 or m >= n or m <= k:
+                continue
+            tries += 1
+            seq2, built = _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds, m)
+            if _plan_verdict(built)[0] < base[0] and len(_runs(event, built)) <= runs and _steps_ok(sequence, seq2):
+                best = (seq2, built)
+                break
+        if not best and f + 1 < len(sequence) and tries < LEVEL_TRIES:
+            # no order is clean: the DJ skips the record that leaves the hole, when the set still ends on time
+            tries += 1
+            seq2, built = _rebuild_dropped(event, sequence, tracks, f + 1, learner, seed, start_seconds)
+            if built and _steps_ok(sequence, seq2) and _plan_verdict(built)[0] < base[0] and len(_runs(event, built)) <= runs + 1 \
+                    and _set_end(built) >= float(event["minutes"]) * 60 - SHORT_SET_SECONDS - LEVEL_DROP_SLACK:
+                best = (seq2, built)
+        if not best:
+            todo = todo[1:]
+            continue
+        sequence, tracks = best
+        todo = [i for i in _faulted_at(tracks) if i > f - 2]
     return sequence, tracks
 
 
@@ -2665,9 +2749,14 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
     if tracks and not head:
         sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
+        n_before = len(sequence)
+        sequence, tracks = mend_levels(event, sequence, tracks, learner, seed, elapsed)
+        slack = LEVEL_DROP_SLACK if len(sequence) < n_before else 0.0     # a skipped record, not a thin pool
+        if _runs(event, tracks):
+            sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
         last = tracks[-1]
         end = last["set_time"] + last["mix_out"] - last["play_from"]
-        if end < event["minutes"] * 60 - SHORT_SET_SECONDS:
+        if end < event["minutes"] * 60 - SHORT_SET_SECONDS - slack:
             note = (f"the asked styles ran out: the set is {round(end / 60)} of {event['minutes']} minutes "
                     "(a shorter set rather than music nobody asked for)")
             event.setdefault("notes", []).append(note)

@@ -520,7 +520,7 @@ def _real_pool(seed=19, shape=None):
             usable = [p for p in phrases if p <= last_beat - 8 * bar]
             mix_out = usable[-1] if rng.random() < .5 else usable[max(0, len(usable) - 1 - rng.choice((1, 2, 3)))]
             pool.append({
-                "track_id": tid, "title": f"{name[:6]} {i}", "artist": f"{name[:4]} artist {i}", "playlist": name,
+                "track_id": tid, "title": f"{name} {i}", "artist": f"{name[:4]} artist {i}", "playlist": name,
                 "bpm": round(bpm, 2), "camelot": rng.choice(ALL_KEYS), "energy": loud + rng.uniform(-3, 3),
                 "danceability": rng.uniform(0.8, 1.8), "replay_gain": -6, "duration": duration, "mix_in": 0.5,
                 "mix_out": mix_out, "intro_end": 0.5 + rng.choice((0, 8, 16, 16, 32)) * bar, "outro_start": mix_out,
@@ -1564,3 +1564,43 @@ def test_vary_runs_breaks_runs_without_new_level_faults():
         assert a[0] <= b[0] and a[1] >= b[1] - planner.VARY_SLACK * planner.VARY_TRIES
         assert len(planner._runs(ev, after)) <= len(planner._runs(ev, tracks))
         assert [t["track_id"] for t in after] == [t["track_id"] for t in seq2]
+
+
+def test_mend_levels_never_adds_faults_or_runs():
+    """The level repair swaps tracks (or leaves one out, the set still on time) only when the set gets fewer
+    level faults and no more same-move runs (B2: hip hop party holes late in a short set)."""
+    pool = _real_pool()
+    names = sorted({t["playlist"] for t in pool})
+    for text in ("hip hop party 1h", "hard techno 1h go loco"):
+        for seed in range(2):
+            ev = planner.keyword_event(text, names, bpms=planner.library_bpms(pool))
+            seq = planner.order_tracks(ev, pool, None, random.Random(seed))
+            tracks = planner.build_plan(ev, seq, None, random.Random(seed))
+            seq2, after = planner.mend_levels(ev, seq, tracks, None, seed)
+            ids, ids2 = [t["track_id"] for t in seq], [t["track_id"] for t in seq2]
+            assert set(ids2) <= set(ids) and len(ids2) == len(set(ids2)) and len(ids2) >= len(ids) - planner.LEVEL_TRIES
+            if len(ids2) < len(ids):         # a record left out: the set still ends on time
+                assert planner._set_end(after) >= ev["minutes"] * 60 - planner.SHORT_SET_SECONDS - planner.LEVEL_DROP_SLACK
+            assert [t["track_id"] for t in after] == [t["track_id"] for t in seq2]
+            assert planner._plan_verdict(after)[0] <= planner._plan_verdict(tracks)[0]
+            assert len(planner._runs(ev, after)) <= len(planner._runs(ev, tracks)) + (len(ids) - len(ids2))
+            assert planner._faulted_at(after) == [i for i, t in enumerate(after[:-1]) if planner._level_faulted(
+                ((t.get("transition") or {}).get("critic") or {}).get("notes") or [])]
+
+
+def test_one_song_kept_as_two_files_plays_once():
+    """B2 (critic dump 12-21: Buckshot Roulette twice in an hour): a record the library holds twice (another
+    file id, same artist and title) is played once per set."""
+    pool = _real_pool()
+    twins = []
+    for k, t in enumerate(pool[:: max(1, len(pool) // 40)]):
+        twin = dict(t, track_id=100000 + k, title=" " + str(t["title"]).upper() + " ")
+        twins.append(twin)
+    pool2 = pool + twins
+    names = sorted({t["playlist"] for t in pool2})
+    for text in ("techno set 2h go loco", "hip hop party 1h"):
+        ev = planner.keyword_event(text, names, bpms=planner.library_bpms(pool2))
+        seq = planner.order_tracks(ev, pool2, None, random.Random(3))
+        songs = [planner._song(t) for t in seq]
+        assert len(songs) == len(set(songs)), text
+    assert planner._song({"track_id": 1, "title": ""}) != planner._song({"track_id": 2, "title": ""})

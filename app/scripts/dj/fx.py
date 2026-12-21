@@ -1212,6 +1212,48 @@ class _Run:
         finally:
             self.credit = saved
 
+    def vary_cuts(self):
+        """SAME_VARIANT_MAX: a dancefloor set never plays the same transition variant (technique, length, chop,
+        shape, effects, tricks) more than twice in a row; a third plain cut (hardcore's tempo steps force cuts)
+        gets a fitting transition effect so it is heard as another cut (an echo-out cut, a freeze, a stop).
+        Like the opening it borrows one credit, only under the style's ceiling; every critic rule still applies."""
+        ctx = self.ctx
+        if not taste.dancefloor(ctx.event):
+            return
+        n = min(len(ctx.tracks), len(ctx.sequence)) - 1
+        if n < 3:
+            return
+        t0 = float(ctx.tracks[0].get("set_time") or 0)
+        last = ctx.tracks[n]
+        hours = max(0.1, (float(last.get("set_time") or 0) + float(last.get("mix_out") or 0)
+                          - float(last.get("play_from") or 0) - t0) / 3600.0)
+        keys = [variant_key(ctx.tracks[i].get("transition") or {}) for i in range(n)]
+        for i in range(SAME_VARIANT_MAX, n):
+            if any(keys[i - k] != keys[i] for k in range(1, SAME_VARIANT_MAX + 1)):
+                continue
+            if float(ctx.phase(i).get("energy") or 0) < rulebook.CALM_ENERGY:
+                continue
+            saved = dict(self.credit)
+            style = _track_style(ctx, i)
+            scale = scale_for(ctx.event, ctx.phase(i))
+            before = self.counts["placed"]
+            try:
+                for fam in FX_FAMILIES:
+                    if self.counts.get(fam, 0) + 1 <= density(style, fam)[1] * max(1.0, scale) * hours:
+                        self.credit[fam] = max(self.credit[fam], 1.0)
+                prev = ctx.tracks[i - 1].get("transition") or {}
+                fams = [RECIPES[e["recipe"]].family for e in prev.get("effects") or [] if e.get("recipe") in RECIPES]
+                self.last_trans_family = fams[0] if fams else TECHNIQUE_FAMILY.get(prev.get("technique"))
+                self.transition(i)
+                if self.counts["placed"] > before and self._breaks_variety(self.placed[-1]):
+                    self._take_back(self.placed[-1])
+                if self.counts["placed"] > before:
+                    saved[self.placed[-1].family] = saved.get(self.placed[-1].family, 0.0) - 1.0
+                    self.counts["varied"] = self.counts.get("varied", 0) + 1
+                    keys[i] = variant_key(ctx.tracks[i].get("transition") or {})
+            finally:
+                self.credit = saved
+
     def makes_run(self, name, t):
         """VARIETY_RUN in time order: placing `name` at set time t would make a run of one recipe."""
         timed = sorted(((p.t0, p.recipe) for p in self.placed), key=lambda x: x[0])
@@ -1259,12 +1301,23 @@ def place_effects(ctx):
         run.track(i)
         run.transition(i)
     run.opening()
+    run.vary_cuts()
     return {k: v for k, v in run.counts.items() if v} if run.counts["placed"] else {}
 
 
 # ── the check (contract 4.4) ───────────────────────────────────────────────
 
 PLAIN_TECHNIQUES = ("bass_swap", "blend")
+SAME_VARIANT_MAX = 2     # the same transition variant at most this often in a row on a dancefloor (vary_cuts)
+
+
+def variant_key(tr):
+    """What a listener tells apart in a transition: technique, length, chop pattern, shape (a double drop, a
+    slam after a riser), the transition's effect families and its tricks (a loop roll into the cut)."""
+    fams = sorted(RECIPES[e["recipe"]].family if e.get("recipe") in RECIPES else str(e.get("recipe"))
+                  for e in tr.get("effects") or [])
+    return (tr.get("technique"), tr.get("bars"), (tr.get("fx") or {}).get("chop"), tr.get("shape"),
+            tuple(fams), tuple(sorted(str(a.get("name")) for a in tr.get("tricks") or [])))
 
 
 def heard_at(ctx, i):

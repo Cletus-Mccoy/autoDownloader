@@ -531,3 +531,34 @@ def test_taste_front_helpers():
     dinner = {"phases": [{"energy": 0.25}, {"energy": 0.32}]}
     assert taste.starts_hot(hot) and not taste.starts_hot(arc) and not taste.starts_hot(dinner)
     assert taste.dancefloor(hot) and taste.dancefloor(arc) and not taste.dancefloor(dinner)
+
+
+def _runs_of(ctx, max_run):
+    keys = [fx.variant_key(t.get("transition") or {}) for t in ctx.tracks[:-1]]
+    return sum(1 for i in range(max_run, len(keys)) if all(keys[i - k] == keys[i] for k in range(1, max_run + 1)))
+
+
+def test_fx_vary_cuts_breaks_runs_of_one_cut_variant():
+    """SAME_VARIANT_MAX (coordinator 12-21, Thunderdome is mostly cuts but no two sound alike): a hardcore set
+    of nothing but plain cuts gets transition effects on some third cuts (an echo-out cut, a freeze, a stop),
+    fewer runs of one variant, every critic rule kept; dinner stays bare."""
+    a = ("cut", 1, None, None, (), ())
+    assert fx.variant_key({"technique": "cut", "bars": 1}) == a
+    assert fx.variant_key({"technique": "cut", "bars": 1, "tricks": [{"name": "loop_roll"}]}) != a
+    assert fx.variant_key({"technique": "cut", "bars": 1, "fx": {"chop": "stutter"}}) != a
+    fewer = 0
+    for seed in range(6):
+        seq, tracks, vocals = _set("hardcore", 60, seed)
+        for t in tracks[:-1]:
+            t["transition"].update({"technique": "cut", "bars": 1})
+        event = _event("hard", 60)
+        bare = perform.Context(event, seq, [dict(t, transition=dict(t["transition"]) if t["transition"] else None)
+                                            for t in tracks], seed, {}, vocals, planner.phase_at)
+        before = _runs_of(bare, fx.SAME_VARIANT_MAX)
+        perform.place(event, seq, tracks, seed, {}, vocals, planner.phase_at)
+        ctx = perform.Context(event, seq, tracks, seed, {}, vocals, planner.phase_at)
+        assert not fx.judge(ctx), seed
+        after = _runs_of(ctx, fx.SAME_VARIANT_MAX)
+        assert after <= before
+        fewer += after < before
+    assert fewer >= 4
