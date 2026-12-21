@@ -21,6 +21,7 @@
 <script src="../../templates/dj/dj_stretch.js"></script>
 <script src="../../templates/dj/dj_tricks.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_scenes_geoflow.js"></script>
 <script src="../../templates/dj/dj_scenes.js"></script>
 <script src="../../templates/dj/dj_visual.js"></script>
 </head>
@@ -112,7 +113,8 @@ function scenesLibrary() {
     const D = window.DJScenes;
     ok(D && typeof D.createRenderer === 'function', 'DJScenes is loaded before DJVisual');
     if (!D) return;
-    ok(D.SCENES.length === 16, `16 scenes (${D.SCENES.length})`);
+    const want = 16 + (window.DJScenePacks || []).reduce((n, pk) => n + pk.length, 0);    // the builtins and the packs loaded above
+    ok(D.SCENES.length === want, `${want} scenes (${D.SCENES.length})`);
     ok(D.SCENES.some(s => s.soft) && D.SCENES.some(s => !s.soft), 'scenes are both soft (Flow) and hard (Upgraded only)');
     ok(D.TRANSITIONS.length === 21 && D.TRANSITIONS[0] === 'Crossfade', `21 transitions, the first a crossfade (${D.TRANSITIONS.join(',')})`);
     log(`scenes: ${D.SCENES.map(s => s.name + (s.soft ? '*' : '')).join(', ')} (* = soft)`);
@@ -171,7 +173,7 @@ async function mixWithVisuals() {
         const tw = performance.now(), failed = vis.glx.warmAll();
         log(`warmAll: ${vis.glx.scenes.length} scenes compiled in ${(performance.now() - tw).toFixed(0)} ms, failed: [${failed.join(', ')}]`);
         ok(Array.isArray(failed) && failed.length === 0, `every scene shader compiles (failed: ${failed.join(', ')})`);
-        ok(vis.glx.scenes.length === 16 && vis.glx.transitions.length === 21, 'the renderer has 16 scenes and 21 transitions');
+        ok(vis.glx.scenes.length === window.DJScenes.SCENES.length && vis.glx.transitions.length === 21, `the renderer has ${window.DJScenes.SCENES.length} scenes and 21 transitions`);
     }
 
     // What the director does: every transition it starts, and the state after each frame.
@@ -435,11 +437,11 @@ async function mixWithVisuals() {
         const music = { time: 1, beat: 0.5, pulse: 0.5, bar: 0.3, bass: 0.5, mid: 0.4, high: 0.3, level: 0.5, energy: 0.8, hue: 0.6, minor: 0, speed: 1 };
         const fx = { fb: 0.5, zoom: 1.01, rot: 0.01, chroma: 0.005, flash: 0, glitch: 0, mirror: false };
         for (let i = 0; i < vis.glx.scenes.length; i++) {
-            const t = performance.now();
-            for (let k = 0; k < 5; k++) { vis.glx.render({ a: i, seedA: 0.3, b: null, prog: 0, trans: 0, fx, music, spec: vis.spec, wave: vis.wave }); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); }
-            cost.push([vis.glx.scenes[i].name, (performance.now() - t) / 5]);
+            const ms = [];     // median of 5 frames, each drawn and waited for
+            for (let k = 0; k < 5; k++) { const t = performance.now(); vis.glx.render({ a: i, seedA: 0.3, b: null, prog: 0, trans: 0, fx, music, spec: vis.spec, wave: vis.wave }); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); ms.push(performance.now() - t); }
+            cost.push([vis.glx.scenes[i].name, ms.sort((x, y) => x - y)[2]]);
         }
-        log(`scene cost per frame at ${vis.cg.width}x${vis.cg.height}: ${cost.map(([n, ms]) => n + ' ' + ms.toFixed(1)).join(', ')} ms`);
+        log(`scene cost per frame (median) at ${vis.cg.width}x${vis.cg.height}: ${cost.map(([n, ms]) => n + ' ' + ms.toFixed(1)).join(', ')} ms`);
     }
     engine.stop();
     await ctx.close();

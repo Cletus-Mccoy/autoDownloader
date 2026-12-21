@@ -261,3 +261,13 @@ def test_dj_visuals_in_a_browser(chrome):
                        ("--enable-unsafe-swiftshader", "--use-gl=angle", "--use-angle=swiftshader"))
     print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
     assert result.startswith("PASS"), result
+
+
+def test_geoflow_scene_pack_is_served(client):
+    """The geometric flow pack: served like the other assets, loaded before dj_scenes.js, 16 scenes."""
+    resp = client.get("/dj/assets/dj_scenes_geoflow.js")
+    assert resp.status_code == 200 and resp.mimetype == "text/javascript"
+    src = resp.get_data(as_text=True)
+    assert "root.DJScenePacks" in src and src.count("{ name: '") == 16
+    html = client.get("/").get_data(as_text=True)
+    assert html.index("/dj/assets/dj_scenes_geoflow.js") < html.index("/dj/assets/dj_scenes.js")
