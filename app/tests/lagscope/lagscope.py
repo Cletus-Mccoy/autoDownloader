@@ -696,6 +696,8 @@ def analyze_run(out):
                 o2, so2, si2 = kick_offsets_template(view, beatsO, beatsI, T0 - 2 * bar_wall, T1, beat_wall)
                 if len(o2) >= 3:
                     offs, so, si, kick_method = o2, so2, si2, "kicktime template"
+                else:                       # say why the template was not used
+                    kick_method = f"lagscope onsets (kicktime found out {len(so2)}, in {len(si2)}, pairs {len(o2)})"
             except Exception as ex:         # fall back to the onsets, and say so
                 kick_method = f"lagscope onsets (kicktime failed: {str(ex)[:60]})"
         offs = [(tt, dd) for tt, dd in offs if not B.in_gap(tt, 0.1)]
