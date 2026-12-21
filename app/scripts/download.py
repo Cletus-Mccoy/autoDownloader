@@ -187,6 +187,11 @@ def download_playlist(playlist):
         "-f", "bestaudio/best",
         "-x", "--extract-audio",
         "--audio-format", AUDIO_CODEC,
+        # Without --audio-quality yt-dlp adds its default "-q:a 5" (VBR, ~130 kbps)
+        # before our postprocessor args, and libmp3lame then ignores "-b:a": every
+        # file came out at ~117-137 kbps instead of YT_DLP_QUALITY. "320K" makes
+        # yt-dlp send "-b:a 320k" itself, so both agree.
+        "--audio-quality", f"{AUDIO_QUALITY}K",
         "--download-archive", archive_file,
         "--output", f"{playlist_dir}/%(artist)s - %(title)s.%(ext)s",
         url,
