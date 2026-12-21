@@ -257,6 +257,37 @@ async function main() {
         } else ok(false, `drop in: found the mix point and the fades (${tMix}, ${tB}, ${tA0})`);
         await done(res);
     }
+    // ── drop_in on the kick: B's grid sits 15 ms after its kicks (a fallback grid), A's on them; the
+    // ── incoming must start where its kicks land on the outgoing's, not where its grid says
+    {
+        const bpm = 140, beat = 60 / bpm;
+        const songs = { 1: song({ seconds: 24, freq: 0, amp: 0, kick: 0.5, bpm, first: 0.2 }), 2: song({ seconds: 24, freq: 0, amp: 0, kick: 0.5, bpm, first: 0.3 }) };
+        const gB = songs[2].grid;
+        gB.beats = gB.beats.map(b => b + 0.015); gB.downbeats = gB.downbeats.map(b => b + 0.015);
+        const gA = songs[1].grid, mixOut = gA.downbeats.find(x => x > 12), fromA = gA.downbeats.find(x => x > 6), fromB = gB.downbeats.find(x => x > 3);
+        const plan = { plan_id: 'dk', tracks: [
+            { track_id: 1, bpm, play_from: fromA, mix_out: mixOut, transition: { technique: 'drop_in', bars: 1, tempo: bpm } },
+            { track_id: 2, bpm, play_from: fromB, mix_out: 20, transition: null }] };
+        const res = await playMix('drop in on the kick', plan, songs, { after: 2.0 });
+        const { R } = res;
+        const tMix = timeAtPos(R, 0, mixOut, R.t[0] + 0.1, R.t[R.t.length - 1]);
+        const kA = tMix ? R.firstAbove(1, tMix - 0.03, tMix + 0.03, 0.02) : null;
+        const offs = [];
+        if (kA) {
+            // B's kicks after the drop against A's beat carried on (both at rate 1, the same tempo)
+            let x = kA - 0.03;
+            while (offs.length < 4) {
+                const k = R.firstAbove(3, x, kA + 3, 0.02);
+                if (k == null) break;
+                const n = Math.round((k - kA) / beat);
+                offs.push(k - (kA + n * beat));
+                x = k + 0.2;
+            }
+        }
+        log(`drop in on the kick: B's kicks against A's beat: ${offs.map(ms).join(', ')} ms (grid 15 ms after B's kicks)`);
+        ok(offs.length >= 3 && offs.every(e => Math.abs(e) < 0.002), `drop in on the kick: the incoming kicks land on the outgoing's beat (${offs.map(ms).join(', ')} ms)`);
+        await done(res);
+    }
     // ── breakdown_swap: an equal-power crossfade over 2 bars of the outgoing from mix_out
     {
         const songs = { 1: song({ seconds: 24, freq: 220, bpm: 120 }), 2: song({ seconds: 24, freq: 330, bpm: 150 }) };

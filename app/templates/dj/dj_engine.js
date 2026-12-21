@@ -601,10 +601,16 @@ function monoHalf(buf) {
  * this goes into the lock target. */
 function kickOffset(buf, grid) {
     if (!buf || !grid || !grid.beats || grid.beats.length < 16 || grid.synthetic || grid.onAttack) return 0;   // an attack grid is on the kick already
+    const v = kickOffsetOf(buf, grid.beats, 16);
+    return v == null ? 0 : v;
+}
+
+/** kickOffset over the given beats only (at least `min` inside the file); null when no clear attack. */
+function kickOffsetOf(buf, allBeats, min) {
     const sr = buf.sampleRate, n = buf.length, W = Math.round(0.08 * sr);
     const L = buf.getChannelData(0), R = buf.getChannelData(Math.min(1, buf.numberOfChannels - 1));
-    const beats = grid.beats.filter(b => b * sr > W + 2 && b * sr < n - W - 2);
-    if (beats.length < 16) return 0;
+    const beats = allBeats.filter(b => b * sr > W + 2 && b * sr < n - W - 2);
+    if (beats.length < min) return null;
     const step = Math.max(1, Math.floor(beats.length / 256)), acc = new Float64Array(2 * W);
     let used = 0;
     for (let i = 0; i < beats.length; i += step) {
@@ -623,13 +629,30 @@ function kickOffset(buf, grid) {
     }
     let pk = -1, pv = 0;
     for (let k = W - Math.round(0.03 * sr); k < W + Math.round(0.06 * sr); k++) if (avg[k] > pv) { pv = avg[k]; pk = k; }
-    if (pk < 0 || !(pv > 3 * floor)) return 0;                     // no clear attack on the beat
+    if (pk < 0 || !(pv > 3 * floor)) return null;                  // no clear attack on the beat
     const half = floor + 0.5 * (pv - floor);
     let k = pk; while (k > 0 && avg[k - 1] >= half) k--;
-    if (k <= 0) return 0;
+    if (k <= 0) return null;
     const frac = (half - avg[k - 1]) / Math.max(1e-30, avg[k] - avg[k - 1]);
     // the 1 ms box moves the rise sm/2 later
     return C.clamp((k - 1 + frac - sm / 2 - W) / sr, -0.06, 0.06);
+}
+
+/** The kick offset along the track: kickOffset over 8-beat stretches, one
+ * starting every 4 beats ({a, b: first and last beat, off}). A grid that
+ * wanders against its kicks (a fallback grid, its tempo slightly off) is
+ * tens of ms out in one place and right in another; a cut or a drop-in lines
+ * up the beats right there, so it needs the offset there, not the track's
+ * average. Empty for an attack grid (its beats are on the kicks). */
+const KICK_BLOCK = 8, KICK_STRIDE = 4;
+function kickBlocks(buf, grid) {
+    if (!buf || !grid || !grid.beats || grid.beats.length < KICK_BLOCK || grid.synthetic || grid.onAttack) return [];
+    const out = [], b = grid.beats;
+    for (let i = 0; i + KICK_BLOCK <= b.length; i += KICK_STRIDE) {
+        const part = b.slice(i, i + KICK_BLOCK), off = kickOffsetOf(buf, part, 6);
+        if (off != null) out.push({ a: part[0], b: part[part.length - 1], off });
+    }
+    return out;
 }
 
 /** The deck player on DJStretch (dj_stretch.js): the same interface as the
@@ -1032,22 +1055,34 @@ class Deck {
             this.offReady = off;
         });
         this.ready.catch(() => {});
-        this.kickOffset = 0;
+        this.kickOffset = 0; this.kicks = [];
         if ('onDecoded' in this.el) {
             // a stretch deck keeps no copy of the file: what needs all of it happens now
             this.el.onDecoded = buf => {
                 if (this.entry !== entry) return;
                 this.kickOffset = kickOffset(buf, grid);
+                this.kicks = kickBlocks(buf, grid);
                 if (this.viewAudio) this.viewBuf = monoHalf(buf);
             };
         } else {
-            this.ready.then(() => { if (this.entry === entry) this.kickOffset = kickOffset(this.el.buffer, grid); }, () => {});
+            this.ready.then(() => { if (this.entry === entry) { this.kickOffset = kickOffset(this.el.buffer, grid); this.kicks = kickBlocks(this.el.buffer, grid); } }, () => {});
         }
         // a stretch deck locks its frames to an attack grid's beats: every kick on time at any tempo
         if (this.el.setAnchors) this.el.setAnchors(grid && grid.onAttack ? grid.beats : null);
         this.el.src = this.streamUrl ? this.streamUrl(entry) : `/api/stream/${entry.track_id}`;
         this.el.load();
         return this.ready;
+    }
+
+    /** Where this track's kick sounds against its grid at file second `pos`
+     * (s, + = after the grid), from the kickBlocks stretch that starts there
+     * (`dir` 1: the beats from pos on, an entry) or ends there (-1: the beats
+     * up to pos, an exit), within 2 s; else the track's average (kickOffset).
+     * 0 on an attack grid. */
+    kickAt(pos, dir = 1) {
+        let best = null, bd = 2;
+        for (const k of this.kicks || []) { const d = Math.abs((dir > 0 ? k.a : k.b) - pos); if (d < bd) { bd = d; best = k; } }
+        return best ? best.off : (this.kickOffset || 0);
     }
 
     /** Smoothed position; before the deck has settled, the raw reading. The
@@ -1474,7 +1509,8 @@ class DJEngine {
         // the lock starts from the tracks' own kick offsets against their grids (measured at load)
         if (!tw.kickInit && !tw.audioCorr && !this.gridsTrusted()) {
             tw.kickInit = true;
-            tw.audioCorr = C.clamp((nxt.kickOffset || 0) - (this.cur.kickOffset || 0) * (tw.rateOut > 0 && tw.rateIn > 0 ? tw.rateIn / tw.rateOut : 1), -AUDIO_MAX, AUDIO_MAX);
+            // where the mix happens, not the tracks' averages (a cut lines up only that spot)
+            tw.audioCorr = C.clamp(nxt.kickAt(tw.startIn, 1) - this.cur.kickAt(tw.startOut, -1) * (tw.rateOut > 0 && tw.rateIn > 0 ? tw.rateIn / tw.rateOut : 1), -AUDIO_MAX, AUDIO_MAX);
         }
         const target = tw.targetIn(posA + lead * this.cur.rate) + (tw.audioCorr || 0);
         if (target < 0) return;                              // its start is still in the future: wait
@@ -2653,7 +2689,11 @@ class DJEngine {
             sg.cued = true;
             nxt.setRate(1, t);
             nxt.setKnobs(Object.assign({}, C.DEFAULTS, { fader: tw.bars > 0 ? 0 : 1 }), t);
-            nxt.el.currentTime = tw.startIn;
+            // a drop-in or breakdown swap lands the incoming downbeat on the outgoing's grid
+            // point: start it where its kick then sounds with the outgoing's (both at rate 1)
+            const onBeat = tw.technique === 'drop_in' || tw.technique === 'breakdown_swap';
+            tw.kickCorr = onBeat ? C.clamp(nxt.kickAt(tw.startIn, 1) - cur.kickAt(tw.startOut, -1), -AUDIO_MAX, AUDIO_MAX) : 0;
+            nxt.el.currentTime = Math.max(0, tw.startIn + tw.kickCorr);
         }
         const ended = sg.endedAt != null || cur.el.ended || cur.el.currentTime >= (cur.el.duration || Infinity) - 0.02;
         if (sg.state === 'wait' && (posA >= tw.startOut - (LEAD + 0.02) * cur.rate || ended)) {
@@ -2685,6 +2725,10 @@ class DJEngine {
     /** The incoming song starts (it was cued paused on its first sound). */
     segueStart(t, tIn) {
         const nxt = this.nxt, entry = nxt.entry;
+        // a busy tick can leave too little lead: start that much further into the track, so
+        // the beat it lands on stays where it was planned (a drop-in lines up kicks)
+        const late = this.ctx.currentTime + (nxt.el.lead || 0) + 0.002 - tIn;
+        if (late > 0 && nxt.el.paused) { nxt.el.currentTime = nxt.el.currentTime + late; tIn += late; }
         nxt.started = true; nxt.seeks = 0; nxt.lastBeat = null; nxt.lastLock = null;
         this.played.push(entry.track_id);
         this.emit('track_start', { track_id: entry.track_id, position: this.tw.startIn });
@@ -2766,6 +2810,8 @@ class DJEngine {
 }
 
 DJEngine.kickOffset = kickOffset;       // for tests
+DJEngine.kickOffsetOf = kickOffsetOf;
+DJEngine.kickBlocks = kickBlocks;
 // STEP0: plugins (DJEngine.use) and the classes the perform modules build on
 DJEngine.plugins = [];
 DJEngine.use = p => { if (p && DJEngine.plugins.indexOf(p) < 0) DJEngine.plugins.push(p); return p; };
