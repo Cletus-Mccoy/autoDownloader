@@ -105,8 +105,11 @@ CREATE INDEX IF NOT EXISTS idx_dj_external_source ON dj_external (source);
 
 # "error": a track the player could not play (broken stream). Stored for the
 # counts, never scored: it says nothing about the listener's taste.
+# "trick", "beat_jump", "fx", "layer": what the DJ performed (the perform push). Stored
+# for the record and the notes view, never scored.
 EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
-               "feedback", "volume", "replay", "nudge", "replan", "error", "note")
+               "feedback", "volume", "replay", "nudge", "replan", "error", "note",
+               "trick", "beat_jump", "fx", "layer")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop",
               "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue", "breakdown_swap", "drop_in")
 # a loop technique is judged as the mix it is built on
@@ -198,8 +201,9 @@ def validate_event(raw, now=None):
         return None, f"technique must be one of {', '.join(TECHNIQUES)}"
     event["technique"] = technique
     bars = raw.get("bars")
-    if bars is not None and (isinstance(bars, bool) or not isinstance(bars, int) or not 1 <= bars <= 128):
-        return None, "bars must be 1..128"
+    lo = -128 if kind == "beat_jump" else 1          # a beat jump back has negative bars
+    if bars is not None and (isinstance(bars, bool) or not isinstance(bars, int) or not lo <= bars <= 128 or bars == 0):
+        return None, f"bars must be {lo}..128" if lo == 1 else "bars must be -128..128, not 0"
     event["bars"] = bars
 
     value = raw.get("value")

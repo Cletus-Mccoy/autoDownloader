@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ turntablism test (offline)</title>
+<!-- dj_tricks.js scratch vocabulary, beat juggle and backspin, measured on
+     made-up sources rendered as the engine does (renderScratch / play on an
+     OfflineAudioContext). A ramp source (left channel = its own file second x
+     RAMP) gives the record position heard on every sample; a low sine shows
+     clicks; a little "track" (kicks, a bed, a word) gives levels.
+     Measures (research 4.1, Hansen & Bresin 2004):
+       scratch_<p>_position_ms  record position against the pattern, p90 <= 1 ms (with the human hand on)
+       scratch_<p>_strokes_ms   every forward crossing of the cue (the sample's attack) on a 16th, <= 1 ms
+       scratch_fader_gates_ms   fader edges heard where the pattern puts them, <= 1 ms
+       scratch_<p>_no_clicks    no step outside the fader's ramps (vinyl on, a 110 Hz sine)
+       scratch_open_max         no opening over 0.5 s; routines: 3-6 clicks a second, <= 30% of turns heard
+       scratch_scribble_turns, scratch_hydroplane_dips, scratch_human_pull
+       scratch_level_db         the scratch's open level against the music (target rel_db)
+       juggle_on_grid_ms, juggle_positions_ms, juggle_no_clicks, juggle_slip_back
+       backspin_lands_ms, backspin_no_click_in, backspin_peak_rate
+     The log ends with STATS {...}: per pattern counts per beat at 90 bpm (test_dj_scratch_js.py
+     holds them against scratch.PATTERN_STATS). Run with run_page.py. -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const T = window.DJTricks;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const SR = 44100, RAMP = 0.05;
+const f2 = x => Number(x).toFixed(2), f3 = x => Number(x).toFixed(3);
+const pct = (xs, q) => { const a = xs.slice().sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(q * a.length))] : 0; };
+
+function rampSource(seconds) {
+    const n = Math.round(seconds * SR), L = new Float32Array(n), R = new Float32Array(n);
+    for (let k = 0; k < n; k++) { L[k] = RAMP * k / SR; R[k] = L[k]; }
+    return { channels: [L, R], sampleRate: SR };
+}
+function sineSource(seconds, hz = 110, amp = 0.5) {
+    const n = Math.round(seconds * SR), L = new Float32Array(n);
+    for (let k = 0; k < n; k++) L[k] = amp * Math.sin(2 * Math.PI * hz * k / SR);
+    return { channels: [L, L.slice()], sampleRate: SR };
+}
+/** A little hip hop "track" at `bpm`: kicks on 1 and 3, snares on 2 and 4, a noise bed, and a word
+ * (a 300 ms harmonic tone with an attack) at file second `wordAt`. */
+function track(seconds, bpm, wordAt) {
+    const n = Math.round(seconds * SR), L = new Float32Array(n), beat = 60 / bpm;
+    let st = 12345;
+    const rnd = () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return st / 2147483648 - 1; };
+    for (let k = 0; k < n; k++) L[k] = 0.04 * rnd();
+    for (let b = 0, i = 0; b < seconds - 0.3; b += beat, i++) {
+        const s0 = Math.round(b * SR);
+        for (let k = 0; k < 0.25 * SR && s0 + k < n; k++) {
+            const t = k / SR;
+            L[s0 + k] += i % 2 === 0 ? 0.6 * Math.sin(2 * Math.PI * (50 + 80 * Math.exp(-t / 0.03)) * t) * Math.exp(-t / 0.12)
+                                     : 0.35 * rnd() * Math.exp(-t / 0.05);
+        }
+    }
+    const w0 = Math.round(wordAt * SR);
+    for (let k = 0; k < 0.3 * SR && w0 + k < n; k++) {
+        const t = k / SR, env = Math.min(1, t / 0.004) * Math.exp(-t / 0.15);
+        L[w0 + k] += 0.45 * env * (Math.sin(2 * Math.PI * 220 * t) + 0.5 * Math.sin(2 * Math.PI * 440 * t) + 0.3 * Math.sin(2 * Math.PI * 1320 * t));
+    }
+    return { channels: [L, L.slice()], sampleRate: SR };
+}
+async function renderOn(seconds, build) {
+    const ctx = new OfflineAudioContext(2, Math.round(seconds * SR), SR);
+    const handles = await build(ctx);
+    const buf = await ctx.startRendering();
+    return { L: buf.getChannelData(0), R: buf.getChannelData(1), handles };
+}
+/** Largest second difference (a click shows as a spike), the edges padded with silence. */
+function maxD2(x) {
+    let m = 0;
+    for (let k = 0; k < x.length + 2; k++) {
+        const a = k >= 2 && k - 2 < x.length ? x[k - 2] : 0, b = k >= 1 && k - 1 < x.length ? x[k - 1] : 0, c = k < x.length ? x[k] : 0;
+        m = Math.max(m, Math.abs(c - 2 * b + a));
+    }
+    return m;
+}
+const opened = p => ({ ...p, gates: [[-1, p.dur + 1]] });     // the same record, the fader always open
+
+const STATS = {};
+// ── 1. every pattern, human hand on, the plan's 0.5 s limit ──
+function testPatterns() {
+    const cue = 1.0, src = rampSource(4), sine = sineSource(4);
+    let gateWorst = 0, gateEdges = 0;
+    for (const bpm of [90, 120]) {
+        const beat = 60 / bpm, u = beat / 4;
+        for (const name of T.PATTERN_NAMES) {
+            const p = T.scratchPattern(name, beat, 4, { sampleLen: 0.35, maxOpen: 0.5, human: true, seed: 7 });
+            const when = 0.25 + 1 / (3 * SR), k0 = Math.round(when * SR), off = k0 / SR - when;
+            // record position: decoded from the ramp wherever the fader is fully open
+            const r = T.renderScratch(src, cue, p, SR, when, { vinyl: false });
+            const errs = [];
+            for (let k = 0; k < r.channels[0].length; k++) {
+                const a = T.scratchAt(p, k / SR + off);
+                if (a.gate >= 0.999) errs.push(Math.abs(r.channels[0][k] / RAMP - cue - a.pos) * 1000);
+            }
+            const p90 = pct(errs, 0.9);
+            ok(errs.length > 200 && p90 <= 1, `scratch_${name}_position_ms@${bpm} (p90 ${f3(p90)} ms over ${errs.length})`);
+            // strokes on the beat: the record decoded with the fader open; every forward crossing of the cue on a 16th
+            const ro = T.renderScratch(src, cue, opened(p), SR, when, { vinyl: false }), x = ro.channels[0];
+            let worst = 0, crossings = 0;
+            const base = x[0] / RAMP, eps = 3e-7;                 // the cue as decoded (float32), a little over its rounding
+            for (let k = 1; k < x.length; k++) {
+                const a = x[k - 1] / RAMP - base, b = x[k] / RAMP - base;
+                if (a <= eps && b > eps) {
+                    const tk = (k - 1 + (eps - a) / (b - a)) / SR + off;       // context-relative time of the crossing
+                    const grid = Math.round(tk / u) * u;
+                    worst = Math.max(worst, Math.abs(tk - grid) * 1000); crossings++;
+                }
+            }
+            ok(crossings >= 1 && worst <= 1, `scratch_${name}_strokes_ms@${bpm} (${crossings} pushes from the cue, worst ${f3(worst)} ms off a 16th)`);
+            // the fader: gain decoded from the ramp (output / open output), its 0.5 crossings against the plan's edges
+            for (const [ga, gb] of p.gates) for (const edge of [ga, gb]) {
+                if (edge <= 0.002 || edge >= p.dur - 0.002) continue;
+                const kk = Math.round((edge - off) * SR);
+                let best = Infinity;
+                for (let k = Math.max(1, kk - 200); k < Math.min(x.length, kk + 200); k++) {
+                    const g0 = x[k - 1] ? r.channels[0][k - 1] / x[k - 1] : 0, g1 = x[k] ? r.channels[0][k] / x[k] : 0;
+                    if ((g0 - 0.5) * (g1 - 0.5) <= 0 && g0 !== g1) best = Math.min(best, Math.abs((k - 1 + (0.5 - g0) / (g1 - g0)) / SR + off - edge));
+                }
+                if (Number.isFinite(best)) { gateWorst = Math.max(gateWorst, best * 1000); gateEdges++; }
+            }
+            // no clicks with vinyl on
+            const rv = T.renderScratch(sine, cue, p, SR, when, {});
+            const d2 = Math.max(maxD2(rv.channels[0]), maxD2(rv.channels[1]));
+            ok(d2 < 0.02, `scratch_${name}_no_clicks@${bpm} (max second difference ${d2.toFixed(4)})`);
+            const s = T.scratchStats(p);
+            ok(s.longestOpen <= 0.5 + 1e-6, `scratch_open_max ${name}@${bpm} (${(s.longestOpen * 1000).toFixed(0)} ms)`);
+            ok(p.strokes.every(st => st.shape === 'release' || Math.abs(T.scratchAt(p, st.t0 + st.dur / 2).rate) <= T.MAX_RATE + 1e-6), `scratch_${name}_max_rate@${bpm}`);
+            if (bpm === 90) {
+                const pb = T.scratchStats(T.scratchPattern(name, beat, 4, { sampleLen: 0.35, maxOpen: 0.5 }));
+                STATS[name] = { clicks: +(pb.opens / 4).toFixed(3), turns: +(pb.turns / 4).toFixed(3), heard: +(pb.heardTurns / 4).toFixed(3),
+                                sound: +pb.soundShare.toFixed(3) };
+                log(`${name}: ${f2(s.clicksPerSec)} clicks/s, open max ${(s.longestOpen * 1000).toFixed(0)} ms, turns heard ${s.heardTurns}/${s.turns}, pos p90 ${f3(p90)} ms, strokes ${f3(worst)} ms, d2 ${d2.toFixed(4)}`);
+            }
+        }
+    }
+    ok(gateEdges > 100 && gateWorst <= 1, `scratch_fader_gates_ms (${gateEdges} edges, worst ${f3(gateWorst)} ms)`);
+    log(`fader edges: ${gateEdges}, worst ${f3(gateWorst)} ms`);
+}
+
+// ── 2. the research numbers ──
+function testResearchNumbers() {
+    const beat = 60 / 90;
+    // scribble: ~20 tremolo turns a second
+    const sc = T.scratchStats(T.scratchPattern('scribble', beat, 4, { sampleLen: 0.35 }));
+    const oscRate = sc.oscTurns / (sc.dur * 3 / 4);      // the tremolo runs over 3 of the 4 16ths of a cycle
+    ok(oscRate >= 17 && oscRate <= 23, `scratch_scribble_turns (${f2(oscRate)} a second while it scribbles)`);
+    // hydroplane: the speed dips ~30 times a second, 15-30% deep
+    const hp = T.scratchPattern('hydroplane', beat, 4, { sampleLen: 0.35 }), st = hp.strokes[0];
+    let dips = 0, deep = 0, prev = 0, prev2 = 0;
+    const base = x => Math.PI / 2 * Math.abs(st.to - st.from) / st.dur * Math.sin(Math.PI * x / st.dur);
+    for (let x = 0.02; x < st.dur - 0.02; x += 0.0005) {
+        const r = Math.abs(T.scratchAt(hp, st.t0 + x).rate);
+        if (prev < prev2 && prev < r) { dips++; deep = Math.max(deep, 1 - prev / Math.max(1e-9, Math.abs(T.scratchAt(hp, st.t0 + x - 0.017).rate))); }
+        prev2 = prev; prev = r;
+    }
+    const dipRate = dips / (st.dur - 0.04);
+    ok(dipRate >= 27 && dipRate <= 33, `scratch_hydroplane_dips (${f2(dipRate)} a second)`);
+    // the human hand: pulls faster and longer than pushes (Hansen & Bresin: backward strokes longer, more often faster)
+    let pullFaster = 0, pullLonger = 0, n = 0;
+    for (const name of ['baby', 'forward', 'chirp', 'transformer', 'flare', 'orbit', 'tear']) {
+        for (let seed = 1; seed <= 5; seed++) {
+            const s = T.scratchStats(T.scratchPattern(name, beat, 8, { sampleLen: 0.35, human: true, seed }));
+            pullFaster += s.pullSpeed / s.pushSpeed; pullLonger += s.pullDist / s.pushDist; n++;
+        }
+    }
+    // (over a whole pattern the record goes as far forward as back: the distance shows in the pulls that go behind the cue)
+    ok(pullFaster / n >= 1.08 && pullFaster / n <= 1.6, `scratch_human_pull (pull/push speed ${f2(pullFaster / n)}, distance ${f2(pullLonger / n)})`);
+    // without the human hand the same plan is exact and repeatable; with it, seeded (the same seed, the same scratch)
+    const a = T.scratchPattern('baby', beat, 4, { human: true, seed: 3 }), b = T.scratchPattern('baby', beat, 4, { human: true, seed: 3 }), c = T.scratchPattern('baby', beat, 4, { human: true, seed: 4 });
+    ok(JSON.stringify(a.strokes) === JSON.stringify(b.strokes) && JSON.stringify(a.strokes) !== JSON.stringify(c.strokes), 'scratch_human_seeded');
+    // pro routines as scratch.py writes them (hip hop peak, 90 bpm): 3-6 clicks a second, <= 30% of turns heard
+    const routines = [
+        [['forward', 1], ['chirp', 1], ['transformer', 2]],
+        [['chirp', 2], ['flare1', 1], ['transformer', 1]],
+        [['transformer', 2], ['orbit', 1], ['release', 1]],
+        [['forward', 2], ['twiddle', 1], ['chirp', 1], ['transform', 2], ['flare', 2]],
+        [['chirp', 1], ['stab', 1], ['transformer', 1], ['orbit', 1]],
+    ];
+    for (const rt of routines) {
+        const beats = rt.reduce((x, y) => x + y[1], 0);
+        const s = T.scratchStats(T.scratchPattern(rt, beat, beats, { sampleLen: 0.35, maxOpen: 0.5, human: true, seed: 2 }));
+        ok(s.clicksPerSec >= 3 && s.clicksPerSec <= 6.5 && s.heardShare <= 0.3 && s.longestOpen <= 0.5 + 1e-6,
+           `scratch_routine_limits ${rt.map(x => x[0]).join('+')} (${f2(s.clicksPerSec)} clicks/s, heard ${s.heardTurns}/${s.turns}, open max ${(s.longestOpen * 1000).toFixed(0)} ms)`);
+        log(`routine ${rt.map(x => x[0] + ' ' + x[1]).join(', ')}: ${f2(s.clicksPerSec)} clicks/s, heard turns ${s.heardTurns}/${s.turns}, sound ${(s.soundShare * 100).toFixed(0)}%`);
+    }
+}
+
+// ── 3. on the clock, level against the music ──
+async function testLevelAndClock() {
+    const bpm = 92, beat = 60 / bpm, src = track(12, bpm, 4.0);
+    for (const relDb of [-3, 0]) {
+        const when = 2.0 + 0.3 / SR;
+        let h = null;
+        const mk = async (withScratch) => renderOn(5, async ctx => {
+            const ins = T.createInsert(ctx);
+            ins.output.connect(ctx.destination);
+            const b = ctx.createBuffer(2, src.channels[0].length, SR);
+            b.copyToChannel(src.channels[0], 0); b.copyToChannel(src.channels[1], 1);
+            const node = ctx.createBufferSource(); node.buffer = b; node.connect(ins.input); node.start(0);
+            const deck = { insert: ins, src, bpm, sourceTimeAt: t => t, contextTimeAt: f => f };
+            if (withScratch) h = T.perform(ctx, 'scratch', deck, when, { cue: 3.999, sampleLen: 0.3, beats: 4, pattern: [['forward', 1], ['chirp', 1], ['transformer', 2]],
+                                                                         maxOpen: 0.5, human: true, seed: 5, relDb });
+            return [];
+        });
+        const mix = await mk(true), dry = await mk(false);
+        const k0 = Math.round(when * SR), n = Math.round(4 * beat * SR);
+        let es = 0, ns = 0, em = 0, peak = 0;
+        for (let k = 0; k < n; k++) {
+            const a = T.scratchAt(h.pattern, (k0 + k) / SR - when);
+            const sc = mix.L[k0 + k] - dry.L[k0 + k];
+            em += dry.L[k0 + k] * dry.L[k0 + k];
+            if (a.gate >= 0.99) { es += sc * sc; ns++; }
+            peak = Math.max(peak, Math.abs(mix.L[k0 + k]));
+        }
+        const rel = 10 * Math.log10((es / ns) / (em / n));
+        ok(Math.abs(rel - relDb) <= 1.5 && peak < 0.999, `scratch_level_db target ${relDb} (${f2(rel)} dB against the music, mix peak ${f3(peak)})`);
+        log(`scratch level: ${f2(rel)} dB against the music (target ${relDb}), gain ${f3(h.gain)}, mix peak ${f3(peak)}`);
+        // sample-exact on the clock: nothing of the scratch before its first sample
+        let before = 0;
+        for (let k = 0; k < k0; k++) before = Math.max(before, Math.abs(mix.L[k] - dry.L[k]));
+        ok(before === 0 && Math.abs(h.start - k0 / SR) < 1e-9, `scratch_on_clock (before ${before})`);
+    }
+    // the plan entry: a transition scratch with the human fields
+    const r = await renderOn(4, async ctx => {
+        const ins = T.createInsert(ctx); ins.output.connect(ctx.destination);
+        const deck = { insert: ins, src, bpm, sourceTimeAt: t => t, contextTimeAt: f => f };
+        return [T.performPlanned(ctx, { name: 'scratch', at_beat: -4, beats: 4, drop_beat: 0, deck: 'in', bpm,
+                                        pattern: [['chirp', 2], ['flare1', 1], ['forward', 1]], sample: { at: 3.999, len: 0.3 },
+                                        human: true, seed: 11, max_open: 0.5, rel_db: -2 }, deck, b => 3.0 + b * beat, {})];
+    });
+    const ph = r.handles[0];
+    ok(ph && ph.pattern.human && T.scratchStats(ph.pattern).longestOpen <= 0.5 + 1e-6 && Math.abs(ph.start - Math.round((3.0 - 4 * beat) * SR) / SR) < 1e-9,
+       'scratch_planned_fields (human, max_open, on its beat)');
+}
+
+// ── 4. beat juggle ──
+async function testJuggle() {
+    const bpm = 93, beat = 60 / bpm, src = rampSource(30), sine = sineSource(30);
+    const srcAt = b => 5.0 + b * beat;
+    for (const name of T.JUGGLE_NAMES) {
+        const when = 1.0 + 0.4 / SR;
+        const r = T.renderJuggle(src, srcAt, beat, when, beat, SR, { pattern: name });
+        const k0 = Math.round(when * SR);
+        let gridWorst = 0, posWorst = 0, plays = 0;
+        for (const s of r.slots) {
+            if (s.kind !== 'play') continue;
+            const kExact = (when + s.beat * beat) * SR, k = Math.round(kExact);
+            const idx = r.onsets[plays++];
+            gridWorst = Math.max(gridWorst, Math.abs(idx + k0 - kExact) / SR * 1000);
+            const probe = idx + Math.round(0.004 * SR);
+            posWorst = Math.max(posWorst, Math.abs(r.channels[0][probe] / RAMP - (s.src + (probe - idx) / SR)) * 1000);
+        }
+        ok(gridWorst <= 0.5 / 44.1 + 1e-9 + 0.012, `juggle_on_grid_ms ${name} (worst ${f3(gridWorst)} ms)`);
+        ok(posWorst <= 0.01, `juggle_positions_ms ${name} (worst ${f3(posWorst)} ms)`);
+        const switches = r.slots.filter((s, i) => i && s.copy !== r.slots[i - 1].copy).length;
+        ok(switches >= 2, `juggle_two_copies ${name} (${switches} copy changes)`);
+        const rs = T.renderJuggle(sine, srcAt, beat, when, beat, SR, { pattern: name });
+        const d2 = maxD2(rs.channels[0]);
+        ok(d2 < 0.03, `juggle_no_clicks ${name} (max second difference ${d2.toFixed(4)})`);
+        log(`juggle ${name}: ${r.slots.length} slots, copies ${r.slots.map(s => s.copy + (s.kind === 'spin' ? '~' : '')).join('')}, grid ${f3(gridWorst)} ms, d2 ${d2.toFixed(4)}`);
+    }
+    // through perform: a slip trick, the deck back on the sample where it ends (against the deck alone)
+    const when = 2.0, mk = withTrick => renderOn(9, async ctx => {
+        const ins = T.createInsert(ctx); ins.output.connect(ctx.destination);
+        const b = ctx.createBuffer(2, src.channels[0].length, SR);
+        b.copyToChannel(src.channels[0], 0); b.copyToChannel(src.channels[1], 1);
+        const node = ctx.createBufferSource(); node.buffer = b; node.connect(ins.input); node.start(0);
+        const deck = { insert: ins, src, bpm, sourceTimeAt: t => t, contextTimeAt: f => f };
+        return withTrick ? [T.performPlanned(ctx, { name: 'juggle', at: when, bars: 2, beats: 8, land: when + 8 * beat, bpm, pattern: 'double' }, deck, null, {})] : [];
+    });
+    const out = await mk(true), dry = await mk(false);
+    const h = out.handles[0], kEnd = Math.round(h.end * SR);
+    let after = 0, mid = 0;
+    for (let k = kEnd + 2; k < kEnd + 4000; k++) after = Math.max(after, Math.abs(out.L[k] - dry.L[k]));
+    // in the doubled bar the heard position is the first bar again (copy B), not the deck
+    const kb = Math.round((when + 4.5 * beat) * SR);
+    mid = Math.abs(out.L[kb] / RAMP - (when + 0.5 * beat));
+    ok(h && after < 1e-4 && mid < 0.002, `juggle_slip_back (after ${after.toExponential(1)}, doubled bar at ${f3(mid * 1000)} ms)`);
+}
+
+// ── 5. backspin into the next track ──
+async function testBackspin() {
+    const bpm = 95, beat = 60 / bpm, src = track(12, bpm, 1.0);
+    for (const beats of [1, 2]) {
+        const drop = 4.0 + 0.2 / SR, when = drop - beats * beat;
+        let h;
+        const out = await renderOn(6, async ctx => {
+            const ins = T.createInsert(ctx); ins.output.connect(ctx.destination);
+            const b = ctx.createBuffer(2, src.channels[0].length, SR);
+            b.copyToChannel(src.channels[0], 0); b.copyToChannel(src.channels[1], 1);
+            const node = ctx.createBufferSource(); node.buffer = b; node.connect(ins.input); node.start(0);
+            const deck = { insert: ins, src, bpm, sourceTimeAt: t => t, contextTimeAt: f => f };
+            h = T.performPlanned(ctx, { name: 'backspin_in', at_beat: -beats, beats, drop_beat: 0, deck: 'out', bpm }, deck, x => drop + x * beat, {});
+            return [h];
+        });
+        const kd = Math.round(drop * SR);
+        let last = -1, peak = 0;
+        for (let k = 0; k < out.L.length; k++) peak = Math.max(peak, Math.abs(out.L[k]));
+        const thr = peak * Math.pow(10, -60 / 20);
+        for (let k = Math.round(when * SR); k < Math.round((drop + beat - 0.005) * SR); k++) if (Math.abs(out.L[k]) > thr) last = k;
+        const lateMs = Math.max(0, (last - kd) / SR * 1000);
+        ok(h && last > 0 && lateMs <= 1 && Math.abs(h.drop - kd / SR) < 1e-9, `backspin_lands_ms ${beats} beat(s) (last sound ${f3((last - kd) / SR * 1000)} ms from the drop)`);
+        // the hand takes the record over from the playing deck: no step at its start
+        const k0 = Math.round(when * SR);
+        let d2 = 0;
+        for (let k = k0 - 20; k < k0 + 200; k++) d2 = Math.max(d2, Math.abs(out.L[k] - 2 * out.L[k - 1] + out.L[k - 2]));
+        let srcD2 = 0;
+        for (let k = k0 - 20; k < k0 + 200; k++) srcD2 = Math.max(srcD2, Math.abs(src.channels[0][k] - 2 * src.channels[0][k - 1] + src.channels[0][k - 2]));
+        ok(d2 <= srcD2 * 1.5 + 0.01, `backspin_no_click_in (${d2.toFixed(4)} vs the track's own ${srcD2.toFixed(4)})`);
+        let top = 0;
+        for (let t = 0; t < h.pattern.dur; t += 0.001) top = Math.min(top, T.scratchAt(h.pattern, t).rate);
+        ok(top <= -3.5 && top >= -T.MAX_RATE - 0.01, `backspin_peak_rate (${f2(top)}x)`);
+        log(`backspin ${beats} beat(s): last sound ${f3((last - kd) / SR * 1000)} ms from the drop, peak ${f2(top)}x, take-over d2 ${d2.toFixed(4)}`);
+    }
+}
+
+/** The hand takes over a playing deck on a pure tone: the join is as smooth as the tone itself. */
+async function testBackspinTakeOver() {
+    const bpm = 95, beat = 60 / bpm, src = sineSource(8, 220, 0.5), when = 2.0 + 0.3 / SR;
+    const out = await renderOn(4, async ctx => {
+        const ins = T.createInsert(ctx); ins.output.connect(ctx.destination);
+        const b = ctx.createBuffer(2, src.channels[0].length, SR);
+        b.copyToChannel(src.channels[0], 0); b.copyToChannel(src.channels[1], 1);
+        const node = ctx.createBufferSource(); node.buffer = b; node.connect(ins.input); node.start(0);
+        const deck = { insert: ins, src, bpm, sourceTimeAt: t => t, contextTimeAt: f => f };
+        return [T.perform(ctx, 'backspin_in', deck, when, { beats: 1 })];
+    });
+    const k0 = Math.round(when * SR), w = 2 * Math.PI * 220 / SR, own = 0.5 * w * w;
+    let d2 = 0;
+    for (let k = k0 - 50; k < k0 + 50; k++) d2 = Math.max(d2, Math.abs(out.L[k] - 2 * out.L[k - 1] + out.L[k - 2]));
+    ok(d2 <= 3 * own + 0.002, `backspin_take_over_tone (max second difference ${d2.toFixed(5)}, the tone's own ${own.toFixed(5)})`);
+    log(`backspin take-over on a 220 Hz tone: d2 ${d2.toFixed(5)} (tone ${own.toFixed(5)})`);
+}
+
+(async () => {
+    const t0 = performance.now();
+    try {
+        testPatterns();
+        testResearchNumbers();
+        await testLevelAndClock();
+        await testJuggle();
+        await testBackspin();
+        await testBackspinTakeOver();
+    } catch (e) {
+        fails.push('exception: ' + e.message + ' ' + (e.stack || '').split('\n').slice(1, 5).join(' <- '));
+    }
+    log(`${checks} checks in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+    log('STATS ' + JSON.stringify(STATS));
+    document.getElementById('log').textContent = logs.join('\n');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join('; ')}` : `PASS ${checks} checks`) + ' | ' + logs.join(' | ');
+})();
+</script>
+</body>
+</html>

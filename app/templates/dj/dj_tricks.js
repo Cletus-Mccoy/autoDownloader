@@ -5,7 +5,9 @@
  * dj_tricks.md next to it.
  *
  * Every trick is pure maths on a source (an AudioBuffer, or
- * {channels: [Float32Array...], sampleRate}) and the beat length at the set
+ * {channels: [Float32Array...], sampleRate}, or a part of a track:
+ * {channels, sampleRate, from} where from is the file sample of channels[0][0];
+ * the stretch decks keep only parts) and the beat length at the set
  * tempo: render* gives the trick's audio, plan* its timing; play() puts that
  * audio on the context clock, its first sample on the sample nearest `when`.
  * Grid times inside a trick are placed on the sample nearest their exact
@@ -23,13 +25,19 @@ const EDGE_IN = 0.001;         // ... and in at its start: short, so a kick's at
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
 // ── reading a source ─────────────────────────────────────────────────────
-/** {channels, sampleRate, length} of an AudioBuffer or a plain object. */
+/** {channels, sampleRate, off, length} of an AudioBuffer or a plain object.
+ * off: the file sample of channels[c][0] (0 for a whole track); length: the
+ * file sample just after the last one held. Reads index channels at
+ * (file sample - off); outside the part they give 0. */
 function source(src) {
     if (!src) throw new Error('DJTricks: no source');
-    if (src.channels) return { channels: src.channels, sampleRate: src.sampleRate, length: src.channels[0].length };
+    if (src.channels) {
+        const off = Math.max(0, Math.round(src.from || 0));
+        return { channels: src.channels, sampleRate: src.sampleRate, off, length: off + src.channels[0].length };
+    }
     const channels = [];
     for (let c = 0; c < src.numberOfChannels; c++) channels.push(src.getChannelData(c));
-    return { channels, sampleRate: src.sampleRate, length: src.length };
+    return { channels, sampleRate: src.sampleRate, off: 0, length: src.length };
 }
 
 /** One sample of `x` at fractional index `pos` heard at speed `rate` (sign
@@ -66,23 +74,18 @@ const sampleOf = (t, sr) => Math.round(t * sr);
 // in sync. Numbers from Hansen & Bresin's measurements of a scratch DJ (KTH):
 // ~90 degrees (0.45 s of audio) a stroke, the fader clicked more than 5
 // times a second and open at most 0.5 s, most turns hidden by the fader.
-//
-// A pattern is a cycle of strokes [to, length, fader, shape]:
-//  to      where the stroke ends, a fraction of the reach (0 = the cue)
-//  length  16th notes, or {sec: s} (a fixed hand time, e.g. a stab), or
-//          {fill: n} (until the cycle is n 16ths long: back on the grid)
-//  fader   1 open, 0 shut, a list of [from, to] fractions of the stroke where
-//          it is open, or a function (stroke seconds) -> such a list
-//  shape   'hand' (default: speed rises and falls, zero at the turns) or
-//          'release' (let go: up to motor speed in 30 ms, then 1.0x)
-// Every cycle ends back on the cue.
 const MOTOR_RAMP = 0.03;          // a released record reaches motor speed in this long
 const FADER = {
     clickSec: 0.028,              // a flare click (shut) lasts this long (20-35 ms measured)
     tapSec: 0.045,                // a transformer tap is open this long (25-50 ms)
     crabTapSec: 0.016,            // a crab finger tap (12-20 ms) ...
     crabGapSec: 0.03,             // ... every 30 ms (25-35 ms)
+    chirpSilentSec: 0.1,          // a chirp's fader is shut ~0.1 s around the turn (Hansen 2002)
+    splitSec: 0.022,              // the cut a pro puts into an opening longer than maxOpen, closed up to a turn
 };
+const SCRIBBLE_TURNS = 20;        // a scribble turns ~20 times a second (Hansen & Bresin 2004)
+const SCRIBBLE_AMP = 0.022;       // ... around a point, +-15-30 ms of audio (research 4.2)
+const HYDRO = { hz: 30, depth: 0.25 };   // hydroplane: ~30 slowdowns a second, the rate dipping 15-30% (Hansen 2002)
 /** Fractions of a stroke of `dur` s where the fader is open, from times in seconds. */
 const secs = (dur, list) => list.map(([a, b]) => [clamp(a / dur, 0, 1), clamp(b / dur, 0, 1)]).filter(([a, b]) => b > a);
 const transformerTaps = n => dur => secs(dur, Array.from({ length: n }, (_, i) => [i * dur / n, i * dur / n + Math.min(FADER.tapSec, 0.5 * dur / n)]));
@@ -93,14 +96,42 @@ const flareClicks = n => dur => {
     open.push([a, dur]);
     return secs(dur, open);
 };
-const crabBursts = bursts => dur => {
+const crabBursts = (bursts, taps = 4) => dur => {
     const out = [];
     for (let b = 0; b < bursts; b++) {
         const t0 = b * dur / bursts;
-        for (let i = 0; i < 4; i++) out.push([t0 + i * FADER.crabGapSec, t0 + i * FADER.crabGapSec + FADER.crabTapSec]);
+        for (let i = 0; i < taps; i++) out.push([t0 + i * FADER.crabGapSec, t0 + i * FADER.crabGapSec + FADER.crabTapSec]);
     }
     return secs(dur, out);
 };
+// chirp: the fader closes soon after the push starts and lets in only the end of the pull: ~0.1 s shut around the turn
+const chirpGate = side => dur => {
+    const s = Math.min(FADER.chirpSilentSec / 2, 0.6 * dur);
+    return side === 'push' ? secs(dur, [[0, dur - s]]) : secs(dur, [[s, dur]]);
+};
+/** Scribble: a push to the middle of the sample, then a tensed-arm oscillation
+ * of +-SCRIBBLE_AMP s of audio at ~SCRIBBLE_TURNS turns a second, then home.
+ * A cycle of 4 16ths; its turns are marked osc (a tremolo, not a hand turn). */
+function scribbleCycle(u, reach) {
+    const amp = clamp(SCRIBBLE_AMP / reach, 0.03, 0.3), mid = 0.45, oscLen = 3;
+    const m = Math.max(4, 2 * Math.round(oscLen * u * SCRIBBLE_TURNS / 2));
+    const cyc = [[mid, 0.5, 1]];
+    for (let i = 0; i < m; i++) cyc.push([i === m - 1 ? mid : (i % 2 ? mid - amp : mid + amp), oscLen / m, 1, 'hand', { osc: true }]);
+    cyc.push([0, 0.5, 1]);
+    return cyc;
+}
+// A pattern is a cycle of strokes [to, length, fader, shape, extra], or a
+// function (16th seconds, reach seconds) -> such a cycle:
+//  to      where the stroke ends, a fraction of the reach (0 = the cue)
+//  length  16th notes, or {sec: s} (a fixed hand time, e.g. a stab), or
+//          {fill: n} (until the cycle is n 16ths long: back on the grid)
+//  fader   1 open, 0 shut, a list of [from, to] fractions of the stroke where
+//          it is open, or a function (stroke seconds) -> such a list
+//  shape   'hand' (default: speed rises and falls, zero at the turns) or
+//          'release' (let go: up to motor speed in 30 ms, then 1.0x)
+//  extra   {osc: true} a scribble's tremolo stroke; {mod: {hz, depth}} the
+//          hand's speed dips `depth` `hz` times a second (hydroplane)
+// Every cycle ends back on the cue.
 const PATTERNS = {
     // push 1/8, pull 1/8, fader open: both directions heard, 2 sounds a beat ("wika-wika")
     baby: [[1, 2, 1], [0, 2, 1]],
@@ -108,90 +139,230 @@ const PATTERNS = {
     forward: [[1, 2, 1], [0, 2, 0]],
     // the pull heard (the word reversed), the push silent
     backward: [[1, 2, 0], [0, 2, 1]],
-    // let the word play at motor speed for an 1/8, pull back fast and silent
-    release: [[1, 2, 1, 'release'], [0, 2, 0]],
-    // fast baby on 16ths over 0.6 of the reach, the fader shut for the last 40% before each turn
-    chirp: [[0.6, 1, [[0, 0.6]]], [0, 1, [[0, 0.6]]]],
+    // let the word play at motor speed for an 1/8, pull back fast and silent (the fader shut 4 ms before the hand catches it)
+    release: [[1, 2, dur => secs(dur, [[0, dur - 0.004]]), 'release'], [0, 2, 0]],
+    // a fast baby on 16ths over 0.6 of the reach; the fader shut ~0.1 s around each turn at the far end
+    chirp: [[0.6, 1, chirpGate('push')], [0, 1, chirpGate('pull')]],
     // slow drag, a beat each way, the fader tapped open on every 16th
     transformer: [[1, 4, transformerTaps(4)], [0, 4, transformerTaps(4)]],
+    // the same on 32nds over 8th strokes: the fast transform
+    transform: [[1, 2, transformerTaps(4)], [0, 2, transformerTaps(4)]],
     // push 1/8, the pull torn in two: half back, a short hold, the rest
     tear: [[1, 2, 1], [0.5, 0.85, 1], [0.5, 0.3, 1], [0, 0.85, 1]],
     // a very fast push over half the reach (75 ms, 3-5x), only it heard, then silent
     stab: [[0.5, { sec: 0.075 }, 1], [0, { fill: 4 }, 0]],
+    // drag: a quick silent push, then a slow audible pull (the backward twin of the stab: a growl)
+    drag: [[1, 1, 0], [0, 3, 1]],
     // one-click flare: the fader starts open and clicks shut once a stroke
     flare1: [[1, 2, flareClicks(1)], [0, 2, flareClicks(1)]],
     // two-click flare: a beat each way, two clicks a stroke (3 sounds a stroke)
     flare: [[1, 4, flareClicks(2)], [0, 4, flareClicks(2)]],
+    flare2: [[1, 4, flareClicks(2)], [0, 4, flareClicks(2)]],
+    // three-click flare: 4 sounds a stroke
+    flare3: [[1, 4, flareClicks(3)], [0, 4, flareClicks(3)]],
+    // 2-click orbit: the flare on both 8th strokes, 6 sounds a cycle
+    orbit: [[1, 2, flareClicks(2)], [0, 2, flareClicks(2)]],
     // crab: a beat-long push, a burst of four finger taps on each 8th; silent return
     crab: [[1, 4, crabBursts(2)], [0, 4, 0]],
+    // twiddle: as the crab with two fingers
+    twiddle: [[1, 4, crabBursts(2, 2)], [0, 4, 0]],
+    // scribble: ~20 turns a second around the middle of the word
+    scribble: scribbleCycle,
+    // hydroplane: a slow push and pull, a finger bouncing on the record: the speed dips 30 times a second
+    hydroplane: [[1, 4, 1, 'hand', { mod: HYDRO }], [0, 4, 1, 'hand', { mod: HYDRO }]],
+    // twin peaks (Hansen & Bresin 2004, a third of the measured performance): long push with a click,
+    // a slightly shorter pull, a shorter push with a 2-click flare, the pull home with a click (~8 attacks)
+    twinpeaks: [[1, 2, flareClicks(1)], [0.08, 2, 1], [0.6, 2, flareClicks(2)], [0, 2, flareClicks(1)]],
 };
 const PATTERN_NAMES = Object.keys(PATTERNS);
 const REACH_DEFAULT = 0.35;       // audio seconds of a full push when the sample's length is not known
 const MAX_RATE = 5;               // no stroke spins the record faster than this
+const TABLE_STEP = 1 / 20000;     // seconds between the points of a computed stroke's position table
+
+/** A stroke whose speed is a function: rateOf(x) (x seconds into it) shapes
+ * it. scale null: the stroke is stretched to end on st.to; a number: the
+ * speed is rateOf x scale and st.to is where it ends. The position comes from
+ * a table integrated with Simpson's rule (error far under a microsecond). */
+function fnStroke(st, rateOf, scale) {
+    const n = Math.max(2, Math.ceil(st.dur / TABLE_STEP)), h = st.dur / n, tab = new Float64Array(n + 1);
+    let prev = rateOf(0);
+    for (let i = 1; i <= n; i++) {
+        const mid = rateOf((i - 0.5) * h), cur = rateOf(i * h);
+        tab[i] = tab[i - 1] + h * (prev + 4 * mid + cur) / 6;
+        prev = cur;
+    }
+    const s = scale == null ? (st.to - st.from) / (tab[n] || 1) : scale;
+    if (scale != null) st.to = st.from + s * tab[n];
+    st.shape = 'fn'; st.rateOf = rateOf; st.scale = s; st.tab = tab; st.h = h;
+    return st;
+}
+/** The hydroplane's hand: a half-sine speed profile with `hz` dips of `depth`. */
+const modRate = (dur, mod) => x => Math.sin(Math.PI * clamp(x / dur, 0, 1)) * (1 - mod.depth * (1 - Math.cos(2 * Math.PI * mod.hz * x)) / 2);
+
+/** A tiny seeded random stream (the same plan always sounds the same). */
+function rng(seed) {
+    let st = (Math.round(Number(seed) || 1) * 2654435761) >>> 0 || 1;
+    return () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return st / 4294967296; };
+}
+const peakOf = st => (st.shape === 'hand' ? Math.PI / 2 * Math.abs(st.to - st.from) / st.dur : 0);
+
+/** The hand of a human (research 4.1, Hansen & Bresin 2004), on the record
+ * only: the fader keeps its rhythm on the grid. Per cycle the reach varies
+ * +-10%; a push-pull turn comes 4-8% of the pair late (+-4 ms), so the pull
+ * is shorter in time and faster; a pull that goes home goes 10-30% further
+ * back, behind the cue (outside the sound), and the next push starts that
+ * much earlier, so the record crosses the cue (the sample's attack) on the
+ * grid all the same. No stroke goes over MAX_RATE (a change that would is
+ * dropped). Changes strokes in place. */
+function humanize(strokes, rnd) {
+    const ok = sts => sts.every(st => peakOf(st) <= MAX_RATE && st.dur > 0.004);
+    const factor = new Map();
+    for (let i = 0; i < strokes.length; i++) {
+        const st = strokes[i], prev = strokes[i - 1];
+        if (!factor.has(st.cyc)) factor.set(st.cyc, 1 + 0.1 * (2 * rnd() - 1));
+        const f = factor.get(st.cyc), from = i ? prev.to : 0;
+        if (st.shape === 'release') { const len = st.to - st.from; st.from = from; st.to = from + len; continue; }
+        st.from = from;
+        if (st.to !== 0 && i < strokes.length - 1) { const to0 = st.to; st.to *= f; if (!ok([st])) st.to = to0; }
+    }
+    // late turns: push longer, pull shorter (faster)
+    for (let i = 0; i + 1 < strokes.length; i++) {
+        const a = strokes[i], b = strokes[i + 1];
+        if (a.shape !== 'hand' || b.shape !== 'hand' || a.osc || b.osc || a.cyc !== b.cyc) continue;
+        if (!(a.to > a.from + 1e-6 && b.to < b.from - 1e-6)) continue;
+        const pair = a.dur + b.dur, d = clamp(pair * (0.02 + 0.03 * rnd()) + 0.004 * (2 * rnd() - 1), 0, 0.3 * b.dur);
+        a.dur += d; b.t0 += d; b.dur -= d;
+        if (!ok([a, b])) { a.dur -= d; b.t0 -= d; b.dur += d; }
+    }
+    // pulls home go behind the cue; the next push anticipates so the cue is crossed on the grid
+    for (let i = 0; i + 2 < strokes.length; i++) {
+        const b = strokes[i], c = strokes[i + 1];
+        if (b.shape !== 'hand' || c.shape !== 'hand' || b.osc || c.osc || b.mod || c.mod) continue;
+        if (Math.abs(b.to) > 1e-9 || !(b.from > 1e-6) || !(c.to > 1e-6) || Math.abs(c.from) > 1e-9) continue;
+        let o = Math.min(0.015, (0.05 + 0.1 * rnd()) * b.from);
+        for (let tries = 0; tries < 4 && o > 0.002; tries++, o /= 2) {
+            const q = o / (c.to + o);
+            let lead = 0;
+            for (let it = 0; it < 8; it++) lead = (c.dur + lead) * Math.acos(1 - 2 * q) / Math.PI;
+            if (lead > 0.4 * b.dur) continue;
+            const save = [b.to, b.dur, c.t0, c.dur, c.from];
+            b.to = -o; b.dur -= lead; c.t0 -= lead; c.dur += lead; c.from = -o;
+            if (ok([b, c])) break;
+            [b.to, b.dur, c.t0, c.dur, c.from] = save;
+        }
+    }
+}
+
+/** Split fader openings longer than maxOpen seconds (a pro never holds it
+ * open over ~0.5 s, Hansen & Bresin 2004): a FADER.splitSec cut that ends
+ * on the latest stroke boundary that keeps the piece short enough (a turn:
+ * the new stroke's attack stays whole), else on the limit itself. */
+function splitOpen(gates, bounds, maxOpen) {
+    const out = [];
+    for (const g of gates) {
+        let a = g[0];
+        while (g[1] - a > maxOpen + 1e-9) {
+            const inside = bounds.filter(b => b > a + 2 * FADER.splitSec && b <= a + maxOpen + 1e-9 && b < g[1] - FADER.splitSec);
+            const cut = inside.length ? inside[inside.length - 1] : a + maxOpen;
+            out.push([a, cut - FADER.splitSec]);
+            a = cut;
+        }
+        out.push([a, g[1]]);
+    }
+    return out;
+}
 
 /** A scratch of `beats` beats at `beatSec` seconds a beat. `names`: one
  * pattern name, or a routine: a list of names (equal shares of the beats)
  * or of [name, beats] pairs. opts.reach: audio seconds of a full push
- * (default: opts.sampleLen, the word's length, 0.06..0.5 s). Returns {dur,
- * strokes, gates, beats, beatSec, names}; positions are audio seconds from
- * the cue, times seconds from the scratch's start. Ends on the cue. */
+ * (default: opts.sampleLen, the word's length, 0.06..0.5 s); opts.maxOpen:
+ * longest fader opening in seconds (the plan gives 0.5); opts.human: the
+ * hand of a human (humanize, seeded by opts.seed), and the fader's off-grid
+ * edges +-3 ms. Returns {dur, strokes, gates, beats, beatSec, names};
+ * positions are audio seconds from the cue, times seconds from the
+ * scratch's start. Ends on the cue. */
 function scratchPattern(names, beatSec, beats, opts) {
     const o = opts || {}, u = beatSec / 4, total = Math.max(1, Math.round(beats * 4));
     let list = (Array.isArray(names) ? names : [names]).map(x => (Array.isArray(x) ? [x[0], x[1] * 4] : [x, null]));
     list = list.map(([n, s]) => [PATTERNS[n] ? n : 'baby', s]);
     const fixed = list.reduce((a, [, s]) => a + (s || 0), 0), free = list.filter(([, s]) => !s).length;
     const reach0 = o.reach || clamp(o.sampleLen || REACH_DEFAULT, 0.06, 0.5);
-    const strokes = [], gates = [];
-    let t = 0, pos = 0, used = 0;
+    const strokes = [], gates = [], bounds = [];
+    let t = 0, pos = 0, used = 0, cyc = 0;
     list.forEach(([name, s16], li) => {
         let want = s16 != null ? Math.round(s16) : Math.round((total - fixed) / Math.max(1, free));
         if (li === list.length - 1) want = total - used;
         want = Math.max(0, Math.min(want, total - used));
-        const cycle = PATTERNS[name];
+        const def = PATTERNS[name];
+        const cycleFor = r => (typeof def === 'function' ? def(u, r) : def);
+        let cycle = cycleFor(reach0);
         // stroke durations of one cycle, in 16ths
-        const lens = [];
-        let acc = 0;
-        for (const st of cycle) {
-            const L = st[1];
-            const l = typeof L === 'number' ? L : L.sec != null ? L.sec / u : Math.max(0.1, L.fill - acc);
-            lens.push(l); acc += l;
-        }
-        const clen = acc;
+        const lensOf = cy => {
+            const lens = [];
+            let acc = 0;
+            for (const st of cy) {
+                const L = st[1];
+                const l = typeof L === 'number' ? L : L.sec != null ? L.sec / u : Math.max(0.1, L.fill - acc);
+                lens.push(l); acc += l;
+            }
+            return lens;
+        };
+        let lens = lensOf(cycle);
         // the reach this pattern can take without spinning past MAX_RATE
         let reach = reach0;
         cycle.forEach((st, i) => {
             const prev = i ? cycle[i - 1][0] : 0, d = Math.abs(st[0] - prev) * reach, dur = lens[i] * u;
-            const peak = st[3] === 'release' ? 1 : Math.PI / 2 * d / dur;
+            const peak = st[3] === 'release' ? 1 : Math.PI / 2 * d / dur * (st[4] && st[4].mod ? 1.2 : 1);
             if (peak > MAX_RATE) reach *= MAX_RATE / peak;
         });
+        if (reach !== reach0 && typeof def === 'function') { cycle = cycleFor(reach); lens = lensOf(cycle); }
+        const clen = lens.reduce((a, b) => a + b, 0);
         let left = want;
         while (left > 1e-9) {
             const take = Math.min(clen, left);
             let inCycle = 0;
             for (let i = 0; i < cycle.length; i++) {
                 if (inCycle >= take - 1e-9) break;
-                const [frac, , gate, shape] = cycle[i];
+                const [frac, , gate, shape, extra] = cycle[i];
                 const l = Math.min(lens[i], take - inCycle), dur = l * u;
                 const last = inCycle + l >= take - 1e-9;     // a cut-short cycle still goes home
                 let to = last ? 0 : frac * reach;
                 if (shape === 'release' && !last) to = pos + Math.max(0, dur - MOTOR_RAMP / 2);   // 1.0x after the ramp
-                strokes.push({ t0: t, dur, from: pos, to, name, shape: shape === 'release' && !last ? 'release' : 'hand' });
+                const st = { t0: t, dur, from: pos, to, name, shape: shape === 'release' && !last ? 'release' : 'hand', cyc };
+                if (extra && extra.osc) st.osc = true;
+                if (extra && extra.mod) st.mod = extra.mod;
+                strokes.push(st);
                 const g = typeof gate === 'function' ? gate(dur) : gate;
                 if (g === 1) gates.push([t, t + dur]);
                 else if (Array.isArray(g)) for (const [a, b] of g) gates.push([t + a * dur, t + b * dur]);
                 t += dur; pos = to; inCycle += l;
+                bounds.push(t);
             }
             left -= take;
+            cyc++;
         }
         used += want;
     });
     gates.sort((a, b) => a[0] - b[0]);
-    const merged = [];
+    let merged = [];
     for (const g of gates) {
         const m = merged[merged.length - 1];
         if (m && g[0] <= m[1] + 1e-9) m[1] = Math.max(m[1], g[1]); else merged.push(g.slice());
     }
-    return { dur: t, strokes, gates: merged, beats: total / 4, beatSec, names: list.map(x => x[0]) };
+    if (o.maxOpen) merged = splitOpen(merged, bounds, o.maxOpen);
+    if (o.human) {
+        const rnd = rng(o.seed == null ? 1 : o.seed);
+        humanize(strokes, rnd);
+        // the fader hand: edges off the 16th grid move +-3 ms (never under 8 ms open or 6 ms shut)
+        const onGrid = x => Math.abs(x / u - Math.round(x / u)) < 1e-6;
+        for (let i = 0; i < merged.length; i++) {
+            const g = merged[i], lo = i ? merged[i - 1][1] + 0.006 : 0, hi = i + 1 < merged.length ? merged[i + 1][0] - 0.006 : t;
+            if (!onGrid(g[0]) && g[0] > 0) g[0] = clamp(g[0] + 0.003 * (2 * rnd() - 1), lo, g[1] - 0.008);
+            if (!onGrid(g[1]) && g[1] < t) g[1] = clamp(g[1] + 0.003 * (2 * rnd() - 1), g[0] + 0.008, hi);
+        }
+    }
+    for (const st of strokes) if (st.mod) fnStroke(st, modRate(st.dur, st.mod), null);
+    return { dur: t, strokes, gates: merged, beats: total / 4, beatSec, names: list.map(x => x[0]), human: !!o.human };
 }
 
 /** Where the record is `t` seconds into a pattern: {pos (audio seconds from
@@ -217,6 +388,11 @@ function scratchAt(p, t) {
         const D = st.dur;
         rate = Math.pow(Math.sin(Math.PI * x / (2 * D)), 2);
         pos = st.from + x / 2 - D * Math.sin(Math.PI * x / D) / (2 * Math.PI);
+    } else if (st.shape === 'fn') {
+        // a computed stroke (hydroplane, backspin): the table between its points, the speed exact
+        const n = st.tab.length - 1, f = Math.min(n - 1e-9, x / st.h), i = Math.floor(f), w = f - i;
+        pos = st.from + st.scale * (st.tab[i] + (st.tab[i + 1] - st.tab[i]) * w);
+        rate = st.scale * st.rateOf(x);
     } else {
         const tau = x / st.dur;
         pos = st.from + d * (1 - Math.cos(Math.PI * tau)) / 2;
@@ -232,6 +408,61 @@ function scratchAt(p, t) {
     return { pos, rate, gate };
 }
 
+/** What a pattern does, as the research counts it (Hansen & Bresin 2004):
+ * fader opens (clicks) a second, the longest opening, the share of time the
+ * sound is on, and the record's turns: how many, and how many are heard (the
+ * fader open 10 ms before and after the turn, and the record inside the
+ * sound: more than 20 ms past the cue). A scribble's tremolo turns are
+ * counted apart (osc). Also the mean speed of pushes and pulls and their
+ * mean distance. */
+function scratchStats(p) {
+    let opens = 0, longest = 0;
+    for (const g of p.gates) { opens++; longest = Math.max(longest, g[1] - g[0]); }
+    const onTime = p.gates.reduce((a, g) => a + g[1] - g[0], 0);
+    let turns = 0, heard = 0, osc = 0;
+    const moving = p.strokes.filter(st => st.shape === 'release' || Math.abs(st.to - st.from) > 1e-4);
+    const sgn = st => Math.sign(st.to - st.from);
+    for (let i = 1; i < moving.length; i++) {
+        const a = moving[i - 1], b = moving[i];
+        if (sgn(a) === sgn(b)) continue;
+        if (a.osc && b.osc) { osc++; continue; }
+        turns++;
+        const t = b.t0, at = scratchAt(p, t);
+        if (scratchAt(p, t - 0.01).gate > 0.5 && scratchAt(p, t + 0.01).gate > 0.5 && at.pos > 0.02) heard++;
+    }
+    const push = moving.filter(st => sgn(st) > 0 && !st.osc), pull = moving.filter(st => sgn(st) < 0 && !st.osc);
+    const mean = xs => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : 0);
+    return {
+        dur: p.dur, opens, clicksPerSec: opens / p.dur, longestOpen: longest, soundShare: onTime / p.dur,
+        turns, heardTurns: heard, heardShare: turns ? heard / turns : 0, oscTurns: osc, oscPerSec: osc / p.dur,
+        pushSpeed: mean(push.map(st => Math.abs(st.to - st.from) / st.dur)), pullSpeed: mean(pull.map(st => Math.abs(st.to - st.from) / st.dur)),
+        pushDist: mean(push.map(st => Math.abs(st.to - st.from))), pullDist: mean(pull.map(st => Math.abs(st.to - st.from))),
+    };
+}
+
+/** The record program of a backspin of `dur` seconds from a deck playing at
+ * 1x: the hand catches the record (1x -> 0 in 25 ms), flicks it back to
+ * about -opts.peak (4.5x) at once, and friction and the motor brake it: the
+ * spin decays and the fader shuts 3 ms before the end, so it ends in silence
+ * exactly where the next track lands (Grandmaster Flash's exit). */
+const HANDOVER = 0.0015;          // a backspin's fader is half open here (its ramp: GATE_RAMP around it)
+function backspinProgram(dur, opts) {
+    const o = opts || {}, peak = o.peak || 4.5, c = Math.min(0.025, 0.2 * dur), sd = dur - c;
+    const catchSt = fnStroke({ t0: 0, dur: c, from: 0, to: 0, name: 'backspin' }, x => (1 + Math.cos(Math.PI * clamp(x / c, 0, 1))) / 2, 1);
+    const ta = 0.012, td = 0.22 * sd;
+    const shape = x => -(1 - Math.exp(-x / ta)) * Math.exp(-x / td);
+    let top = 0;
+    for (let x = 0; x < sd; x += sd / 400) top = Math.max(top, -shape(x));
+    const spin = fnStroke({ t0: c, dur: sd, from: catchSt.to, to: 0, name: 'backspin' }, shape, peak / top);
+    // the fader opens over the first ms (the deck crossfades out under it) and shuts 3 ms before the end
+    return { dur, strokes: [catchSt, spin], gates: [[HANDOVER, Math.max(0, dur - 0.003 - GATE_RAMP / 2)]], beats: null, names: ['backspin'] };
+}
+
+/** A slow record is quieter: about sqrt(speed / 0.35) over most of the range,
+ * full from 0.35x, but quadratic near a standstill: a gain with a corner at
+ * zero speed (sqrt, or even linear in |speed|) gives a tiny click at every turn. */
+const vinylGain = speed => { const x = speed / 0.35; return Math.min(1, 1.02 * x * x / (x * x + 0.02)); };
+
 /** The scratch as audio: the source read at the pattern's record positions
  * from file second `cue` on, at sample rate `sr`, its first sample on the
  * sample nearest context time `when`. Vinyl: a slow record is quiet and dull
@@ -240,21 +471,27 @@ function scratchAt(p, t) {
 function renderScratch(src, cue, pattern, sr, when, opts) {
     const s = source(src), o = opts || {}, level = o.level == null ? 1 : o.level, vinyl = o.vinyl !== false;
     const k0 = sampleOf(when || 0, sr), off = k0 / sr - (when || 0);
-    const n = Math.max(1, Math.round(pattern.dur * sr)), out = s.channels.map(() => new Float32Array(n));
-    const ssr = s.sampleRate, lp = s.channels.map(() => 0);
+    // the last sample just before the grid sample of its end (a backspin ends on the drop's sample)
+    const n = Math.max(1, sampleOf((when || 0) + pattern.dur, sr) - k0), out = s.channels.map(() => new Float32Array(n));
+    const ssr = s.sampleRate, lpHz = o.lpHz || 4000;
+    // the low-pass starts on the record's first sample (a hand taking over a playing deck has no step)
+    const a0 = scratchAt(pattern, off), lp = s.channels.map(ch => readAt(ch, (cue + a0.pos) * ssr - s.off, 1));
+    let e2 = 0, ne = 0;
     for (let k = 0; k < n; k++) {
         const a = scratchAt(pattern, k / sr + off), speed = Math.abs(a.rate);
-        const g = level * a.gate * (vinyl ? Math.min(1, Math.sqrt(speed / 0.35)) : 1);
+        const g = level * a.gate * (vinyl ? vinylGain(speed) : 1);
         const p = (cue + a.pos) * ssr;
         // the low-pass runs on every sample (its state must follow the record), cheap: one pole
-        const fc = clamp(4000 * speed, 300, 18000), alpha = vinyl ? 1 - Math.exp(-2 * Math.PI * fc / sr) : 1;
+        const fc = clamp(lpHz * speed, 300, 18000), alpha = vinyl ? 1 - Math.exp(-2 * Math.PI * fc / sr) : 1;
         for (let c = 0; c < out.length; c++) {
-            const v = g > 0 || vinyl ? readAt(s.channels[c], p, a.rate * ssr / sr) : 0;
+            const v = g > 0 || vinyl ? readAt(s.channels[c], p - s.off, a.rate * ssr / sr) : 0;
             lp[c] += alpha * (v - lp[c]);
             out[c][k] = g * lp[c];
+            if (a.gate >= 0.99 && c === 0) { e2 += out[0][k] * out[0][k]; ne++; }
         }
     }
-    return { channels: out, sampleRate: sr, start: k0 / sr, end: (k0 + n) / sr, pattern };
+    // openRms: the level of the scratch where the fader is open (for its level against the music)
+    return { channels: out, sampleRate: sr, start: k0 / sr, end: (k0 + n) / sr, pattern, openRms: ne ? Math.sqrt(e2 / ne) : 0 };
 }
 /** A short scratchable sample near [from, to] file seconds: an attack that
  * stands out (a vocal word, a stab, a snare) with a body after it that dies
@@ -262,7 +499,7 @@ function renderScratch(src, cue, pattern, sr, when, opts) {
  * {cue, len, score, kind: 'stab' | 'hit'} or null. Cheap: 5 ms frames. */
 function findScratchSample(src, from, to, beats) {
     const s = source(src), sr = s.sampleRate, hop = Math.round(0.005 * sr);
-    const a = Math.max(0, Math.floor(from * sr)), b = Math.min(s.length, Math.ceil(to * sr));
+    const a = Math.max(s.off, Math.floor(from * sr)), b = Math.min(s.length, Math.ceil(to * sr)), o0 = s.off;
     const nf = Math.floor((b - a) / hop);
     if (nf < 20) return null;
     const env = new Float32Array(nf), hi = new Float32Array(nf);
@@ -270,7 +507,7 @@ function findScratchSample(src, from, to, beats) {
         let e = 0, h = 0, prev = 0;
         for (let k = a + i * hop; k < a + (i + 1) * hop; k++) {
             let v = 0;
-            for (const ch of s.channels) v += ch[k];
+            for (const ch of s.channels) v += ch[k - o0];
             v /= s.channels.length;
             e += v * v; h += (v - prev) * (v - prev); prev = v;
         }
@@ -303,9 +540,9 @@ function findScratchSample(src, from, to, beats) {
     // the exact attack: the 1 ms step with the biggest rise inside its frame
     const k0 = Math.round(best.cue * sr), step = Math.max(1, Math.round(0.001 * sr));
     let bestRise = -1, at = k0;
-    for (let k = Math.max(step, k0 - hop); k < Math.min(s.length - step, k0 + 2 * hop); k += step) {
+    for (let k = Math.max(o0 + step, k0 - hop); k < Math.min(s.length - step, k0 + 2 * hop); k += step) {
         let e1 = 0, e0 = 0;
-        for (let j = 0; j < step; j++) { const v = s.channels[0][k + j], w = s.channels[0][k - step + j]; e1 += v * v; e0 += w * w; }
+        for (let j = 0; j < step; j++) { const v = s.channels[0][k + j - o0], w = s.channels[0][k - step + j - o0]; e1 += v * v; e0 += w * w; }
         if (e1 - e0 > bestRise) { bestRise = e1 - e0; at = k; }
     }
     best.cue = Math.max(0, at - step) / sr;
@@ -387,7 +624,7 @@ function renderLoopRoll(src, srcAt, srcBeatSec, when, beatSec, bars, sr, opts) {
             for (let k = 0; k < len; k++) {
                 const env = gains[si] * Math.min(1, (k + 1) / fadeIn, (len - k) / fade);
                 const p = (from + rate * k / sr) * ssr;
-                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p, rate * ssr / sr);
+                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p - s.off, rate * ssr / sr);
             }
         }
     });
@@ -442,7 +679,7 @@ function renderChops(src, hook, hookBeatSec, name, when, beatSec, sr, opts) {
             for (let k = 0; k < want; k++) {
                 const env = level * Math.min(1, (k + 1) / edge, (want - k) / rel);
                 const p = (from + k / sr) * ssr;
-                for (let c = 0; c < out.length; c++) out[c][a + k] += env * readAt(s.channels[c], p, ssr / sr);
+                for (let c = 0; c < out.length; c++) out[c][a + k] += env * readAt(s.channels[c], p - s.off, ssr / sr);
             }
         }
     }
@@ -502,9 +739,12 @@ function renderAcapella(src, hook, hookBpm, when, bpm, bars, sr, opts) {
     const fit = [16, 8, 4, 2, 1].find(b => b * hookBeat <= hook.end - hook.start + 0.02 * hookBeat) || 1;
     const hookBeats = Math.min(fit, bars * BPB);
     // the hook at the source's rate, then stretched to the set tempo, then read at the context's rate
-    const a = Math.max(0, Math.floor(hook.start * ssr)), len = Math.min(s.length - a, Math.ceil(hookBeats * hookBeat * ssr) + 2);
-    const piece = s.channels.map(c => c.subarray(a, a + len));
-    const st = stretch(piece, bpm / hookBpm);
+    const a = Math.max(s.off, Math.floor(hook.start * ssr)), len = Math.max(0, Math.min(s.length - a, Math.ceil(hookBeats * hookBeat * ssr) + 2));
+    if (len < 2) return null;
+    const piece = s.channels.map(c => c.subarray(a - s.off, a - s.off + len));
+    // HOOK(B6): opts.semitones moves the hook's key (keys.py): stretched longer by pf, then read pf faster
+    const pf = Number(o.semitones) ? Math.pow(2, Number(o.semitones) / 12) : 1;
+    const st = stretch(piece, bpm / hookBpm / pf);
     const k0 = sampleOf(when, sr), kEnd = sampleOf(when + bars * BPB * beatSec, sr), n = Math.max(1, kEnd - k0);
     const out = s.channels.map(() => new Float32Array(n));
     const edge = Math.max(4, Math.round(EDGE * sr)), fadeIn = (o.fadeBeats == null ? 1 : o.fadeBeats) * beatSec * sr, fadeOut = beatSec * sr;
@@ -515,8 +755,8 @@ function renderAcapella(src, hook, hookBpm, when, bpm, bars, sr, opts) {
         for (let k = 0; k < rb - ra && ra + k < n; k++) {
             const i = ra + k;
             const env = level * Math.min(1, (k + 1) / edge, (rb - ra - k) / edge, fadeIn > 0 ? (i + 1) / fadeIn : 1, (n - i) / fadeOut);
-            const p = k * ssr / sr;
-            for (let c = 0; c < out.length; c++) out[c][i] = env * readAt(st[c], p, ssr / sr);
+            const p = k * ssr / sr * pf;     // HOOK(B6): pf = 1 without a key shift
+            for (let c = 0; c < out.length; c++) out[c][i] = env * readAt(st[c], p, ssr / sr * pf);
         }
     }
     return { channels: out, sampleRate: sr, start: k0 / sr, end: kEnd / sr, onsets, hookBeats };
@@ -607,11 +847,78 @@ function renderSlicer(src, srcAt, srcBeatSec, when, beatSec, sr, opts) {
             onsets.push(a);
             for (let k = 0; k < len; k++) {
                 const env = Math.min(1, (k + 1) / edgeIn, (len - k) / edge), p = (from + k / sr) * ssr;
-                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p, ssr / sr);
+                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p - s.off, ssr / sr);
             }
         }
     }
     return { channels: out, sampleRate: sr, start: k0 / sr, end: kEnd / sr, onsets };
+}
+
+// ── beat juggling: two copies of the break ───────────────────────────────
+// Slots over 2 bars: [length in beats, beat of the break it plays, kind]. The
+// juggler's two copies: a slot that does not carry on from the one before is
+// the other copy, cued there while the first one played (Kool Herc's two-copy
+// break, research 4.3). kind 'spin': the copy just heard is spun back by hand,
+// heard (the classic juggle flourish), on the way to its cue.
+const JUGGLES = {
+    // 1 2 3 4 | 1 2 1 2: the break's first half doubled
+    double: [[1, 0], [1, 1], [1, 2], [1, 3], [1, 0], [1, 1], [1, 0], [1, 1]],
+    // kick kick snare, kick kick snare | 1 2, kick kick snare snare
+    stutter: [[0.5, 0], [0.5, 0], [1, 1], [0.5, 0], [0.5, 0], [1, 1], [1, 0], [1, 1], [0.5, 0], [0.5, 0], [0.5, 1], [0.5, 1]],
+    // 1 2 3 4 | 1 1 2 2 1111 2222: a juggle that builds
+    build: [[1, 0], [1, 1], [1, 2], [1, 3], [0.5, 0], [0.5, 0], [0.5, 1], [0.5, 1],
+            [0.25, 0], [0.25, 0], [0.25, 0], [0.25, 0], [0.25, 1], [0.25, 1], [0.25, 1], [0.25, 1]],
+    // 1 2 3 4& with a spin back on the and of 4, | 1 2 1 2& with a spin back
+    spin: [[1, 0], [1, 1], [1, 2], [0.5, 3], [0.5, 0, 'spin'], [1, 0], [1, 1], [1, 0], [0.5, 1], [0.5, 0, 'spin']],
+};
+const JUGGLE_NAMES = Object.keys(JUGGLES);
+
+/** A beat juggle as audio. srcAt(beat): file second of the deck at `beat`
+ * beats after the juggle's first downbeat (the break). Every slot starts on
+ * the sample of its grid time and reads the break from srcAt(its beat) at
+ * the deck's speed, faded in over EDGE_IN and out over EDGE (the crossfader
+ * cut between the copies, no click). opts: pattern (JUGGLES name or a list
+ * of slots), bars (default the pattern's; the pattern repeats over them).
+ * Returns {channels, sampleRate, start, end, onsets, slots: [{beat, len,
+ * src, copy: 'A'|'B', kind}]}. */
+function renderJuggle(src, srcAt, srcBeatSec, when, beatSec, sr, opts) {
+    const s = source(src), o = opts || {}, ssr = s.sampleRate;
+    const at = typeof srcAt === 'function' ? srcAt : (b => srcAt + b * srcBeatSec);
+    const unit = Array.isArray(o.pattern) ? o.pattern : JUGGLES[o.pattern] || JUGGLES.double;
+    const unitBeats = unit.reduce((a, x) => a + x[0], 0);
+    const bars = Math.max(1, o.bars || unitBeats / BPB), total = bars * BPB;
+    const k0 = sampleOf(when, sr), kEnd = sampleOf(when + total * beatSec, sr), n = Math.max(1, kEnd - k0);
+    const out = s.channels.map(() => new Float32Array(n)), onsets = [], slots = [];
+    const edge = Math.max(4, Math.round(EDGE * sr)), edgeIn = Math.max(2, Math.round(EDGE_IN * sr));
+    let beat = 0, copy = 'A', prevSrcEnd = null;
+    for (let i = 0; beat < total - 1e-9; i++) {
+        const [len0, off, kind] = unit[i % unit.length], len = Math.min(len0, total - beat);
+        const a = sampleOf(when + beat * beatSec, sr) - k0, b = sampleOf(when + (beat + len) * beatSec, sr) - k0;
+        if (kind === 'spin') {
+            // the copy just heard, spun back by hand from where it is: a hand stroke back, peak <= MAX_RATE
+            const from = prevSrcEnd != null ? prevSrcEnd : at(off), dur = (b - a) / sr;
+            const back = Math.min(Math.max(0, from - at(off)), 0.8 * MAX_RATE * 2 / Math.PI * dur);
+            const prog = { dur, strokes: [{ t0: 0, dur, from: 0, to: -back, shape: 'hand' }], gates: [[0, 0.8 * dur]] };
+            const r = renderScratch(src, from, prog, sr, (k0 + a) / sr, { level: o.spinLevel == null ? 0.7 : o.spinLevel });
+            for (let c = 0; c < out.length; c++) for (let k = 0; k < r.channels[c].length && a + k < n; k++) out[c][a + k] += r.channels[c][k];
+            slots.push({ beat, len, src: from, copy, kind: 'spin' });
+            copy = copy === 'A' ? 'B' : 'A';          // while it spins back, the other copy is the next one heard
+            prevSrcEnd = null;
+        } else {
+            const from = at(off);
+            if (prevSrcEnd != null && Math.abs(from - prevSrcEnd) > 0.002) copy = copy === 'A' ? 'B' : 'A';
+            onsets.push(a);
+            const m = b - a, fade = Math.min(edge, m >> 2), fadeIn = Math.min(edgeIn, m >> 3);
+            for (let k = 0; k < m; k++) {
+                const env = Math.min(1, (k + 1) / fadeIn, (m - k) / fade), p = (from + k / sr) * ssr;
+                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p - s.off, ssr / sr);
+            }
+            slots.push({ beat, len, src: from, copy, kind: 'play' });
+            prevSrcEnd = from + m / sr;
+        }
+        beat += len;
+    }
+    return { channels: out, sampleRate: sr, start: k0 / sr, end: kEnd / sr, onsets, slots };
 }
 
 /** A white-noise riser of `beats` beats ending on the drop: noise through a
@@ -708,6 +1015,19 @@ function delayLine(ctx, tap, dest, delaySec, feedback, hpHz, pingPong) {
     return { send, wet, nodes: [send, hp, mono, dl, dr, fl, fr, merge, wet], delays: [dl, dr], fbs: [fl, fr] };
 }
 
+/** RMS of a source (mid of its channels) over file seconds [a, b]. */
+function musicRms(src, a, b) {
+    const s = source(src), sr = s.sampleRate;
+    const i0 = Math.max(s.off, Math.floor(a * sr)), i1 = Math.min(s.length, Math.ceil(b * sr));
+    let e = 0, n = 0;
+    for (let k = i0; k < i1; k += 2) {
+        let v = 0;
+        for (const ch of s.channels) v += ch[k - s.off];
+        v /= s.channels.length; e += v * v; n++;
+    }
+    return n ? Math.sqrt(e / n) : 0;
+}
+
 /** Every trick by name: DJTricks.perform(ctx, name, deck, when, params).
  *   deck   {insert (createInsert), src (decoded track: AudioBuffer or
  *          {channels, sampleRate}), sourceTimeAt(t) (file second heard at
@@ -750,10 +1070,49 @@ function perform(ctx, name, deck, when, params) {
             if (!f) return null;
             cue = f.cue; len = len || f.len;
         }
-        const pat = scratchPattern(p.pattern || (name === 'scratch_fill' ? [['transformer', beats / 2], ['flare', beats / 2]] : 'baby'), beatSec, beats, { sampleLen: len });
-        const r = renderScratch(src, cue, pat, sr, when, { level: p.level });
+        const pick = (a, b) => (a != null ? a : b);
+        const pat = scratchPattern(p.pattern || (name === 'scratch_fill' ? [['transformer', beats / 2], ['flare', beats / 2]] : 'baby'), beatSec, beats,
+                                   { sampleLen: len, maxOpen: pick(p.maxOpen, p.max_open), human: p.human, seed: p.seed });
+        const relDb = pick(p.relDb, p.rel_db);
+        const r = renderScratch(src, cue, pat, sr, when, { level: relDb != null ? 1 : p.level });
+        let gain = 1;
+        if (relDb != null) {
+            // the scratch's open level set relDb against the music: the track around its sample (a hook
+            // file is a vocal stem: then the deck's own track where it plays); else the plan's level
+            let rms = 0;
+            if (!p.src) rms = musicRms(src, cue - 2 * fileBeat, cue + 6 * fileBeat);
+            else if (deck && deck.src && Number.isFinite(srcTime(when))) rms = musicRms(deck.src, srcTime(when), srcTime(when) + 8 * fileBeat);
+            let peak = 0;
+            for (const ch of r.channels) for (let k = 0; k < ch.length; k++) peak = Math.max(peak, Math.abs(ch[k]));
+            gain = rms > 1e-6 && r.openRms > 1e-6 ? clamp(Math.pow(10, relDb / 20) * rms / r.openRms, 0.1, 4) : (p.level == null ? 1 : p.level);
+            gain = Math.min(gain, peak > 0 ? 0.9 / peak : gain);
+            for (const ch of r.channels) for (let k = 0; k < ch.length; k++) ch[k] *= gain;
+        }
         const h = name === 'scratch_fill' ? slip(r) : play(ctx, dest, r, {});
-        return done(h, { pattern: pat, cue });
+        return done(h, { pattern: pat, cue, gain, openRms: r.openRms * gain });
+    }
+    case 'juggle': {               // two copies of the break juggled on the grid (slip: the deck is back after it)
+        if (!src || !Number.isFinite(srcTime(when))) return null;
+        const r = renderJuggle(src, b => srcTime(when + b * beatSec), fileBeat, when, beatSec, sr, p);
+        return done(slip(r), { slots: r.slots, onsets: r.onsets });
+    }
+    case 'backspin_in': {          // the deck spun back by hand into silence on `drop`, where the next track lands
+        if (!src || !ins) return null;
+        const beats = span(p.beats, 1), dur = beats * beatSec, cue = srcTime(when);
+        if (!Number.isFinite(cue)) return null;
+        const prog = backspinProgram(dur, p);
+        // bright at 1x (the deck's own sound when the hand takes it), dull as it spins down
+        const r = renderScratch(src, cue, prog, sr, when, { level: p.level, lpHz: 16000 });
+        const h = play(ctx, dest, r, {});
+        // the deck hands over to the hand in a crossfade over the trick's first 1.5 ms (the same record:
+        // the deck's strip filters shift its phase a little, a hard switch would step), and stays shut
+        // a beat after the drop (the cut closes its fader there anyway)
+        const hold = r.end + span(p.holdBeats, 1) * beatSec, g = ins.gate.gain, x0 = r.start + HANDOVER - GATE_RAMP / 2;
+        g.setValueAtTime(1, x0); g.linearRampToValueAtTime(0, x0 + GATE_RAMP);
+        g.setValueAtTime(0, hold - GATE_RAMP); g.linearRampToValueAtTime(1, hold);
+        const stop0 = h.stop;
+        h.stop = t => { stop0(t); release(ins.gate.gain, 1, t, ctx); };
+        return done(h, { pattern: prog, drop: r.end, cue });
     }
     case 'loop_roll':
     case 'pitch_roll': {
@@ -893,7 +1252,8 @@ function perform(ctx, name, deck, when, params) {
     }
 }
 const TRICK_NAMES = ['scratch', 'scratch_fill', 'loop_roll', 'pitch_roll', 'vocal_chop', 'word_cut', 'acapella', 'slicer',
-    'rewind', 'censor', 'vinyl_start', 'noise_riser', 'gater', 'bass_kill', 'filter_dip', 'flanger', 'echo_throw', 'ping_pong', 'ramp_delay'];
+    'rewind', 'censor', 'vinyl_start', 'noise_riser', 'gater', 'bass_kill', 'filter_dip', 'flanger', 'echo_throw', 'ping_pong', 'ramp_delay',
+    'juggle', 'backspin_in'];
 
 // ── one call per trick: render + play ────────────────────────────────────
 /** Scratch `src` at file second `cue` from context time `when` for `beats`
@@ -947,6 +1307,7 @@ function vocalChop(ctx, dest, src, hook, hookBpm, when, bpm, opts) {
 function acapella(ctx, dest, src, hook, hookBpm, when, bpm, bars, opts) {
     const o = opts || {};
     const r = renderAcapella(src, hook, hookBpm, when, bpm, bars, ctx.sampleRate, o);
+    if (!r) return null;                     // the hook is not in the part of the track held
     const hp = o.hp == null ? 160 : o.hp;
     return play(ctx, dest, r, { gain: 1, filter: hp ? { type: 'highpass', from: hp, to: hp, q: 0.7 } : null });
 }
@@ -978,7 +1339,7 @@ function fromPlan(ctx, dest, t, at, src, hookSrc, bpm, opts) {
         return vocalChop(ctx, dest, hs, hook, t.hook.bpm || bpm, when, bpm, { pattern: t.pattern, repeat: t.repeat, level: t.level });
     case 'acapella':
         if (!hook) return null;
-        return acapella(ctx, dest, hs, hook, t.hook.bpm || bpm, when, bpm, t.bars || 8, { level: t.level });
+        return acapella(ctx, dest, hs, hook, t.hook.bpm || bpm, when, bpm, t.bars || 8, { level: t.level, semitones: t.key_shift || 0 });   // HOOK(B6)
     default: return null;
     }
 }
@@ -1004,7 +1365,7 @@ function performPlanned(ctx, t, deck, at, extra) {
     const base = { bpm: t.bpm || deck.bpm, level: t.level, dest: e.dest, src: hook && e.hookSrc ? e.hookSrc : undefined };
     switch (t.name) {
     case 'scratch': {
-        const p = { ...base, beats: t.beats || 2, pattern: t.pattern };
+        const p = { ...base, beats: t.beats || 2, pattern: t.pattern, maxOpen: t.max_open, human: t.human, seed: t.seed, relDb: t.rel_db };
         if (hook) { p.cue = hook.start; p.sampleLen = Math.min(0.5, hook.end - hook.start); }
         else if (t.sample && t.sample.find) p.find = t.sample.find;
         else if (t.sample && t.sample.at != null) { p.cue = t.sample.at; p.sampleLen = t.sample.len; }
@@ -1022,7 +1383,7 @@ function performPlanned(ctx, t, deck, at, extra) {
     case 'word_cut':
         return perform(ctx, t.name, deck, when, { ...base, hook: hook || undefined, pattern: t.pattern, repeat: t.repeat });
     case 'acapella':
-        return hook ? perform(ctx, 'acapella', deck, when, { ...base, hook, bars: t.bars || 8 }) : null;
+        return hook ? perform(ctx, 'acapella', deck, when, { ...base, hook, bars: t.bars || 8, semitones: t.key_shift || 0 }) : null;   // HOOK(B6)
     default: {
         // the in-track tricks: their fields are perform's params
         const p = { ...t, ...base };
@@ -1034,8 +1395,9 @@ function performPlanned(ctx, t, deck, at, extra) {
 }
 
 root.DJTricks = {
-    BPB, GATE_RAMP, EDGE, EDGE_IN, FADER, MOTOR_RAMP, PATTERNS, PATTERN_NAMES, CHOPS, CHOP_NAMES,
-    readAt, scratchPattern, scratchAt, renderScratch, findScratchSample,
+    BPB, GATE_RAMP, EDGE, EDGE_IN, FADER, MOTOR_RAMP, PATTERNS, PATTERN_NAMES, CHOPS, CHOP_NAMES, MAX_RATE, SCRIBBLE_TURNS, HYDRO,
+    readAt, scratchPattern, scratchAt, scratchStats, humanize, backspinProgram, renderScratch, findScratchSample, musicRms,
+    JUGGLES, JUGGLE_NAMES, renderJuggle,
     loopRollPlan, rollFilterPoints, renderLoopRoll, renderChops, stretch, renderAcapella,
     play, duck, scratch, loopRoll, vocalChop, acapella, fromPlan,
     SLICES, SLICE_NAMES, renderSlicer, renderNoiseRiser, createInsert, perform, performPlanned, TRICK_NAMES,

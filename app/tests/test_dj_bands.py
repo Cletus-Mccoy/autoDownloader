@@ -51,3 +51,51 @@ def test_the_knob_table_has_a_value_per_beat():
     (fo, lo, ro), (fi, li, ri) = levels.knob_table("blend", 8)
     assert len(fo) == len(fi) == 32
     assert fo[0] == 1 and fi[0] < 0.05 and fi[-1] > 0.9 and fo[-1] < 0.05
+
+
+def test_the_analysis_rate_gives_the_same_bands_as_the_fill_rate():
+    t44 = np.arange(int(4 * 44100)) / 44100
+    rich = sum(np.sin(2 * np.pi * f * t44) for f in (60, 400, 3000, 9000)) * 0.2      # 9 kHz: above BAND_SR's Nyquist
+    t11 = np.arange(int(4 * SR)) / SR
+    low_rate = sum(np.sin(2 * np.pi * f * t11) for f in (60, 400, 3000)) * 0.2
+    beats = np.arange(0, 4, 0.5)
+    k44, l44 = bands.beat_bands(rich.astype(np.float32), 44100, beats)
+    k11, l11 = bands.beat_bands(low_rate.astype(np.float32), SR, beats)
+    assert max(abs(a - b) for a, b in zip(k44[1:-1], k11[1:-1])) < 0.5
+    assert max(abs(a - b) for a, b in zip(l44[1:-1], l11[1:-1])) < 0.5
+
+
+def test_regrid_brings_the_bands_for_its_new_beats():
+    from dj import analysis
+    data = {"version": 4, "beats": [], "downbeats": []}
+    out = analysis.regrid(data, np.zeros(44100 * 2, dtype=np.float32))
+    assert out["beat_k_db"] == [] and out["beat_low_db"] == []
+
+
+def test_the_fill_writes_the_bands_and_skips_done_rows(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from dj.tools import bands_fill
+    store = str(tmp_path / "dj.db")
+    con = sqlite3.connect(store)
+    con.execute("CREATE TABLE analysis (track_id INTEGER PRIMARY KEY, root TEXT, relpath TEXT, version INTEGER, data TEXT)")
+    beats = [0.0, 0.5, 1.0, 1.5]
+    con.execute("INSERT INTO analysis VALUES (1, '/x', 'a.mp3', 5, ?)", (json.dumps({"version": 5, "beats": beats}),))
+    con.execute("INSERT INTO analysis VALUES (2, '/x', 'b.mp3', 5, ?)",
+                (json.dumps({"version": 5, "beats": beats, "beat_k_db": [0] * 4, "beat_low_db": [0] * 4}),))
+    con.commit()
+    monkeypatch.setattr(bands, "load", lambda path, sample_rate=None: _tone(100, 2))
+    assert bands_fill.main(["--store", store, "--workers", "1", "--no-cooldown"]) == 0
+    one = json.loads(con.execute("SELECT data FROM analysis WHERE track_id=1").fetchone()[0])
+    two = json.loads(con.execute("SELECT data FROM analysis WHERE track_id=2").fetchone()[0])
+    assert one["version"] == 5 and len(one["beat_k_db"]) == 4 and one["beat_k_db"][1] > -20
+    assert two["beat_k_db"] == [0] * 4            # already done: left alone
+
+
+def test_the_fill_waits_out_the_cooldown():
+    from dj.tools import bands_fill
+    waited = []
+    at = lambda m: (lambda: type("T", (), {"tm_min": m, "tm_sec": 0})())
+    assert not bands_fill.cooldown(True, waited.append, at(49))
+    assert bands_fill.cooldown(True, waited.append, at(55)) and 300 <= waited[0] <= 310
+    assert not bands_fill.cooldown(False, waited.append, at(55))

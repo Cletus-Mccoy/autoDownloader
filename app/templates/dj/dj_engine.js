@@ -37,6 +37,10 @@ const TICK_MS = 25;
 const LOOKAHEAD = 1.5;         // seconds of knob changes scheduled ahead of the clock
 const HOOK_AHEAD = 15;         // seconds before a trick its vocal hook file is fetched and decoded
 const TRICK_AHEAD = 1.0;       // seconds before a planned trick sounds it is rendered and put on the clock
+// A deck's file is fetched once and decoded; the browser's HTTP cache would keep
+// another 25 MB per track for nothing (in memory in a private window).
+const NO_STORE = { cache: 'no-store' };
+const MAX_PARTS = 4;           // parts of its track a stretch deck keeps for tricks (each under ~30 s)
 const PREROLL = 4.0;           // seconds before the mix the incoming deck starts, muted, to lock
 const SKIP_LEAD_BARS = 8;      // a skip jumps to this many bars before the planned mix (past the preroll, a phrase)
 const SETTLE = 0.3;            // seconds after play/seek before a deck's position is trusted
@@ -461,7 +465,7 @@ class BufferPlayer {
         this.buffer = null; this.p0 = 0; this.ended = false;
         const token = ++this.loadToken, url = this._src, ctx = this.ctx;
         if (!url) return;
-        fetch(url).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
+        fetch(url, NO_STORE).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
             .then(data => new Promise((ok, bad) => { try { const p = ctx.decodeAudioData(data, ok, bad); if (p && p.catch) p.catch(bad); } catch (e) { bad(e); } }))
             .then(buf => { if (token !== this.loadToken) return; this.buffer = buf; this.emit('canplay'); },
                   () => { if (token === this.loadToken) this.emit('error'); });
@@ -577,6 +581,15 @@ class BufferPlayer {
 }
 BufferPlayer.stretcher = null;
 
+/** A mono copy at half the rate (pairs averaged), shaped like an AudioBuffer: the decks view's waveform. */
+function monoHalf(buf) {
+    const n = buf.length >> 1, x = new Float32Array(n), chs = [];
+    for (let c = 0; c < buf.numberOfChannels; c++) chs.push(buf.getChannelData(c));
+    const g = 0.5 / chs.length;
+    for (const ch of chs) for (let i = 0; i < n; i++) x[i] += g * (ch[2 * i] + ch[2 * i + 1]);
+    return { numberOfChannels: 1, sampleRate: buf.sampleRate / 2, length: n, duration: n / (buf.sampleRate / 2), getChannelData: () => x };
+}
+
 /** Where the track's beat is heard against its analysed grid (s, + = after the
  * grid), from the decoded audio: the beat-synchronous average of the
  * pre-emphasised (highs weighted, so the click the ear hears counts, not only
@@ -625,15 +638,21 @@ function kickOffset(buf, grid) {
  * the heard position at any context time is read from its timeline, exact.
  * Its events need a lead (`lead` s): play() and a seek while playing sound
  * from now + lead, a rate change takes effect then; the engine schedules
- * with that lead, so positions stay exact. The decoded file is handed to
- * the worklet and not kept here; release() frees it once the track is done. */
+ * with that lead, so positions stay exact. The decoded file is moved to the
+ * worklet (its only copy) and not kept here; release() frees it once the
+ * track is done. A planned trick gets the part it reads (want, source), read
+ * back from the worklet a second at a time well before it plays. */
 class StretchPlayer {
     constructor(ctx) {
         this.ctx = ctx;
         this.output = ctx.createGain();
         try { const keep = ctx.createConstantSource(); keep.offset.value = 0; keep.connect(this.output); keep.start(); this.keepAlive = keep; } catch (e) { /* old browser */ }
         this.mod = root.DJStretch.loadStretchModule(ctx);
-        this.sd = null; this._src = ''; this.loadToken = 0; this.dur = NaN; this.buffer = null;
+        this.sd = null; this._src = ''; this.loadToken = 0; this.dur = NaN; this.buffer = null;   // buffer: always null (no copy here)
+        this.sr = ctx.sampleRate;
+        this.parts = new Map();                       // role -> {from (file sample), channels}: the parts of the track kept for tricks
+        this.reading = new Map();                     // role -> the read under way
+        this.onDecoded = null;                        // called with the decoded AudioBuffer just before it moves to the worklet
         this.p0 = 0; this.t0 = 0; this._rate = 1;   // the clock: position p0 at context time t0, at _rate
         this.tStart = 0;                              // when the running start or seek sounds
         this.paused = true; this.ended = false;
@@ -653,10 +672,10 @@ class StretchPlayer {
 
     load() {
         this.pauseNow();
-        this.dur = NaN; this.p0 = 0; this.ended = false; this.buffer = null;
+        this.dur = NaN; this.p0 = 0; this.ended = false; this.parts.clear(); this.reading.clear();
         const token = ++this.loadToken, url = this._src, ctx = this.ctx;
         if (!url) return;
-        fetch(url).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
+        fetch(url, NO_STORE).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
             .then(data => new Promise((ok, bad) => { try { const p = ctx.decodeAudioData(data, ok, bad); if (p && p.catch) p.catch(bad); } catch (e) { bad(e); } }))
             .then(buf => this.mod.then(() => {
                 if (token !== this.loadToken) return null;
@@ -665,20 +684,97 @@ class StretchPlayer {
                     this.sd.connect(this.output);
                     this.sd.onended = e => { if (this.paused || e.time < this.tStart) return; this.p0 = this.dur; this.t0 = e.time; this.paused = true; this.ended = true; this.emit('ended'); };
                 }
-                this.buffer = buf;                   // the decoded track: tricks read it (scratches, chops) and the decks view draws it
-                const l = buf.getChannelData(0).slice(), r = buf.numberOfChannels > 1 ? buf.getChannelData(1).slice() : l.slice();
-                this.dur = buf.duration;
-                const done = this.sd.loadChannels([l, r]);
+                this.dur = buf.duration; this.sr = buf.sampleRate;
+                // the deck takes what it needs from the whole file first (kick offset, the decks view's copy)
+                if (this.onDecoded) { try { this.onDecoded(buf); } catch (e) { /* plays without it */ } }
+                const chans = [];
+                for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) chans.push(buf.getChannelData(c));
+                let done;
+                // moved, not copied, where the browser allows it: then the worklet holds the only copy
+                try { done = this.sd.loadChannels(chans); this.moved = true; }
+                catch (e) { done = this.sd.loadChannels(chans.map(a => a.slice())); this.moved = false; }
                 this.sd.setAnchors(this.anchors);     // after the load (the worklet takes messages in order)
                 return done;
             }))
             .then(done => { if (done != null && token === this.loadToken) this.emit('canplay'); },
                   () => { if (token === this.loadToken) this.emit('error'); });
     }
+    /** STEP0: key shift in semitones from context time `when` (the stretch deck's, when it has one; else false). */
+    setPitch(st, when) { this._pitch = st; return this.sd && this.sd.setPitch ? this.sd.setPitch(st, when) : false; }
     /** The beats the stretcher locks its frames to, for the next load (null: none). */
     setAnchors(beats) { this.anchors = beats && beats.length ? beats.slice() : null; }
     /** Let the worklet drop the track (a finished deck holds no audio). */
-    release() { this.buffer = null; if (this.sd && Number.isFinite(this.dur)) { this.pauseNow(); this.sd._post({ type: 'unload' }); this.dur = NaN; ++this.loadToken; } }
+    release() {
+        this.parts.clear(); this.reading.clear();
+        if (this.sd && Number.isFinite(this.dur)) { this.pauseNow(); this.sd._post({ type: 'unload' }); this.dur = NaN; ++this.loadToken; }
+    }
+
+    // ── parts of the track for tricks ──
+    /** True when a kept part holds file seconds [from, to] (clipped to the track). */
+    holds(from, to) {
+        const sr = this.sr, a = Math.max(0, Math.floor(from * sr)), b = Math.min(Math.ceil(to * sr), Number.isFinite(this.dur) ? Math.floor(this.dur * sr) : Infinity);
+        for (const p of this.parts.values()) if (p.from <= a && p.from + p.channels[0].length >= b) return true;
+        return false;
+    }
+    /** Make part `role` hold file seconds [from, to]: what another part already
+     * holds is copied here, the rest read from the worklet a second at a time
+     * (short copies on the audio thread). Promise of the part (null: no track). */
+    want(role, from, to) {
+        if (!this.sd || !Number.isFinite(this.dur)) return Promise.resolve(null);
+        const sr = this.sr, a = Math.max(0, Math.floor(from * sr)), b = Math.min(Math.floor(this.dur * sr), Math.ceil(to * sr));
+        if (b - a < sr / 4) return Promise.resolve(null);
+        for (const q of this.parts.values()) if (q.from <= a && q.from + q.channels[0].length >= b) return Promise.resolve(q);   // held already
+        const busy = this.reading.get(role);
+        if (busy && busy.a <= a && busy.b >= b) return busy.p;
+        const token = this.loadToken, nch = 2;
+        const channels = Array.from({ length: nch }, () => new Float32Array(b - a));
+        const todo = [];                                   // [start, end) file samples still to read
+        let k = a;
+        while (k < b) {
+            const p = [...this.parts.values()].find(q => q.from <= k && q.from + q.channels[0].length > k);
+            if (p) {
+                const e = Math.min(b, p.from + p.channels[0].length);
+                for (let c = 0; c < nch; c++) channels[c].set(p.channels[Math.min(c, p.channels.length - 1)].subarray(k - p.from, e - p.from), k - a);
+                k = e;
+            } else {
+                let e = k + 1;
+                while (e < b && ![...this.parts.values()].some(q => q.from <= e && q.from + q.channels[0].length > e)) e = Math.min(b, e + sr);
+                todo.push([k, Math.min(e, b)]); k = Math.min(e, b);
+            }
+        }
+        const step = sr;                                   // a second per message
+        const run = async () => {
+            for (const [s0, s1] of todo) {
+                for (let s = s0; s < s1; s += step) {
+                    const n = Math.min(step, s1 - s);
+                    const got = await this.sd.readFrames(s, n);
+                    if (token !== this.loadToken) return null;
+                    if (!got || !got.length) return null;
+                    for (let c = 0; c < nch; c++) channels[c].set(got[Math.min(c, got.length - 1)].subarray(0, n), s - a);
+                }
+            }
+            const part = { from: a, channels };
+            this.parts.delete(role); this.parts.set(role, part);
+            // a few parts at most: the oldest go (a trick that comes later reads its part again)
+            for (const key of this.parts.keys()) { if (this.parts.size <= MAX_PARTS) break; if (key !== role) this.parts.delete(key); }
+            return part;
+        };
+        const job = { a, b, p: null };
+        job.p = run().catch(() => null).finally(() => { if (this.reading.get(role) === job) this.reading.delete(role); });
+        this.reading.set(role, job);
+        return job.p;
+    }
+    /** A trick's source for file seconds [from, to]: the kept part that holds
+     * most of it ({channels, sampleRate, from}: see DJTricks), or null. */
+    source(from, to) {
+        const sr = this.sr, a = Math.floor(from * sr), b = Math.ceil(to * sr);
+        let best = null, bestN = 0;
+        for (const p of this.parts.values()) {
+            const n = Math.min(b, p.from + p.channels[0].length) - Math.max(a, p.from);
+            if (n > bestN) { bestN = n; best = p; }
+        }
+        return best ? { channels: best.channels, sampleRate: sr, from: best.from } : null;
+    }
 
     /** Jump while playing: from context time `when` on, file second `pos` is heard (a 46 ms crossfade centred on it). */
     seekAt(when, pos) {
@@ -786,7 +882,9 @@ class Deck {
         if (this.insert) { src.connect(this.srcGain).connect(this.insert.input); this.insert.output.connect(this.trim); }
         else src.connect(this.srcGain).connect(this.trim);
         this.eqComp = ctx.createDelay(0.01); this.eqCompTo = 0;   // see EQ_LOW_LEAD
-        this.trim.connect(this.low).connect(this.mid).connect(this.high).connect(this.hp).connect(this.lp).connect(this.eqComp).connect(this.fader).connect(master);
+        // STEP0: FX insert points, plain gains (no timing change): fxPre before the fader (colour FX), fxPost after it (beat FX, tails ring on)
+        this.fxPre = ctx.createGain(); this.fxPost = ctx.createGain();
+        this.trim.connect(this.low).connect(this.mid).connect(this.high).connect(this.hp).connect(this.lp).connect(this.eqComp).connect(this.fxPre).connect(this.fader).connect(this.fxPost).connect(master);
         this.lp.connect(this.echoSend).connect(this.delay).connect(this.feedback).connect(this.delay);
         this.delay.connect(this.echoReturn).connect(master);
         // A brake or spinback: the FX worklet (attached by startFx) -> a lowpass -> a gain, into the deck's chain
@@ -802,8 +900,9 @@ class Deck {
         el.addEventListener('seeked', () => { this.rateSince = ctx.currentTime; this.settleUntil = ctx.currentTime + (el.settle != null ? el.settle : SETTLE); this.tracker.reset(ctx.currentTime, el.currentTime, this.rate); this.hist = []; });
     }
 
-    /** The decoded track for the decks view (StretchPlayer: a mono copy; BufferPlayer: its buffer; media: none). */
-    get buffer() { return this.el.buffer || null; }
+    /** The decoded track for the decks view (StretchPlayer: a mono copy at half
+     * rate, made only while the view is open (viewAudio); BufferPlayer: its buffer; media: none). */
+    get buffer() { return this.el.buffer || this.viewBuf || null; }
     /** The file second heard at context time `t` (exact on the stretch and buffer decks). */
     sourceTimeAt(t) { return this.el.sourceTimeAt && this.started && !this.el.paused ? this.el.sourceTimeAt(t) : this.pos(t); }
 
@@ -819,6 +918,7 @@ class Deck {
         this.lag = 0; this.lagN = 0; this.lagNext = 0;   // s its beats sound after its clock says (knob changes follow)
         this.stopHead();
         this.headLoad = null; this.headBuffer = null;   // the decoded first seconds (see prepareHead)
+        this.viewBuf = null;
     }
 
     // ── the head: a sample-exact start at the file start ──────────────────
@@ -835,9 +935,9 @@ class Deck {
             for (let c = 0; c < b.numberOfChannels; c++) out.copyToChannel(b.getChannelData(c).subarray(0, n), c);
             return out;
         };
-        this.headLoad = fetch(url, { headers: { Range: `bytes=0-${HEAD_BYTES - 1}` } })
+        this.headLoad = fetch(url, { cache: 'no-store', headers: { Range: `bytes=0-${HEAD_BYTES - 1}` } })
             .then(r => r.arrayBuffer()).then(decode)
-            .catch(() => fetch(url).then(r => r.arrayBuffer()).then(decode))
+            .catch(() => fetch(url, NO_STORE).then(r => r.arrayBuffer()).then(decode))
             .then(trim, () => null);
         this.headLoad.catch(() => {});
         return this.headLoad;
@@ -933,7 +1033,16 @@ class Deck {
         });
         this.ready.catch(() => {});
         this.kickOffset = 0;
-        this.ready.then(() => { if (this.entry === entry) this.kickOffset = kickOffset(this.buffer, grid); }, () => {});
+        if ('onDecoded' in this.el) {
+            // a stretch deck keeps no copy of the file: what needs all of it happens now
+            this.el.onDecoded = buf => {
+                if (this.entry !== entry) return;
+                this.kickOffset = kickOffset(buf, grid);
+                if (this.viewAudio) this.viewBuf = monoHalf(buf);
+            };
+        } else {
+            this.ready.then(() => { if (this.entry === entry) this.kickOffset = kickOffset(this.el.buffer, grid); }, () => {});
+        }
         // a stretch deck locks its frames to an attack grid's beats: every kick on time at any tempo
         if (this.el.setAnchors) this.el.setAnchors(grid && grid.onAttack ? grid.beats : null);
         this.el.src = this.streamUrl ? this.streamUrl(entry) : `/api/stream/${entry.track_id}`;
@@ -1032,15 +1141,18 @@ class DJEngine {
                 try { console.warn('DJ engine: ' + this.warning); } catch (e) { /* no console */ }
                 if (this.hooks.onWarning) { try { this.hooks.onWarning(this.warning); } catch (e) { /* view */ } }
             }
-            this.decks = [new Deck(ctx, this.volume, 'A', keyLock), new Deck(ctx, this.volume, 'B', keyLock)];
+            this.masterIn = ctx.createGain(); this.masterIn.connect(this.volume);   // STEP0: the master FX point (a plain gain)
+            this.decks = [new Deck(ctx, this.masterIn, 'A', keyLock), new Deck(ctx, this.masterIn, 'B', keyLock)];
             if (this.hooks.streamUrl) for (const d of this.decks) d.streamUrl = this.hooks.streamUrl;   // tests feed made-up audio
             for (const d of this.decks) {
+                d.viewAudio = !!this.viewAudio;
                 d.el.addEventListener('error', () => this.onDeckError(d, d.entry));
                 d.el.addEventListener('ended', () => this.onDeckEnded(d));
             }
             this.cur = this.decks[0]; this.nxt = this.decks[1];
             this.startRecorders();
             this.startFx();
+            this.plug('unlock');   // STEP0
         }
         if (this.ctx.state !== 'running') this.ctx.resume();
     }
@@ -1091,6 +1203,14 @@ class DJEngine {
         }).catch(() => URL.revokeObjectURL(url));
     }
 
+    /** The decks view is open (on) or closed: a stretch deck then keeps a
+     * mono copy of the next tracks it loads for the waveform (not otherwise:
+     * the worklet holds the only full copy). */
+    setViewAudio(on) {
+        this.viewAudio = !!on;
+        if (this.decks) for (const d of this.decks) { d.viewAudio = this.viewAudio; if (!on) d.viewBuf = null; }
+    }
+
     setKeyLock(on) {
         this.hooks.keyLock = on;
         if (this.decks) for (const d of this.decks) d.setKeyLock(this.keyLockFor(d.rate));
@@ -1118,6 +1238,7 @@ class DJEngine {
         this.queue = (plan.tracks || []).slice(); this.idx = 0; this.played = [];
         if (!this.queue.length) throw new Error('The plan has no tracks.');
         this.mode = 'playing';
+        this.plug('start', plan);   // STEP0
         await this.playNow(this.queue[0], null);
         this.ticker = makeTicker(() => this.tick());
     }
@@ -1128,6 +1249,7 @@ class DJEngine {
         if (this.tw) this.dropLoop(this.tw);
         this.dropAllFx();
         this.stopTricks();
+        if (this.ctx) this.plug('stop');   // STEP0
         if (this.decks) for (const d of this.decks) {
             // an <audio> still plays a tenth of a second of buffered sound after pause(): the fader takes it down at once
             const t = this.ctx.currentTime;
@@ -1144,6 +1266,7 @@ class DJEngine {
     pause() {
         if (this.mode !== 'playing' || this.paused) return false;
         this.paused = true;
+        this.plug('pause');   // STEP0
         for (const d of this.decks) if (d.started) d.el.pause();
         this.ctx.suspend();
         this.state(true);
@@ -1153,6 +1276,7 @@ class DJEngine {
     resume() {
         if (this.mode !== 'playing' || !this.paused) return false;
         this.paused = false;
+        this.plug('resume');   // STEP0
         this.ctx.resume().then(() => {
             if (this.mode !== 'playing' || this.paused) return;
             for (const d of this.decks) if (d.started) { const entry = d.entry; d.el.play().catch(() => this.onDeckError(d, entry)); }
@@ -1176,7 +1300,7 @@ class DJEngine {
     async playNow(entry, grid) {
         const d = this.cur, t = this.ctx.currentTime;
         grid = grid || await this.gridFor(entry);
-        if (d.entry !== entry) d.load(entry, grid);
+        if (d.entry !== entry) { d.load(entry, grid); this.plug('load', d, entry, grid); }   // STEP0
         d.setKnobs(C.DEFAULTS, t);
         try { await d.ready; } catch (e) { return this.dropCurrent(entry); }
         d.el.currentTime = C.snapToDownbeat(grid.downbeats, entry.play_from || 0);
@@ -1209,6 +1333,7 @@ class DJEngine {
         if (token !== this.preloadToken || this.queue[this.idx + 1] !== entry) return;   // a re-plan came in meanwhile
         this.nxt.stop();
         this.nxt.load(entry, grid);
+        this.plug('load', this.nxt, entry, grid);   // STEP0
         this.nxt.setKnobs({ fader: 0 }, this.ctx.currentTime);
         this.nxt.ready.then(() => { if (token === this.preloadToken) this.nxtReady = true; }, () => {});
         this.planWindow();
@@ -1265,6 +1390,7 @@ class DJEngine {
         if (tw.curves.fx && tw.curves.fx.kind === 'scratch_in') this.prepareScratch(nxt);
         if (tw.curves.fx && tw.curves.fx.kind === 'reverb_wash') tw.convolver = this.makeConvolver(tw.curves.fx.decay);
         if (nxt.started) { nxt.seeks = 0; }   // already running muted: the lock re-aims it
+        this.plug('window', tw);   // STEP0
         this.state(true);
     }
 
@@ -1282,6 +1408,7 @@ class DJEngine {
         cur.measureLag(t, this.ctx.sampleRate);
         if (cur.head) this.headSolo(t);
         this.trickTick(t, cur, posA);
+        if (DJEngine.plugins.length) this.plug('tick', t, posA);   // STEP0
 
         // Tempo of the outgoing deck, changed once per beat: drift back to its
         // own tempo after the last mix, then glide into the next mix's tempo.
@@ -1362,6 +1489,7 @@ class DJEngine {
         nxt.started = true; nxt.seeks = 0; nxt.lastBeat = null; nxt.lastLock = null;
         const entry = nxt.entry;
         nxt.el.play().catch(() => this.onDeckError(nxt, entry));
+        this.plug('incoming', t, nxt, tw);   // STEP0: still muted
     }
 
     /** Where the head must be at context time `t`: the incoming position the
@@ -1861,6 +1989,7 @@ class DJEngine {
         inn.drift = { from: mixRate, bar: C.beatPhase(inn.grid.downbeats, posB), bars: C.driftBarsFor(mixRate) };
         if (inn.head && inn.head.state === 'on') this.startSolo(t, inn, mixRate);   // a short mix ended before the head handed over
         inn.lastBeat = null;
+        this.plug('handover', t, out, inn, tw);   // STEP0: before the swap
         this.cur = inn; this.nxt = out;
         out.clear();
         this.idx++;
@@ -1887,6 +2016,9 @@ class DJEngine {
         const n = Math.round((lp.regionEnd - lp.regionStart) / rate * sr);
         const margin = Math.round(LOOP_ALIGN * sr) + 512;
         const f0 = Math.round(at(lp.regionStart) * sr);
+        // a beat jump inside the bars (or their margin): the recording there is of the old spot
+        const jmp = this.lastJump;
+        if (jmp && jmp.deck === cur && jmp.at * sr > f0 - margin) { lp.why = 'jumped into the loop bars'; return; }
         // the recorder hands its frames over in blocks (~50 ms): bars already
         // played but not delivered yet are waited for while there is time
         if (n >= sr && cur.ring.has(f0 - margin, Math.min(cur.ring.end, f0 + n + margin)) && cur.ring.end < f0 + n + margin
@@ -2079,7 +2211,11 @@ class DJEngine {
         const node = ctx.createBufferSource(), gain = ctx.createGain();
         node.buffer = buf; gain.gain.value = fx.level = spec.level * d.trim.gain.value;
         node.connect(gain).connect(this.volume);
-        node.start(fx.t0);
+        // the render can take long on a busy machine: when its start has passed, skip what
+        // is late so the rest of the strokes (and the drop) still land on their beats
+        const late = Math.max(0, ctx.currentTime + 0.005 - fx.t0);
+        node.start(fx.t0 + late, late);
+        fx.lateStart = late;
         Object.assign(fx, { nodes: [node, gain], sources: [node], wet: gain, end: fx.tDrop + 0.1 });
     }
 
@@ -2104,20 +2240,34 @@ class DJEngine {
         const entry = d.entry, ctx = this.ctx;
         if (!entry || (d.scratchSrc && d.scratchSrc.entry === entry) || d.scratchLoading === entry || typeof fetch !== 'function') return;
         d.scratchLoading = entry;
+        const center = () => (this.tw && this.nxt === d ? this.tw.endIn : (entry.play_from || 0));
+        const done = () => { if (d.scratchLoading === entry) d.scratchLoading = null; };
+        if (d.el.want) {
+            // a stretch deck: read the part from its worklet (no second download and decode)
+            Promise.resolve(d.ready).then(() => {
+                if (d.entry !== entry) return null;
+                const c = center();
+                return d.el.want('scratch', c - 6, c + 24);
+            }).then(part => {
+                if (!part || d.entry !== entry) return;
+                const sr = this.ctx.sampleRate;
+                d.scratchSrc = { entry, offset: part.from / sr, L: part.channels[0], R: part.channels[1] || part.channels[0] };
+            }).catch(() => {}).finally(done);
+            return;
+        }
         const url = d.streamUrl ? d.streamUrl(entry) : `/api/stream/${entry.track_id}`;
-        fetch(url).then(r => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('fetch ' + r.status))))
-            .then(b => ctx.decodeAudioData(b))
+        (d.el.buffer ? Promise.resolve(d.el.buffer)          // a buffer deck holds the decoded file already
+            : fetch(url, NO_STORE).then(r => (r.ok ? r.arrayBuffer() : Promise.reject(new Error('fetch ' + r.status)))).then(b => ctx.decodeAudioData(b)))
             .then(buf => {
                 if (d.entry !== entry) return;
-                const sr = buf.sampleRate, tw = this.tw;
-                const center = tw && this.nxt === d ? tw.endIn : (entry.play_from || 0);
-                const from = Math.max(0, Math.floor((center - 6) * sr)), to = Math.min(buf.length, Math.ceil((center + 24) * sr));
+                const sr = buf.sampleRate, c = center();
+                const from = Math.max(0, Math.floor((c - 6) * sr)), to = Math.min(buf.length, Math.ceil((c + 24) * sr));
                 if (to - from < sr) return;
                 const L = buf.getChannelData(0).slice(from, to), R = (buf.numberOfChannels > 1 ? buf.getChannelData(1) : buf.getChannelData(0)).slice(from, to);
                 d.scratchSrc = { entry, offset: from / sr, L, R };
             })
             .catch(() => {})
-            .finally(() => { if (d.scratchLoading === entry) d.scratchLoading = null; });
+            .finally(done);
     }
 
     /** A window is dropped (re-plan, skip, error) or done. Done: its effect
@@ -2165,10 +2315,15 @@ class DJEngine {
     /** The deck as DJTricks sees it: its insert (between the deck's sound and
      * its trim, so a trick goes through the deck's EQ and fader), the decoded
      * track, the exact file second at any context time and back, its tempo now. */
-    trickDeck(d) {
+    trickDeck(d, span) {
         const el = d.el, ctx = this.ctx;
+        let src = el.buffer || null;
+        if (!src && el.source) {                              // a stretch deck: the part read for the trick (wantTrickAudio)
+            const p = d.pos(ctx.currentTime);
+            src = span ? el.source(span[0], span[1]) : el.source(p - 2, p + 24);
+        }
         return {
-            insert: d.insert, src: el.buffer || null, name: d.name, grid: d.grid, entry: d.entry,
+            insert: d.insert, src, name: d.name, grid: d.grid, entry: d.entry,
             bpm: (d.grid && d.grid.bpm || 120) * d.rate,
             sourceTimeAt: t => (el.sourceTimeAt ? el.sourceTimeAt(t) : d.pos(t)),
             contextTimeAt: f => (el.sd && el.sd.contextTimeAt ? el.sd.contextTimeAt(f) : ctx.currentTime + (f - d.pos(ctx.currentTime)) / d.rate),
@@ -2179,7 +2334,8 @@ class DJEngine {
         const T = root.DJTricks;
         if (!T || typeof T.performPlanned !== 'function' || !d.insert || !d.started) return null;
         let h = null;
-        try { h = T.performPlanned(this.ctx, t, this.trickDeck(d), beatWall, extra || {}); } catch (e) { h = null; }
+        const span = this.trickSpan(t, d, beatWall, extra && extra.hookSrc);
+        try { h = T.performPlanned(this.ctx, t, this.trickDeck(d, span), beatWall, extra || {}); } catch (e) { h = null; }
         if (!h) return null;                                  // cannot play here: skip it
         this.trickHandles.push(h);
         // a rewind ends in silence: the deck goes on from t.restart at restartAt
@@ -2187,7 +2343,31 @@ class DJEngine {
         this.emit('trick', { track_id: d.entry && d.entry.track_id, value: t.name, position: d.pos(h.start != null ? h.start : this.ctx.currentTime) });
         return h;
     }
-    /** Any trick by name now (DJTricks.perform), e.g. from the view. */
+    /** File seconds [from, to] of the deck's track a planned trick reads: its
+     * hook (when not in a file of its own), its sample, its loop source, or
+     * the track where the trick plays. A stretch deck keeps that part ahead
+     * (wantTrickAudio); other decks hold the whole file. */
+    trickSpan(k, d, beatWall, hookSrc) {
+        if (k.hook && !hookSrc && Number.isFinite(k.hook.start)) return [k.hook.start - 0.5, (Number.isFinite(k.hook.end) ? k.hook.end : k.hook.start + 8) + 1];
+        const sm = k.sample;
+        if (sm && Array.isArray(sm.find)) return [sm.find[0] - 0.5, sm.find[1] + 1];
+        if (sm && Number.isFinite(sm.at)) return [sm.at - 0.5, sm.at + (sm.len || 0.5) + 1];
+        if (Number.isFinite(k.src_at)) return [k.src_at - 1, k.src_at + 24];
+        const t = this.ctx.currentTime;
+        const pos = Number.isFinite(k.at_beat) && beatWall ? d.pos(t) + (beatWall(k.at_beat) - t) * d.rate
+                  : Number.isFinite(k.at) ? k.at : d.pos(t);
+        return [pos - 2, pos + 24];
+    }
+    /** Ahead of a planned trick (HOOK_AHEAD): a stretch deck reads the part it needs. */
+    wantTrickAudio(k, d, beatWall, hookSrc) {
+        const el = d.el;
+        if (!el || !el.want || !d.entry) return;
+        const span = this.trickSpan(k, d, beatWall, hookSrc);
+        if (!el.holds(span[0], span[1])) el.want('trick@' + Math.round(span[0]), span[0] - 1, span[1] + 1);
+    }
+
+    /** Any trick by name now (DJTricks.perform), e.g. from the view. A stretch
+     * deck plays it only where it holds a part of its track (a planned trick's). */
     perform(name, when, params = {}, d = this.cur) {
         const T = root.DJTricks;
         if (!T || typeof T.perform !== 'function' || !d.insert || !d.started) return null;
@@ -2235,6 +2415,7 @@ class DJEngine {
                 if (k.at < posA) { done.add(i); continue; }                       // passed (a seek or a jump)
                 if ((k.at - posA) / cur.rate > HOOK_AHEAD) continue;
                 const src = this.hookSrc(k);                                        // fetched ahead, ready by then
+                this.wantTrickAudio(k, cur, null, src);
                 if ((k.at - posA) / cur.rate > TRICK_AHEAD) continue;
                 done.add(i);
                 if (this.inTransition || (tw && k.at > tw.startOut - 1)) continue;   // the mix owns the deck
@@ -2252,6 +2433,7 @@ class DJEngine {
                 const when = beatWall(k.at_beat);
                 if (when - t > HOOK_AHEAD) continue;
                 const src = this.hookSrc(k);
+                this.wantTrickAudio(k, k.deck === 'in' ? this.nxt : cur, beatWall, src);
                 if (when - t > TRICK_AHEAD) continue;
                 done.add(i);
                 if (when < t + 0.1) continue;                                      // too late to render it
@@ -2276,20 +2458,50 @@ class DJEngine {
         const from = db[k], to = db[k + bars];
         const tw = this.tw;
         if (tw && !C.isSegueLike(tw.technique) && to > tw.startOut - PREROLL * d.rate - 4 * 60 / (d.grid.bpm || 120)) return null;   // the mix comes first
-        const when = t + (from - now) / d.rate;
-        const at = d.el.seekAt(when, to);
+        return this.jumpAt(d, from, to, bars, t + (from - now) / d.rate);
+    }
+
+    // ── STEP0: plugins and helpers for the perform push (dj-perform-contract.md, sections 5 and 7) ──
+    /** Call every registered plugin's `name` hook (DJEngine.use). A plugin
+     * error is counted, never thrown: it must not stop the tick. */
+    plug(name, ...args) {
+        const list = DJEngine.plugins;
+        for (let i = 0; i < list.length; i++) {
+            const f = list[i][name];
+            if (typeof f !== 'function') continue;
+            try { f.call(list[i], this, ...args); } catch (e) {
+                this.pluginErrors = (this.pluginErrors || 0) + 1;
+                this.lastPluginError = `${list[i].name || '?'}.${name}: ${e && e.message}`;
+            }
+        }
+    }
+    /** Context time at which deck `d` plays file second `pos`: exact on a
+     * playing stretch deck (its timeline), else from its clock and heard lag. */
+    deckTimeAt(d, pos) {
+        const el = d.el, t = this.ctx.currentTime;
+        if (el.sd && el.sd.contextTimeAt && d.started && !el.paused) { const v = el.sd.contextTimeAt(pos, t); if (Number.isFinite(v)) return v; }
+        return t + (pos - d.pos(t)) / d.rate + d.heardLag();
+    }
+    /** Jump deck `d` from file second `from` (heard at context time `when`,
+     * default deckTimeAt) to `to`, sample-exact. Callers check where a jump is
+     * allowed (beatJump: never into the next mix). Returns the jump or null. */
+    jumpAt(d, from, to, bars, when) {
+        if (!d.started || !d.el.seekAt) return null;
+        const at = d.el.seekAt(when != null ? when : this.deckTimeAt(d, from), to);
         if (at === false) return null;
         d.hist = []; d.lastBeat = null;
-        const jump = { bars, from, to, at };
+        const jump = { bars, from, to, at, deck: d };
         this.lastJump = jump;
         this.emit('beat_jump', { track_id: d.entry && d.entry.track_id, position: from, value: to, bars });
         return jump;
     }
+    // ── end STEP0 ──
 
     skip() {
         if (this.mode !== 'playing' || this.inTransition || !this.nxt.entry) return false;
         const posA = this.cur.pos(this.ctx.currentTime);
         this.stopTricks();
+        this.plug('skip');   // STEP0
         this.emit('skip', { track_id: this.cur.entry.track_id, position: posA });
         // Skip to the planned mix: the track jumps on its next bar line to SKIP_LEAD_BARS
         // before the planned transition, which then plays as planned (placed and checked
@@ -2311,13 +2523,17 @@ class DJEngine {
         const k = db.findIndex(x => x >= soon);
         const kMix = db.findIndex(x => x >= tw.startOut - 0.05);
         if (k < 0 || kMix < 0) return null;
-        return Math.max(0, kMix - SKIP_LEAD_BARS - k);
+        // a loop mix records its bars before the mix (an 8-bar loop: 9 bars): land a bar
+        // before them, so the loop is cut from what plays after the jump
+        const lp = tw.loop, lead = lp ? Math.max(SKIP_LEAD_BARS, Math.ceil(C.beatPhase(db, tw.startOut) - C.beatPhase(db, lp.regionStart) - 1e-6) + 1) : SKIP_LEAD_BARS;
+        return Math.max(0, kMix - lead - k);
     }
 
     /** A new plan from a nudge. Its first track is the one playing now: keep it
      * playing, take the new queue after it (after the running mix, if any). */
     applyPlan(plan) {
         this.plan = plan; this.planId = plan.plan_id || this.planId;
+        this.plug('plan', plan);   // STEP0
         const q = (plan.tracks || []).slice();
         if (this.inTransition) this.pendingQueue = q; else this.applyQueue(q);
     }
@@ -2536,18 +2752,26 @@ class DJEngine {
         this.lastStateAt = now;
         const t = this.ctx.currentTime, cur = this.cur, tw = this.tw;
         const posA = cur && cur.entry ? cur.pos(t) : 0;
-        this.hooks.onState({
+        const s = {
             mode: this.mode, paused: this.paused, warning: this.warning || null, planId: this.planId, plan: this.plan, queue: this.queue, idx: this.idx,
             current: cur && cur.entry, grid: cur && cur.grid, position: posA, rate: cur ? cur.rate : 1,
             inTransition: this.inTransition, window: tw ? { technique: tw.technique, bars: tw.bars, tempo: tw.tempo,
                 loop: tw.loop ? { bars: tw.loop.bars, on: tw.loop.state === 'on' } : null,
                 startOut: tw.startOut, toMix: (tw.startOut - posA) / (cur.rate || 1) } : null,
             phaseError: this.inTransition ? this.lastPhaseError : null, lastTransition: this.lastTransition,
-        });
+        };
+        this.plug('state', s);   // STEP0: plugins add their fields
+        this.hooks.onState(s);
     }
 }
 
 DJEngine.kickOffset = kickOffset;       // for tests
+// STEP0: plugins (DJEngine.use) and the classes the perform modules build on
+DJEngine.plugins = [];
+DJEngine.use = p => { if (p && DJEngine.plugins.indexOf(p) < 0) DJEngine.plugins.push(p); return p; };
+DJEngine.Deck = Deck;
+DJEngine.StretchPlayer = StretchPlayer;
+DJEngine.BufferPlayer = BufferPlayer;
 root.DJEngine = DJEngine;
 DJEngine.loopShift = loopShift;     // for the loops test page
 DJEngine.onsetSnap = onsetSnap;     // for the FX test page

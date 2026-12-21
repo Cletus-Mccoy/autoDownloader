@@ -25,10 +25,13 @@ window.demo = [];
 
 /** The tricks of the demo: [name, perform name, params, starts on the downbeat (true) or lands on it]. */
 function catalogue(beat) {
-    const pats = ['baby', 'forward', 'chirp', 'transformer', 'tear', 'stab', 'flare', 'crab', 'release'];
+    const human = { maxOpen: 0.5, human: true, seed: 7 };          // as the plan plays them (scratch.py)
     return [
-        ...pats.map(p => [`scratch_${p}`, 'scratch', { beats: 4, pattern: p }, false]),
+        ...T.PATTERN_NAMES.map(p => [`scratch_${p}`, 'scratch', { beats: 4, pattern: p, ...human }, false]),
         ['scratch_routine', 'scratch', { beats: 8, pattern: [['forward', 3], ['baby', 2], ['chirp', 1], ['transformer', 2]] }, false],
+        ['scratch_routine_pro', 'scratch', { beats: 8, pattern: [['forward', 1], ['chirp', 1], ['transformer', 2], ['orbit', 1], ['twiddle', 2], ['release', 1]], ...human }, false],
+        ...T.JUGGLE_NAMES.map(j => [`juggle_${j}`, 'juggle', { pattern: j, bars: 2 }, true]),
+        ['backspin_in', 'backspin_in', { beats: 1 }, false],
         ['loop_roll_1bar', 'loop_roll', { bars: 1 }, false],
         ['loop_roll_4bars', 'loop_roll', { bars: 4 }, false],
         ['pitch_roll', 'pitch_roll', { bars: 2 }, false],

@@ -51,19 +51,25 @@ def beat_bands(audio, sample_rate, beats, duration=None):
     from short spectra weighted by the bands' power responses (Parseval)."""
     x = np.asarray(audio, dtype=np.float32)
     beats = np.asarray(beats, dtype=float)
-    if len(x) < FRAME or len(beats) == 0:
+    # any rate (the analysis loads 44.1 kHz): frames of the same length in time, and
+    # only what BAND_SR keeps (under its Nyquist), so every rate gives the same values
+    scale = max(1, int(round(sample_rate / BAND_SR)))
+    frame, hop = FRAME * scale, HOP * scale
+    if len(x) < frame or len(beats) == 0:
         return [], []
-    frames = np.lib.stride_tricks.sliding_window_view(x, FRAME)[::HOP]
-    window = np.hanning(FRAME).astype(np.float32)
-    norm = 2.0 / (FRAME * float(np.sum(window ** 2)))
-    freqs = np.fft.rfftfreq(FRAME, 1.0 / sample_rate)
-    wk, wl = k_weight(freqs) * norm, low_weight(freqs) * norm
+    frames = np.lib.stride_tricks.sliding_window_view(x, frame)[::hop]
+    window = np.hanning(frame).astype(np.float32)
+    norm = 2.0 / (frame * float(np.sum(window ** 2)))
+    freqs = np.fft.rfftfreq(frame, 1.0 / sample_rate)
+    keep = freqs <= BAND_SR / 2
+    wk, wl = k_weight(freqs) * norm * keep, low_weight(freqs) * norm * keep
     pk, pl = np.empty(len(frames)), np.empty(len(frames))
-    for i in range(0, len(frames), 2048):
-        spec = np.abs(np.fft.rfft(frames[i:i + 2048] * window, axis=1)) ** 2
+    chunk = max(1, 2048 // scale)
+    for i in range(0, len(frames), chunk):
+        spec = np.abs(np.fft.rfft(frames[i:i + chunk] * window, axis=1)) ** 2
         pk[i:i + len(spec)] = spec @ wk
         pl[i:i + len(spec)] = spec @ wl
-    times = (np.arange(len(frames)) * HOP + FRAME / 2) / sample_rate
+    times = (np.arange(len(frames)) * hop + frame / 2) / sample_rate
     step = float(np.median(np.diff(beats))) if len(beats) > 1 else 0.5
     ends = np.append(beats[1:], beats[-1] + step)
     ck, cl = np.concatenate([[0.0], np.cumsum(pk)]), np.concatenate([[0.0], np.cumsum(pl)])

@@ -13,7 +13,8 @@ deckSource.connect(ins.input);            // the stretch deck (or any deck sourc
 ins.output.connect(trim);                 // the rest of the strip: trim -> EQ -> hp -> lp -> fader
 const deck = {
   insert: ins,
-  src: audioBuffer,                       // the decoded track (the stretch deck has it)
+  src: audioBuffer,                       // the decoded track, or a part of it: {channels, sampleRate, from}
+                                          // (from = file sample of channels[c][0]; outside the part it reads silence)
   sourceTimeAt: t => stretch.sourceTimeAt(t),      // file second heard at context time t
   contextTimeAt: f => stretch.contextTimeAt(f),    // context time of file second f
   bpm: currentTempo,                      // the deck's tempo now (update it on tempo changes)
@@ -67,8 +68,10 @@ riser -> `noise_riser`, scratch -> `scratch_fill`.
 
 | name | what | main params (defaults) |
 |---|---|---|
-| scratch | a sample scratched over the mix (no duck) | beats 2, pattern 'baby' or routine `[[name, beats], ...]`, cue or find `[from, to]`, sampleLen, level |
-| scratch_fill | the deck's own next word scratched in its place (slip) | beats 4, pattern transformer+flare |
+| scratch | a sample scratched over the mix (no duck) | beats 2, pattern 'baby' or routine `[[name, beats], ...]`, cue or find `[from, to]`, sampleLen, level; maxOpen, human, seed, relDb (below) |
+| scratch_fill | the deck's own next word scratched in its place (slip) | beats 4, pattern transformer+flare; maxOpen, human, seed, relDb |
+| juggle | two copies of the break juggled on the grid (slip) | pattern double/stutter/build/spin or slots, bars 2 |
+| backspin_in | the deck spun back by hand into silence on the drop | beats 1, peak 4.5, holdBeats 1 |
 | loop_roll | 1 -> 1/2 -> 1/4 -> 1/8 beat repeats, HP 20 Hz -> 2 kHz, +1.5 dB, released on `drop` (slip) | bars 1, drop, sizes, stageBeats, gapBeats, hpTo, liftDb |
 | pitch_roll | loop roll rising up to +12 st | pitchUp 12 |
 | vocal_chop | hook chops on the grid over the mix | hook {start, end, bpm}, pattern stutter/stutter_word/wordloop/cutup/chop332/call/pulse/roll16, repeat |
@@ -89,6 +92,55 @@ riser -> `noise_riser`, scratch -> `scratch_fill`.
 
 Slip tricks duck `insert.gate` from `when` to their end; the deck runs on
 underneath and is fully back on the trick's last sample.
+
+## Turntablism (dj_scratch_test.html, scratch.py)
+
+Patterns (`DJTricks.PATTERNS`, mirrored in `scratch.PATTERN_NAMES` and
+`tricks.SCRATCH_PATTERNS`): baby, forward, backward, release, chirp,
+transformer, transform (32nd taps), tear, stab, drag, flare1, flare / flare2
+(2-click), flare3, orbit (2-click on both strokes), crab, twiddle, scribble
+(~20 tremolo turns a second around the middle of the word), hydroplane (the
+speed dips 30 times a second, 25% deep), twinpeaks (Hansen & Bresin's combo).
+A pattern may be a function `(16th seconds, reach) -> cycle`; a stroke may
+carry `{osc: true}` or `{mod: {hz, depth}}` (a computed stroke: a position
+table integrated from its speed, exact speed = pitch).
+
+Options of `scratchPattern` (the plan's `max_open`, `human`, `seed`; perform
+takes either spelling):
+- `maxOpen` (plan: 0.5 s): an opening longer than that gets a 22 ms cut that
+  ends on the latest stroke boundary (a turn), so a new push's attack is whole.
+- `human` + `seed`: the record hand of a human, seeded (the same plan always
+  sounds the same). Per cycle the reach varies +-10%; a push-pull turn comes
+  2-5% of the pair late (+-4 ms), so pulls are faster; a pull home goes
+  5-15% further back (behind the cue, outside the sound, at most 15 ms) and
+  the next push starts that much earlier, so the record still crosses the
+  cue on the 16th. The fader keeps its rhythm on the grid; its off-grid edges
+  move +-3 ms. Nothing goes over 5x.
+- `relDb` (plan `rel_db`): the scratch's level where the fader is open, set
+  against the track around its sample (or the deck's track for a hook file).
+
+`scratchStats(p)`: clicks a second, longest opening, sound share, turns and
+heard turns (fader open 10 ms either side, record > 20 ms into the sound),
+tremolo turns, push/pull speeds. Vinyl gain is quadratic near standstill (no
+corner at a turn: no tiny clicks).
+
+`renderJuggle(src, srcAt, srcBeatSec, when, beatSec, sr, opts)`: slots
+`[beats, beat of the break, kind]` from the juggle's first downbeat; a slot
+that does not carry on from the last is the other copy; `spin`: the copy just
+heard spun back by hand, heard. Slot starts on their grid samples, 1 ms in /
+2 ms out (the crossfader cut). `backspinProgram(dur)`: catch (1x -> 0 in
+25 ms), flick back to -4.5x, friction decay, fader shut 3 ms before the end;
+the deck hands over on the trick's first sample (the same record) and stays
+shut a beat past the drop.
+
+Measured (dj_scratch_test.html, 239 checks, 90 and 120 bpm, human hand on):
+record position p90 0.000 ms; every push from the cue within 0.7 ms of its
+16th; 702 fader edges within 0.001 ms; no step over a 110 Hz sine (max second
+difference <= 0.009 against 0.02); routines 3.75-5.4 clicks/s with 1/9-3/13
+turns heard; scribble 20 turns/s, hydroplane 30 dips/s; pulls 1.1-1.6x the
+push speed; scratch level within 0.8 dB of rel_db; juggle slots 0.011 ms off
+the grid (rounding), positions exact, the deck back exactly after it;
+backspin silent 3 ms before the drop, peak -4.5x, the take-over a 1.5 ms crossfade (on a 220 Hz tone no step over 5x the tone's own). Planner (test_dj_scratch.py): peak hip hop 10.1 scratch moments an hour (6-12), juggles 0.64 an hour, backspins on ~4% of transitions.
 
 ## Timing guarantees (dj_tricks_test.html, headless Chromium)
 

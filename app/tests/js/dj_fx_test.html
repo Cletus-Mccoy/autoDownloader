@@ -67,13 +67,37 @@ function track(bpm, firstBeat, seconds, kick = 0.45, blip = 0.12, sr = 44100) {
 
 /** A recorder of mono taps (each [node, output channel]) on the context. Its
  *  last channel is the context clock itself (a ConstantSource rising 1.0 per
- *  second): every recorded sample carries its exact context time, however
- *  late the ScriptProcessor runs or however many chunks a busy machine drops. */
-function recorder(ctx, taps) {
+ *  second): every recorded sample carries its exact context time. It records
+ *  in an AudioWorklet (on the audio thread): a ScriptProcessor dropped whole
+ *  chunks on the busy test host, and a kick peak lost in a gap read as a
+ *  wrong level. */
+const REC_SRC = `class DJTestRec extends AudioWorkletProcessor {
+  constructor(o) { super(); this.n = o.processorOptions.n; this.block = 2048; this.fill = 0; this.f0 = 0; this.on = true;
+    this.buf = Array.from({ length: this.n }, () => new Float32Array(this.block));
+    this.port.onmessage = () => { this.flush(); this.on = false; this.port.postMessage({ done: true }); }; }
+  flush() { if (!this.fill) return; const ch = this.buf.map(b => b.slice(0, this.fill)); this.port.postMessage({ f0: this.f0, ch }, ch.map(c => c.buffer)); this.fill = 0; }
+  process(inputs) {
+    if (!this.on) return false;
+    const x = inputs[0], m = 128;
+    if (this.fill === 0) this.f0 = currentFrame;
+    for (let c = 0; c < this.n; c++) { const s = x && x[c]; if (s) this.buf[c].set(s, this.fill); else this.buf[c].fill(0, this.fill, this.fill + m); }
+    this.fill += m;
+    if (this.fill >= this.block) this.flush();
+    return true;
+  }
+}
+registerProcessor('dj-test-rec', DJTestRec);`;
+async function recorder(ctx, taps) {
+    if (!ctx.__recLoaded) {
+        const url = URL.createObjectURL(new Blob([REC_SRC], { type: 'text/javascript' }));
+        await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url); ctx.__recLoaded = true;
+    }
     const clock = ctx.createConstantSource(), T0 = ctx.currentTime + 0.05, SPAN = 600;
     clock.offset.value = 0; clock.offset.setValueAtTime(0, T0); clock.offset.linearRampToValueAtTime(SPAN, T0 + SPAN); clock.start();
     taps = taps.concat([[clock, 0]]);
-    const merger = ctx.createChannelMerger(taps.length), proc = ctx.createScriptProcessor(1024, taps.length, taps.length), sink = ctx.createGain();
+    const merger = ctx.createChannelMerger(taps.length), sink = ctx.createGain();
+    const proc = new AudioWorkletNode(ctx, 'dj-test-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: taps.length,
+                                                           channelCountMode: 'explicit', channelInterpretation: 'discrete', processorOptions: { n: taps.length } });
     sink.gain.value = 0;
     taps.forEach(([nd, ch], i) => {
         const sp = ctx.createChannelSplitter(2);
@@ -81,9 +105,10 @@ function recorder(ctx, taps) {
     });
     merger.connect(proc).connect(sink).connect(ctx.destination);
     const chunks = [];
-    proc.onaudioprocess = e => { chunks.push({ t0: e.playbackTime, ch: taps.map((_, i) => e.inputBuffer.getChannelData(i).slice()) }); };
+    let finished = null;
+    proc.port.onmessage = e => { if (e.data.done) { if (finished) finished(); } else chunks.push({ t0: e.data.f0 / ctx.sampleRate, ch: e.data.ch }); };
     return {
-        stop() { proc.onaudioprocess = null; },
+        stop() { return new Promise(res => { finished = res; proc.port.postMessage('stop'); setTimeout(res, 500); }); },
         get() {
             const all = chunks.reduce((s, c) => s + c.ch[0].length, 0), sr = ctx.sampleRate;
             const full = taps.map(() => new Float32Array(all));
@@ -149,11 +174,11 @@ let gA = gridOf(A, OUT_BPM), gB = gridOf(B, IN_BPM);
 
 /** One mix with an FX. `mode`: 'normal', 'stop' (engine.stop() at `stopAt`
  *  beats after the effect starts), 'skip' (Skip while the effect is armed). */
-async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt = 0, mixAt = 5, early = 0 }) {
+async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt = 0, mixAt = 5, early = 0, tempo = TEMPO }) {
     const tag = `${technique} ${bars}${fx ? ' ' + JSON.stringify(fx) : ''}${mode !== 'normal' ? ' ' + mode : ''}${early ? ` grid ${early * 1000} ms early` : ''}`;
     gA = gridOf(A, OUT_BPM, early); gB = gridOf(B, IN_BPM, early);
     const plan = { plan_id: 'fx', tracks: [
-        { track_id: 1, bpm: OUT_BPM, play_from: gA.downbeats[0], mix_out: gA.downbeats[mixAt] + 0.01, transition: { bars, technique, tempo: TEMPO, fx } },
+        { track_id: 1, bpm: OUT_BPM, play_from: gA.downbeats[0], mix_out: gA.downbeats[mixAt] + 0.01, transition: { bars, technique, tempo, fx } },
         { track_id: 2, bpm: IN_BPM, play_from: gB.downbeats[4], mix_out: gB.downbeats[14], transition: null },
     ] };
     const events = [];
@@ -191,8 +216,12 @@ async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt =
     // the track (srcGain) plus the effect return (fxGain), at the trim's gain
     const preA = ctx.createGain(); dA.srcGain.connect(preA); dA.fxGain.connect(preA);
     ah1.frequency.value = 1000; ah2.frequency.value = 1000; preA.connect(ah1).connect(ah2);
-    const rec = recorder(ctx, [[preA, 0], [preA, 1], [dB.fader, 1], [engine.analyser, 0], [engine.analyser, 1],
-                               [fxTap, 1], [hi2, 1], [lo2, 1], [dA.fader, 1], [fxTap, 0], [ah2, 1]]);
+    // 11: deck A's FX worklet itself, before its lowpass and gain (the record speed, nothing else); it is made once the module loads;
+    // 12: deck A's own sound as the FX worklet takes it in (what it reads back)
+    const tw0 = performance.now();
+    while (!dA.fxNode && performance.now() - tw0 < 5000) await sleep(10);
+    const rec = await recorder(ctx, [[preA, 0], [preA, 1], [dB.fader, 1], [engine.analyser, 0], [engine.analyser, 1],
+                               [fxTap, 1], [hi2, 1], [lo2, 1], [dA.fader, 1], [fxTap, 0], [ah2, 1], [dA.fxNode || ctx.createGain(), 0], [dA.src, 0]]);
     await engine.start(plan);
     preA.gain.value = dA.trim.gain.value;
     const t0w = performance.now();
@@ -214,7 +243,7 @@ async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt =
         if (te && ctx.currentTime > Math.max(te.t + 2.4, fxo && fxo.end ? fxo.end + 0.5 : 0)) break;
     }
     await sleep(100);
-    rec.stop();
+    await rec.stop();
     const R = rec.get();
     const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '')).join(' ');
     const F = fxSeen;
@@ -264,7 +293,7 @@ async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt =
     const beat = F.beatWall;
     log(`${tag}: audio lag measured ${engine.tw === null && engine.lastTransition ? '' : ''}${ms(res.lag = (F.lag != null ? F.lag : NaN))} ms`);
     log(`${tag}: effect ${ms(F.t0 - ts.t)} ms after the mix start, drop ${ms(F.tDrop - ts.t)} ms (beat ${ms(beat)} ms, armed ${ms(F.t0 - F.armedAt)} ms ahead)`);
-    ok(Math.abs(beat - 60 / TEMPO) < 0.004, `${tag}: effect beat is the transition tempo's (${ms(beat)} ms)`);
+    ok(Math.abs(beat - 60 / tempo) < 0.004, `${tag}: effect beat is the transition tempo's (${ms(beat)} ms)`);
 
     // ── the drop: B's first kick against A's own beat carried on
     const thr = 0.08;
@@ -302,17 +331,35 @@ async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt =
     return res;
 }
 
-/** The record's speed from the ramp on A's left channel: its slope, the FX
- *  gain curve taken out, over the slope at normal speed. [seconds into the effect, rate, gain]. */
-function rateTrace(res) {
+/** The record speed of a brake or spinback against its program, in 6 ms
+ * windows: [seconds after the start, measured, program]. Default: A's ramp after
+ * the effect's lowpass and gain, the gain taken out, against A's mean ramp
+ * slope before the effect. raw: the FX worklet's own output (channel 11)
+ * against the slope of the very stretch of A's sound it reads there
+ * (channel 12, found by the program's position): a stretched deck's ramp
+ * runs at speed 1 inside each WSOLA frame and jumps between them, so its mean
+ * slope says nothing about a few ms of it. */
+function rateTrace(res, raw = false) {
     const { R, F } = res, P = F.program, s0 = R.slope(0, F.t0 - 0.3, F.t0 - 0.01), out = [];
     const gainAt = tt => { const u = (tt - F.t0) / P.step, i = Math.max(0, Math.min(P.gain.length - 2, Math.floor(u))); const g = P.gain[i] + (P.gain[i + 1] - P.gain[i]) * (u - i); return g * Math.min(1, (tt - F.t0) / 0.005); };
+    // where in A's sound the worklet reads at a time u after the start: the live sample, then the integral of the speed
+    const cum = new Float64Array(P.rate.length);
+    for (let i = 1; i < P.rate.length; i++) cum[i] = cum[i - 1] + 0.5 * (P.rate[i - 1] + P.rate[i]) * P.step;
+    const readAt = u => {
+        const v = u / P.step, i = Math.max(0, Math.min(P.rate.length - 2, Math.floor(v))), f = v - i;
+        return F.t0 + cum[i] + (P.rate[i] + 0.5 * (P.rate[i + 1] - P.rate[i]) * f) * f * P.step;
+    };
     // 6 ms windows: the rate a window shows is its mean, compared with the program's mean over it
     for (let x = F.t0 + 0.008; x < F.t0 + P.seconds - 0.008; x += 0.004) {
         const i0 = Math.round((x - F.t0) / P.step), i1 = Math.round((x + 0.006 - F.t0) / P.step);
         let pr = 0, gmin = 1; for (let i = i0; i <= i1; i++) { pr += P.rate[i]; gmin = Math.min(gmin, P.gain[i]); }
         if (gmin < 0.35) continue;
-        out.push([x + 0.003 - F.t0, R.slopeOver(0, x, x + 0.006, gainAt) / s0, pr / (i1 - i0 + 1)]);
+        let meas;
+        if (raw) {
+            const a = readAt(x - F.t0), b = readAt(x + 0.006 - F.t0), c = (a + b) / 2, h = Math.max(0.0015, Math.abs(b - a) / 2);
+            meas = R.slope(11, x, x + 0.006) / R.slope(12, c - h, c + h);
+        } else meas = R.slopeOver(0, x, x + 0.006, gainAt) / s0;
+        out.push([x + 0.003 - F.t0, meas, pr / (i1 - i0 + 1)]);
     }
     return { s0, out };
 }
@@ -343,7 +390,8 @@ async function main() {
         const res = await fxMix({ technique: 'spinback' });
         const F = res.F;
         if (F && F.program) {
-            const { out } = rateTrace(res), P = F.program;
+            // the worklet's own output against the stretch of A's sound it reads (A plays stretched, at 120 of 124 bpm)
+            const out = rateTrace(res, true).out.filter(x => Number.isFinite(x[1])), P = F.program;
             let minR = 0, minAt = 0; const errs = [], shown = [];
             for (const [u, meas, pr] of out) {
                 if (meas < minR) { minR = meas; minAt = u; }
@@ -353,7 +401,7 @@ async function main() {
             const p90 = quant(errs, 0.9), worst = quant(errs, 1), n = errs.length;
             log(`spinback: measured/program rate over ${n} points: 90% within ${(p90 * 100).toFixed(1)}%, worst ${(worst * 100).toFixed(1)}%, fastest backwards ${minR.toFixed(2)}x at ${(minAt * 1000).toFixed(0)} ms: ${shown.join(' ')}`);
             ok(minR < -3 && minAt < 0.09, `spinback: the record goes backwards fast (${minR.toFixed(2)}x at ${(minAt * 1000).toFixed(0)} ms)`);
-            ok(n > 30 && p90 < 0.03, `spinback: speed follows the program (90% within ${(p90 * 100).toFixed(1)}%)`);
+            ok(n > 30 && p90 < 0.01 && worst < 0.03, `spinback: speed follows the program (90% within ${(p90 * 100).toFixed(1)}%, worst ${(worst * 100).toFixed(1)}%)`);
             const gap = res.R.rms(0, F.t0 + P.seconds + 0.003, F.tDrop - 0.004) + res.R.rms(1, F.t0 + P.seconds + 0.003, F.tDrop - 0.004);
             log(`spinback: whoosh ${ms(P.seconds)} ms, then ${ms(F.tDrop - F.t0 - P.seconds)} ms quiet before the drop (${gap.toExponential(2)} rms)`);
             ok(gap < 2e-3, 'spinback: quiet between the whoosh and the drop');
@@ -406,7 +454,10 @@ async function main() {
             let worst = 0, n = 0, v0 = null; const shown = [];
             // the ramp value at the cue: from the first open stretch, where the pattern position is known
             const pts = [];
-            for (let u = 0.002; u < p.dur - 0.002; u += 0.002) {
+            // a render that ran past the start (busy machine) skips its late part: only the rest is heard
+            const skipped = F.lateStart || 0;
+            if (skipped) log(`${tag}: rendered late, the first ${ms(skipped)} ms skipped`);
+            for (let u = 0.002 + skipped; u < p.dur - 0.002; u += 0.002) {
                 const a = S.scratchAt(p, u);
                 if (a.gate < 1 || S.scratchAt(p, u - 0.003).gate < 1 || S.scratchAt(p, u + 0.003).gate < 1) continue;
                 if (sfx && Math.abs(a.rate) < 0.4) continue;   // vinyl: a slow record is quieter and duller

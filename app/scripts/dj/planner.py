@@ -54,6 +54,7 @@ from . import critic
 from . import levels
 from . import occasions
 from . import rulebook
+from . import perform
 from . import tricks as dj_tricks
 from .analysis import ANALYSIS_VERSION, camelot_compatible
 
@@ -2503,10 +2504,13 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     # style (track["tricks"]) and one per transition at most (transition["tricks"]), one
     # spacing; their own random stream, so the set itself stays the same
     hooks, vocals = dj_tricks.load_hooks(store_path)
-    dj_tricks.place_tricks(event, sequence, tracks, random.Random(f"tricks-{seed}") if seed is not None else random.Random(),
-                           hooks, vocals, phase_at=phase_at)
+    # perform.py: the one pass for everything performed on top (keys, moves, layers, tricks, effects);
+    # with nothing new to place it adds exactly the tricks place_tricks added before
+    performed = perform.place(event, sequence, tracks, seed, hooks, vocals, phase_at)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
     result = {"plan_id": plan_id, "event": event, "tracks": tracks}
+    if any(performed["counts"].get(k) for k in ("keys", "moves", "layers", "fx")) or performed["notes"]:
+        result["perform"] = performed
     if head:
         result["partial"] = True
     return result
