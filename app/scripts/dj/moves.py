@@ -52,7 +52,7 @@ FAST = ("hardcore", "hard_techno")
 DOUBLE_DROP = {
     "hardcore": (0.6, "M setstats 2: 3 of 21 Thunderdome transitions (14%); bass swaps are 33% (rulebook.PRO); "
                       "the share is set so plans land near it under the showpiece spacing (test_plan_stats_rates_per_genre)"),
-    "techno": (0.15, "M setstats 2: 1 of 19 Awakenings transitions (5%); bass swaps 21%"),
+    "techno": (0.35, "M setstats 2: 1 of 19 Awakenings transitions (5%); bass swaps 21%; the share is set so plans land near it"),
     "hard_techno": (0.1, "M setstats 2: 0 of 5 Brutalismus transitions (13 min, a hint); E"),
     "dnb": (0.6, "S TR 2.10: 2-5 double drops an hour; share E"),
     "house_edm": (0.2, "E research 5.2: festival main stage double drops"),
@@ -68,12 +68,21 @@ DOUBLE_DROP_BARS = {
 DOUBLE_DROP_SLACK = 0.15        # "not worse": the critic's score may fall at most one rulebook place (critic: 0.15)
 DOUBLE_DROP_TEMPO_GAP = 3.0      # % (E research 3.3)
 DOUBLE_DROP_FIRST = 0.35         # share of the set before the first one (E research 5.3: hold back the strongest)
+# Per style where the measured sets say otherwise. Hardcore runs ~40 transitions an hour, wall to wall
+# at the peak, with double drops in 3 of 21 transitions (~32 min): about one every 10 minutes, so the
+# general 8-minute showpiece gap and holding back the first third would keep them at half that (M setstats).
+DOUBLE_DROP_FIRST_STYLE = {"hardcore": 0.1, "dnb": 0.2}             # M setstats 2 (hardcore); dnb E
+DOUBLE_DROP_GAP_MIN = {"hardcore": 4.0, "dnb": 5.0}                 # minutes at the peak; M setstats 2 / E
+# Keys a double drop accepts: rulebook.key_class "ok" (same, relative, adjacent). Hardcore drops are
+# kick and distorted-kick bass with little held harmony, so "near" (a boost, a diagonal, or a key the
+# analysis did not find) is played too; a clash never (S research 3.3, M setstats: 3 of 21 at any key).
+DOUBLE_DROP_KEYS = {"hardcore": ("ok", "near")}
 BASS_OWNER_DB = 2.0              # the outgoing keeps the bass for half the double drop when this much stronger (S musicianwave, value E)
 GRID_MIN = 0.5                   # grid_confidence for a double drop or a converted cut (E, as rulebook.MIN_CONF)
 
 # Quick cuts: share of the fitting cuts and chops (fast styles only; techno 0 of 19 measured).
 QUICK_CUT = {
-    "hardcore": (0.5, "M setstats 3: back-and-forth cuts in 5 of 21 transitions (24%); cuts and chops ~60%, "
+    "hardcore": (0.65, "M setstats 3: back-and-forth cuts in 5 of 21 transitions (24%); cuts and chops ~60%, "
                       "never two in a row: the share is set so plans land near it"),
     "hard_techno": (0.3, "M setstats 3: 1 of 5 Brutalismus transitions, a hint"),
 }
@@ -377,7 +386,7 @@ def _double_drop(ctx, i, style):
         return None
     if not out.get("bpm") or abs(float(inc["bpm"]) - float(out["bpm"])) / float(out["bpm"]) * 100 > DOUBLE_DROP_TEMPO_GAP:
         return None
-    if rulebook.key_class(out.get("camelot"), inc.get("camelot")) != "ok":
+    if rulebook.key_class(out.get("camelot"), inc.get("camelot")) not in DOUBLE_DROP_KEYS.get(style, ("ok",)):
         return None
     Ns, M = DOUBLE_DROP_BARS[style]
     pstyle = rulebook.pair_style(rulebook.track_style(out.get("playlist"), out.get("bpm")),
@@ -460,16 +469,17 @@ def _quick_cut(ctx, i, rng):
     return {"bars": bars, "start": start, "entry": entry_t, "chop": pat, "from": tech}
 
 
-def _showpiece_ok(i, when, last, total, phase, slack=0.0):
+def _showpiece_ok(i, when, last, total, phase, slack=0.0, style=None):
     """Showpiece spacing (contract 4.3): not before DOUBLE_DROP_FIRST of the set, 8
-    minutes after the last at the peak (15 elsewhere), 2 tracks apart. `slack`: seconds
+    minutes after the last at the peak (15 elsewhere), 2 tracks apart; hardcore and dnb
+    from their own tables (DOUBLE_DROP_FIRST_STYLE, DOUBLE_DROP_GAP_MIN). `slack`: seconds
     a re-placement may still move it (a first, cheap look)."""
-    if total and when + slack < DOUBLE_DROP_FIRST * total:
+    if total and when + slack < DOUBLE_DROP_FIRST_STYLE.get(style, DOUBLE_DROP_FIRST) * total:
         return False
     if last is None:
         return True
     calm = (phase.get("energy") or 0.0) < rulebook.PEAK_ENERGY
-    gap = (taste.SHOWPIECE_MIN_GAP_MIN_CALM if calm else taste.SHOWPIECE_MIN_GAP_MIN) * 60
+    gap = (taste.SHOWPIECE_MIN_GAP_MIN_CALM if calm else DOUBLE_DROP_GAP_MIN.get(style, taste.SHOWPIECE_MIN_GAP_MIN)) * 60
     return when + slack - last[0] >= gap and i - last[1] >= taste.SHOWPIECE_MIN_GAP_TRACKS
 
 
@@ -495,8 +505,8 @@ def _clear(ctx, i, jumps):
 
 
 def plan_moves(ctx):
-    """Cues on every track, then (walking the set in time) double drops and quick
-    cuts on the transitions, then beat jumps and juggles in the tracks. Writes the
+    """Walking the set in time, double drops and quick cuts on the transitions, then
+    cues on every track (on the final mix points), then beat jumps and juggles. Writes the
     tracks' cues/jumps and the transitions' shape/drop_beat/fx, books every move on
     the ledger (ref {"move": True}) and returns a count dict."""
     n = min(len(ctx.tracks), len(ctx.sequence))
@@ -507,11 +517,6 @@ def plan_moves(ctx):
     def add(k, v=1):
         counts[k] = counts.get(k, 0) + v
     rng = ctx.rng("moves")
-    for i in range(n):
-        cues = place_cues(ctx.sequence[i], ctx.tracks[i], ctx.hooks, ctx.vocals)
-        if cues:
-            ctx.tracks[i]["cues"] = cues
-            add("cues", len(cues))
     total = _set_len(ctx.tracks)
     last_show, last_quick = None, -9
     for i in range(n - 1):
@@ -525,10 +530,10 @@ def plan_moves(ctx):
             continue
         when = float(entry.get("set_time") or 0.0) + float(entry["mix_out"]) - float(entry["play_from"])
         share = DOUBLE_DROP.get(style, (0.0,))[0] * scale
-        if share and tr.get("technique") == "bass_swap" and _showpiece_ok(i, when, last_show, total, phase, 120.0) \
+        if share and tr.get("technique") == "bass_swap" and _showpiece_ok(i, when, last_show, total, phase, 120.0, style) \
                 and rng.random() < share:
             dd = _double_drop(ctx, i, style)
-            if dd and not _showpiece_ok(i, set_at(ctx, i, dd["start"]), last_show, total, phase):
+            if dd and not _showpiece_ok(i, set_at(ctx, i, dd["start"]), last_show, total, phase, style=style):
                 dd = None                     # its re-placed start comes too close to the last showpiece
             if dd:
                 entry["mix_out"], ctx.tracks[i + 1]["play_from"] = _r(dd["start"]), _r(dd["entry"])
@@ -564,6 +569,12 @@ def plan_moves(ctx):
                 ctx.ledger.add(t0, t0 + qc["bars"] * _bar(out), f"t{i}", "quick_cut", "cut", track=i, ref={"move": True})
                 last_quick = i
                 add("quick_cut")
+    # cues once the transitions are final (a double drop or quick cut moves mix_out and play_from)
+    for i in range(n):
+        cues = place_cues(ctx.sequence[i], ctx.tracks[i], ctx.hooks, ctx.vocals)
+        if cues:
+            ctx.tracks[i]["cues"] = cues
+            add("cues", len(cues))
     jumps_at, juggles_at = [], []
     for i in range(n):
         track, entry = ctx.sequence[i], ctx.tracks[i]
