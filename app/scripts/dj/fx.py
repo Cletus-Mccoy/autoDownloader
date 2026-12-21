@@ -25,7 +25,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from . import critic, rulebook, taste, tricks
+from . import critic, levels, rulebook, taste, tricks
 
 # The legacy DJTricks names this step places as effects instead (tricks.place_tricks skips them; contract 2.4).
 TRICK_NAMES = ("echo_throw", "ping_pong", "ramp_delay", "gater", "flanger", "filter_dip", "noise_riser")
@@ -65,6 +65,7 @@ WET_HOT_SUM = 1.2                # proxy for the gain model: time-effect wet sum
 AUDIBLE_TAIL = 10 ** (taste.TAIL_OVER_VOCAL_DB / 20)   # a tail counts as heard over a vocal above this
 SILENT = 0.001                   # -60 dB: a tail's natural end (E)
 PROBE = 0.25                     # beats between the samples of the wet model (E)
+AUDIBLE_DB = -12.0               # FX_ON_SILENT_DECK: a deck's fader at an effect's start at least this (E)
 EPS_BEATS = 0.05                 # on/off within this of a drop counts as on it (file seconds are rounded to ms)
 
 
@@ -246,7 +247,7 @@ class Item:
     """An effect seen on the set clock with what the rules need around it.
     Beats are relative to the effect's start (b = 0 is its on)."""
     __slots__ = ("eff", "owner", "i", "style", "t0", "wb", "channel", "drops", "vocal_next", "vocal_own", "hooks",
-                 "grid_ok")
+                 "grid_ok", "gain")
 
     def __init__(self, eff, owner, i, style, t0, wb, channel, drops=(), vocal_next=None, vocal_own=None, hooks=(),
                  grid_ok=True):
@@ -255,6 +256,7 @@ class Item:
         self.drops, self.hooks, self.grid_ok = list(drops), list(hooks), grid_ok
         self.vocal_next = vocal_next or (lambda b0, b1: None)
         self.vocal_own = vocal_own or (lambda b0, b1: None)
+        self.gain = 1.0                      # the deck's fader at the effect's start (transitions: levels curves)
 
     type = property(lambda s: s.eff["type"])
     family = property(lambda s: FAMILY.get(s.eff["type"], s.eff["type"]))
@@ -450,6 +452,35 @@ def rule_misc(it):
     return None
 
 
+def fader_at(tr, deck, beat):
+    """The engine's fader of a transition deck ("out"/"in") at a transition beat, from levels.curves
+    (the dj_core.js techniqueCurves port): the outgoing is open before the mix, the incoming closed."""
+    if deck not in ("out", "in"):
+        return 1.0
+    out, inn = levels.curves(tr.get("technique"), int(tr.get("bars") or 1), (tr.get("fx") or {}).get("swap_at"),
+                             (tr.get("fx") or {}).get("chop"))
+    pts = (out if deck == "out" else inn).get("fader")
+    default = 1.0 if deck == "out" else 0.0
+    return float(levels.value_at(pts, beat / 4.0, default)) if pts else default
+
+
+def first_audible_beat(tr, deck, start=0, end=None):
+    """The first whole beat from `start` where the deck's fader is at least AUDIBLE_DB, or None."""
+    end = 4 * int(tr.get("bars") or 1) if end is None else end
+    floor = 10 ** (AUDIBLE_DB / 20)
+    for b in range(int(start), int(end) + 1):
+        if fader_at(tr, deck, b) >= floor - 1e-9:
+            return b
+    return None
+
+
+def rule_silent_deck(it):
+    """FX_ON_SILENT_DECK: an effect starting on a deck whose fader is under AUDIBLE_DB there (B1's
+    real-music check: a reverb on the outgoing after its fader was down). A throw that lands while the
+    deck is heard and rings on after the fader closes is fine: only the start counts."""
+    return it.gain < 10 ** (AUDIBLE_DB / 20) - 1e-9
+
+
 def _overlap(a0, a1, b0, b1):
     return a0 < b1 - 1e-6 and b0 < a1 - 1e-6
 
@@ -561,8 +592,10 @@ def _transition_item(ctx, i, eff, style):
     def next_sings(b0, b1):                  # B sounds from transition beat 0 on
         return nxt(max(b0, -ab), b1) if b1 > -ab else False
     t0 = ctx.set_time(i, mix_out) + ab * wb
-    return Item(eff, "transition", i, style, t0, wb, chan, [d - ab for d in drops], next_sings,
-                _vocal_fn(own, origin + ab * beat, beat, ctx.hooks, ctx.vocals), hooks)
+    it = Item(eff, "transition", i, style, t0, wb, chan, [d - ab for d in drops], next_sings,
+              _vocal_fn(own, origin + ab * beat, beat, ctx.hooks, ctx.vocals), hooks)
+    it.gain = fader_at(ctx.tracks[i]["transition"], deck, ab)
+    return it
 
 
 def _track_style(ctx, i):
@@ -620,6 +653,8 @@ def faults(it, others=(), extra_wet=()):
     s = rule_stack(it, others, extra_wet)
     if s:
         found.append(("FX_STACK", s))
+    if rule_silent_deck(it):
+        found.append(("FX_ON_SILENT_DECK", f"{it.channel} fader at {20 * math.log10(max(it.gain, 1e-6)):.0f} dB"))
     return found
 
 
@@ -1057,10 +1092,21 @@ class _Run:
             eff.update(deck="out", at_beat=int(tricks.drop_beat(tr)) - eff["beats"])
         elif name == "filter_out":                            # ends with the blend
             eff.update(deck="out", at_beat=length - eff["beats"])
-        elif name == "filter_in":                             # opens from the blend's first downbeat
+        elif name == "filter_in":                             # opens from where the incoming is first heard
             eff.update(deck="in", at_beat=0)
         else:                                                 # the phaser over the middle of the blend
             eff.update(deck=self.rng.choice(("in", "out")), at_beat=max(0, (length - eff["beats"]) // 8 * 4))
+        if eff["deck"] == "in":
+            # FX_ON_SILENT_DECK: start on the first bar the incoming's fader is up to AUDIBLE_DB, same end
+            end = eff["at_beat"] + eff["beats"]
+            first = first_audible_beat(tr, "in", eff["at_beat"], end)
+            if first is None:
+                return None
+            start = -(-first // 4) * 4
+            if end - start < 16:
+                return None
+            eff["at_beat"], eff["beats"] = start, end - start
+            eff["why"] = re.sub(r"over \d+ bars", f"over {eff['beats'] // 4} bars", eff["why"])
         return eff
 
     def transition(self, i):
@@ -1096,6 +1142,8 @@ class _Run:
                 break
             cands.remove(c)
             eff = self.timed(i, tr, c[0], c[1], style)
+            if eff is None:
+                continue
             a0 = float(eff["at_beat"])
             if any(_overlap(a0, a0 + eff["beats"], b0, b1) for b0, b1 in busy):
                 continue                                          # a transition trick plays there
