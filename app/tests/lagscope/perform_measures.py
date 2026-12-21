@@ -256,7 +256,8 @@ def fx_measures(B, raw, vocals):
         a, b = int((te + 0.05 - s0) * sr), int((te + 0.55 - s0) * sr)
         if 0 <= a < b <= len(wet) and ref > 0:
             r["tail_after_end_db"] = round(float(db(np.mean(wet[a:b] ** 2)) - db(ref ** 2)), 1)
-        p = rec.get("p") or {}
+        p = rec.get("p") or rec.get("params") or {}
+        r["p"] = {k: v for k, v in p.items() if isinstance(v, (int, float, str))}
         typ = rec.get("type")
         # repeat time against the beat (echo, delay, ping_pong)
         if typ in ("echo", "delay", "ping_pong") and p.get("beat"):

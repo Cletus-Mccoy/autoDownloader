@@ -907,7 +907,11 @@ def client_load(raw, play_seconds):
     rss = [c["rss_mb"]["total"] for c in cl if c.get("rss_mb")]
     if rss:
         out["browser_rss_mb"] = {"start": rss[0], "max": max(rss), "end": rss[-1]}
-        tab = [c["rss_mb"].get("renderer") for c in cl if c.get("rss_mb") and c["rss_mb"].get("renderer")]
+        # renderers fork from the zygote and keep its command line: renderer + zygote = the tab's processes
+        tab = [c["rss_mb"].get("renderer", 0) + c["rss_mb"].get("zygote", 0) for c in cl if c.get("rss_mb")]
+        tab = [v for v in tab if v]
+        out["rss_kinds_max_mb"] = {k: max(c["rss_mb"].get(k, 0) for c in cl if c.get("rss_mb"))
+                                   for k in sorted({k for c in cl if c.get("rss_mb") for k in c["rss_mb"]})}
         if tab:       # the tab's own processes (B9: tab memory with 4 decks <= 1.5 GB)
             out["tab_rss_mb"] = {"start": tab[0], "max": max(tab), "end": tab[-1]}
         tw = [e["wall"] for e in raw.get("events") or [] if e["type"] == "track_start"]
