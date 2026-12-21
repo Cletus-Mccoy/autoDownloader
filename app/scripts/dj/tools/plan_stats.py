@@ -73,7 +73,7 @@ def stats(text, library, store, seeds):
                                            a["mix_out"], b["play_from"], (tr.get("fx") or {}).get("swap_at", 0.5), style)
             kinds = {k for k, _ in level_faults(by_id[a["track_id"]], by_id[b["track_id"]], tr["technique"], tr["bars"],
                                                  a["mix_out"], b["play_from"], (tr.get("fx") or {}).get("swap_at", 0.5),
-                                                 bool(tr.get("loop_bars")))}
+                                                 loop_bars=tr.get("loop_bars"))}
             verdict["levels"].update(kinds)
             verdict["level_any"] += bool(kinds)
             verdict["sum"] += score
@@ -123,7 +123,8 @@ def main(argv=None):
             print("   critic notes: " + ", ".join(f"{k} {v}" for k, v in verdict["notes"].most_common(6)))
             lv = verdict["levels"]
             print(f"   level faults (lagscope's checks, modelled): any {verdict['level_any'] / n:.0%}; "
-                  f"step {lv['step'] / n:.0%}, bass step {lv['bass'] / n:.0%}, hole {lv['hole'] / n:.0%}")
+                  f"step {lv['step'] / n:.0%}, bass step {lv['bass'] / n:.0%}, hole {lv['hole'] / n:.0%}, "
+                  f"silence {lv['silence'] / n:.0%}, bass clash {lv['clash'] / n:.0%}")
             hours = max(1e-6, verdict["seconds"] / 3600)
             print("   tricks per hour (mix: = in a transition): " + (", ".join(f"{k} {v / hours:.1f}" for k, v in
                                                    verdict["accents"].most_common()) or "none")

@@ -24,8 +24,8 @@
 'use strict';
 const C = root.DJCore;
 const LOOKS = ['classic', 'flow', 'upgraded'];
-const LOOK_NAMES = { auto: 'Auto', classic: 'Classic', flow: 'Flow', upgraded: 'Upgraded', studio: 'Studio' };
-const TABS = ['auto', ...LOOKS, 'studio'];   // studio: your own visual (dj_studio.js), never picked by Auto
+const LOOK_NAMES = { auto: 'Auto', classic: 'Classic', flow: 'Flow', upgraded: 'Upgraded' };
+const TABS = ['auto', ...LOOKS];
 const STORE = 'dj-visual-v1';
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const frac = x => x - Math.floor(x);
@@ -80,13 +80,6 @@ const CSS = `
 #dj-vis.fs:hover .djv-bar{opacity:.92}
 #dj-vis.fs .djv-lcd{position:absolute;left:16px;bottom:16px;border:1px solid #0d2a18;border-radius:6px;font-size:15px;opacity:.85;max-width:70%}
 #dj-vis.fs .djv-stage{cursor:zoom-out}
-#dj-vis .djv-sp{position:absolute;left:6px;bottom:6px;z-index:1;max-width:calc(100% - 12px);max-height:calc(100% - 12px);overflow:auto;cursor:default;
-  background:rgba(5,8,15,.84);border:1px solid #2b3a55;border-radius:8px;padding:3px 6px;font-size:11px}
-#dj-vis .djv-sp.hidden{display:none}
-#dj-vis .djv-sp-t{color:#cfe3ff;font-weight:600;font-size:11px;background:none}
-#dj-vis .djv-sp-b{display:grid;grid-template-columns:auto 1fr;gap:3px 6px;align-items:center;margin:3px 0 2px}
-#dj-vis .djv-sp.shut .djv-sp-b{display:none}
-#dj-vis .djv-sp select,#dj-vis .djv-sp input{font-size:11px;background:#0c1426;color:#cfe3ff;border:1px solid #2b3a55;border-radius:4px;max-width:150px}
 `;
 
 // Post effects over the whole picture, picked per scene by the director (switchScene): at most two at once in
@@ -131,12 +124,12 @@ class Visual {
         const w = this.win = document.createElement('div');
         w.id = 'dj-vis'; w.className = 'hidden'; w.setAttribute('role', 'region'); w.setAttribute('aria-label', 'Resident DJ visuals');
         w.innerHTML = `<div class="djv-bar"><span class="djv-title" title="Resident DJ · Visuals">Resident DJ</span>
-            <span class="djv-looks">${TABS.map(k => `<button type="button" data-look="${k}" title="${k === 'auto' ? 'Follow the set' : k === 'studio' ? 'Build your own visual' : 'Keep this look'}">${LOOK_NAMES[k]}</button>`).join('')}</span>
+            <span class="djv-looks">${TABS.map(k => `<button type="button" data-look="${k}" title="${k === 'auto' ? 'Follow the set' : 'Keep this look'}">${LOOK_NAMES[k]}</button>`).join('')}</span>
             <button type="button" class="djv-btn" data-act="next" title="Next visual (N)">»</button>
             <button type="button" class="djv-btn" data-act="min" title="Minimise">–</button>
             <button type="button" class="djv-btn" data-act="fs" title="Full screen (or double-click the picture)">□</button>
             <button type="button" class="djv-btn x" data-act="close" title="Close (the Visuals button opens it again)">×</button></div>
-            <div class="djv-stage"><canvas class="djv-gl"></canvas><canvas class="djv-2d"></canvas><canvas class="djv-studio" style="opacity:0"></canvas>${this.studioPanel()}</div>
+            <div class="djv-stage"><canvas class="djv-gl"></canvas><canvas class="djv-2d"></canvas></div>
             <div class="djv-lcd"><div class="now">RESIDENT DJ · waiting for the set</div><div class="next dim">&nbsp;</div></div>`;
         document.body.appendChild(w);
         const r = this.rect || { w: 380, h: 270 };
@@ -148,9 +141,6 @@ class Visual {
         this.g2 = this.c2.getContext('2d');
         this.glx = root.DJScenes ? root.DJScenes.createRenderer(this.cg) : null;
         this.cg.addEventListener('webglcontextlost', e => { e.preventDefault(); this.glx = null; this.syncButtons(); });
-        this.cs = w.querySelector('.djv-studio');
-        this.studio = root.DJStudio ? new root.DJStudio.Studio(this.cs) : null;
-        this.wireStudio();
         this.lcdNow = w.querySelector('.now'); this.lcdNext = w.querySelector('.next');
         w.querySelectorAll('[data-look]').forEach(b => b.addEventListener('click', () => this.setMode(b.dataset.look)));
         w.querySelector('[data-act="next"]').addEventListener('click', () => this.next());
@@ -171,43 +161,6 @@ class Visual {
         if (root.ResizeObserver) new ResizeObserver(() => { this.resize(); this.saveSoon(); }).observe(w);
         this.syncButtons();
         this.resize();
-    }
-
-    // ── Studio tab: the settings panel over the picture ──────────────────
-    studioPanel() {
-        const S = root.DJStudio;
-        if (!S) return '';
-        const opts = (o, none) => (none ? '<option value="none">None</option>' : '') + Object.keys(o).map(k => `<option value="${k}">${typeof o[k] === 'string' ? o[k] : o[k].name}</option>`).join('');
-        return `<div class="djv-sp hidden"><button type="button" class="djv-sp-t" title="Show or hide the settings">Studio ▾</button><div class="djv-sp-b">
-            <label>Start from</label><select data-k="preset"><option value="">Pick a preset…</option>${Object.keys(S.PRESETS).map(n => `<option>${n}</option>`).join('')}</select>
-            <label>Layout</label><select data-k="layout">${opts(S.LAYOUTS)}</select>
-            <label>Layer</label><select data-k="layer">${opts(S.LAYOUTS, true)}</select>
-            <label>Colours</label><select data-k="palette">${opts(S.PALETTES)}</select>
-            <label>Background</label><select data-k="background">${opts(S.BACKGROUNDS)}</select>
-            <label>Glow</label><input type="range" data-k="glow" min="0" max="1" step="0.05">
-            <label>Trails</label><input type="range" data-k="trails" min="0" max="0.95" step="0.05"></div></div>`;
-    }
-    wireStudio() {
-        const p = this.win.querySelector('.djv-sp');
-        if (!p || !this.studio) return;
-        this.sp = p;
-        this.studio.onchange = () => this.syncStudio();
-        p.addEventListener('dblclick', e => e.stopPropagation());
-        p.addEventListener('keydown', e => e.stopPropagation());
-        if (this.studio.settings.panelShut) p.classList.add('shut');
-        p.querySelector('.djv-sp-t').addEventListener('click', () => { p.classList.toggle('shut'); this.studio.set({ panelShut: p.classList.contains('shut') }); });
-        p.querySelectorAll('[data-k]').forEach(el => el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => {
-            const k = el.dataset.k;
-            if (k === 'preset') { if (el.value) this.studio.preset(el.value); el.value = ''; }
-            else this.studio.set({ [k]: el.type === 'range' ? parseFloat(el.value) : el.value });
-            this.syncStudio();
-        }));
-        this.syncStudio();
-    }
-    syncStudio() {
-        if (!this.sp) return;
-        const st = this.studio.settings;
-        this.sp.querySelectorAll('[data-k]').forEach(el => { if (el.dataset.k !== 'preset') el.value = st[el.dataset.k]; });
     }
 
     drag(handle) {
@@ -254,18 +207,17 @@ class Visual {
     get isOpen() { return !this.win.classList.contains('hidden'); }
 
     setMode(m) {
-        if (m === 'studio' && !this.studio) return;
-        if (m !== 'auto' && m !== 'classic' && m !== 'studio' && !this.glx) return;     // no WebGL: only classic (and the 2D studio)
+        if (!TABS.includes(m)) return;
+        if (m !== 'auto' && m !== 'classic' && !this.glx) return;     // no WebGL: only classic
         this.mode = m;
         this.syncButtons(); this.save();
     }
     syncButtons() {
         this.win.querySelectorAll('[data-look]').forEach(b => {
             b.classList.toggle('on', b.dataset.look === this.mode);
-            b.disabled = (!this.glx && (b.dataset.look === 'flow' || b.dataset.look === 'upgraded')) || (b.dataset.look === 'studio' && !this.studio);
+            b.disabled = (!this.glx && (b.dataset.look === 'flow' || b.dataset.look === 'upgraded'));
         });
-        if (!this.glx && this.mode !== 'auto' && !(this.mode === 'studio' && this.studio)) this.mode = 'classic';
-        if (this.sp) this.sp.classList.toggle('hidden', this.mode !== 'studio');
+        if (!this.glx && this.mode !== 'auto') this.mode = 'classic';
     }
 
     resize() {
@@ -283,7 +235,7 @@ class Visual {
     load() {
         try {
             const s = JSON.parse(localStorage.getItem(STORE) || '{}');
-            if (s.mode) this.mode = s.mode;
+            if (s.mode && TABS.includes(s.mode)) this.mode = s.mode;     // a look that is gone (studio) falls back to auto
             if (s.rect) this.rect = s.rect;
             this.startMin = !!s.min;
         } catch (e) { /* first visit */ }
@@ -306,7 +258,6 @@ class Visual {
         // The window opens only from the Visuals button (Rainer, 2026-12-21): never by itself when a set
         // starts or the page loads. Its look (tab), place and size are remembered, the open state is not.
         void was;
-        if (this.studio && s && s.current) this.studio.setArt(`/api/art/${s.current.track_id}`);
         this.lcd(s);
         this.wake();
     }
@@ -504,7 +455,7 @@ class Visual {
         const mixStart = mix > 0 && !(this.prevMix > 0), mixEnd = !(mix > 0) && this.prevMix > 0;
         this.prevMix = mix;
 
-        const pinned = this.mode !== 'auto' ? (this.glx && this.mode !== 'studio' ? this.mode : 'classic') : null;
+        const pinned = this.mode !== 'auto' ? (this.glx ? this.mode : 'classic') : null;
         let level = pinned || this.vlevel;
         if (pinned && pinned !== this.vlevel) { this.vlevel = pinned; if (pinned !== 'classic') this.switchScene(pinned, false); }
         if (!pinned && this.autoStarted !== true) { this.autoStarted = true; this.vlevel = this.rollLevel(); this.switchScene(this.vlevel, false); }
@@ -575,30 +526,11 @@ class Visual {
     }
 
     draw() {
-        if (this.mode === 'studio' && this.studio) {
-            this.c2.style.opacity = '0'; this.cg.style.opacity = '0'; this.cs.style.opacity = '1';
-            this.studio.draw(this.studioMusic(), this.dt || 1 / 60);
-            return;
-        }
-        if (this.cs) this.cs.style.opacity = '0';
         const wC = this.weights.classic;
         this.c2.style.opacity = String(wC); this.cg.style.opacity = wC < 0.99 ? '1' : '0';
         if (wC < 0.99 && this.glx) this.drawGL();
         if (wC > 0.01) this.drawClassic();
         else this.g2.clearRect(0, 0, this.c2.width, this.c2.height);
-    }
-
-    /** What the studio reacts to: the analyser, the beat grid, and a drop (a mix starting, an effect landing). */
-    studioMusic() {
-        const e = this.engine, tw = e && e.tw, t = e && e.ctx ? e.ctx.currentTime : 0, fx = tw && tw.fx;
-        const mix = this.debug.mix || 0;
-        let drop = mix > 0 && !(this.studioMix > 0);
-        if (fx && fx.state === 'on' && Number.isFinite(fx.tDrop) && t >= fx.tDrop && !(this.studioDropAt === fx.tDrop)) { drop = true; this.studioDropAt = fx.tDrop; }
-        this.studioMix = mix;
-        const vf = e && e.visualFrame ? e.visualFrame() : null;
-        return { spec: this.spec, wave: this.wave, bass: this.bass || 0, mid: this.mid || 0, high: this.high || 0, level: this.level || 0,
-                 pulse: this.pulse || 0, bar: this.barFlash || 0, barIndex: this.lastBar, beatPos: this.beatPos, bpm: vf && vf.bpm, hue: frac(this.hue + this.hueShift),
-                 drop, playing: !!(vf && vf.playing) };
     }
 
     drawGL() {

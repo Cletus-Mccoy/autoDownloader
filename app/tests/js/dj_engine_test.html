@@ -318,7 +318,7 @@ async function mix(keyLock, holes = false, keyLockFrom = 0) {
     await ctx.close();
 }
 
-/** A broken stream is dropped, and Skip mixes early on a phrase with a short transition. */
+/** A broken stream is dropped, and Skip jumps the track to 8 bars before the planned mix. */
 async function skipAndBroken() {
     const A = clickTrack(124, 0.3, 60), B = clickTrack(120, 0.5, 40);
     const grid = (t, bpm) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 60, replay_gain: -3 });
@@ -344,18 +344,21 @@ async function skipAndBroken() {
     ok(engine.queue.every(t => t.track_id !== 99), 'broken track dropped from the queue');
     ok(engine.nxt.entry && engine.nxt.entry.track_id === 2, 'the track after it is lined up');
     await new Promise(r => setTimeout(r, 1000));
-    const skipAt = engine.ctx.currentTime;
+    const skipAt = engine.ctx.currentTime, planned = engine.tw && engine.tw.startOut;
     ok(engine.skip(), 'skip accepted');
     while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 40000) await new Promise(r => setTimeout(r, 200));
     const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
     log('skip: events: ' + events.map(e => e.type + ':' + (e.track_id || '')).join(' '));
     ok(ts && te, 'skip transition ran');
     if (!(ts && te)) return;
-    ok(ts.next_track_id === 2 && ts.bars === 8 && ts.technique === 'blend', `short transition to the next track (${ts.bars} bars ${ts.technique})`);
+    // far from the mix: the track jumps to 8 bars before the planned mix, which then plays as planned
+    const jump = events.find(e => e.type === 'beat_jump');
+    ok(jump && jump.bars > 0 && planned && Math.abs(jump.value - (planned - 8 * 240 / 124)) < 0.05, `skip jumps to 8 bars before the planned mix (${jump && jump.bars} bars to ${jump && jump.value.toFixed(2)} s)`);
+    ok(ts.next_track_id === 2 && ts.technique === 'blend' && ts.bars === 16, `the planned transition to the next track (${ts.bars} bars ${ts.technique})`);
     const wait = ts.t - skipAt;
     log(`skip: mix started ${wait.toFixed(2)} s after the press`);
-    ok(wait >= 4 && wait < 4.5 + 8 * 240 / 124 + 0.5, `mix starts after the preroll, within 8 bars (${wait.toFixed(2)} s)`);
-    ok(ts.position < gA.downbeats[24] - 1, 'before the planned mix point');
+    ok(wait >= 8 * 240 / 124 - 0.5 && wait < 9.2 * 240 / 122 + 0.5, `mix starts 8 bars after the jump (${wait.toFixed(2)} s)`);
+    ok(Math.abs(ts.position - planned) < 0.1, `at the planned mix point (${ts.position.toFixed(2)} s, planned ${planned && planned.toFixed(2)} s)`);
     engine.stop();
     await engine.ctx.close();
 }
