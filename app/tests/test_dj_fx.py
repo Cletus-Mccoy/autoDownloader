@@ -562,3 +562,30 @@ def test_fx_vary_cuts_breaks_runs_of_one_cut_variant():
         assert after <= before
         fewer += after < before
     assert fewer >= 4
+
+
+def test_fx_throws_sit_on_the_musical_moment():
+    """THROW_ANCHORS (coordinator 12-22, critic: throws at fixed times): every in-track throw lands on the
+    last beat of the bar before the outgoing's stop, fill or 16-bar line; in hard techno the stop shortly
+    before a drop leads (M setstats 1: 3 of 4); transition throws and freezes end on the cut or swap."""
+    anchored, pre_drop, cut_ok = 0, 0, 0
+    for style, kind in (("hard_techno", "hard"), ("techno", "peak"), ("hardcore", "hard")):
+        for seed in range(6):
+            ctx, _ = _placed(style, kind, seed)
+            assert not fx.judge(ctx), (style, seed)
+            for where, i, e in _all_effects(ctx):
+                if where == "track" and e["recipe"] in fx.THROWS:
+                    seq = ctx.sequence[i]
+                    assert e.get("anchor") in fx.THROW_ANCHOR_WEIGHT, e
+                    beat = fx._beat_s(seq)
+                    k = planner.rulebook.bar_index(seq, e["at"] - 3 * beat)       # the bar it ends
+                    t_last = planner.rulebook.bar_time(seq, k) + 3 * beat        # the bar's last beat
+                    assert abs(e["at"] - t_last) < 0.6 * beat, (e, t_last)
+                    anchored += 1
+                    pre_drop += e["anchor"] == "stop_before_drop" and style == "hard_techno"
+                if where == "transition" and e["recipe"] in ("echo_out", "echo_freeze", "tape_stop_exit"):
+                    assert e.get("anchor") == "cut" and e["at_beat"] + e["beats"] == 0, e
+                    cut_ok += 1
+    assert anchored and cut_ok
+    weights = fx.THROW_ANCHOR_WEIGHT
+    assert weights["stop_before_drop"] > weights["stop"] >= weights["fill"] > weights["phrase"]

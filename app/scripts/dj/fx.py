@@ -851,6 +851,7 @@ class _Run:
         self.recipe_times = {}
         self.extra_wet = _other_wet(ctx)
         self.activity = self._activity()
+        self.anchors = {}             # track -> {bar before a section boundary: its anchor} (track_moments)
         self.showpieces = [(s.t0, s.track) for s in ctx.ledger.spans
                            if s.kind in taste.SHOWPIECES or (s.kind == "loop_roll" and s.big) or s.kind == "acapella"]
 
@@ -980,11 +981,17 @@ class _Run:
         phrase = [e for e in range(k_lo + 1, k_hi + 1) if (e - base) % 16 == 0 and e < n
                   and lvl(e - 1) >= critic.LOUD and lvl(e) >= critic.LOUD]
         out = []
+        anchors = self.anchors.setdefault(i, {})
         for e in sorted(set(falls) | {f + 1 for f in fills} | set(phrase)):
             if not (k_lo <= e - 1 < k_hi) or e in rises or lvl(e - 1) < 0.2:
                 continue
+            # THROW_ANCHORS: the last beat before the outgoing's stop (a fall), its fill or its 16-bar line;
+            # a stop with a drop within 8 bars after it is the measured throw moment (M setstats 1: 3 of 4)
+            pre_drop = e in falls and any(e < r <= e + 8 for r in rises)
+            anchors[e - 1] = ("stop_before_drop" if pre_drop else "stop" if e in falls
+                              else "fill" if e - 1 in fills else "phrase")
             out += [(name, e - 1, 3.0, 1) for name in ("echo_throw", "ping_pong_throw", "reverb_throw")]
-            if e in falls and any(e < r <= e + 8 for r in rises):
+            if pre_drop:
                 out.append(("echo_stop", e - 1, 3.0, 1))
         for p in sorted(set(phrase) | {f + 1 for f in fills}):
             for name, sizes in (("hp_sweep", (2, 4)), ("filter_dip", (1, 2))):
@@ -1031,7 +1038,7 @@ class _Run:
         reserve = self.wanted_by_transition(i)
         placed = 0
         while placed < limit and cands:
-            c = _pick(self.rng, self.pool(style, cands, t_of, due, reserve))
+            c = _pick(self.rng, self.anchored(i, self.pool(style, cands, t_of, due, reserve)))
             if c is None:
                 break
             cands.remove(c)
@@ -1039,6 +1046,8 @@ class _Run:
             eff = build(name, style, self.rng, float(seq.get("bpm") or 120), size)
             eff["deck"] = "self"
             eff["at"] = round(rulebook.bar_time(seq, k) + b * beat, 3)
+            if name in THROWS and k in self.anchors.get(i, {}):
+                eff["anchor"] = self.anchors[i][k]
             it = _track_item(ctx, i, eff, style)
             floor = self.credit.get(it.family, 0.0) < 1.0
             if not set_tail(it) or not self.admit(it):
@@ -1048,6 +1057,12 @@ class _Run:
             self.commit(it, floor)
             placed += 1
             cands = [x for x in cands if abs(x[1] - k) >= 4]       # one moment per few bars
+
+    def anchored(self, i, pool):
+        """THROW_ANCHOR_WEIGHT: a throw leans to the measured moment (a stop shortly before a drop) and away
+        from a bare 16-bar line; the other effects keep their weights (the rates do not change, only where)."""
+        anchors = self.anchors.get(i, {})
+        return [(c, w * THROW_ANCHOR_WEIGHT.get(anchors.get(c[1]), 1.0) if c[0] in THROWS else w) for c, w in pool]
 
     def wanted_by_transition(self, i):
         """The families the transition out of track i would reach for (a filter ride over a long blend or
@@ -1095,9 +1110,9 @@ class _Run:
         r = RECIPES[name]
         length = 4 * int(tr.get("bars") or 0)
         if r.where == "cut":                                  # ends on the cut, the one
-            eff.update(deck="out", at_beat=-eff["beats"])
+            eff.update(deck="out", at_beat=-eff["beats"], anchor="cut")
         elif r.where == "swap":                               # ends on the bass swap
-            eff.update(deck="out", at_beat=int(tricks.drop_beat(tr)) - eff["beats"])
+            eff.update(deck="out", at_beat=int(tricks.drop_beat(tr)) - eff["beats"], anchor="swap")
         elif name == "filter_out":                            # ends with the blend
             eff.update(deck="out", at_beat=length - eff["beats"])
         elif name == "filter_in":                             # opens from where the incoming is first heard
@@ -1314,6 +1329,14 @@ def place_effects(ctx):
 
 
 # ── the check (contract 4.4) ───────────────────────────────────────────────
+
+# Throws and freezes sit on the last beat before a musical moment of the outgoing, never at a bare time:
+# in a track the bar before its stop, fill or 16-bar line (track_moments), at a transition the beat before
+# the cut or swap (timed). The measured moment leads (M setstats 1: 3 of 4 hard techno throws at a stop
+# within 8 bars before a drop); a bare phrase line is the last choice (E).
+THROWS = ("echo_throw", "ping_pong_throw", "reverb_throw", "echo_stop")
+THROW_ANCHOR_WEIGHT = {"stop_before_drop": 4.0, "stop": 1.0, "fill": 1.0, "phrase": 0.5}
+
 
 # One recipe at most this often in any hour (coordinator 12-21, critic: an hp sweep five times an hour is a habit),
 # unless the allowed sets measured more of it (M setstats 1: Brutalismus echo throws ~12/h, 4 to 7 repeats each).
