@@ -43,7 +43,8 @@ def track(track_id):
 
 @bp.route("/api/dj/plan", methods=["POST"])
 def plan():
-    """A set from a description: {text, minutes?, played?, nudge?, plan_id?} -> the plan (see dj/planner.py)."""
+    """A set from a description: {text, minutes?, played?, nudge?, plan_id?, head?} -> the plan (see
+    dj/planner.py). head: only the first 2-5 tracks, fast ("partial": true), to start playing on."""
     body = request.get_json(silent=True)
     if not isinstance(body, dict):     # a list, a string or a number is not a request
         body = {}
@@ -56,6 +57,9 @@ def plan():
     played = body.get("played") or []
     if not isinstance(played, list) or len(played) > 500 or not all(isinstance(i, int) for i in played):
         return jsonify({"error": "played: a list of track ids"}), 400
+    head = body.get("head")
+    if head is not None and (not isinstance(head, int) or isinstance(head, bool) or not 2 <= head <= planner.HEAD_TRACKS):
+        return jsonify({"error": f"head: 2 to {planner.HEAD_TRACKS} tracks"}), 400
     nudge = body.get("nudge")
     if nudge is not None and (not isinstance(nudge, str) or len(nudge) > 300):
         return jsonify({"error": "nudge: up to 300 characters"}), 400
@@ -68,10 +72,10 @@ def plan():
     try:
         result = planner.plan(text.strip(), current_app.config["get_library"]().db_path, store.path,
                               minutes=minutes, played=played, nudge=nudge, previous=previous,
-                              learner=learning.load_learner(store.path))
+                              learner=learning.load_learner(store.path), head=head)
     except LookupError as e:
         return jsonify({"error": str(e)}), 409
-    planner.save_plan(store.path, {k: body.get(k) for k in ("text", "minutes", "played", "nudge", "plan_id")}, result)
+    planner.save_plan(store.path, {k: body.get(k) for k in ("text", "minutes", "played", "nudge", "plan_id", "head")}, result)
     return jsonify(result)
 
 

@@ -38,6 +38,7 @@ const LOOKAHEAD = 1.5;         // seconds of knob changes scheduled ahead of the
 const HOOK_AHEAD = 15;         // seconds before a trick its vocal hook file is fetched and decoded
 const TRICK_AHEAD = 1.0;       // seconds before a planned trick sounds it is rendered and put on the clock
 const PREROLL = 4.0;           // seconds before the mix the incoming deck starts, muted, to lock
+const SKIP_LEAD_BARS = 8;      // a skip jumps to this many bars before the planned mix (past the preroll, a phrase)
 const SETTLE = 0.3;            // seconds after play/seek before a deck's position is trusted
 const KEYLOCK_FROM = 0.02;     // key lock only for stretches this big or bigger: under it (a third of a semitone) the deck plays vinyl style, hits sample-tight
 const SEEK_ERR = 0.03;         // a muted incoming deck further off than this is seeked, not nudged
@@ -2290,8 +2291,27 @@ class DJEngine {
         const posA = this.cur.pos(this.ctx.currentTime);
         this.stopTricks();
         this.emit('skip', { track_id: this.cur.entry.track_id, position: posA });
+        // Skip to the planned mix: the track jumps on its next bar line to SKIP_LEAD_BARS
+        // before the planned transition, which then plays as planned (placed and checked
+        // by the planner). Already that close, or a deck that cannot jump: a short mix
+        // from here, as before.
+        const bars = this.skipJumpBars();
+        if (bars > 0 && this.beatJump(bars)) return true;
         this.planWindow({ transition: C.skipTransition(this.cur.entry.transition), startOut: posA });   // planWindow moves it past the preroll
         return true;
+    }
+
+    /** Bars the playing track would jump for skip(): 0 when the planned mix is
+     *  SKIP_LEAD_BARS away or closer, null when there is no planned mix to jump to. */
+    skipJumpBars() {
+        const tw = this.tw, d = this.cur;
+        if (!tw || !d.grid || !d.el.seekAt) return null;
+        const db = d.grid.downbeats || [], t = this.ctx.currentTime;
+        const soon = d.pos(t + (d.el.lead || 0) + 0.05);
+        const k = db.findIndex(x => x >= soon);
+        const kMix = db.findIndex(x => x >= tw.startOut - 0.05);
+        if (k < 0 || kMix < 0) return null;
+        return Math.max(0, kMix - SKIP_LEAD_BARS - k);
     }
 
     /** A new plan from a nudge. Its first track is the one playing now: keep it
