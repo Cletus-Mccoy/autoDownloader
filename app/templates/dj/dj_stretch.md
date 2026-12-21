@@ -37,7 +37,7 @@ deck.setPitch(0, t4);                          // back to the own key at t4 (a 9
 | `contextTimeAt(src, after = currentTime)` | context time at which file second `src` will be heard (first time after `after`), with everything scheduled so far. |
 | `latencySeconds` | **0**. Output at context time `t` is the file at `sourceTimeAt(t)`. Device output latency (`ctx.outputLatency`) applies as for any node. |
 | `minLeadSeconds` | (frame/2 + 256)/sampleRate = 29 ms at 44.1 kHz. A start/seek/rate event must reach the worklet this long before its time. Schedule at least ~50 ms ahead. |
-| `onshift({kind, time})` | an event arrived too late and was moved to `time`; the page-side timeline has already followed, so `sourceTimeAt`/`contextTimeAt` stay right. |
+| `onshift({kind, time})` | an event arrived too late and was moved to `time`; a start or seek keeps its timing (the file moved on by the missed samples, so the samples after `time` are where they were asked), a rate change starts later. The page-side timeline has already followed, so `sourceTimeAt`/`contextTimeAt` stay right. |
 | `onended({time})` | the file's last sample is heard at `time`. |
 | `rate`, `length`, `duration`, `active`, `frame` | state. |
 | `sync()` | Promise: the worklet has every message sent so far. |
