@@ -482,6 +482,7 @@ def level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, technique):
         k = int(np.nanargmax(np.where(ok, np.abs(st), -1)))
         out["step_db_max"] = round(float(st[k]), 1)
         out["step_at"] = round(float(tt[k + 1] - T0), 2)
+        out["step_db_min"] = round(float(np.nanmin(np.where(ok, st, np.inf))), 1)     # worst drop on its own
     hole = (L < ref - 8) & (tt >= T0) & (tt <= T1 + 8 * beat_wall)
     # the low end on its own (< 150 Hz): a bass cut the loudness (K-weighted, compressed) hardly shows
     lo = signal.sosfilt(signal.butter(4, 150, btype="low", fs=srm, output="sos"), xm)
@@ -495,6 +496,7 @@ def level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, technique):
         k = int(np.nanargmax(np.where(okb, np.abs(sb), -1)))
         out["bass_step_db_max"] = round(float(sb[k]), 1)
         out["bass_step_at"] = round(float(tt[k + 1] - T0), 2)
+        out["bass_step_db_min"] = round(float(np.nanmin(np.where(okb, sb, np.inf))), 1)
     out["hole_beats"] = int(np.nansum(hole))
     out["level_per_beat_db"] = [None if not np.isfinite(v) else round(float(v - ref), 1) for v in L]
     # bass: raw low band per beat + fader + low EQ (the shelf moves the low band by about its gain)
@@ -890,12 +892,16 @@ def analyze_run(out):
             reasons.append(f"{len(r['stalls_heard'])} stall(s) while heard")
         # a cut may step either way; a deliberate drop_in or breakdown_swap may only step UP (onto a drop)
         rise_ok = r["technique"] in ("drop_in", "breakdown_swap")
-        def _level_fault(v, lim):
-            return r["technique"] != "cut" and abs(v or 0) > lim and not (rise_ok and (v or 0) > 0)
-        if _level_fault(r.get("step_db_max"), 2.5):
-            reasons.append(f"loudness step {r['step_db_max']:+.1f} dB in one beat at {r['step_at']:+.1f} s (cutaway)")
-        if _level_fault(r.get("bass_step_db_max"), 6):
-            reasons.append(f"bass step {r['bass_step_db_max']:+.1f} dB in one beat at {r['bass_step_at']:+.1f} s (bass cutaway)")
+        def _level_fault(v, lim, worst_drop):
+            if r["technique"] == "cut":
+                return False
+            if rise_ok:                                       # judge the worst drop, whatever the biggest rise was
+                return (worst_drop or 0) < -lim
+            return abs(v or 0) > lim
+        if _level_fault(r.get("step_db_max"), 2.5, r.get("step_db_min")):
+            reasons.append(f"loudness step {(r['step_db_min'] if rise_ok else r['step_db_max']):+.1f} dB in one beat" + ("" if rise_ok else f" at {r['step_at']:+.1f} s") + " (cutaway)")
+        if _level_fault(r.get("bass_step_db_max"), 6, r.get("bass_step_db_min")):
+            reasons.append(f"bass step {(r['bass_step_db_min'] if rise_ok else r['bass_step_db_max']):+.1f} dB in one beat" + ("" if rise_ok else f" at {r['bass_step_at']:+.1f} s") + " (bass cutaway)")
         if r.get("hole_beats"):
             reasons.append(f"hole: {r['hole_beats']} beat(s) > 8 dB under the level before the mix")
         if r.get("master_gaps"):
