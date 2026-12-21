@@ -295,8 +295,11 @@ function normalizeGrid(analysis, track) {
         synthetic: !(analysis && Array.isArray(analysis.beats) && analysis.beats.length >= 2),
         // analysis v4 and later put every beat on its hit's attack (the same
         // measurement the kick timing tests use): the grid is where the kick
-        // sounds, nothing needs to be guessed on top of it
-        onAttack: (a.version || 0) >= ATTACK_GRID_VERSION && Array.isArray(a.beats) && a.beats.length >= 2,
+        // sounds, nothing needs to be guessed on top of it. Only when the kick lock
+        // held (grid_confidence > 0, error within 3 ms): a fallback grid (swung
+        // hip hop, soft house kicks) keeps the heard correction.
+        onAttack: (a.version || 0) >= ATTACK_GRID_VERSION && Array.isArray(a.beats) && a.beats.length >= 2
+            && (a.grid_confidence || 0) > 0 && !(typeof a.grid_error_ms === 'number' && a.grid_error_ms > 3),
     };
 }
 

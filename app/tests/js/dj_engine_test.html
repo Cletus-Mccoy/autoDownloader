@@ -144,7 +144,7 @@ async function eqCompensation() {
 async function attackMix(decks) {
     const tag = `attack grids (${decks} decks)`;
     const A = shapedTrack(124, 0.3, 40, 'sharp'), B = shapedTrack(120, 0.5, 40, 'soft');
-    const grid = (t, bpm) => ({ version: 4, bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
+    const grid = (t, bpm) => ({ version: 4, grid_confidence: 0.8, grid_error_ms: 0.1, bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
     const gA = grid(A, 124), gB = grid(B, 120);
     const plan = { plan_id: 'test', event: { title: 'test' }, tracks: [
         { track_id: 1, title: 'A', bpm: 124, set_time: 0, energy: 0.4, play_from: gA.downbeats[0], mix_out: gA.downbeats[5] + 0.01,

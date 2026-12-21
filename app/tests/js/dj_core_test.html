@@ -204,13 +204,15 @@ const frames = b => b.map(x => Math.round(x / 0.02) * 0.02);
 (() => {
     // analysis v4 marks its grid as sitting on the hits' attacks; older ones do not
     const mk = (bpm, first, n, extra) => C.normalizeGrid(Object.assign({ bpm, beats: trueBeats(bpm, first, n), downbeats: trueBeats(bpm / 4, first, n / 4), duration: first + n * 60 / bpm }, extra), null);
-    ok(mk(143, 0.3, 400, { version: 4 }).onAttack === true, 'a v4 grid is an attack grid');
+    ok(mk(143, 0.3, 400, { version: 4, grid_confidence: 0.7, grid_error_ms: 0.1 }).onAttack === true, 'a locked v4 grid is an attack grid');
+    ok(!mk(143, 0.3, 400, { version: 4, grid_confidence: 0 }).onAttack && !mk(143, 0.3, 400, { version: 4 }).onAttack, 'a v4 grid whose kick lock failed is not');
+    ok(!mk(143, 0.3, 400, { version: 5, grid_confidence: 0.7, grid_error_ms: 6.4 }).onAttack, 'a locked grid with an error over 3 ms is not');
     ok(!mk(143, 0.3, 400, { version: 3 }).onAttack && !mk(143, 0.3, 400, {}).onAttack, 'v3 and unversioned grids are not');
     ok(!C.normalizeGrid(null, { bpm: 128, play_from: 3, duration: 200 }).onAttack, 'a made-up grid is not');
     // Two v4 grids (143 out, 141.18 in, the mix at 143), the incoming deck entering 2 ms ahead (a seek that
     // landed a little off): stretch decks read their positions back without noise, so the lock pulls the error
     // under half a ms within a bar and keeps it there; the read-back dead band (3 ms) leaves the 2 ms standing.
-    const A = mk(143, 0.31, 600, { version: 4 }), B = mk(141.18, 0.17, 600, { version: 4 });
+    const A = mk(143, 0.31, 600, { version: 4, grid_confidence: 0.8, grid_error_ms: 0.1 }), B = mk(141.18, 0.17, 600, { version: 4, grid_confidence: 0.8, grid_error_ms: 0.1 });
     const tw = C.transitionWindow({ mix_out: A.downbeats[100], transition: { bars: 16, technique: 'bass_swap', tempo: 143 } }, A, { play_from: B.downbeats[8] }, B);
     const run = dead => {
         let posA = tw.startOut - 4 * tw.rateOut, posB = tw.targetIn(posA) + 0.002, rateB = tw.baseIn(posA), last = -1, worst = 0;
