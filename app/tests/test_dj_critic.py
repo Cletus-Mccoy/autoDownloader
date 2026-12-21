@@ -262,3 +262,11 @@ def test_a_chop_between_a_groove_and_a_break_flips_the_level():
     e[154:158] = [0.25] * 4                              # the outgoing breaks in the chop's half-bar part
     out, inc = _track(1, e), _track(2, [1.0] * 200)
     assert "step" in _kinds(out, inc, "chop", 8, 150 * BAR, 16 * BAR)
+
+
+def test_the_incoming_build_landing_on_its_drop_is_not_a_fault():
+    out = _track(1, [1.0] * 148 + [0.45] * 52)                   # the outgoing in its breakdown
+    inc = _track(2, [0.45] * 8 + [1.0] * 192)                   # a build, its drop on the mix end
+    assert _kinds(out, inc, "bass_swap", 8, 150 * BAR, 0.0) == set()
+    full = _track(1, [1.0] * 200)                               # out of a full groove it is a dip, then a rise
+    assert "bass" in _kinds(full, inc, "bass_swap", 8, 150 * BAR, 0.0)

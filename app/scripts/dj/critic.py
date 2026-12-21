@@ -270,14 +270,12 @@ def level_faults(out, inc, technique, bars, start, entry, swap_at=0.5, looped=Fa
     found = []
     worst = max(zip(rows, rows[1:]), key=lambda p: abs(p[1][1] - p[0][1]))
     step = worst[1][1] - worst[0][1]
-    on_purpose = step > 0 and (technique in DELIBERATE or worst[1][0] >= 0 and critic_drop(inc, entry, worst[1][0])
-                               or worst[1][0] == 0 and _own_rise(out, start, step))
+    on_purpose = _rise_on_purpose(out, inc, technique, start, entry, worst[1][0], step)
     if abs(step) > STEP_DB and not on_purpose:
         found.append(("step", f"level step {step:+.1f} dB at bar {worst[1][0]} of the mix"))
     bass = max(zip(rows, rows[1:]), key=lambda p: abs(p[1][2] - p[0][2]))
     bstep = bass[1][2] - bass[0][2]
-    if abs(bstep) > BASS_STEP_DB and not (bstep > 0 and (technique in DELIBERATE
-                                                         or bass[1][0] == 0 and _own_rise(out, start, bstep))):
+    if abs(bstep) > BASS_STEP_DB and not _rise_on_purpose(out, inc, technique, start, entry, bass[1][0], bstep):
         found.append(("bass", f"bass step {bstep:+.1f} dB at bar {bass[1][0]} of the mix"))
     if technique == "chop":
         # the half-bar flips: each half bar one deck alone, so the two decks' levels must match
@@ -290,6 +288,22 @@ def level_faults(out, inc, technique, bars, start, entry, swap_at=0.5, looped=Fa
     if holes:
         found.append(("hole", f"hole of {len(holes)} bar(s) at bar {holes[0]} of the mix"))
     return found
+
+
+def _rise_on_purpose(out, inc, technique, start, entry, i, step):
+    """A rise of `step` dB onto mix bar i that is meant: a deliberate move, the
+    outgoing's own fill-to-section on the first bar, or the incoming's own drop
+    (a build-up landing) from the second bar on. Drops in level never are."""
+    if step <= 0:
+        return False
+    if technique in DELIBERATE:
+        return True
+    if i == 0:
+        return _own_rise(out, start, step)
+    if i > 0:
+        k = rulebook.bar_index(inc, entry) + i
+        return critic_drop(inc, entry, i) or _db(level(inc, k) ** 2) - _db(level(inc, k - 1) ** 2) >= step - 1.0
+    return False
 
 
 def _own_rise(out, start, step):
