@@ -18,6 +18,8 @@ deck.start(ctx.currentTime + 0.1, 32.5);       // file second 32.5 is heard at e
 deck.setRate(1.0, t);                          // tempo change at context time t (pitch stays)
 deck.seek(t2, 64.0);                           // from t2 on, file second 64.0 is heard at t2
 deck.stop(t3);                                 // silent from t3, sample-exact
+deck.setPitch(1);                              // key shift +1 semitone from the next frame (tempo stays)
+deck.setPitch(0, t4);                          // back to the own key at t4 (a 93 ms glide)
 ```
 
 | Member | Meaning |
@@ -27,6 +29,8 @@ deck.stop(t3);                                 // silent from t3, sample-exact
 | `start(when, offset = 0)` | file second `offset` is heard at context time `when` (rounded to the nearest sample). If already playing it is a `seek`. |
 | `seek(when, offset)` | jump. The jump is a crossfade one frame long (46 ms at 44.1 kHz) centred on `when`; the timeline jumps exactly at `when`. A beat-exact loop (seek back by whole bars on the bar line) sounds seamless: both sides put their downbeat on the same sample. |
 | `setRate(ratio, when?)` / `setRatio` | tempo ratio (new bpm / file bpm), 0.5..2, from `when` on. Without `when`: as soon as safely possible (`currentTime + minLeadSeconds + 20 ms`). |
+| `setPitch(st, when?, {glide, taps})` | key shift in semitones (-12..12; the DJ uses -2..2), from context time `when` on (default: the next frame). The tempo and the timeline do not move: a kick still sounds on its timeline sample. While the deck plays, the change glides over `glide` frames (default 8 = 93 ms at 44.1 kHz; 0 = a hard switch); before it plays, at once. Kept across load, start, seek and stop. `st` 0 is the original path, bit for bit. Promise of true. |
+| `pitch` | the key shift last asked (semitones). |
 | `setAnchors(beats)` | the track's beats (file seconds, ascending) from a grid that sits on the kicks' attacks; a frame holding one locks to it, so every kick is on time even where the transient detector misses it. `null` clears. Send after `load`; `load` clears them. |
 | `stop(when)` | sample-exact silence from `when`; `start` again afterwards is fine. |
 | `sourceTimeAt(t)` | file second heard at context time `t` (NaN when silent). |
@@ -66,6 +70,15 @@ heard-lag measurement is needed for a stretch deck.
   middle instead of a detected transient (the engine passes an analysis v4 grid).
 - The node owns the whole file, so frames read ahead freely: no latency.
 - rate 1 is bit-exact passthrough (every frame continues the last exactly).
+- **Key shift** (`setPitch`): a shifted frame reads N * f file samples (f = 2^(st/12)) and
+  resamples them to N through an 8-tap Kaiser-windowed sinc (2048 phases, cutoff 0.94 of the lower
+  Nyquist, so shifting up does not alias; flat to about 16 kHz, -3 dB at 18 kHz in the worst
+  phase). The frame centred on output sample n still reads around p(n), so the timeline and every
+  transient lock stay as they are: a transient at file s is placed at output n with p(n) = s.
+  The search continues the previous frame at its own rate and refines its pick between samples
+  (a parabola), so a shifted sine is cleaner than the unshifted WSOLA at rate 1.03. A shifted frame
+  picks its transient on the nominal frame and skips the search when it locks to one (cheaper).
+  Shift 0 never enters this path: the code at pitch 0 is the code of 5ca0153.
 - Analysis (energies, transients, a 4x-averaged copy for the search) is done
   lazily, 2048 samples at a time, only where the deck plays: no decode-time pass.
 
@@ -79,6 +92,15 @@ no clicks and no level dips; three decks use about 11% of the real-time budget.
 On a real techno track kicks land within 0.4 ms at 1.6% stretch and 1.2 ms at
 4.7% (a track's transients can be closer together than one frame; only one per
 frame sits exactly, the next is off by its distance * (1 - 1/rate)).
+
+Key shift (dj_pitch_test.html, headless Chromium on the GX10, 2026-12-21): pitch 0 renders the
+same samples as 5ca0153 in 4 scenarios (0 of 6.9 M samples differ); a sine shifted +-1, +-2 and
+0.5 st at rate 1/1.03/0.97 is within 0.01 cents, spurious energy -54 dB or lower (the unshifted
+WSOLA at 1.03: -46 dB), level ripple 0.27 dB; techno kicks at +-1/+-2 st on the beat grid sit at
+most 0.045 ms off the timeline (0.136 ms without the grid), shape correlation >= 0.99, residual of
+the kick at its own sample -41 dB or lower on the grid; a move glides without a level dip (0.5 dB)
+and clicks stay on the timeline through it; three shifted decks cost 1.07x the unshifted ones on a
+techno loop (a pad without transients searches every frame: more, about the cost of rate != 1).
 
 ## Limits
 
@@ -97,3 +119,6 @@ frame sits exactly, the next is off by its distance * (1 - 1/rate)).
 - Large ratios (beyond about 0.85..1.2) work but sound like any WSOLA: grainy
   on sustained tones. DJ range (±8%) is the design point.
 - A seek is a 46 ms crossfade, not a hard cut; for a hard cut use a fader.
+- `read` / `readFrames` return the file as it is, not shifted: tricks that read the deck's audio
+  (scratches, chops) play it in its own key.
+- A key shift beyond about 2 semitones sounds like any resampled WSOLA (formants move).

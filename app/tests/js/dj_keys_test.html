@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ key plugin test (dj_keys.js, real time)</title>
+<!-- dj_keys.js (B6) in the real engine: two made-up kick tracks (124 -> 120 bpm, 4-bar bass swap
+     at 122 bpm on attack grids), mixed twice: once plain, once with the incoming shifted +1
+     semitone (key_shift, set while it is muted), a heard key move back to 0 on a downbeat after
+     the mix (key_moves) and a tempo_ramp. Checked: the attacks of both decks stay together with the
+     shift (median <= 0.5 ms, worst <= 1 ms, as without it), the shift reaches the stretch deck at
+     incoming, the move lands, the ramp sets the drift, no plugin errors; then the plugin's own rules
+     on fake decks (no call at shift 0, buffer decks skipped and counted, passed moves never late,
+     shifts clamped to 2 st, the ramp never faster than 2% a bar). About 40 s. -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_keys.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const sleep = t => new Promise(r => setTimeout(r, t));
+
+function shapedTrack(bpm, firstBeat, seconds, shape, sr = 44100) {
+    const n = Math.floor(seconds * sr), data = new Int16Array(n), beats = [];
+    for (let b = firstBeat, i = 0; b < seconds - 0.2; b += 60 / bpm, i++) {
+        beats.push(b);
+        const s0 = Math.round(b * sr), amp = i % 4 === 0 ? 24000 : 16000;
+        for (let k = 0; k < sr * 0.12; k++) {
+            const x = k / sr;
+            data[s0 + k] += Math.round(shape === 'soft'
+                ? amp * Math.min(1, x / 0.008) * Math.exp(-Math.max(0, x - 0.008) / 0.04) * Math.cos(2 * Math.PI * 70 * x)
+                : amp * Math.exp(-x / 0.006) * Math.cos(2 * Math.PI * 140 * x));
+        }
+    }
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    new Int16Array(buf, 44).set(data);
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+
+/** Onset times (context seconds) in one recorded channel. */
+function onsets(samples, times, thr = 0.15, gap = 0.08) {
+    const out = []; let last = -1, hole = -1;
+    for (let i = 0; i < samples.length; i++) {
+        // the recorder (a ScriptProcessor) loses blocks when the page is busy: a click that
+        // was already sounding when its block came back is no onset (it began in the hole)
+        if (i && times[i] - times[i - 1] > 2.5 / 44100) hole = times[i];
+        if (Math.abs(samples[i]) > thr && times[i] - last > gap && times[i] - hole > 0.0005) { out.push(times[i]); last = times[i]; }
+        if (Math.abs(samples[i]) > thr) last = times[i];
+    }
+    return out;
+}
+
+
+async function run(shift) {
+    const tag = shift ? 'shift +1' : 'plain';
+    const E = window.DJEngine, K = window.DJKeys;
+    ok(E.plugins.includes(K.plugin), `${tag}: dj_keys.js registers itself`);
+    const A = shapedTrack(124, 0.3, 40, 'sharp'), B = shapedTrack(120, 0.5, 40, 'soft');
+    const grid = (t, bpm) => ({ version: 4, grid_confidence: 0.8, grid_error_ms: 0.1, bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 40, replay_gain: -3 });
+    const gA = grid(A, 124), gB = grid(B, 120);
+    const second = { track_id: 2, title: 'B', bpm: 120, set_time: 10, energy: 0.6, play_from: gB.downbeats[2], mix_out: gB.downbeats[14], transition: null };
+    if (shift) { second.key_shift = 1; second.key_moves = [{ at: gB.downbeats[8], st: 0, why: 'test' }]; }
+    const plan = { plan_id: 'test', event: { title: 'test' }, tracks: [
+        { track_id: 1, title: 'A', bpm: 124, set_time: 0, energy: 0.4, play_from: gA.downbeats[0], mix_out: gA.downbeats[5] + 0.01,
+          transition: { bars: 4, technique: 'bass_swap', tempo: 122, tempo_ramp: shift ? { bars: 4 } : undefined } },
+        second,
+    ] };
+    const events = [];
+    const engine = new E({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
+        onState: () => {}, decks: 'stretch',
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB),
+        streamUrl: e => (e.track_id === 1 ? A.url : B.url),
+    });
+    engine.unlock();
+    const ctx = engine.ctx, [dA, dB] = engine.decks;
+    const merger = ctx.createChannelMerger(2), proc = ctx.createScriptProcessor(1024, 2, 2), sink = ctx.createGain();
+    sink.gain.value = 0;
+    dA.trim.connect(merger, 0, 0); dB.trim.connect(merger, 0, 1);
+    merger.connect(proc).connect(sink).connect(ctx.destination);
+    const r = [[], []], recT = [];
+    proc.onaudioprocess = e => {
+        const a = e.inputBuffer.getChannelData(0), b = e.inputBuffer.getChannelData(1);
+        for (let i = 0; i < a.length; i++) { r[0].push(a[i]); r[1].push(b[i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    };
+    const pitchCalls = [];
+    const spy = el => { const f = el.setPitch.bind(el); el.setPitch = (st, when) => { pitchCalls.push([el === dA.el ? 'A' : 'B', st, when, ctx.currentTime]); return f(st, when); }; };
+    spy(dA.el); spy(dB.el);
+    await engine.start(plan);
+    const t0 = performance.now();
+    let pitchInMix = null, drift = null;
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 30000) {
+        await sleep(50);
+        if (engine.inTransition && pitchInMix == null) pitchInMix = dB.el._pitch || 0;
+    }
+    drift = dB.drift && dB.drift.bars;
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    ok(ts && te, `${tag}: the mix ran`);
+    let res = null;
+    if (ts && te) {
+        const oa = onsets(r[0], recT, 0.01, 0.2).filter(t => t >= ts.t && t <= te.t);
+        const ob = onsets(r[1], recT, 0.01, 0.2).filter(t => t >= ts.t - 0.3 && t <= te.t + 0.3);
+        const d = oa.map(a => { let m = null; for (const b of ob) if (m == null || Math.abs(b - a) < Math.abs(m)) m = b - a; return m; }).filter(x => x != null && Math.abs(x) < 0.05);
+        const abs = d.map(Math.abs).sort((x, y) => x - y), med = d.slice().sort((x, y) => x - y)[d.length >> 1];
+        res = { n: d.length, med: med * 1000, worst: abs[abs.length - 1] * 1000 };
+        log(`${tag}: incoming attack minus outgoing over ${d.length} beats: median ${res.med.toFixed(2)} ms, worst ${res.worst.toFixed(2)} ms; incoming pitch in the mix ${pitchInMix} st; drift after the mix ${drift} bars`);
+        ok(d.length >= 12 && Math.abs(med) < 0.0005 && abs[abs.length - 1] < 0.001, `${tag}: attacks together (median ${res.med.toFixed(2)}, worst ${res.worst.toFixed(2)} ms)`);
+    }
+    if (shift) {
+        ok(pitchInMix === 1, `the incoming plays +1 st in the mix (${pitchInMix})`);
+        const inc = pitchCalls.find(c => c[0] === 'B' && c[1] === 1);
+        ok(inc && ts && inc[3] <= ts.t + 0.05, 'the shift is set before the incoming is heard');
+        ok(drift === 4 || drift === Math.ceil(Math.abs(dB.drift.from - 1) * 50), `tempo_ramp sets the drift (${drift})`);
+        // the move back to 0 on B's downbeat 8, after the mix
+        const t1 = performance.now();
+        while (dB.pos(ctx.currentTime) < gB.downbeats[8] + 0.3 && performance.now() - t1 < 20000) await sleep(50);
+        const mv = pitchCalls.find(c => c[0] === 'B' && c[1] === 0 && c[2] != null);
+        const heardAt = mv ? mv[2] + K.GLIDE_CENTER : NaN, want = engine.deckTimeAt(dB, gB.downbeats[8]);
+        log(`key move: sent ${mv ? ((mv[2] - mv[3]) * 1000).toFixed(0) : '-'} ms ahead, glide centre ${mv ? ((heardAt - want) * 1000).toFixed(2) : '-'} ms from the downbeat; moves ${engine.keys.moves}, shifted ${engine.keys.shifted}, ramps ${engine.keys.ramps}`);
+        ok(mv && Math.abs(heardAt - want) < 0.002 && engine.keys.moves === 1 && dB.el._pitch === 0, 'the key move lands on its downbeat');
+        ok(mv && mv[2] - mv[3] > 0.05, 'the key move reaches the worklet ahead of its time');
+    } else {
+        ok(!pitchCalls.some(c => c[1] !== 0 || c[0]), `${tag}: no shift asked, the decks keep the original path (${pitchCalls.length} calls)`);
+    }
+    ok(!engine.pluginErrors, `${tag}: no plugin errors (${engine.lastPluginError || ''})`);
+    engine.stop();
+    await ctx.close();
+    return res;
+}
+
+function fakes() {
+    const K = window.DJKeys, P = K.plugin;
+    const calls = [];
+    const el = (pitch = 0, can = true) => { const o = { _pitch: pitch, paused: false, lead: 0.06 }; if (can) o.setPitch = (st, when) => { calls.push([st, when]); o._pitch = st; return true; }; return o; };
+    const eng = { keys: null, decks: [], deckTimeAt: (d, pos) => 10 + (pos - d.p) / d.rate };
+    P.reset(eng);
+    // shift 0 on a deck at 0: nothing is called (the stretcher keeps its original path)
+    const d0 = { el: el(0), entry: { track_id: 1 } };
+    P.load(eng, d0); P.incoming(eng, 0, d0);
+    ok(calls.length === 0, 'fake: shift 0 calls nothing');
+    // a deck left shifted is reset on load
+    const d1 = { el: el(1), entry: { track_id: 2 } };
+    P.load(eng, d1);
+    ok(calls.length === 1 && calls[0][0] === 0, 'fake: load resets a shifted deck');
+    // incoming: key_shift, clamped to 2 st
+    const d2 = { el: el(0), entry: { track_id: 3, key_shift: 5 } };
+    P.incoming(eng, 0, d2);
+    ok(calls[1] && calls[1][0] === 2 && eng.keys.shifted === 1, 'fake: incoming shift, clamped to 2 st');
+    // a buffer deck: skipped and counted
+    const d3 = { el: el(0, false), entry: { track_id: 4, key_shift: 1 } };
+    P.incoming(eng, 0, d3);
+    ok(eng.keys.skipped === 1 && calls.length === 2, 'fake: a deck without key shift is skipped and counted');
+    // key moves: armed within 1 s, at deckTimeAt minus the glide centre; passed ones never fire late
+    const d4 = { el: el(0), entry: { track_id: 5, key_moves: [{ at: 100, st: 1 }, { at: 50, st: -1 }] }, started: true, rate: 1, p: 98, pos() { return this.p; } };
+    eng.cur = d4; eng.nxt = null;
+    P.tick(eng, 10);
+    ok(calls.length === 2, 'fake: a move 2 s ahead waits');
+    d4.p = 99.5; P.tick(eng, 10);
+    ok(calls.length === 3 && calls[2][0] === 1 && Math.abs(calls[2][1] - (10.5 - K.GLIDE_CENTER)) < 1e-9 && eng.keys.moves === 1, 'fake: a move 0.5 s ahead goes out once, centred');
+    P.tick(eng, 10);
+    ok(calls.length === 3, 'fake: a move goes out only once');
+    ok(eng.keys.moves === 1, 'fake: the passed move (50 s) never fires');
+    // tempo_ramp: bars from the plan, never faster than 2% a bar
+    const inn = { drift: { from: 0.97, bars: 16 } };
+    P.handover(eng, 0, {}, inn, { transition: { tempo_ramp: { bars: 8 } } });
+    const inn2 = { drift: { from: 0.8, bars: 16 } };
+    P.handover(eng, 0, {}, inn2, { transition: { tempo_ramp: { bars: 4 } } });
+    const inn3 = { drift: { from: 0.97, bars: 16 } };
+    P.handover(eng, 0, {}, inn3, { transition: {} });
+    ok(inn.drift.bars === 8 && inn2.drift.bars === 10 && inn3.drift.bars === 16, `fake: ramp bars ${inn.drift.bars}/${inn2.drift.bars}/${inn3.drift.bars}`);
+    const s = {}; eng.decks = [d0, d2]; P.state(eng, s);
+    ok(s.keys && s.keys.shift[1] === 2 && s.keys.moves === 1, 'fake: state carries the shifts');
+}
+
+async function main() {
+    fakes();
+    const plain = await run(false);
+    const shifted = await run(true);
+    if (plain && shifted) log(`attacks with the shift against without: median ${(shifted.med - plain.med).toFixed(2)} ms, worst ${(shifted.worst - plain.worst).toFixed(2)} ms`);
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>
