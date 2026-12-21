@@ -1295,6 +1295,24 @@ def perform_block(B, raw):
             res[k], res[k + "_skipped"] = v
         elif v is not None:
             res[k] = v
+    # what the plan asked for in the tracks this run played (to tell "not placed" from "placed but not heard")
+    try:
+        played = [w.get("outTrack") for w in raw.get("windows") or []] + [w.get("inTrack") for w in raw.get("windows") or []]
+        plans = [q["plan"] for q in raw.get("plansSeen") or [] if q.get("plan")]
+        pl = max(plans, key=lambda q: len(q.get("tracks") or [])) if plans else {}
+        asked = []
+        for k, tr in enumerate(pl.get("tracks") or []):
+            if tr.get("track_id") not in played:
+                continue
+            x = tr.get("transition") or {}
+            for L in (tr.get("layers") or []) + (x.get("layers") or []):
+                asked.append({"track": tr.get("track_id"), "kind": L.get("kind"), "role": L.get("role"), "deck": L.get("deck"),
+                              "at": L.get("at", L.get("at_beat")), "until": L.get("until", L.get("until_beat")), "in_transition": L in (x.get("layers") or [])})
+        res["played_tracks_plan"] = {"layers_asked": asked, "effects_asked": sum(len(tr.get("effects") or []) + len((tr.get("transition") or {}).get("effects") or [])
+                                                                            for tr in pl.get("tracks") or [] if tr.get("track_id") in played),
+                                     "layer_rows_logged": len(raw.get("layerRows") or []), "fx_armed_logged": len(raw.get("fx") or [])}
+    except Exception as ex:
+        res["played_tracks_plan"] = {"error": str(ex)[:120]}
     fx = [f for f in res.get("fx") or [] if isinstance(f, dict)]
     lk = [l for l in res.get("layer_lock") or [] if isinstance(l, dict) and "pass" in l]
     clip = res.get("clipping") or {}
