@@ -40,6 +40,8 @@ def test_place_with_stubs_is_place_tricks(monkeypatch):
     from scripts.dj import fx                                   # HOOK(B2): fx.py is no stub any more;
     monkeypatch.setattr(fx, "TRICK_NAMES", ())                  # with its stub behaviour put back the
     monkeypatch.setattr(fx, "place_effects", lambda ctx: {})    # pass must still equal place_tricks
+    from scripts.dj import moves                                # moves.py is no stub any more: cues and jumps
+    monkeypatch.setattr(moves, "plan_moves", lambda ctx: {})
     seq, a = _set()
     b = copy.deepcopy(a)
     tricks.place_tricks({"x": 1}, seq, a, random.Random("tricks-7"), {}, {}, phase_at=_phase)
