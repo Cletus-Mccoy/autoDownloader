@@ -621,7 +621,7 @@ function createRenderer(canvas) {
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     };
     return {
-        gl, scenes: SCENES.map((s, i) => ({ index: i, name: s.name, soft: !!s.soft, energy: s.energy == null ? 0.5 : s.energy })), transitions: TRANSITIONS.slice(), failed,
+        gl, scenes: SCENES.map((s, i) => ({ index: i, name: s.name, soft: !!s.soft, energy: s.energy == null ? 0.5 : s.energy, kind: s.kind || null })), transitions: TRANSITIONS.slice(), failed,
         /** f: { a, seedA, b, seedB, prog, trans, transSeed, fx: { fb, zoom, rot, chroma, flash, glitch, mirror,
          *  quad, kal, kalN, hue, hueRot, bloom, vhs, edge, poster, grain, vig (optional post effects) }, music, spec, wave } */
         render(f) {
@@ -668,5 +668,5 @@ function createRenderer(canvas) {
     };
 }
 
-root.DJScenes = { createRenderer, HEADER, MAIN, SCENES: SCENES.map(s => ({ name: s.name, soft: !!s.soft, energy: s.energy == null ? 0.5 : s.energy })), TRANSITIONS: TRANSITIONS.slice() };
+root.DJScenes = { createRenderer, HEADER, MAIN, SCENES: SCENES.map(s => ({ name: s.name, soft: !!s.soft, energy: s.energy == null ? 0.5 : s.energy, kind: s.kind || null })), TRANSITIONS: TRANSITIONS.slice() };
 })(typeof window !== 'undefined' ? window : globalThis);

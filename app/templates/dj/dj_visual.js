@@ -49,6 +49,14 @@ function lookFor(e, current) {
     if (current === 'upgraded') return e < 0.7 - m ? (e < 0.45 - m ? 'classic' : 'flow') : 'upgraded';
     return e < 0.45 - m ? 'classic' : e > 0.7 + m ? 'upgraded' : 'flow';
 }
+/** How much a racing scene (kind 'race') fits the music: the fast, driving moods only.
+ * Techno and hard techno (128-155 BPM) and drum and bass (160+, or its 84-90 half time)
+ * at high energy get them often; anything calm or slower almost never. */
+function raceFit(bpm, e) {
+    if (!(bpm > 0)) return e > 0.8 ? 1 : 0.05;
+    const fast = (bpm >= 128 && bpm <= 155 && e >= 0.6) || (bpm >= 160 && e >= 0.5) || (bpm >= 84 && bpm <= 90 && e >= 0.7);
+    return fast ? 3 : (e > 0.75 && bpm >= 120 ? 0.3 : 0.02);
+}
 const oneHot = look => ({ classic: +(look === 'classic'), flow: +(look === 'flow'), upgraded: +(look === 'upgraded') });
 
 const CSS = `
@@ -357,6 +365,7 @@ class Visual {
         this.pulse = pulse; this.barFlash = barFlash;
         this.beatPos = grid ? ((vf.beat % 16) + 16) % 16 : (this.beatPos || 0) + dt * 2;
         const mix = vf ? vf.mix : 0;
+        if (vf && vf.bpm > 0) this.bpm = vf.bpm;
         const liveE = vf && vf.energy != null ? (vf.nextEnergy != null ? vf.energy + (vf.nextEnergy - vf.energy) * mix : vf.energy) : clamp(this.level * 1.6, 0, 1);
         this.eSm += (liveE - this.eSm) * (1 - Math.exp(-dt / 4));
         // Colour: the key of this track, sliding to the next key over the mix.
@@ -390,7 +399,7 @@ class Visual {
         const from = this.tr ? this.tr.to : this.sceneA;
         if (this.tr) { this.sceneA = this.tr.to; this.seedA = this.tr.seed; }   // a change during a change: carry on from the newer scene
         // Lean on the energy: scenes made for about this energy are likelier, any can come.
-        const e = this.eSm, weights = scenes.map(sc => 0.15 + Math.exp(-Math.pow((sc.energy == null ? 0.5 : sc.energy) - e, 2) / 0.06));
+        const e = this.eSm, rf = raceFit(this.bpm, e), weights = scenes.map(sc => (0.15 + Math.exp(-Math.pow((sc.energy == null ? 0.5 : sc.energy) - e, 2) / 0.06)) * (sc.kind === 'race' ? rf : 1));
         let r = Math.random() * weights.reduce((a, b) => a + b, 0), k = 0;
         while (k < scenes.length - 1 && (r -= weights[k]) > 0) k++;
         let pick = scenes[k].index;
@@ -598,6 +607,6 @@ root.DJVisual = {
     /** One visualizer per page, on the engine the view made. */
     attach(engine, opts) { if (!instance) instance = new Visual(engine, opts); return instance; },
     get instance() { return instance; },
-    keyColour, lookFor, Visual,
+    keyColour, lookFor, raceFit, Visual,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
