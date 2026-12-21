@@ -12,6 +12,7 @@ bp = Blueprint("dj_view", __name__)
 # Only these are served: templates/ also holds the crontab and page templates.
 ASSETS = {"dj_core.js", "dj_engine.js", "dj_stretch.js", "dj_tricks.js", "dj_scenes.js", "dj_scenes_retro.js", "dj_scenes_worlds.js", "dj_scenes_organic.js", "dj_scenes_club.js", "dj_scenes_dancers.js", "dj_scenes_trippy.js", "dj_scenes_wonder.js", "dj_scenes_curio.js", "dj_scenes_motion.js", "dj_visual.js", "dj_deckview.js", "dj_view.js",
           "dj_fx.js", "dj_decks.js", "dj_moves.js", "dj_keys.js"}
+ASSETS |= {"dj_scenes_geoflow.js"}      # scene pack: geometric flow
 
 
 @bp.route("/dj/assets/<name>")
