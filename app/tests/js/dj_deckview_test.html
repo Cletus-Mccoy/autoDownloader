@@ -9,17 +9,26 @@
      speed, the beat lines of both decks coincide during the mix, the EQ and
      faders it shows move like the technique, the countdown names the
      technique, and a frame takes little time. About 25 s.
-     window.midmix turns true halfway through the mix (for a screenshot). -->
+     window.midmix turns true halfway through the mix (for a screenshot).
+     Then the same view on stub engine states (dj-perform-contract.md 2.6, so
+     it does not wait on the FX rack and layer decks): 2, 3 and 4 decks, FX
+     units, knobs and faders against the state (values and pixels), hot cues,
+     the "what the DJ is doing" line, frame time, 20 track changes without
+     growth, and no work at all while hidden. About 15 s more.
+     ?shot=1: only the stub views, a 2-deck and a 4-deck one with FX, then
+     window.shotReady (for a screenshot). -->
 <script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
 <script src="../../templates/dj/dj_core.js"></script>
 <script src="../../templates/dj/dj_stretch.js"></script>
 <script src="../../templates/dj/dj_tricks.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
 <script src="../../templates/dj/dj_deckview.js"></script>
-<style>body { background: #030712; color: #e5e7eb; font: 12px sans-serif; margin: 12px; } .hidden { display: none; } #decks { width: 1000px; }</style>
+<style>body { background: #030712; color: #e5e7eb; font: 12px sans-serif; margin: 12px; } .hidden { display: none; } #decks, .stub { width: 1000px; } .stub { margin-top: 10px; }</style>
 </head>
 <body>
 <div id="decks"></div>
+<div id="stub2" class="stub"></div>
+<div id="stub4" class="stub"></div>
 <div id="result">RUNNING</div>
 <pre id="log"></pre>
 <script>
@@ -53,7 +62,8 @@ function kickTrack(bpm, firstBeat, seconds, padHz, sr = 22050) {
     return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
 }
 
-(async () => {
+const SHOT = /[?&]shot=1/.test(location.search);
+async function realEngine() {
     const A = kickTrack(124, 0.3, 40, 330), B = kickTrack(120, 0.5, 40, 523);
     const grid = (t, bpm) => ({ bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), phrases: t.beats.filter((_, i) => i % 32 === 0),
                                bar_seconds: 240 / bpm, duration: 40, replay_gain: -3, camelot: bpm === 124 ? '8A' : '9A' });
@@ -144,7 +154,211 @@ function kickTrack(bpm, firstBeat, seconds, padHz, sr = 22050) {
     ok(lastDecks.every(d => Math.abs(d.bpm - 122) < 0.3), 'both decks show the mix tempo (122 bpm)');
     ok(lastDecks.every(d => Math.abs(d.spin - d.bpm / (d.name === 'A' ? 124 : 120)) < 0.003), 'platters turn at the playback rate');
     engine.stop(true);
+    view.show(false);          // the stub part measures alone
     window.midmix = true;
+}
+
+// ── stub engine states (contract 2.6) ────────────────────────────────────
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const p90 = a => { const s = a.slice().sort((x, y) => x - y); return s[Math.floor(s.length * 0.9)]; };
+function stubBuffer(bpm, seconds, seed) {
+    const sr = 22050, n = Math.floor(seconds * sr), b = new AudioBuffer({ length: n, sampleRate: sr, numberOfChannels: 1 }), x = b.getChannelData(0);
+    let r = seed;
+    for (let k = 0; k < n; k++) { r = (r * 16807) % 2147483647; x[k] = 0.03 * (r / 2147483647 - 0.5); }
+    for (let t = 0.1, i = 0; t < seconds - 0.1; t += 60 / bpm, i++) {
+        const s0 = Math.round(t * sr), amp = i % 4 === 0 ? 0.9 : 0.6;
+        for (let k = 0; k < sr * 0.09 && s0 + k < n; k++) x[s0 + k] += amp * Math.sin(k / sr * 2 * Math.PI * 70) * Math.exp(-k / (sr * 0.03));
+        const h0 = s0 + Math.round(30 / bpm * sr);
+        for (let k = 0; k < sr * 0.02 && h0 + k < n; k++) { r = (r * 16807) % 2147483647; x[h0 + k] += 0.2 * (r / 2147483647 - 0.5); }
+    }
+    return b;
+}
+function stubGrid(bpm, seconds, camelot) {
+    const beats = []; for (let t = 0.1; t < seconds; t += 60 / bpm) beats.push(+t.toFixed(6));
+    return { bpm, beats, downbeats: beats.filter((_, i) => i % 4 === 0), phrases: beats.filter((_, i) => i % 32 === 0), bar_seconds: 240 / bpm, duration: seconds, camelot };
+}
+const knobsOf = v => Object.fromEntries(Object.entries(Object.assign({ fader: 1, low: 0, mid: 0, high: 0, hp: C.HP_OFF, lp: C.LP_OFF, echo: 0 }, v)).map(([k, x]) => [k, { value: x }]));
+function stubDeck(name, o) {
+    const d = { name, entry: o.entry || null, grid: o.grid || null, rate: o.rate || 1, started: true, playing: true, pos0: o.pos0 || 0, t0: performance.now() / 1000,
+                el: { paused: false, preservesPitch: true, _pitch: o.shift || 0 }, params: knobsOf(o.knobs || {}), fader: null, buffer: o.buffer || null };
+    d.pos = t => d.pos0 + (t - d.t0) * d.rate;
+    d.heardLag = () => 0;
+    return d;
+}
+function stubEngine() {
+    const e = { ctx: { get currentTime() { return performance.now() / 1000; } }, mode: 'playing', paused: false, analyser: null, inTransition: false };
+    e.rackState = { decks: { A: { color: null, beat: null }, B: { color: null, beat: null }, C: { color: null, beat: null }, D: { color: null, beat: null } }, master: null, dropped: 0 };
+    e.layerState = [];
+    e.rack = { readState: () => e.rackState };
+    e.layers = { readState: () => e.layerState };
+    return e;
+}
+const bufCache = new Map();
+const buf = (bpm, s, seed) => { const k = `${bpm}/${s}/${seed}`; if (!bufCache.has(k)) bufCache.set(k, stubBuffer(bpm, s, seed)); return bufCache.get(k); };
+let trackSeq = 100;
+function track(bpm, camelot, extra) {
+    const id = ++trackSeq;
+    return Object.assign({ track_id: id, title: `Stub track ${id}`, artist: 'Test', bpm, camelot }, extra || {});
+}
+function build2(e) {
+    const gA = stubGrid(130, 60, '8A'), gB = stubGrid(128, 60, '9A');
+    const A = stubDeck('A', { entry: track(130, '8A', { cues: [{ id: 'build', at: 20.1, kind: 'build' }, { id: 'drop1', at: 21.95, kind: 'drop' }, { id: 'break', at: 40, kind: 'break' }],
+                                                     jumps: [{ at: 25.79, to: 18.4, bars: -4, kind: 'extend' }] }), grid: gA, pos0: 18, buffer: buf(130, 60, 3),
+                              knobs: { low: -26, high: -3, fader: 0.8 } });
+    const B = stubDeck('B', { entry: track(128, '9A'), grid: gB, pos0: 4, rate: 130 / 128, buffer: buf(128, 60, 5), shift: 1, knobs: { low: -26, mid: -6, fader: 0.35, hp: 400 } });
+    e.decks = [A, B]; e.cur = A; e.nxt = B;
+    e.tw = { technique: 'bass_swap', bars: 8, startOut: 18.5, endOut: 18.5 + 8 * gA.bar_seconds, startIn: 4.2, transition: { technique: 'bass_swap', shape: 'double_drop', drop_beat: 16 },
+             barAt: pos => (pos - 18.5) / gA.bar_seconds, loop: null };
+    e.inTransition = true;
+    return { A, B, gA, gB };
+}
+function addLayers(e, n) {
+    const gC = stubGrid(130, 40, '8A');
+    const Cd = stubDeck('C', { entry: track(130, '8A', { title: 'Perc tool loop' }), grid: gC, pos0: 6, buffer: buf(130, 40, 9), knobs: { low: -26, fader: 0.6, hp: 300 } });
+    const Dd = stubDeck('D', { entry: null, knobs: { low: -26, mid: -3, fader: 0.5, hp: 250 } });
+    e.decks = e.decks.slice(0, 2).concat([Cd, Dd]);
+    e.layerState = [{ deck: 'C', id: 'L1', kind: 'loop', role: 'perc', track_id: Cd.entry.track_id, title: 'Perc tool loop', artist: 'Test', playing: true, phaseErrMs: 0.4, loop: { on: true, bars: 4 }, at: 0, until: 60, gain: 0.5 }];
+    if (n >= 4) e.layerState.push({ deck: 'D', id: 'L2', kind: 'hook', role: 'acapella', track_id: 812, title: 'Vocal hook 812', artist: 'Test', playing: true, phaseErrMs: -0.6, loop: { on: true, bars: 8 }, at: 0, until: 60, gain: 0.35 });
+    return { Cd, Dd };
+}
+function fxOn(e, t) {
+    e.rackState.decks.A.beat = { type: 'echo', unit: 'beat', on: true, wet: 0.4, knobs: { beat: 0.75, feedback: 0.55 }, t0: t, t1: t + 4, tailEnd: t + 8, beats: 4 };
+    e.rackState.decks.B.color = { type: 'filter', unit: 'color', on: true, wet: 1, knobs: { mode: 'hp', from: 200, to: 2000, q: 0.7 }, t0: t, t1: t + 8, tailEnd: t + 8, beats: 16 };
+    e.rackState.decks.D.beat = { type: 'gate', unit: 'beat', on: true, wet: 0.6, knobs: { step: 0.125, duty: 0.5 }, t0: t, t1: t + 4, tailEnd: t + 4, beats: 4 };
+    e.rackState.master = { type: 'reverb', unit: 'beat', on: false, wet: 0.25, knobs: { room: 'hall', decay: 3 }, t0: t - 2, t1: t - 0.5, tailEnd: t + 30, beats: 4 };
+}
+const nextFrame = async (view, n = 1) => { const d0 = view.stats.draws; const t = performance.now(); while (view.stats.draws < d0 + n && performance.now() - t < 3000) await sleep(10); return view.lastFrame; };
+function pixel(canvas, x, y) { const dpr = canvas.width / canvas.clientWidth, p = canvas._g.getImageData(Math.round(x * dpr), Math.round(y * dpr), 1, 1).data; return [p[0], p[1], p[2]]; }
+const bright = p => (p[0] + p[1] + p[2]) / 3;
+
+async function stubPart() {
+    const DV = window.DJDeckView;
+    // the words
+    ok(DV.beatFrac(0.75) === '3/4' && DV.beatFrac(0.0625) === '1/16' && DV.beatFrac(2) === '2' && DV.beatFrac(1 / 3) === '1/3', 'beat values as a DJ says them');
+    ok(DV.camelotAfter('8A', 1) === '3A' && DV.camelotAfter('8A', -1) === '1A' && DV.camelotAfter('12B', 2) === '2B' && DV.camelotAfter('8A', 0) === '8A', 'key shift on the Camelot wheel');
+
+    // 2 decks
+    const e2 = stubEngine(), s2 = build2(e2);
+    const v2 = new DV.DeckView(e2, document.getElementById('stub2'), { on: true });
+    let f = await nextFrame(v2, 3);
+    ok(f && f.shown.join('') === 'AB' && f.lanes.length === 2 && f.mixer.length === 2, `deckview_two_lanes (${f && f.shown.join('')})`);
+    ok(/^double drop in [1-5] bars?/.test(f.doing), `doing line names the double drop (${f.doing})`);
+    ok(f.decks[1].keyText === '9A +1 st → 4A' && f.decks[1].keyNow === '4A', `key shift drawn on deck B (${f.decks[1].keyText})`);
+    // knobs: values and pixels against the state
+    const checkKnobs = (f, deck, want, canvas) => {
+        const m = f.mixer.find(k => k.name === deck.name);
+        const v = n => (C.clamp(n, C.KILL_DB, 6) - C.KILL_DB) / (6 - C.KILL_DB);
+        let good = m && Math.abs(m.knobs.LOW.v - v(want.low)) < 1e-6 && Math.abs(m.knobs.HI.v - v(want.high)) < 1e-6 && Math.abs(m.knobs.MID.v - v(want.mid)) < 1e-6 && Math.abs(m.fader - want.fader) < 1e-6;
+        // the needle tip is light where the state puts it, the opposite side of the knob is dark
+        for (const nm of ['LOW', 'HI']) {
+            const k = m.knobs[nm], tip = pixel(canvas, k.x + Math.cos(k.angle) * k.r * 0.7, k.y + Math.sin(k.angle) * k.r * 0.7), back = pixel(canvas, k.x - Math.cos(k.angle) * k.r * 0.6, k.y - Math.sin(k.angle) * k.r * 0.6);
+            if (!(bright(tip) > 120 && bright(back) < 40)) { good = false; log(`knob ${deck.name} ${nm}: tip ${tip} back ${back}`); }
+        }
+        return good;
+    };
+    ok(checkKnobs(f, s2.A, { low: -26, high: -3, mid: 0, fader: 0.8 }, v2.deckCanvas) && checkKnobs(f, s2.B, { low: -26, high: 0, mid: -6, fader: 0.35 }, v2.deckCanvas), 'knob positions match the state (2 decks)');
+    // the knobs move with the state
+    s2.A.params.low.value = 0; s2.A.params.fader.value = 0.2; s2.B.params.low.value = 3; s2.B.params.fader.value = 1;
+    f = await nextFrame(v2, 2);
+    ok(checkKnobs(f, s2.A, { low: 0, high: -3, mid: 0, fader: 0.2 }, v2.deckCanvas) && checkKnobs(f, s2.B, { low: 3, high: 0, mid: -6, fader: 1 }, v2.deckCanvas), 'deckview_knobs_move');
+    const fA = f.mixer.find(k => k.name === 'A'), fB = f.mixer.find(k => k.name === 'B');
+    ok(bright(pixel(v2.deckCanvas, fA.kx, fA.faderY - 2)) > 150 && bright(pixel(v2.deckCanvas, fB.kx, fB.faderY - 2)) > 150 && fB.faderY < fA.faderY, 'faders drawn where the state puts them');
+    // hot cues: on the waveform at their time, pads on the deck
+    const laneA = f.lanes[0], wantX = f.center + (21.95 - laneA.heard) / 1 * f.pxPerSec;
+    ok(f.decks[0].pads.join(',') === 'build,drop1,break' && laneA.cueXs.some(x => Math.abs(x - wantX) < 1.5), `deckview_cues (pads ${f.decks[0].pads}, ${laneA.cueXs.length} on the lane)`);
+    // frame time with 2 decks
+    await sleep(1500);
+    const draw2 = [], d2 = v2.draw.bind(v2);
+    v2.draw = (s, dt) => { const a = performance.now(); d2(s, dt); draw2.push(performance.now() - a); };
+    const c0 = v2.stats.draws; await sleep(2000); const rate2 = (v2.stats.draws - c0) / 2;
+    v2.draw = d2;
+    log(`2 decks: ${draw2.length} frames, median ${median(draw2).toFixed(2)} ms, p90 ${p90(draw2).toFixed(2)} ms, ${rate2.toFixed(1)} frames/s = ${(median(draw2) * rate2 / 10).toFixed(1)}% of a core`);
+    ok(p90(draw2) <= 4, `2-deck frame p90 ≤ 4 ms (${p90(draw2).toFixed(2)})`);
+    ok(rate2 <= 32, `at most 30 frames a second (${rate2.toFixed(1)})`);
+
+    // 3 decks: a perc loop on C
+    const L = addLayers(e2, 3);
+    f = await nextFrame(v2, 2);
+    ok(f.shown.join('') === 'ABC' && f.lanes.length === 3 && f.mixer.map(k => k.name).join('') === 'CAB', `deckview_three_lanes (${f.shown.join('')}, mixer ${f.mixer.map(k => k.name).join('')})`);
+    ok(/layering percussion loop on deck C \(4-bar loop\)/.test(f.doing), `doing line names the layer (${f.doing})`);
+    // 4 decks with FX
+    addLayers(e2, 4); fxOn(e2, e2.ctx.currentTime);
+    f = await nextFrame(v2, 2);
+    ok(f.shown.join('') === 'ABCD' && f.lanes.length === 4 && f.mixer.map(k => k.name).join('') === 'CABD', `deckview_four_lanes (${f.shown.join('')}, mixer ${f.mixer.map(k => k.name).join('')})`);
+    const mx = n => f.mixer.find(k => k.name === n);
+    ok(mx('A').beat && mx('A').beat.type === 'echo' && mx('A').beat.value === '3/4' && Math.abs(mx('A').beat.wet - 0.4) < 1e-6 && !mx('A').color
+       && mx('B').color && mx('B').color.type === 'filter' && mx('D').beat && mx('D').beat.value === '1/8' && f.masterFx && f.masterFx.type === 'reverb' && !f.masterFx.on,
+       `deckview_fx_units_drawn (A ${JSON.stringify(mx('A').beat)}, master ${JSON.stringify(f.masterFx)})`);
+    ok(/layering acapella on deck D/.test(f.doing) && /layering percussion loop on deck C/.test(f.doing), `doing line with two layers (${f.doing})`);
+    const sFx = DV.readState(e2); e2.tw.transition.shape = null;
+    const words = DV.describe(Object.assign(sFx, { layers: [], transition: Object.assign(sFx.transition, { shape: null }) }));
+    ok(/^echo out 3\/4 beat on deck A · high-pass filter sweep on deck B · gate 1\/8 beat on deck D$/.test(words), `doing line: the FX in words (${words})`);
+    e2.tw.transition.shape = 'double_drop';
+    log(`doing line, 4 decks: "${f.doing}"`);
+    window.shotStep = 1;
+    // frame time with 4 decks and FX
+    await sleep(800);
+    const draw4 = [], d4 = v2.draw.bind(v2);
+    v2.draw = (s, dt) => { const a = performance.now(); d4(s, dt); draw4.push(performance.now() - a); };
+    const c4 = v2.stats.draws; await sleep(3000); const rate4 = (v2.stats.draws - c4) / 3;
+    v2.draw = d4;
+    log(`4 decks + 4 FX: ${draw4.length} frames, median ${median(draw4).toFixed(2)} ms, p90 ${p90(draw4).toFixed(2)} ms, ${rate4.toFixed(1)} frames/s = ${(median(draw4) * rate4 / 10).toFixed(1)}% of a core`);
+    ok(p90(draw4) <= 4, `4-deck frame p90 ≤ 4 ms (${p90(draw4).toFixed(2)})`);
+    // layers stop: C and D go away
+    e2.layerState.forEach(l => { l.playing = false; });
+    f = await nextFrame(v2, 2);
+    ok(f.shown.join('') === 'AB' && f.lanes.length === 2, `C and D only while a layer plays (${f.shown.join('')})`);
+
+    if (SHOT) {
+        // the picture: 2 decks on top, 4 decks with FX below
+        const e4 = stubEngine(); build2(e4); addLayers(e4, 4); fxOn(e4, e4.ctx.currentTime);
+        e4.rackState.master.tailEnd = Infinity; e4.rackState.decks.A.beat.tailEnd = Infinity; e4.rackState.decks.D.beat.tailEnd = Infinity;
+        for (const d of e4.decks) d.t0 = performance.now() / 1000 + 0.5;
+        e2.layerState = []; e2.decks = e2.decks.slice(0, 2); for (const k of 'ABCD') e2.rackState.decks[k] = { color: null, beat: null }; e2.rackState.master = null;
+        s2.A.params.low.value = -26; s2.A.params.fader.value = 0.8; s2.B.params.fader.value = 0.45; s2.B.params.low.value = -26;
+        const v4 = new DV.DeckView(e4, document.getElementById('stub4'), { on: true });
+        await sleep(1500);
+        window.shotReady = true;
+        await sleep(400);
+        v4.show(false);
+    }
+    document.getElementById('stub4').style.display = 'none';
+
+    // 20 track changes: nothing the view keeps grows
+    const heap0 = performance.memory ? performance.memory.usedJSHeapSize : 0;
+    const held0 = v2.held();
+    for (let k = 0; k < 20; k++) {
+        const out = e2.decks[k % 2];
+        out.entry = track(124 + (k % 5), '8A', { cues: [{ id: 'drop', at: 30, kind: 'drop' }] });
+        out.grid = stubGrid(out.entry.bpm, 60, '8A');
+        out.buffer = stubBuffer(out.entry.bpm, 30, 11 + k);       // a new buffer every time, like a new track
+        out.pos0 = 10; out.t0 = performance.now() / 1000;
+        await sleep(250);
+    }
+    await sleep(800);
+    const held = v2.held(), heap1 = performance.memory ? performance.memory.usedJSHeapSize : 0;
+    log(`after 20 track changes: held ${JSON.stringify(held)} (before ${JSON.stringify(held0)}), JS heap ${(heap0 / 1e6).toFixed(1)} -> ${(heap1 / 1e6).toFixed(1)} MB`);
+    ok(held.tracks <= 6 && held.tiles <= 6 * 4 && held.meters <= 5 && held.hist <= 2 && held.angles <= 4 && held.waiting === 0, 'no growth over 20 track changes (bounded caches)');
+    f = await nextFrame(v2, 1);
+    ok(f.lanes[0].wave && f.lanes[1].wave, 'waveforms of the new tracks drawn');
+
+    // hidden: no animation frame, no draw, no analyser
+    const host = document.getElementById('stub2');
+    host.style.display = 'none';
+    await sleep(400);
+    const st0 = Object.assign({}, v2.stats);
+    await sleep(1200);
+    ok(v2.stats.callbacks === st0.callbacks && v2.stats.draws === st0.draws && v2.raf == null && v2.meters.size === 0,
+       `hidden means zero work (${v2.stats.callbacks - st0.callbacks} callbacks, ${v2.stats.draws - st0.draws} draws in 1.2 s)`);
+    host.style.display = '';
+    await sleep(400);
+    ok(v2.stats.draws > st0.draws, 'shown again: draws again');
+    v2.show(false);
+}
+
+(async () => {
+    if (!SHOT) await realEngine();
+    await stubPart();
     document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.join('; ')}` : 'PASS') + ` (${checks} checks) | ` + logs.join(' | ');
 })().catch(e => { document.getElementById('result').textContent = `FAIL error: ${e && e.stack || e}`; });
 </script>
