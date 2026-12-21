@@ -809,6 +809,11 @@ def analyze_run(out):
                                             "all_in_minus_out": deckkicks.stat_ms([d for _, d in got["pairs"]]),
                                             "out_vs_belief": deckkicks.stat_ms([v - g for g, v in got["so"]]),
                                             "in_vs_belief": deckkicks.stat_ms([v - g for g, v in got["si"]])}
+        if dk_res and (len(heard) < 3 or kick_method.startswith("lagscope onsets")):
+            # nothing heard together on the deck channels (a cut, a chop): no flam to measure, and the onset
+            # detector's guess is not trusted; each deck against its own believed beats is judged instead
+            use = []
+            r["beats_used"] = "none heard together: each deck against its own beats"
         if use:
             d = np.array([x[1] for x in use]) * 1000
             ad = np.abs(d)
@@ -866,7 +871,13 @@ def analyze_run(out):
         r["stalls_heard"] = [x for x in r["stalls"] if (x["fader"] or 0) > 0.05 or T0 <= (x["t"] or 0) <= T1]
         reasons = []
         km, kx = r.get("kick_med_ms"), r.get("kick_max_ms")
-        if km is None:
+        dcp = (r.get("deck_channels") or {}).get("post") or (r.get("deck_channels") or {}).get("raw")
+        if km is None and dcp:
+            for side in ("out", "in"):
+                st = dcp[side + "_vs_belief"]
+                if st.get("n", 0) >= 3 and (abs(st["median_ms"]) >= 5 or st["p95_abs_ms"] >= 10):
+                    reasons.append(f"{side} deck {st['median_ms']:+.0f} ms off its own beats (p95 {st['p95_abs_ms']:.0f})")
+        elif km is None:
             reasons.append("kick offset not measurable")
         else:
             if km >= 5:
