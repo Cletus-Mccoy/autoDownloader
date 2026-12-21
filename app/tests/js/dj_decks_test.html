@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ multi-deck test: layer decks C and D (real time)</title>
+<!-- B3 of the perform push (dj-perform-contract.md 2.1, 2.5, 2.6, 6). The real
+     engine plays made-up kick tracks on attack grids:
+       1. two short 2-deck runs (a 4-bar bass swap), without and with the decks
+          plugin and a plan with no layers: no deck C/D, no extra node, the same
+          kick timing (decks_two_deck_plan_no_cd);
+       2. one 3- and 4-deck run: A at 140 bpm with
+          - L1 on C: a track layer from a 136 bpm track (sliced out of a 300 s
+            file), 68 bars, fader steps on its first and last beat;
+          - L2 on D: a 2-bar carpet loop of A itself (read from A's worklet),
+            16 bars, default entry and exit;
+          - L3 on D: a 132 bpm vocal hook (made-up grid), a transition layer that
+            runs 16 beats past the mix: rehosted from A onto B at handover.
+          During the mix A, B, C and D all play (4 decks).
+     Measured from the sound (each deck's raw signal and its signal after the
+     fader, recorded per deck): every layer kick against its host's kick
+     (median, p90, worst), drift over 64 bars, start and stop on the beat, loop
+     jumps on the beat and without clicks, no jump at the rehost, the slices
+     released, the plugin's tick cost, bytes held and the JS heap; then an
+     offline render of 2, 3 and 4 stretch decks for the CPU per extra deck.
+     Then three real layers from B4's planner (re-timed). About 5 minutes. -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_fx.js"></script>
+<script src="../../templates/dj/dj_decks.js"></script>
+<script src="../../templates/dj/dj_moves.js"></script>
+<script src="../../templates/dj/dj_keys.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const sleep = t => new Promise(r => setTimeout(r, t));
+const ms = x => (x == null || !Number.isFinite(x) ? 'n/a' : (x * 1000).toFixed(2));
+const SR = 44100;
+
+/** A mono WAV of soft kicks (rise over 8 ms, 70 Hz body) on every beat from `firstBeat`, accented on
+ * downbeats, plus an optional steady 5 kHz tone (`tone` amplitude): the tone shows a fader edge and any
+ * click in a deck's signal after its fader (second difference), the kicks its timing. */
+function kickTrack(bpm, firstBeat, seconds, tone = 0) {
+    const n = Math.floor(seconds * SR), data = new Float32Array(n), beats = [];
+    for (let b = firstBeat, i = 0; b < seconds - 0.2; b += 60 / bpm, i++) {
+        beats.push(b);
+        const s0 = Math.round(b * SR), amp = i % 4 === 0 ? 0.73 : 0.5;
+        for (let k = 0; k < SR * 0.12 && s0 + k < n; k++) {
+            const x = k / SR;
+            data[s0 + k] += amp * Math.min(1, x / 0.008) * Math.exp(-Math.max(0, x - 0.008) / 0.04) * Math.cos(2 * Math.PI * 70 * x);
+        }
+    }
+    if (tone) for (let i = 0; i < n; i++) data[i] += tone * Math.sin(2 * Math.PI * 5000 * i / SR);
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, SR, true);
+    v.setUint32(28, SR * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    const pcm = new Int16Array(buf, 44);
+    for (let i = 0; i < n; i++) pcm[i] = Math.max(-32767, Math.min(32767, Math.round(data[i] * 32767)));
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats, bytes: buf.byteLength };
+}
+const gridOf = (t, bpm, seconds) => ({ version: 4, grid_confidence: 0.8, grid_error_ms: 0.1, bpm, beats: t.beats.slice(),
+    downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: seconds, replay_gain: -3 });
+
+/** Per-channel analysis on the audio thread (an AudioWorklet: no lost blocks, nothing big is kept):
+ * onsets (threshold crossing, sub-sample, optionally after a 2-pole 200 Hz lowpass that hides the tone),
+ * and for 'env' channels the second-difference envelope (peak per 11 samples, 0.25 ms) and clicks (above 0.02). */
+const REC_JS = `class B3Rec extends AudioWorkletProcessor {
+  constructor(o) {
+    super(); this.cfg = o.processorOptions.cfg; this.a = 1 - Math.exp(-2 * Math.PI * 200 / sampleRate);
+    this.st = this.cfg.map(() => ({ y1: 0, y2: 0, prev: 0, last: -1, x1: 0, x2: 0, fresh: 2, win: 0, peak: 0, eT: [], eV: [], clicks: 0 }));
+    this.next = -1; this.lastPost = 0; this.holes = 0;
+  }
+  process(inputs) {
+    const inp = inputs[0], sr = sampleRate, f0 = currentFrame;
+    if (this.next >= 0 && f0 !== this.next) { this.holes++; for (const s of this.st) { s.fresh = 2; s.last = 1e9; s.prev = 0; } }
+    this.next = f0 + 128;
+    for (let c = 0; c < this.cfg.length; c++) {
+      const d = inp && inp[c]; if (!d) continue;
+      const cf = this.cfg[c], s = this.st[c];
+      for (let i = 0; i < d.length; i++) {
+        const t = (f0 + i) / sr, x = d[i];
+        if (s.last === 1e9) s.last = t;
+        let y = x;
+        if (cf.lp) { s.y1 += this.a * (x - s.y1); s.y2 += this.a * (s.y1 - s.y2); y = s.y2; }
+        const ay = Math.abs(y), thr = cf.thr || 0.004;
+        if (ay > thr && Math.abs(s.prev) <= thr && t - s.last > 0.2) this.port.postMessage({ c, on: t - (ay - thr) / Math.max(1e-12, ay - Math.abs(s.prev)) / sr });
+        if (ay > thr) s.last = t;
+        s.prev = y;
+        if (cf.env) {
+          if (s.fresh > 0) { s.fresh--; s.x2 = s.x1; s.x1 = x; continue; }
+          const d2 = Math.abs(x - 2 * s.x1 + s.x2); s.x2 = s.x1; s.x1 = x;
+          if (d2 > s.peak) s.peak = d2;
+          if (d2 > 0.02 && s.clicks++ < 2000) this.port.postMessage({ c, click: [t, d2] });
+          if (++s.win === 11) { s.eT.push(t - 5 / sr); s.eV.push(s.peak); s.win = 0; s.peak = 0; }
+        }
+      }
+    }
+    if (f0 - this.lastPost > 0.2 * sr) {
+      this.lastPost = f0;
+      for (let c = 0; c < this.st.length; c++) { const s = this.st[c]; if (s.eT.length) { this.port.postMessage({ c, eT: s.eT, eV: s.eV }); s.eT = []; s.eV = []; } }
+      this.port.postMessage({ holes: this.holes });
+    }
+    return true;
+  }
+}
+registerProcessor('b3-rec', B3Rec);`;
+
+async function recorder(ctx, sources) {
+    const n = sources.length;
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([REC_JS], { type: 'text/javascript' })));
+    const merger = ctx.createChannelMerger(n), sink = ctx.createGain();
+    const node = new AudioWorkletNode(ctx, 'b3-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: n,
+        channelCountMode: 'explicit', channelInterpretation: 'discrete', processorOptions: { cfg: sources.map(([, o]) => o) } });
+    sink.gain.value = 0;
+    sources.forEach(([src], i) => src.connect(merger, 0, i));
+    merger.connect(node).connect(sink).connect(ctx.destination);
+    const chans = sources.map(() => ({ onsets: [], envT: [], envV: [], clicks: [] }));
+    let holes = 0;
+    node.port.onmessage = e => {
+        const m = e.data;
+        if (m.holes != null) { holes = m.holes; return; }
+        const ch = chans[m.c];
+        if (m.on != null) ch.onsets.push(m.on);
+        else if (m.click) ch.clicks.push(m.click);
+        else if (m.eT) { for (let i = 0; i < m.eT.length; i++) { ch.envT.push(m.eT[i]); ch.envV.push(m.eV[i]); } }
+    };
+    return { chans, lost: () => holes, stop: () => { node.port.onmessage = null; try { merger.disconnect(); node.disconnect(); } catch (e) { /* gone */ } } };
+}
+
+/** Layer onsets against the nearest host onset (s), within [t0, t1]. */
+function offsets(lay, host, t0, t1) {
+    const out = [];
+    for (const a of lay) {
+        if (a < t0 || a > t1) continue;
+        let m = null;
+        for (const b of host) if (m == null || Math.abs(b - a) < Math.abs(m)) m = a - b; else if (b > a + 0.1) break;
+        if (m != null && Math.abs(m) < 0.05) out.push([a, m]);
+    }
+    return out;
+}
+function st(pairs) {
+    const d = pairs.map(p => p[1]);
+    if (!d.length) return { n: 0, med: NaN, p90: NaN, worst: NaN };
+    const s = d.slice().sort((x, y) => x - y), abs = d.map(Math.abs).sort((x, y) => x - y);
+    return { n: d.length, med: s[s.length >> 1], p90: abs[Math.floor(0.9 * (abs.length - 1))], worst: abs[abs.length - 1] };
+}
+const fmt = (name, s) => `${name}: ${s.n} kicks, median ${ms(s.med)} ms, p90 ${ms(s.p90)} ms, worst ${ms(s.worst)} ms`;
+
+/** Where the post-fader envelope crosses `frac` of its steady level near `t` (rising or falling), s. */
+function edge(ch, t, steady, rising, frac = 0.5) {
+    const T = ch.envT, V = ch.envV, thr = frac * steady;
+    let i = T.findIndex(x => x >= t - 0.06);
+    if (i < 1) return NaN;
+    for (; i < T.length && T[i] < t + 0.06; i++) {
+        const a = V[i - 1], b = V[i];
+        if (rising ? (a < thr && b >= thr) : (a >= thr && b < thr)) return T[i - 1] + (T[i] - T[i - 1]) * (thr - a) / (b - a);
+    }
+    return NaN;
+}
+function steadyLevel(ch, t0, t1) {
+    const v = [];
+    for (let i = 0; i < ch.envT.length; i++) if (ch.envT[i] >= t0 && ch.envT[i] <= t1) v.push(ch.envV[i]);
+    v.sort((a, b) => a - b);
+    return v.length ? v[v.length >> 1] : NaN;
+}
+const nearest = (list, t) => { let m = null; for (const x of list) if (m == null || Math.abs(x - t) < Math.abs(m - t)) m = x; return m; };
+
+/** Count every AudioNode the page creates (to prove a plan without layers adds none). */
+const made = { n: 0 };
+(function countNodes() {
+    const P = (window.AudioContext || window.webkitAudioContext).prototype, B = BaseAudioContext.prototype;
+    for (const proto of [P, B]) for (const k of Object.getOwnPropertyNames(proto)) {
+        if (!/^create/.test(k) || typeof proto[k] !== 'function') continue;
+        const f = proto[k];
+        proto[k] = function (...a) { made.n++; return f.apply(this, a); };
+    }
+    const W = window.AudioWorkletNode;
+    if (W) window.AudioWorkletNode = class extends W { constructor(...a) { super(...a); made.n++; } };
+})();
+
+// ── 1. two decks, with and without the plugin ──────────────────────────────
+async function twoDeck(withPlugin) {
+    const tag = withPlugin ? 'plugin, no layers' : 'no plugin';
+    const E = window.DJEngine, saved = E.plugins.slice();
+    if (!withPlugin) E.plugins.length = 0;
+    const A = kickTrack(124, 0.3, 40), B = kickTrack(120, 0.5, 40);
+    const gA = gridOf(A, 124, 40), gB = gridOf(B, 120, 40);
+    const plan = { plan_id: 'two', event: { title: 'two' }, tracks: [
+        { track_id: 1, bpm: 124, set_time: 0, play_from: gA.downbeats[0], mix_out: gA.downbeats[5] + 0.01, transition: { bars: 4, technique: 'bass_swap', tempo: 122 } },
+        { track_id: 2, bpm: 120, set_time: 10, play_from: gB.downbeats[2], mix_out: gB.downbeats[14], transition: null } ] };
+    const events = [];
+    const engine = new E({ emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)), onState: () => {}, decks: 'stretch',
+        loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB), streamUrl: e => (e.track_id === 1 ? A.url : B.url) });
+    made.n = 0;
+    engine.unlock();
+    const ctx = engine.ctx, [dA, dB] = engine.decks;
+    const rec = await recorder(ctx, [[dA.src, { lp: true }], [dB.src, { lp: true }]]);
+    await engine.start(plan);
+    const t0 = performance.now();
+    while (!events.some(e => e.type === 'transition_end') && performance.now() - t0 < 30000) await sleep(50);
+    await sleep(300);
+    const nodes = made.n - 3;          // all made since unlock, minus the recorder's own 3 (merger, worklet, sink)
+    const ts = events.find(e => e.type === 'transition_start'), te = events.find(e => e.type === 'transition_end');
+    const s = ts && te ? st(offsets(rec.chans[1].onsets, rec.chans[0].onsets, ts.t, te.t)) : { n: 0 };
+    log(`2 decks, ${tag}: ${engine.decks.length} decks, ${nodes} nodes made after unlock; ` + fmt('B vs A', s));
+    engine.stop(); rec.stop();
+    const res = { decks: engine.decks.length, layers: engine.layers, nodes, s, errors: engine.pluginErrors || 0 };
+    await ctx.close();
+    E.plugins.length = 0; saved.forEach(p => E.plugins.push(p));
+    return res;
+}
+
+// ── 2. three and four decks ───────────────────────────────────────────────
+async function layered() {
+    const E = window.DJEngine;
+    const A = kickTrack(140, 0.3, 200), B = kickTrack(138, 0.2, 120), T3 = kickTrack(136, 0.25, 300, 0.03), HK = kickTrack(132, 0, 16.5, 0.03);
+    const gA = gridOf(A, 140, 200), gB = gridOf(B, 138, 120), g3 = gridOf(T3, 136, 300);
+    const L1 = { id: 'L1', deck: 'C', kind: 'track', role: 'tool', source: { track_id: 3, from: g3.downbeats[40], bpm: 136 },
+                 at: gA.downbeats[8], until: gA.downbeats[76], gain_db: -6, eq: { low: 0, mid: 0, high: 0 }, hp: 0,
+                 auto: [[0, 'fader', 1, 'step'], [272, 'fader', 0, 'step']], why: 'test: 68 bars, fader steps' };
+    const L2 = { id: 'L2', deck: 'D', kind: 'loop', role: 'carpet', source: { track_id: 1, from: gA.downbeats[20], bpm: 140 },
+                 at: gA.downbeats[12], until: gA.downbeats[28], loop: { bars: 2 }, why: 'test: carpet loop of the host' };
+    const L3 = { id: 'L3', deck: 'D', kind: 'hook', role: 'acapella', source: { file: 'hooks/99.opus', from: 0, bpm: 132, bars: 8 },
+                 at_beat: 0, until_beat: 48, loop: { bars: 2 }, gain_db: 0, why: 'test: hook over the mix, rehosted' };
+    const plan = { plan_id: 'layers', event: { title: 'layers' }, tracks: [
+        { track_id: 1, bpm: 140, set_time: 0, play_from: gA.downbeats[0], mix_out: gA.downbeats[72] + 0.01, layers: [L1, L2],
+          transition: { bars: 8, technique: 'bass_swap', tempo: 139, layers: [L3] } },
+        { track_id: 2, bpm: 138, set_time: 120, play_from: gB.downbeats[4], mix_out: gB.downbeats[60], transition: null } ] };
+    const events = [], states = [];
+    const urls = { 1: A.url, 2: B.url, 3: T3.url }, grids = { 1: gA, 2: gB, 3: g3 };
+    const engine = new E({ emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)), onState: s => { if (s.layers) states.push(s.layers); },
+        decks: 'stretch', loadGrid: e => Promise.resolve(grids[e.track_id] || null), streamUrl: e => urls[e.track_id], hookUrl: () => HK.url });
+    engine.unlock();
+    const ctx = engine.ctx;
+    ok(engine.decks.length === 2, 'decks: only A and B before a plan with layers');
+    const dA0 = engine.decks[0];
+    const heap0 = performance.memory ? performance.memory.usedJSHeapSize : null;
+    await engine.start(plan);
+    for (let k = 0; k < 40 && engine.decks.length < 4; k++) await sleep(50);   // C and D join once A/B have their worklets
+    ok(!dA0.ring || engine.decks.slice(2).every(d => !d.recorder && !d.fxNode && !d.ring), 'decks: no recorder or FX worklet on C/D (R5)');
+    ok(engine.decks.length === 4 && engine.decks.map(d => d.name).join('') === 'ABCD', `decks: C and D appended for a plan with layers (${engine.decks.map(d => d.name).join('')})`);
+    const [dA, dB, dC, dD] = engine.decks;
+    ok(dC.fxPre && dC.fxPost && dC.fader && dC.low && dC.hp && dC.el instanceof E.StretchPlayer, 'decks: C has the full channel strip on a stretch deck');
+    // each deck's player output (before trim and fader: the timing truth, the same level on every deck) and C/D after their faders
+    const rec = await recorder(ctx, [[dA.src, { lp: true }], [dB.src, { lp: true }], [dC.src, { lp: true }], [dD.src, { lp: true }],
+                                     [dC.fxPost, { env: true, thr: 5 }], [dD.fxPost, { env: true, thr: 5 }], [dA.src, { lp: false }], [dB.src, { lp: false }]]);
+    const [rA, rB, rC, rD, pC, pD, uA, uB] = rec.chans;
+    // log D's loop jumps (when they are put on the clock)
+    const seeksD = [];
+    const origSeek = dD.el.seekAt.bind(dD.el);
+    dD.el.seekAt = (when, pos) => { const r = origSeek(when, pos); seeksD.push([r, pos, engine.layers.runs.get('L2') && engine.layers.runs.get('L2').state !== 'done' ? 'L2' : 'L3']); return r; };
+    const lay = engine.layers;
+    const snap = {}, heap = {};
+    let releasedL2 = null, heldDuring4 = 0;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 200000) {
+        await sleep(100);
+        const t = ctx.currentTime;
+        for (const k of ['L1', 'L2', 'L3']) {
+            const R = lay.runs.get(k);
+            if (R && R.state === 'playing' && !snap[k]) snap[k] = { t0: R.t0, via: R.via, slice: R.sliceSeconds, bytes: R.bytes, grid: R.grid, off: R.off, phL0: R.phL0 };
+            if (R && snap[k] && R.state === 'playing') { snap[k].tEnd = R.tEnd; snap[k].host = R.host.name; }
+        }
+        const r2 = lay.runs.get('L2');
+        if (r2 && r2.state === 'done' && releasedL2 == null) releasedL2 = { sd: dD.el.sd, dur: dD.el.dur, held: lay.heldBytes(), t };
+        const live = ['L1', 'L3'].every(k => lay.runs.get(k) && lay.runs.get(k).state === 'playing') && dB.started;
+        if (live) { heldDuring4 = Math.max(heldDuring4, lay.heldBytes()); if (!heap.four && performance.memory) heap.four = performance.memory.usedJSHeapSize; }
+        if (!heap.three && lay.runs.get('L2') && lay.runs.get('L2').state === 'playing' && performance.memory) heap.three = performance.memory.usedJSHeapSize;
+        const r3 = lay.runs.get('L3');
+        if (r3 && r3.state === 'done' && events.some(e => e.type === 'transition_end')) break;
+    }
+    await sleep(500);
+    const stats = lay.stats();
+    const te = events.find(e => e.type === 'transition_end'), ts = events.find(e => e.type === 'transition_start');
+    log(`counts ${JSON.stringify(stats.counts)}; recorder holes ${rec.lost()}; plugin errors ${engine.pluginErrors || 0} ${engine.lastPluginError || ''}`);
+    ok(!engine.pluginErrors, `R7: no plugin errors (${engine.pluginErrors || 0} ${engine.lastPluginError || ''})`);
+    ok(stats.counts.started === 3 && stats.counts.ended === 3 && !stats.counts.missed && !stats.counts.failed, `decks: all three layers started and ended (${JSON.stringify(stats.counts)})`);
+    ok(ts && te, 'the mix ran');
+    ok(snap.L1 && snap.L2 && snap.L3 && snap.L1.tEnd && snap.L3.tEnd, 'snapshots of the layers');
+    if (!(snap.L1 && snap.L2 && snap.L3 && ts && te)) { engine.stop(); rec.stop(); await ctx.close(); return; }
+    const hostOn = t => (t < te.t ? rA.onsets : rB.onsets);
+
+    // L1: 3 decks for 64 bars (A + C), then into the mix
+    const p1 = offsets(rC.onsets, rA.onsets, snap.L1.t0 + 0.05, Math.min(snap.L1.tEnd, ts.t) - 0.05);
+    const s1 = st(p1);
+    log(fmt('L1 (C, 136 -> 140 bpm) vs A', s1));
+    ok(s1.n >= 240 && Math.abs(s1.med) < 0.001 && s1.p90 < 0.001 && s1.worst < 0.002, `decks_layer_lock_ms (median ${ms(s1.med)}, p90 ${ms(s1.p90)}, worst ${ms(s1.worst)} ms over ${s1.n})`);
+    ok(Math.abs(s1.med) < 0.002 && s1.worst < 0.005, 'brief target: median under 2 ms, worst under 5 ms (3 decks)');
+    // drift over 64 bars: the first 8 bars against the last 8 of the first 64, and the slope
+    const bar = 240 / 140, a0 = snap.L1.t0, first = st(p1.filter(p => p[0] < a0 + 8 * bar)), last = st(p1.filter(p => p[0] > a0 + 56 * bar && p[0] < a0 + 64 * bar));
+    const n = p1.filter(p => p[0] < a0 + 64 * bar), mx = n.reduce((s, p) => s + p[0], 0) / n.length, my = n.reduce((s, p) => s + p[1], 0) / n.length;
+    const slope = n.reduce((s, p) => s + (p[0] - mx) * (p[1] - my), 0) / n.reduce((s, p) => s + (p[0] - mx) ** 2, 0);
+    log(`L1 drift: first 8 bars median ${ms(first.med)} ms, bars 56-64 median ${ms(last.med)} ms, fitted ${ms(slope * 64 * bar)} ms over 64 bars (incl. A's glide into the mix tempo)`);
+    ok(Math.abs(last.med - first.med) < 0.0005 && Math.abs(slope * 64 * bar) < 0.0005, `decks: no drift over 64 bars (${ms(last.med - first.med)} ms, fit ${ms(slope * 64 * bar)} ms)`);
+
+    // 4 decks: the first bars of the mix, while L1 and L3 still play: C, D and B against A
+    const f0 = Math.max(ts.t, snap.L3.t0) + 0.05, f1 = Math.min(snap.L1.tEnd, te.t) - 0.05;
+    const s4c = st(offsets(rC.onsets, rA.onsets, f0, f1)), s4d = st(offsets(rD.onsets, rA.onsets, f0, f1)), s4b = st(offsets(rB.onsets, rA.onsets, f0, f1));
+    log(`4 decks (${((f1 - f0) / bar).toFixed(1)} bars): ` + [fmt('C vs A', s4c), fmt('D vs A', s4d), fmt('B vs A', s4b)].join('; '));
+    ok(s4c.n >= 12 && s4d.n >= 12 && Math.abs(s4c.med) < 0.001 && Math.abs(s4d.med) < 0.001 && s4c.worst < 0.002 && s4d.worst < 0.002,
+       `decks_four_lock_ms (C median ${ms(s4c.med)} worst ${ms(s4c.worst)}; D median ${ms(s4d.med)} worst ${ms(s4d.worst)} ms)`);
+    ok(Math.abs(s4b.med) < 0.002 && s4b.worst < 0.005, `4 decks: B against A as before (median ${ms(s4b.med)}, worst ${ms(s4b.worst)} ms)`);
+
+    // L2 and L3 (D) over their whole life, against their host
+    const s2 = st(offsets(rD.onsets, rA.onsets, snap.L2.t0 + 0.05, snap.L2.tEnd - 0.05));
+    const p3 = offsets(rD.onsets, rA.onsets, snap.L3.t0 + 0.05, te.t - 0.02).concat(offsets(rD.onsets, rB.onsets, te.t + 0.02, snap.L3.tEnd - 0.05));
+    const s3 = st(p3);
+    log(`L3 first kicks (s after its first beat: ms): ${p3.slice(0, 10).map(p => `${(p[0] - snap.L3.t0).toFixed(2)}:${ms(p[1])}`).join(' ')}; worst at ${(p3.reduce((m, p) => (Math.abs(p[1]) > Math.abs(m[1]) ? p : m), [0, 0])[0] - snap.L3.t0).toFixed(2)} s`);
+    log(fmt('L2 (D, carpet loop of A) vs A', s2) + '; ' + fmt('L3 (D, hook 132 bpm) vs host', s3));
+    ok(s2.n >= 50 && Math.abs(s2.med) < 0.001 && s2.worst < 0.002, `L2 locked (median ${ms(s2.med)}, worst ${ms(s2.worst)} ms)`);
+    ok(s3.n >= 40 && Math.abs(s3.med) < 0.001 && s3.worst < 0.002, `decks_hook_grid: the hook's made-up grid locks (median ${ms(s3.med)}, worst ${ms(s3.worst)} ms)`);
+    const hg = snap.L3.grid;
+    ok(hg && hg.hook && Math.abs(hg.beats[5] + snap.L3.off - 5 * 60 / 132) < 1e-9 && Math.abs(hg.downbeats[1] - hg.beats[4]) < 1e-12, 'decks_hook_grid: beats k*60/bpm from 0, a downbeat every 4');
+
+    // rehost at handover: L3 the 4 beats before (vs A) against the 4 after (vs B)
+    const beat = 60 / 139;
+    const before = st(offsets(rD.onsets, rA.onsets, te.t - 4 * beat, te.t - 0.02)), after = st(offsets(rD.onsets, rB.onsets, te.t + 0.02, te.t + 4 * beat));
+    log(`rehost at ${te.t.toFixed(3)}: ${fmt('before', before)}; ${fmt('after', after)}; L3 host at its end ${snap.L3.host}`);
+    ok(snap.L3.host === 'B' && stats.counts.rehosted >= 1, 'L3 rehosted onto B');
+    ok(before.n >= 3 && after.n >= 3 && Math.abs(after.med - before.med) < 0.001 && after.worst < 0.002, `decks_rehost_no_jump (${ms(before.med)} -> ${ms(after.med)} ms)`);
+
+    // start and stop on the beat (L1: fader steps; the 5 kHz tone after the fader shows the edges; the steps take 3 ms)
+    const lvl = steadyLevel(pC, snap.L1.t0 + 1, snap.L1.t0 + 3);
+    const up = edge(pC, snap.L1.t0, lvl, true), dn = edge(pC, snap.L1.tEnd, lvl, false);
+    const kUp = nearest(uA.onsets, snap.L1.t0), kDn = nearest(hostOn(snap.L1.tEnd), snap.L1.tEnd);
+    const kDnRaw = nearest(uA.onsets, snap.L1.tEnd);
+    const eUp = up - 0.0015 - kUp, eDn = dn + 0.0015 - kDnRaw;
+    const envAround = (ch, t) => [-0.1, -0.05, -0.01, -0.002, 0.002, 0.01, 0.05].map(o => { const i = ch.envT.findIndex(x => x >= t + o); return i < 0 ? 'none' : ch.envV[i].toFixed(4); }).join(',');
+    if (!Number.isFinite(eDn)) log(`L1 stop edge not found: envelope around tEnd ${envAround(pC, snap.L1.tEnd)}; around A's kick ${envAround(pC, kDnRaw)}; tEnd - kick ${ms(snap.L1.tEnd - kDnRaw)} ms; env samples ${pC.envT.length}, last at ${pC.envT[pC.envT.length - 1]}`);
+    log(`L1 start: fader half-way ${ms(up - kUp)} ms after A's kick (a 3 ms step from the beat: ${ms(eUp)} ms off); stop: ${ms(dn - kDnRaw)} ms (${ms(eDn)} ms off); tone level ${lvl.toFixed(4)}`);
+    ok(Math.abs(eUp) < 0.0005 && Math.abs(eDn) < 0.0005, `decks_start_stop_on_beat_ms (start ${ms(eUp)}, stop ${ms(eDn)} ms)`);
+    void kDn;
+
+    // loops: the downbeat after each jump on its host's kick, and no click around it
+    const jumps = seeksD.filter(s => Number.isFinite(s[0]) && s[0] !== false);
+    const atJump = jumps.map(([w]) => { const on = nearest(rD.onsets, w), h = nearest(hostOn(w), on); return on != null && h != null && Math.abs(on - w) < 0.01 ? on - h : NaN; }).filter(Number.isFinite);
+    const jumpClicks = jumps.map(([w]) => pD.clicks.filter(c => Math.abs(c[0] - w) < 0.05).length).reduce((a, b) => a + b, 0);
+    const sj = st(atJump.map(x => [0, x]));
+    log(`loops: ${jumps.length} jumps (${jumps.filter(j => j[2] === 'L2').length} L2, ${jumps.filter(j => j[2] === 'L3').length} L3); ${fmt('downbeat after the jump vs host', sj)}; clicks near jumps ${jumpClicks}`);
+    ok(jumps.length >= 11 && sj.n >= 9 && sj.worst < 0.001 && jumpClicks === 0, `decks_loop_seamless (worst ${ms(sj.worst)} ms, ${jumpClicks} clicks)`);
+
+    // clicks anywhere in C and D after their faders (second difference above 0.02: a step of about -34 dBFS)
+    const maxD2 = ch => ch.envV.reduce((m, v) => Math.max(m, v), 0);
+    const maxAt = ch => { let k = 0; ch.envV.forEach((v, i) => { if (v > ch.envV[k]) k = i; }); return ch.envT[k]; };
+    const marks = [['L1 start', snap.L1.t0], ['L1 end', snap.L1.tEnd], ['L2 start', snap.L2.t0], ['L2 end', snap.L2.tEnd], ['L3 start', snap.L3.t0], ['L3 end', snap.L3.tEnd],
+                   ['handover', te.t], ...jumps.map(j => ['jump ' + j[2], j[0]])];
+    const near = t => { let m = null; for (const [k, v] of marks) if (m == null || Math.abs(v - t) < Math.abs(m[1] - t)) m = [k, v]; return m ? `${m[0]} ${ms(t - m[1])} ms` : ''; };
+    log(`clicks: C ${pC.clicks.length} (max second difference ${maxD2(pC).toFixed(4)} at ${near(maxAt(pC))}, tone ~${lvl.toFixed(4)}), D ${pD.clicks.length} (max ${maxD2(pD).toFixed(4)} at ${near(maxAt(pD))})`);
+    ok(pC.clicks.length === 0 && pD.clicks.length === 0, `decks: no clicks in C or D (C ${pC.clicks.length}, D ${pD.clicks.length}; first ${JSON.stringify((pC.clicks[0] || pD.clicks[0] || []).map(x => +x.toFixed(4)))})`);
+
+    // memory: slices, release
+    const fileS = 300, l1len = snap.L1.slice;
+    log(`slices: L1 ${l1len.toFixed(1)} s of a ${fileS} s file via ${snap.L1.via} (${(snap.L1.bytes / 1e6).toFixed(1)} MB), L2 ${snap.L2.slice.toFixed(1)} s via ${snap.L2.via} (${(snap.L2.bytes / 1e6).toFixed(1)} MB), `
+        + `L3 ${snap.L3.slice.toFixed(1)} s via ${snap.L3.via} (${(snap.L3.bytes / 1e6).toFixed(1)} MB); held during 4 decks ${(heldDuring4 / 1e6).toFixed(1)} MB, peak ${(stats.peakBytes / 1e6).toFixed(1)} MB`);
+    ok(snap.L1.via === 'decode' && l1len < 0.5 * fileS && l1len > 68 * 240 / 136, 'decks_segment_memory: L1 keeps a slice of its track, not the whole file');
+    ok(snap.L2.via === 'readFrames' && snap.L2.slice < 2 * 240 / 140 + 8, 'decks_segment_memory: L2 read from the host deck\'s worklet (a 2-bar loop slice)');
+    ok(releasedL2 && releasedL2.sd === null && !Number.isFinite(releasedL2.dur), 'decks_release: D let go of L2\'s slice and its worklet when L2 ended');
+    ok(stats.heldBytes === 0 && dC.el.sd === null && dD.el.sd === null && !dC.started && !dD.started, `decks_release: nothing held after the last layer (${stats.heldBytes} bytes)`);
+    if (heap0 != null) log(`JS heap: before ${(heap0 / 1e6).toFixed(1)} MB, 3 decks ${(heap.three / 1e6).toFixed(1)} MB, 4 decks ${(heap.four / 1e6).toFixed(1)} MB (slices live in the worklets, not on this heap)`);
+    log(`plugin tick: median ${stats.tickMedianMs.toFixed(3)} ms, p99 ${stats.tickP99Ms.toFixed(3)} ms`);
+    ok(stats.tickMedianMs <= 0.5 && stats.tickP99Ms <= 2, `R3: plugin tick median ${stats.tickMedianMs.toFixed(3)} ms <= 0.5, p99 ${stats.tickP99Ms.toFixed(3)} ms <= 2`);
+    // readState and beatClock (contract 2.6, for the deck view and the FX rack)
+    const st3 = states.find(s => s.some(x => x.id === 'L3' && x.playing));
+    ok(st3 && st3.find(x => x.id === 'L3').deck === 'D' && st3.find(x => x.id === 'L3').loop.bars === 2 && 'phaseErrMs' in st3[0], 'readState: the layers in the state the view gets');
+    ok(states.some(s => s.length === 2), 'readState: two layers at once (3 or 4 decks)');
+    engine.stop(); rec.stop();
+    await ctx.close();
+}
+
+// ── 3. CPU per extra stretch deck (offline render) ─────────────────────────
+async function cpu() {
+    const T = kickTrack(136, 0.25, 32, 0.03), secs = 20, out = {};
+    for (const n of [2, 3, 4]) {
+        let best = Infinity;
+        for (let rep = 0; rep < 2; rep++) {
+            const off = new OfflineAudioContext(2, SR * secs, SR);
+            await DJStretch.loadStretchModule(off);
+            const buf = await off.decodeAudioData(await (await fetch(T.url)).arrayBuffer());
+            for (let k = 0; k < n; k++) {
+                const sd = new DJStretch.StretchDeck(off, { channels: 2 });
+                // the deck's strip as the engine builds it: trim, 3 EQ bands, hp, lp, fader
+                const nodes = [off.createGain(), Object.assign(off.createBiquadFilter(), { type: 'lowshelf' }), Object.assign(off.createBiquadFilter(), { type: 'peaking' }),
+                               Object.assign(off.createBiquadFilter(), { type: 'highshelf' }), Object.assign(off.createBiquadFilter(), { type: 'highpass' }),
+                               Object.assign(off.createBiquadFilter(), { type: 'lowpass' }), off.createGain()];
+                let x = sd.node; for (const nd of nodes) { x.connect(nd); x = nd; } x.connect(off.destination);
+                await sd.load(buf);
+                sd.setRate(1 + 0.013 * (k + 1));
+                sd.start(0.05, 1 + k);
+                await sd.sync();
+            }
+            const w = performance.now();
+            await off.startRendering();
+            best = Math.min(best, performance.now() - w);
+        }
+        out[n] = best;
+    }
+    const per = ((out[4] - out[2]) / 2) / (secs * 1000) * 100;
+    log(`CPU (offline render of ${secs} s): 2 decks ${out[2].toFixed(0)} ms, 3 decks ${out[3].toFixed(0)} ms, 4 decks ${out[4].toFixed(0)} ms; `
+        + `each extra deck ~${per.toFixed(2)}% of one core in real time; 4 decks = ${(out[4] / out[2]).toFixed(2)}x 2 decks`);
+    ok(per < 10, `CPU: an extra stretch deck costs ${per.toFixed(2)}% of a core (< 10%)`);
+}
+
+// ── 4. real layers from B4's planner (layers.py at 884a9c5, a techno peak set), re-timed onto made-up tracks ──
+// Every field stays as the planner wrote it (auto, eq, hp, gain, loop, family, bars...); only the times and the
+// source move onto these tracks. L9 starts 80 beats after its mix ends (more than 30 s after the handover): it is resolved on the incoming deck.
+const B4_LAYERS = {"L1":{"id":"L1","deck":"C","kind":"loop","role":"tool","source":{"track_id":1,"from":29.538,"file":null,"bpm":130.0,"bars":2,"title":"T1","artist":"A1"},"loop":{"bars":2},"gain_db":-4.0,"eq":{"low":-9.0,"mid":-3.0,"high":0.0},"hp":70,"auto":[[0.0,"fader",0.0,"step"],[0.0,"mid",-26.0,"step"],[0.0,"high",0.0,"step"],[1.0,"fader",1.0,"lin"],[1.0,"mid",-26.0,"hold"],[2.0,"mid",-3.0,"lin"],[15.0,"high",0.0,"hold"],[15.0,"mid",-3.0,"hold"],[15.0,"fader",1.0,"hold"],[15.5,"high",-26.0,"lin"],[15.75,"mid",-26.0,"lin"],[16.0,"fader",0.0,"lin"]],"key_shift":0,"bars":4,"why":"a 2-bar low pattern of T1 rides 4 bars on the groove (DJ Rush)","at":29.425,"until":36.782,"family":"accent"},"L9":{"id":"L9","deck":"C","kind":"loop","role":"carpet","source":{"track_id":13,"from":291.692,"file":null,"bpm":130.0,"bars":2,"title":"T13","artist":"A13"},"loop":{"bars":2},"gain_db":-4.5,"eq":{"low":-26.0,"mid":0.0,"high":0.0},"hp":200,"auto":[[0.0,"fader",0.0,"step"],[0.0,"mid",-26.0,"step"],[0.0,"high",0.0,"step"],[16.0,"fader",1.0,"lin"],[16.0,"mid",-26.0,"hold"],[24.0,"mid",0.0,"lin"],[112.0,"high",0.0,"hold"],[112.0,"mid",0.0,"hold"],[112.0,"fader",1.0,"hold"],[120.0,"high",-26.0,"lin"],[124.0,"mid",-26.0,"lin"],[124.0,"fader",1.0,"hold"],[128.0,"fader",0.0,"lin"]],"key_shift":0,"bars":32,"why":"the last 2 bars of T13 looped under the new record for 32 bars, low off (carpet)","at_beat":64,"until_beat":192,"family":"moment"},"L12":{"id":"L12","deck":"C","kind":"loop","role":"tool","source":{"track_id":14,"from":29.425,"file":null,"bpm":130.5,"bars":2,"title":"T14","artist":"A14"},"loop":{"bars":2},"gain_db":-6.0,"eq":{"low":-26.0,"mid":-3.0,"high":0.0},"hp":250,"auto":[[0.0,"fader",0.0,"step"],[0.0,"mid",-26.0,"step"],[0.0,"high",0.0,"step"],[16.0,"fader",1.0,"lin"],[16.0,"mid",-26.0,"hold"],[24.0,"mid",-3.0,"lin"],[80.0,"high",0.0,"hold"],[80.0,"mid",-3.0,"hold"],[80.0,"fader",1.0,"hold"],[88.0,"high",-26.0,"lin"],[92.0,"mid",-26.0,"lin"],[92.0,"fader",1.0,"hold"],[96.0,"fader",0.0,"lin"]],"key_shift":0,"bars":24,"why":"a 2-bar tool from T14 holds the groove across the swap (24 bars, low off)","at_beat":0,"until_beat":96,"family":"moment"}};
+async function b4Layers() {
+    const E = window.DJEngine;
+    const A = kickTrack(130, 0.3, 120), B = kickTrack(130.5, 0.2, 150), S12 = kickTrack(131, 0.25, 90, 0.03), S9 = kickTrack(129.5, 0.1, 90, 0.03);
+    const gA = gridOf(A, 130, 120), gB = gridOf(B, 130.5, 150), g12 = gridOf(S12, 131, 90), g9 = gridOf(S9, 129.5, 90);
+    const cp = o => JSON.parse(JSON.stringify(o));
+    const L1 = Object.assign(cp(B4_LAYERS.L1), { at: gA.downbeats[8], until: gA.downbeats[12], source: Object.assign(cp(B4_LAYERS.L1.source), { track_id: 1, from: gA.downbeats[16] }) });
+    const L12 = Object.assign(cp(B4_LAYERS.L12), { at_beat: 0, until_beat: 48, source: Object.assign(cp(B4_LAYERS.L12.source), { track_id: 12, from: g12.downbeats[16] }) });
+    const L9 = Object.assign(cp(B4_LAYERS.L9), { at_beat: 112, until_beat: 144, source: Object.assign(cp(B4_LAYERS.L9.source), { track_id: 9, from: g9.downbeats[16] }) });
+    // auto in beats from the layer's start: keep the planner's points that fit the re-timed length, close the fader at the end
+    const fit = (L, len) => { L.auto = L.auto.filter(p => p[0] <= len); L.auto.push([len, 'fader', 0, 'lin']); };
+    fit(L1, 16); fit(L12, 48); fit(L9, 32);
+    const plan = { plan_id: 'b4', event: { title: 'b4' }, tracks: [
+        { track_id: 1, bpm: 130, set_time: 0, play_from: gA.downbeats[0], mix_out: gA.downbeats[24] + 0.01, layers: [L1],
+          transition: { bars: 8, technique: 'bass_swap', tempo: 130.2, layers: [L12, L9] } },
+        { track_id: 2, bpm: 130.5, set_time: 44, play_from: gB.downbeats[4], mix_out: gB.downbeats[70], transition: null } ] };
+    const events = [], urls = { 1: A.url, 2: B.url, 12: S12.url, 9: S9.url }, grids = { 1: gA, 2: gB, 12: g12, 9: g9 };
+    const engine = new E({ emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)), onState: () => {}, decks: 'stretch',
+        loadGrid: e => Promise.resolve(grids[e.track_id] || null), streamUrl: e => urls[e.track_id] });
+    engine.unlock();
+    const ctx = engine.ctx;
+    await engine.start(plan);
+    for (let k = 0; k < 40 && engine.decks.length < 4; k++) await sleep(50);
+    const [dA, dB, dC] = engine.decks;
+    const rec = await recorder(ctx, [[dA.src, { lp: true }], [dB.src, { lp: true }], [dC.src, { lp: true }], [dC.fxPost, { env: true, thr: 5 }]]);
+    const [rA, rB, rC, pC] = rec.chans, lay = engine.layers, snap = {};
+    const t0 = performance.now();
+    while (performance.now() - t0 < 120000) {
+        await sleep(100);
+        for (const k of ['L1', 'L12', 'L9']) { const R = lay.runs.get(k); if (R && R.state === 'playing') snap[k] = { t0: R.t0, tEnd: R.tEnd, host: R.host.name }; }
+        const r9 = lay.runs.get('L9');
+        if (r9 && r9.state === 'done') break;
+    }
+    const stats = lay.stats(), te = events.find(e => e.type === 'transition_end');
+    log(`B4 layers: counts ${JSON.stringify(stats.counts)}; hosts at the end ${Object.entries(snap).map(([k, v]) => k + ':' + v.host).join(' ')}; plugin errors ${engine.pluginErrors || 0} ${engine.lastPluginError || ''}`);
+    ok(!engine.pluginErrors && stats.counts.started === 3 && stats.counts.ended === 3 && !stats.counts.missed, `B4 layers: all three played (${JSON.stringify(stats.counts)})`);
+    ok(snap.L9 && snap.L9.host === 'B' && snap.L12 && snap.L12.host === 'B', 'B4 layers: L12 rehosted, L9 placed after the mix on the incoming deck');
+    for (const k of ['L1', 'L12', 'L9']) {
+        const S = snap[k]; if (!S || !te) continue;
+        const p = offsets(rC.onsets, rA.onsets, S.t0 + 0.05, Math.min(S.tEnd, te.t) - 0.05).concat(offsets(rC.onsets, rB.onsets, Math.max(S.t0, te.t) + 0.05, S.tEnd - 0.05));
+        const s = st(p);
+        log(fmt(`B4 ${k} (${B4_LAYERS[k].role}, ${B4_LAYERS[k].kind}) vs host`, s));
+        ok(s.n >= 10 && Math.abs(s.med) < 0.001 && s.worst < 0.002, `B4 ${k} locked (median ${ms(s.med)}, worst ${ms(s.worst)} ms)`);
+    }
+    ok(pC.clicks.length === 0, `B4 layers: no clicks on C (${pC.clicks.length})`);
+    engine.stop(); rec.stop();
+    await ctx.close();
+}
+
+async function main() {
+    const r0 = await twoDeck(false), r1 = await twoDeck(true);
+    ok(r1.decks === 2 && !r1.layers && r0.decks === 2, `decks_two_deck_plan_no_cd: a plan without layers keeps 2 decks (${r1.decks}) and no layer state`);
+    ok(r0.nodes === r1.nodes, `decks_two_deck_plan_no_cd: the same nodes with and without the plugin (${r0.nodes} vs ${r1.nodes})`);
+    ok(r0.s.n >= 12 && r1.s.n >= 12 && Math.abs(r0.s.med) < 0.0005 && Math.abs(r1.s.med) < 0.0005 && r1.s.worst < 0.001 && !r1.errors,
+       `decks_two_deck_plan_no_cd: kicks together in both (${ms(r0.s.med)} / ${ms(r1.s.med)} ms)`);
+    await layered();
+    await b4Layers();
+    await cpu();
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>

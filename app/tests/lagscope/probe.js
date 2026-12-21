@@ -167,14 +167,18 @@ function startTaps(engine) {
         };
     }
     plan.push(['postA', [inj ? dA.injGain : dA.fader], 2], ['postB', [inj ? dB.injGain : dB.fader], 2]);
+    const tap = (name, nodes, dec) => {
+        const node = new AudioWorkletNode(ctx, 'lag-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { dec } });
+        const t = S.taps[name] = { dec, chunks: [] };
+        node.port.onmessage = e => { t.chunks.push([e.data.frame, e.data.data, performance.now()]); if (name === 'master') firstSound(e.data.data); };
+        for (const n of nodes) n.connect(node);
+        node.connect(sink);
+    };
     return ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP_JS], { type: 'text/javascript' }))).then(() => {
-        for (const [name, nodes, dec] of plan) {
-            const node = new AudioWorkletNode(ctx, 'lag-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { dec } });
-            const t = S.taps[name] = { dec, chunks: [] };
-            node.port.onmessage = e => { t.chunks.push([e.data.frame, e.data.data, performance.now()]); if (name === 'master') firstSound(e.data.data); };
-            for (const n of nodes) n.connect(node);
-            node.connect(sink);
-        }
+        for (const [name, nodes, dec] of plan) tap(name, nodes, dec);
+        // HOOK(B3): layer decks C and D (dj_decks.js) appear later, only for a plan with layers: the same raw and post taps,
+        // added on the next drain (rawC, postC, rawD, postD). Stored like the others; per-deck analysis of them is B9's.
+        S.tapLater = () => { for (const d of engine.decks.slice(2)) if (!S.taps['raw' + d.name]) { tap('raw' + d.name, [d.trim], 2); tap('post' + d.name, [d.fader], 2); } };
     });
 }
 
@@ -197,7 +201,7 @@ function wrapTick(engine) {
                              gridIn: e.nxt.grid ? { beats: e.nxt.grid.beats, downbeats: e.nxt.grid.downbeats, bpm: e.nxt.grid.bpm } : null });
         }
         const row = [t, w0, performance.now() - w0];
-        for (const d of e.decks) {
+        for (const d of e.decks.slice(0, 2)) {   // HOOK(B3): A and B only; layer decks C/D would shift the columns of tickCols
             row.push(d.started ? d.pos(t) : null, d.el.currentTime, d.rate, d.params.fader.value, d.lag, d.lagN, d.el.readyState == null ? null : d.el.readyState, d.el.paused ? 1 : 0, d.params.low.value);
         }
         row.push(e.cur.name, e.inTransition ? 1 : 0, e.inTransition || (e.nxt && e.nxt.started) ? (e.lastPhaseError == null ? null : e.lastPhaseError) : null,
@@ -227,6 +231,7 @@ const iv = setInterval(() => {
 const b64 = pcm => { let s = ''; const bytes = new Uint8Array(pcm.buffer); for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
 S.drain = () => {
     const out = { taps: {} };
+    if (S.tapLater && S.engine && S.engine.decks && S.engine.decks.length > 2) { try { S.tapLater(); } catch (err) { S.notes.push('layer taps failed: ' + err); } }   // HOOK(B3)
     for (const k of ['media', 'seeks', 'longtasks', 'ticks', 'events', 'windows', 'notes', 'tickGaps', 'loads']) { out[k] = S[k]; S[k] = []; }
     if (S.injected) { out.injected = S.injected; S.injected = []; }
     out.frames = S.frames; out.wall = performance.now(); out.firstSoundWall = S.firstSoundWall; out.firstSoundCtx = S.firstSoundCtx;
