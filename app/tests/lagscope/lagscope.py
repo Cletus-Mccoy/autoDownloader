@@ -274,6 +274,17 @@ async def play(a):
                 except Exception as e:      # not every build has it
                     row["proc_err"] = str(e)[:80]
                 row["rss_mb"] = chrome_rss()
+                # the same by Chrome's own process list (renderers may not show as chrome in /proc cmdline)
+                by = {}
+                for k in row.get("proc_cpu") or {}:
+                    kind, pid = k.rsplit("-", 1)
+                    try:
+                        pages = int(open(f"/proc/{pid}/statm").read().split()[1])
+                        by[kind] = by.get(kind, 0) + pages * os.sysconf("SC_PAGE_SIZE") // 2**20
+                    except (OSError, ValueError, IndexError):
+                        by["unreadable"] = by.get("unreadable", 0) + 1
+                if by:
+                    row["rss_by_type_mb"] = by
                 acc["client"].append(row)
             except Exception as e:
                 acc["notes"].append("metrics failed: " + str(e)[:80])
@@ -908,8 +919,13 @@ def client_load(raw, play_seconds):
     rss = [c["rss_mb"]["total"] for c in cl if c.get("rss_mb")]
     if rss:
         out["browser_rss_mb"] = {"start": rss[0], "max": max(rss), "end": rss[-1]}
-        # renderers fork from the zygote and keep its command line: renderer + zygote = the tab's processes
-        tab = [c["rss_mb"].get("renderer", 0) + c["rss_mb"].get("zygote", 0) for c in cl if c.get("rss_mb")]
+        # renderers fork from the zygote and keep its command line: renderer + zygote = the tab's processes;
+        # Chrome's own process list (rss_by_type_mb) first, when the build has it
+        tab = [c["rss_by_type_mb"].get("renderer", 0) if c.get("rss_by_type_mb") else
+               c["rss_mb"].get("renderer", 0) + c["rss_mb"].get("zygote", 0) for c in cl if c.get("rss_mb")]
+        bt = [c["rss_by_type_mb"] for c in cl if c.get("rss_by_type_mb")]
+        if bt:
+            out["rss_by_type_max_mb"] = {k: max(b.get(k, 0) for b in bt) for k in sorted({k for b in bt for k in b})}
         tab = [v for v in tab if v]
         out["rss_kinds_max_mb"] = {k: max(c["rss_mb"].get(k, 0) for c in cl if c.get("rss_mb"))
                                    for k in sorted({k for c in cl if c.get("rss_mb") for k in c["rss_mb"]})}
