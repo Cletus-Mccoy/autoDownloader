@@ -135,7 +135,8 @@ while [ $i -lt ${#phases[@]} ]; do
   echo "== $name: $args"
   t0=$(date +%s)
   base=${BASE:-http://100.84.185.87:8099}; [[ $name == r-ref-* ]] && base=$BASE_REF
-  BASE="$base" OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 LAGSCOPE_TIMEOUT=3600 \
+  br=chromium; [[ $name == f-* ]] && br=firefox      # f-<name>: the same phase in Firefox (Rainer's browser)
+  BROWSER=$br BASE="$base" OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 LAGSCOPE_TIMEOUT=3600 \
     bash "$ls_sh" $args --label "$name" > "$out/$name.log" 2>&1 || echo "  $name: lagscope exit $? (see $out/$name.log)"
   # stopped for the cool-down: the rest of its transitions after the hour, as <name>-2
   want=$(sed -n 's/.*--transitions \([0-9]*\).*/\1/p' <<< "$args")

@@ -80,6 +80,32 @@ async def forward_local(base):
     return f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
 
 
+def firefox_procs():
+    """Firefox's processes in this container: CPU seconds per process (proc_cpu, as Chrome's process list gives it)
+    and resident MB by kind (rss_by_type_mb; content processes with "tab" = renderer, as Chrome's tab)."""
+    cpu, by = {}, {}
+    tck = os.sysconf("SC_CLK_TCK")
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            if not cmd or b"firefox" not in cmd[0]:
+                continue
+            if b"-contentproc" in cmd:
+                kind = next((c.decode() for c in reversed(cmd) if c in (b"tab", b"rdd", b"socket", b"utility", b"gpu", b"gmplugin", b"forkserver")), "content")
+                kind = "renderer" if kind == "tab" else kind
+            else:
+                kind = "browser"
+            st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+            cpu[f"{kind}-{pid}"] = (int(st[11]) + int(st[12])) / tck
+            pages = int(open(f"/proc/{pid}/statm").read().split()[1])
+            by[kind] = by.get(kind, 0) + pages * os.sysconf("SC_PAGE_SIZE") // 2**20
+        except (OSError, ValueError, IndexError):
+            continue
+    return {"proc_cpu": cpu, "rss_by_type_mb": by, "rss_mb": dict(by, total=sum(by.values()))}
+
+
 def chrome_rss():
     """Resident memory (MB) of the browser's processes in this container, by kind (renderer, gpu, ...):
     the decoded tracks of the stretch decks live outside the JS heap, so this is the real client memory."""
@@ -121,9 +147,15 @@ async def play(a):
             # http://127.0.0.1 counts as secure. Local to this container/host only.
             a.base = await forward_local(a.base)
             acc["notes"].append("secure via local forward " + a.base)
-        browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio",
-                                                "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
-                                                "--disable-backgrounding-occluded-windows"])
+        ff = a.browser == "firefox"
+        if ff:      # Rainer's browser: autoplay on, output muted; no CDP (network, heap and process data come from elsewhere)
+            browser = await p.firefox.launch(firefox_user_prefs={"media.autoplay.default": 0, "media.autoplay.blocking_policy": 0,
+                                                                 "media.volume_scale": "0.0", "dom.timeout.enable_budget_timer_throttling": False})
+        else:
+            browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio",
+                                                    "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                                                    "--disable-backgrounding-occluded-windows"])
+        acc["notes"].append(f"browser {a.browser} {browser.version}")
         ctx = await browser.new_context(viewport={"width": 1400, "height": 900})
         page = await ctx.new_page()
         if a.strip_perform:   # the 2-deck baseline: plans without effects, layers, key shifts and jumps
@@ -142,9 +174,10 @@ async def play(a):
         page.on("console", lambda m: acc["console"].append(m.text[:200]) if m.type in ("error", "warning") else None)
         page.on("pageerror", lambda e: acc["console"].append("pageerror: " + str(e)[:200]))
 
-        cdp = await ctx.new_cdp_session(page)
-        await cdp.send("Network.enable")
-        if a.throttle:
+        cdp = None if ff else await ctx.new_cdp_session(page)
+        if cdp is not None:
+            await cdp.send("Network.enable")
+        if a.throttle and cdp is not None:
             lat, mbit = (float(x) for x in a.throttle.split(","))
             await cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": lat,
                                                                 "downloadThroughput": mbit * 1e6 / 8, "uploadThroughput": mbit * 1e6 / 8})
@@ -188,16 +221,19 @@ async def play(a):
                 if failed:
                     r["failed"] = e.get("errorText", "failed") + (" (canceled)" if e.get("canceled") else "")
 
-        cdp.on("Network.requestWillBeSent", on_req)
-        cdp.on("Network.responseReceived", on_resp)
-        cdp.on("Network.dataReceived", on_data)
-        cdp.on("Network.loadingFinished", on_end)
-        cdp.on("Network.loadingFailed", lambda e: on_end(e, True))
+        if cdp is not None:
+            cdp.on("Network.requestWillBeSent", on_req)
+            cdp.on("Network.responseReceived", on_resp)
+            cdp.on("Network.dataReceived", on_data)
+            cdp.on("Network.loadingFinished", on_end)
+            cdp.on("Network.loadingFailed", lambda e: on_end(e, True))
 
         if a.visuals_mode == "none":      # older builds open the visuals by themselves; they remember "closed"
             await page.add_init_script("try { localStorage.setItem('dj-visual-v1', JSON.stringify({ closed: true })); } catch (e) {}")
-        await cdp.send("Performance.enable")
-        bcdp = await browser.new_browser_cdp_session()
+        bcdp = None
+        if cdp is not None:
+            await cdp.send("Performance.enable")
+            bcdp = await browser.new_browser_cdp_session()
         for attempt in range(3):          # a network change on the host (a container starting) can abort the load
             try:
                 await page.goto(a.base + "/", wait_until="load", timeout=60000)
@@ -263,6 +299,11 @@ async def play(a):
             if time.time() - last_metrics[0] < 5:
                 return
             last_metrics[0] = time.time()
+            if cdp is None:     # Firefox: CPU time and memory of its processes from /proc
+                row = {"wall": time.time()}
+                row.update(firefox_procs())
+                acc["client"].append(row)
+                return
             try:
                 m = {x["name"]: x["value"] for x in (await asyncio.wait_for(cdp.send("Performance.getMetrics"), 10))["metrics"]}
                 row = {"wall": time.time(), "heap_used": m.get("JSHeapUsedSize"), "heap_total": m.get("JSHeapTotalSize"),
@@ -1485,6 +1526,7 @@ def main():
     ap.add_argument("--decks-view", action="store_true", help="open the decks and mixer view")
     ap.add_argument("--kicktime", default="", help="a directory holding scripts/dj/kicktime.py (the grid agent's template detector)")
     ap.add_argument("--no-keylock", dest="keylock", action="store_false", help="untick Key lock (vinyl: pitch follows tempo)")
+    ap.add_argument("--browser", default="chromium", choices=("chromium", "firefox"))
     ap.add_argument("--secure", action="store_true", help="treat the player's origin as secure (AudioWorklet on), as https would")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--end-by-minute", type=int, default=0, help="stop between mixes from this minute of the hour (cool-down at :50)")

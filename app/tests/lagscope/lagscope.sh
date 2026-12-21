@@ -8,7 +8,7 @@
 #   e.g. bash app/tests/lagscope/lagscope.sh --transitions 8
 #        bash app/tests/lagscope/lagscope.sh --transitions 4 --throttle 20,30 --label tailscale-like
 #   env: LAGSCOPE_HOST (ssh target), BASE (player url as seen from the host, default http://100.84.185.87:8099, the port is bound to the tailnet address),
-#        OUT (local report dir), KEEP=1 (keep raw recordings on the host),
+#        OUT (local report dir), KEEP=1 (keep raw recordings on the host), BROWSER=firefox (image djpro-lagscope-ff),
 #        KICKTIME_DIR (local app/ with scripts/dj/kicktime.py, copied along) or KICKTIME_HOST_DIR (host dir holding scripts/dj/kicktime.py: kick offsets by the template detector),
 #        DATA_DIR (a directory on the host, mounted read-only at /data: replay plans, listener notes)
 #   replay a stored plan exactly (the acceptance test on known-bad mixes):
@@ -34,7 +34,7 @@ if [ -n "${KICKTIME_DIR:-}" ] && [ -z "${KICKTIME_HOST_DIR:-}" ]; then   # a loc
   tar -C "$KICKTIME_DIR" -czf - scripts/dj | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/kicktime"
   KICKTIME_HOST_DIR=$R/kicktime
 fi
-tar -C "$here" -czf - lagscope.py probe.js deckkicks.py perform_measures.py | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/lagscope"
+tar -C "$here" -czf - lagscope.py probe.js deckkicks.py perform_measures.py Dockerfile.firefox | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/lagscope"
 tar -C "$here/../audit" -czf - analyze.py Dockerfile | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/audit"
 args=$(printf '%q ' "$@")
 rc=0
@@ -45,9 +45,17 @@ sum=\$(sha1sum $R/audit/Dockerfile | cut -c1-12)
 if [ "\$(docker image inspect -f '{{index .Config.Labels "audit.sum"}}' djpro-audit-runner 2>/dev/null || true)" != "\$sum" ]; then
   nice docker build -q --label audit.sum="\$sum" -t djpro-audit-runner $R/audit >/dev/null
 fi
+img=djpro-audit-runner
+if [ "${BROWSER:-chromium}" = firefox ]; then      # Firefox: its own image on top of the runner
+  img=djpro-lagscope-ff
+  fsum=\$( (echo \$sum; sha1sum $R/lagscope/Dockerfile.firefox) | sha1sum | cut -c1-12)
+  if [ "\$(docker image inspect -f '{{index .Config.Labels "ff.sum"}}' \$img 2>/dev/null || true)" != "\$fsum" ]; then
+    nice docker build -q --label ff.sum="\$fsum" -t \$img -f $R/lagscope/Dockerfile.firefox $R/lagscope >/dev/null
+  fi
+fi
 timeout ${LAGSCOPE_TIMEOUT:-2400} docker run --rm --name $id --network host --cpus 2 --shm-size 512m \
   -v $R/lagscope:/lagscope:ro -v $R/audit:/audit:ro -v $R/out:/out ${DATA_DIR:+-v $DATA_DIR:/data:ro} ${KICKTIME_HOST_DIR:+-v $KICKTIME_HOST_DIR:/kicktime:ro} \
-  djpro-audit-runner python /lagscope/lagscope.py --base $BASE --out /out ${KICKTIME_HOST_DIR:+--kicktime /kicktime} $args
+  \$img python /lagscope/lagscope.py --base $BASE --out /out ${KICKTIME_HOST_DIR:+--kicktime /kicktime} --browser ${BROWSER:-chromium} $args
 REMOTE
 scp -q "$H:$R/out/report.md" "$H:$R/out/report.json" "$out/" 2>/dev/null || true
 if [ "${KEEP:-0}" = 1 ]; then echo "raw recordings kept on the host in $R/out"
