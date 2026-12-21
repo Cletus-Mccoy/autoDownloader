@@ -38,7 +38,7 @@ registerProcessor('lag-tap', LagTap);`;
 const S = window.__lagscope = {
     engine: null, ctx: null, t0wall: performance.now(),
     media: [], seeks: [], rates: [], longtasks: [], ticks: [], events: [], windows: [], notes: [],
-    taps: {}, tapped: false, tickGaps: [],
+    taps: {}, tapped: false, tickGaps: [], loads: [], frames: 0, firstSoundWall: null, firstSoundCtx: null,
 };
 const now = () => (S.ctx ? S.ctx.currentTime : null);
 const ranges = tr => { const o = []; try { for (let i = 0; i < tr.length; i++) o.push([+tr.start(i).toFixed(2), +tr.end(i).toFixed(2)]); } catch (e) { /* none */ } return o; };
@@ -97,7 +97,23 @@ function instrumentDeck(d) {
         const orig = el.seekAt.bind(el);
         el.seekAt = (when, pos) => { try { logSeek(el.currentTime, pos, { when }); } catch (e) { /* logging only */ } return orig(when, pos); };
     }
+    // track load: from load() to canplay (fetch + decode on the exact decks)
+    if (typeof el.load === 'function') {
+        const origLoad = el.load.bind(el);
+        el.load = () => {
+            const rec = { deck: d.name, src: String(el.src || '').split('/').pop(), wall: performance.now(), t: now() };
+            const done = () => { rec.ms = Math.round(performance.now() - rec.wall); S.loads.push(rec); el.removeEventListener('canplay', done); };
+            el.addEventListener('canplay', done);
+            return origLoad();
+        };
+    }
     S.deckKind = el instanceof HTMLMediaElement ? 'media' : (el.constructor && el.constructor.name) || 'other';
+}
+
+// the first moment the master carries sound (after Start): start-to-first-sound
+function firstSound(data) {
+    if (S.firstSoundWall != null) return;
+    for (let i = 0; i < data.length; i += 8) if (Math.abs(data[i]) > 0.003) { S.firstSoundWall = performance.now(); S.firstSoundCtx = now(); return; }
 }
 
 function startTaps(engine) {
@@ -118,6 +134,7 @@ function startTaps(engine) {
                 const n = Math.floor(l.length / dec), out = new Float32Array(n);
                 for (let i = 0; i < n; i++) { let a = 0; for (let k = 0; k < dec; k++) a += l[i * dec + k] + r[i * dec + k]; out[i] = a / (2 * dec); }
                 t.chunks.push([Math.round(e.playbackTime * ctx.sampleRate), out, performance.now()]);
+                if (name === 'master') firstSound(out);
             };
             for (const n of nodes) n.connect(sp);
             sp.connect(sink);
@@ -129,7 +146,7 @@ function startTaps(engine) {
         for (const [name, nodes, dec] of plan) {
             const node = new AudioWorkletNode(ctx, 'lag-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { dec } });
             const t = S.taps[name] = { dec, chunks: [] };
-            node.port.onmessage = e => t.chunks.push([e.data.frame, e.data.data, performance.now()]);
+            node.port.onmessage = e => { t.chunks.push([e.data.frame, e.data.data, performance.now()]); if (name === 'master') firstSound(e.data.data); };
             for (const n of nodes) n.connect(node);
             node.connect(sink);
         }
@@ -177,11 +194,16 @@ const iv = setInterval(() => {
     clearInterval(iv);
 }, 50);
 
+// 3b. Frames the page paints (the visuals and the decks view draw on requestAnimationFrame).
+(function countFrames() { S.frames++; requestAnimationFrame(countFrames); })();
+
 // 4. The driver drains this about once a second.
 const b64 = pcm => { let s = ''; const bytes = new Uint8Array(pcm.buffer); for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000)); return btoa(s); };
 S.drain = () => {
     const out = { taps: {} };
-    for (const k of ['media', 'seeks', 'longtasks', 'ticks', 'events', 'windows', 'notes', 'tickGaps']) { out[k] = S[k]; S[k] = []; }
+    for (const k of ['media', 'seeks', 'longtasks', 'ticks', 'events', 'windows', 'notes', 'tickGaps', 'loads']) { out[k] = S[k]; S[k] = []; }
+    out.frames = S.frames; out.wall = performance.now(); out.firstSoundWall = S.firstSoundWall; out.firstSoundCtx = S.firstSoundCtx;
+    try { const m = performance.memory; if (m) out.heap = [m.usedJSHeapSize, m.totalJSHeapSize]; } catch (e) { /* not Chrome */ }
     for (const [name, tp] of Object.entries(S.taps)) {
         const ch = tp.chunks; tp.chunks = [];
         out.taps[name] = ch.map(([f, data, w]) => {

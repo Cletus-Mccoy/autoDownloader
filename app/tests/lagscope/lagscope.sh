@@ -9,6 +9,7 @@
 #        bash app/tests/lagscope/lagscope.sh --transitions 4 --throttle 20,30 --label tailscale-like
 #   env: LAGSCOPE_HOST (ssh target), BASE (player url as seen from the host, default http://100.84.185.87:8099, the port is bound to the tailnet address),
 #        OUT (local report dir), KEEP=1 (keep raw recordings on the host),
+#        KICKTIME_HOST_DIR (host dir holding scripts/dj/kicktime.py: kick offsets by the template detector),
 #        DATA_DIR (a directory on the host, mounted read-only at /data: replay plans, listener notes)
 #   replay a stored plan exactly (the acceptance test on known-bad mixes):
 #        DATA_DIR=/tmp/djpro-lagscope-cal bash lagscope.sh --replay /data/plan-rainer.json --notes /data/notes.json \
@@ -40,8 +41,8 @@ if [ "\$(docker image inspect -f '{{index .Config.Labels "audit.sum"}}' djpro-au
   nice docker build -q --label audit.sum="\$sum" -t djpro-audit-runner $R/audit >/dev/null
 fi
 timeout 2400 docker run --rm --name $id --network host --cpus 2 --shm-size 512m \
-  -v $R/lagscope:/lagscope:ro -v $R/audit:/audit:ro -v $R/out:/out ${DATA_DIR:+-v $DATA_DIR:/data:ro} \
-  djpro-audit-runner python /lagscope/lagscope.py --base $BASE --out /out $args
+  -v $R/lagscope:/lagscope:ro -v $R/audit:/audit:ro -v $R/out:/out ${DATA_DIR:+-v $DATA_DIR:/data:ro} ${KICKTIME_HOST_DIR:+-v $KICKTIME_HOST_DIR:/kicktime:ro} \
+  djpro-audit-runner python /lagscope/lagscope.py --base $BASE --out /out ${KICKTIME_HOST_DIR:+--kicktime /kicktime} $args
 REMOTE
 scp -q "$H:$R/out/report.md" "$H:$R/out/report.json" "$out/" 2>/dev/null || true
 if [ "${KEEP:-0}" = 1 ]; then echo "raw recordings kept on the host in $R/out"

@@ -78,6 +78,26 @@ async def forward_local(base):
     return f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
 
 
+def chrome_rss():
+    """Resident memory (MB) of the browser's processes in this container, by kind (renderer, gpu, ...):
+    the decoded tracks of the stretch decks live outside the JS heap, so this is the real client memory."""
+    out = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            if not cmd or b"chrom" not in cmd[0]:
+                continue
+            kind = next((c.split(b"=", 1)[1].decode() for c in cmd if c.startswith(b"--type=")), "browser")
+            rss = next(int(ln.split()[1]) for ln in open(f"/proc/{pid}/status") if ln.startswith("VmRSS:"))
+            out[kind] = out.get(kind, 0) + rss // 1024
+        except (OSError, StopIteration, ValueError):
+            continue
+    out["total"] = sum(out.values())
+    return out
+
+
 async def ev(page, js, arg=None, timeout=30):
     """page.evaluate with a timeout: a stuck page must fail loudly, not hang the run."""
     try:
@@ -90,7 +110,7 @@ async def play(a):
     from playwright.async_api import async_playwright
     probe = open(os.path.join(HERE, "probe.js")).read()
     acc = {"media": [], "seeks": [], "longtasks": [], "ticks": [], "events": [], "windows": [], "notes": [], "tickGaps": [],
-           "ctx": [], "skips": [], "blocked": [], "net": {}, "console": []}
+           "ctx": [], "skips": [], "blocked": [], "net": {}, "console": [], "loads": [], "frames": [], "client": [], "plans": {}}
     taps = {}
     async with async_playwright() as p:
         if a.secure:
@@ -124,12 +144,19 @@ async def play(a):
 
         def on_req(e):
             u = e["request"]["url"]
+            if "/api/dj/plan" in u and e["request"]["method"] == "POST":
+                acc["plans"][e["requestId"]] = {"ts": e["timestamp"]}
+                return
             if "/api/stream/" not in u:
                 return
             net[e["requestId"]] = {"track": int(u.split("/api/stream/")[1].split("?")[0]), "range": e["request"]["headers"].get("Range", ""),
                                    "wall": e["wallTime"], "ts": e["timestamp"], "bytes": 0, "chunks": []}
 
         def on_resp(e):
+            if e["requestId"] in acc["plans"]:
+                tm = e["response"].get("timing") or {}
+                acc["plans"][e["requestId"]].update({"status": e["response"]["status"], "ms": round(tm.get("receiveHeadersEnd", 0) - tm.get("sendEnd", 0), 1)})
+                return
             r = net.get(e["requestId"])
             if r is None:
                 return
@@ -157,8 +184,10 @@ async def play(a):
         cdp.on("Network.loadingFinished", on_end)
         cdp.on("Network.loadingFailed", lambda e: on_end(e, True))
 
-        if not a.visuals:      # the visuals window remembers "closed" in localStorage
+        if a.visuals_mode == "none":      # older builds open the visuals by themselves; they remember "closed"
             await page.add_init_script("try { localStorage.setItem('dj-visual-v1', JSON.stringify({ closed: true })); } catch (e) {}")
+        await cdp.send("Performance.enable")
+        bcdp = await browser.new_browser_cdp_session()
         await page.goto(a.base + "/", wait_until="load", timeout=60000)
         acc["timeOrigin"] = await page.evaluate("performance.timeOrigin")
         await page.click('button.nav-btn[data-view="dj"]')
@@ -173,12 +202,50 @@ async def play(a):
             await page.fill("#dj-text", a.plan)
             if a.minutes:
                 await page.fill("#dj-minutes", str(a.minutes))
+            acc["start_click_wall"] = await page.evaluate("performance.now()")
             await page.click("#dj-start")
         t_start = time.time()
 
+        async def open_views():
+            """The client load cases: the visuals window on a look, the decks view (both only read the engine)."""
+            await asyncio.sleep(3)
+            if a.visuals_mode != "none":
+                await ev(page, """m => { const w = document.getElementById('dj-vis');
+                    if (!w || w.classList.contains('hidden')) document.getElementById('dj-visuals').click();
+                    setTimeout(() => { const b = document.querySelector(`#dj-vis [data-look="${m}"]`); if (b) b.click(); }, 300); }""", a.visuals_mode)
+            if a.decks_view:
+                await ev(page, "() => { const d = document.getElementById('dj-decks'); if (!d || d.classList.contains('hidden')) document.getElementById('dj-decks-btn').click(); }")
+            acc["notes"].append(f"views: visuals {a.visuals_mode}, decks view {'on' if a.decks_view else 'off'}")
+
+        last_metrics = [0.0]
+
+        async def metrics():
+            """Every 5 s: the page's CPU and heap (CDP Performance) and each browser process's CPU time."""
+            if time.time() - last_metrics[0] < 5:
+                return
+            last_metrics[0] = time.time()
+            try:
+                m = {x["name"]: x["value"] for x in (await asyncio.wait_for(cdp.send("Performance.getMetrics"), 10))["metrics"]}
+                row = {"wall": time.time(), "heap_used": m.get("JSHeapUsedSize"), "heap_total": m.get("JSHeapTotalSize"),
+                       "task_s": m.get("TaskDuration"), "script_s": m.get("ScriptDuration"), "layout_s": m.get("LayoutDuration"),
+                       "nodes": m.get("Nodes")}
+                try:
+                    pi = await asyncio.wait_for(bcdp.send("SystemInfo.getProcessInfo"), 10)
+                    row["proc_cpu"] = {f"{p['type']}-{p['id']}": p["cpuTime"] for p in pi["processInfo"]}
+                except Exception as e:      # not every build has it
+                    row["proc_err"] = str(e)[:80]
+                row["rss_mb"] = chrome_rss()
+                acc["client"].append(row)
+            except Exception as e:
+                acc["notes"].append("metrics failed: " + str(e)[:80])
+
         def merge(d):
-            for k in ("media", "seeks", "longtasks", "ticks", "events", "windows", "notes", "tickGaps"):
+            for k in ("media", "seeks", "longtasks", "ticks", "events", "windows", "notes", "tickGaps", "loads"):
                 acc[k] += d.get(k) or []
+            if d.get("wall") is not None:
+                acc["frames"].append([d["wall"], d.get("frames"), (d.get("heap") or [None])[0]])
+            if d.get("firstSoundWall") is not None:
+                acc["first_sound_wall"] = d["firstSoundWall"]
             if d.get("ctx"):
                 acc["ctx"].append(d["ctx"])
             for name, chunks in (d.get("taps") or {}).items():
@@ -186,7 +253,10 @@ async def play(a):
 
         ends, last_end_wall, last_skip = 0, time.time(), 0.0
         state = {}
+        if not replay:
+            await open_views()
         if replay:
+            await open_views()
             for k, pl in enumerate(replay):
                 print(f"  pair {k + 1}/{len(replay)} {pl['tracks'][0]['track_id']}->{pl['tracks'][1]['track_id']} starting", flush=True)
                 await ev(page, "p => { const e = window.__lagscope.engine; e.stop(true); e.start(p).catch(err => window.__lagscope.notes.push('start failed: ' + err)); }", pl)
@@ -196,6 +266,7 @@ async def play(a):
                     await asyncio.sleep(1.0)
                     d = await ev(page, "window.__lagscope.drain()")
                     merge(d)
+                    await metrics()
                     for n in d.get("notes") or []:
                         print("  note:", n, flush=True)
                     if time.time() - t_pair > 45 and not any(e["type"] == "transition_start" for e in acc["events"][-50:]) and not acc["ticks"]:
@@ -213,6 +284,7 @@ async def play(a):
             await asyncio.sleep(1.0)
             d = await ev(page, "window.__lagscope.drain()")
             merge(d)
+            await metrics()
             for n in d.get("notes") or []:
                 print("  note:", n, flush=True)
             state = d.get("ctx") or state
@@ -446,6 +518,106 @@ def kick_offsets(view, beats_out, beats_in, t0, t1, beat_wall):
     return res, so, si
 
 
+KT = None          # the grid agent's template detector (scripts/dj/kicktime.py), when --kicktime points at it
+
+
+def load_kicktime(path):
+    global KT
+    if not path:
+        return None
+    sys.path.insert(0, path)
+    try:
+        from scripts.dj import kicktime as kt   # noqa: E402
+        KT = kt
+    except Exception as ex:
+        print("kicktime not usable:", ex, flush=True)
+        KT = None
+    return KT
+
+
+def kick_offsets_template(view, beats_out, beats_in, t0, t1, beat_wall):
+    """As kick_offsets, but each deck's beats found with its own track's
+    average-beat template (kicktime.real_beats on the deck's raw recording,
+    which holds that deck alone)."""
+    def deck(role, beats):
+        beats = [b for b in beats if t0 - 30 <= b <= t1 + 30]
+        if len(beats) < 16:
+            return []
+        x, sr, st = view.tap(role, beats[0] - 0.5, beats[-1] + 0.5)
+        got = KT.real_beats(x.astype(np.float64), np.array(beats) - st, sample_rate=sr)
+        if got is None:
+            return []
+        times, score = got
+        return [(g, st + v) for g, v in zip(beats, times) if np.isfinite(v) and t0 <= g <= t1]
+    so, si = deck("rawA", beats_out), deck("rawB", beats_in)
+    if len(so) < 3 or len(si) < 3:
+        return [], so, si
+    to = np.array([v for _, v in so])
+    res = []
+    for g, v in si:
+        k = int(np.argmin(np.abs(to - v)))
+        if abs(v - to[k]) < 0.3 * beat_wall:
+            res.append((float(v), float(v - to[k])))
+    return res, so, si
+
+
+def client_load(raw, play_seconds):
+    """The browser's own load: frame rate, JS heap over time and per track, CPU per process."""
+    out = {}
+    fr = [f for f in raw.get("frames") or [] if f[1] is not None]
+    if len(fr) >= 2:
+        out["fps"] = round((fr[-1][1] - fr[0][1]) / max(1e-3, (fr[-1][0] - fr[0][0]) / 1000), 1)
+        # the worst 10 s
+        worst = None
+        for i in range(len(fr)):
+            j = next((k for k in range(i, len(fr)) if fr[k][0] - fr[i][0] >= 10000), None)
+            if j is None:
+                break
+            f = (fr[j][1] - fr[i][1]) / ((fr[j][0] - fr[i][0]) / 1000)
+            worst = f if worst is None else min(worst, f)
+        out["fps_worst_10s"] = round(worst, 1) if worst is not None else None
+    cl = raw.get("client") or []
+    heap = [c["heap_used"] for c in cl if c.get("heap_used")]
+    if heap:
+        out["heap_mb"] = {"start": round(heap[0] / 2**20), "max": round(max(heap) / 2**20), "end": round(heap[-1] / 2**20)}
+    # heap at each track start: does it come back down (no leak)?
+    starts = [e["wall"] for e in raw.get("events") or [] if e["type"] == "track_start" and e.get("wall")]
+    fh = [f for f in raw.get("frames") or [] if f[2]]
+    if len(starts) >= 4 and fh:
+        hs = []
+        for w in starts:
+            k = min(range(len(fh)), key=lambda i: abs(fh[i][0] - w))
+            hs.append(fh[k][2] / 2**20)
+        out["heap_at_track_start_mb"] = [round(h) for h in hs]
+        out["heap_slope_mb_per_track"] = round(float(np.polyfit(range(len(hs)), hs, 1)[0]), 1)
+    rss = [c["rss_mb"]["total"] for c in cl if c.get("rss_mb")]
+    if rss:
+        out["browser_rss_mb"] = {"start": rss[0], "max": max(rss), "end": rss[-1]}
+        tw = [e["wall"] for e in raw.get("events") or [] if e["type"] == "track_start"]
+        if len(tw) >= 4 and raw.get("timeOrigin"):
+            # perf-clock track starts -> epoch, then the nearest sample
+            ep = [raw["timeOrigin"] / 1000 + w / 1000 for w in tw]
+            at = [min(cl, key=lambda c: abs(c["wall"] - x)) for x in ep]
+            hs = [c["rss_mb"]["total"] for c in at if c.get("rss_mb")]
+            if len(hs) >= 4:
+                out["rss_at_track_start_mb"] = hs
+                out["rss_slope_mb_per_track"] = round(float(np.polyfit(range(len(hs)), hs, 1)[0]), 1)
+    if len(cl) >= 2:
+        dt = cl[-1]["wall"] - cl[0]["wall"]
+        if cl[-1].get("task_s") is not None and cl[0].get("task_s") is not None:
+            out["main_thread_busy_pct"] = round(100 * (cl[-1]["task_s"] - cl[0]["task_s"]) / dt, 1)
+        p0, p1 = cl[0].get("proc_cpu") or {}, cl[-1].get("proc_cpu") or {}
+        per = {}
+        for k, v in p1.items():
+            if k in p0:
+                kind = k.split("-")[0]
+                per[kind] = per.get(kind, 0) + (v - p0[k])
+        if per:
+            out["cpu_pct_by_process"] = {k: round(100 * v / dt, 1) for k, v in sorted(per.items())}
+            out["cpu_pct_total"] = round(100 * sum(per.values()) / dt, 1)
+    return out
+
+
 def analyze_run(out):
     B = Base(out)
     raw = B.raw
@@ -518,6 +690,14 @@ def analyze_run(out):
         beatsO = [v for v in (tO(b) for b in gO["beats"] if w["startOut"] - 20 <= b <= w["endOut"] + 1) if v is not None]
         beatsI = [v for v in (tI(b) for b in gI["beats"] if w["startIn"] - 20 <= b <= w["endIn"] + 20) if v is not None]
         offs, so, si = kick_offsets(view, beatsO, beatsI, T0 - 2 * bar_wall, T1, beat_wall)
+        kick_method = "lagscope onsets"
+        if KT is not None:
+            try:
+                o2, so2, si2 = kick_offsets_template(view, beatsO, beatsI, T0 - 2 * bar_wall, T1, beat_wall)
+                if len(o2) >= 3:
+                    offs, so, si, kick_method = o2, so2, si2, "kicktime template"
+            except Exception as ex:         # fall back to the onsets, and say so
+                kick_method = f"lagscope onsets (kicktime failed: {str(ex)[:60]})"
         offs = [(tt, dd) for tt, dd in offs if not B.in_gap(tt, 0.1)]
         heard = [(tt, dd) for tt, dd in offs if min(fader_at[od](tt), fader_at[idk](tt)) >= 0.1 and T0 <= tt <= T1]
         lock = [(tt, dd) for tt, dd in offs]          # every beat with both kicks, heard or not (pre-roll, cut)
@@ -526,7 +706,7 @@ def analyze_run(out):
              "out_track": w["outTrack"], "in_track": w["inTrack"], "T0": round(T0, 2), "dur_s": round(T1 - T0, 2),
              "skip": any(abs(sk.get("t", -99) - T0) < 30 for sk in raw["skips"] if sk.get("t") is not None),
              "heard_beats": len(heard), "beats_used": "heard" if use is heard else "locked (not heard together)",
-             "matched_kicks": [len(so), len(si)],
+             "matched_kicks": [len(so), len(si)], "kick_method": kick_method,
              # where each deck's kicks sound against where the engine believes its beats are (same constant on both = fine)
              "sound_vs_belief_ms": [round(float(np.median([v - g for g, v in so])) * 1000, 1) if so else None,
                                     round(float(np.median([v - g for g, v in si])) * 1000, 1) if si else None]}
@@ -616,6 +796,27 @@ def analyze_run(out):
         trans.append(r)
 
     ctxs = [c for c in raw["ctx"] if c.get("sr")]
+    perf = {"client": client_load(raw, raw.get("play_seconds") or 0)}
+    loads = [l["ms"] for l in raw.get("loads") or [] if l.get("ms") is not None]
+    if loads:
+        perf["track_load_ms"] = {"median": int(np.median(loads)), "max": int(max(loads)), "n": len(loads)}
+    if raw.get("first_sound_wall") is not None and raw.get("start_click_wall") is not None:
+        perf["start_to_first_sound_s"] = round((raw["first_sound_wall"] - raw["start_click_wall"]) / 1000, 2)
+    pm = [p["ms"] for p in (raw.get("plans") or {}).values() if p.get("ms") is not None]
+    if pm:
+        perf["plan_ms"] = pm
+    sbytes = sum(r["bytes"] for r in raw["net"].values())
+    if raw.get("play_seconds"):
+        perf["stream_mb_per_hour"] = round(sbytes / 2**20 / (raw["play_seconds"] / 3600), 1)
+    ntr = len({r["track"] for r in raw["net"].values()})
+    if ntr:
+        perf["stream_mb_per_track"] = round(sbytes / 2**20 / ntr, 1)
+    tricks = {}
+    for e in ev:
+        if e["type"] == "trick":
+            tricks[e.get("value") or "?"] = tricks.get(e.get("value") or "?", 0) + 1
+    perf["tricks"] = tricks
+    perf["techniques"] = [x["technique"] for x in raw["windows"] if x.get("technique")]
     run = {"args": raw["args"], "label": raw["args"].get("label"), "plan": raw["args"].get("plan"), "throttle": raw["args"].get("throttle"),
            "visuals": raw["args"].get("visuals"), "play_seconds": raw.get("play_seconds"),
            "baseLatency_ms": round(ctxs[-1]["baseLatency"] * 1000, 1) if ctxs and ctxs[-1].get("baseLatency") is not None else None,
@@ -634,6 +835,7 @@ def analyze_run(out):
     mb = [r["mbit_s"] for r in reqs if r.get("mbit_s")]
     if mb:
         run["mbit_s"] = {"median": round(float(np.median(mb)), 1), "min": round(float(min(mb)), 1)}
+    run["perf"] = perf
     rep = {"run": run, "transitions": trans}
     notes_arg = raw["args"].get("notes")
     if notes_arg:
@@ -665,6 +867,8 @@ def markdown(rep):
          f"Secure origin flag: {r.get('secure')}; notes: {r.get('notes')}. Recorder gaps per tap: {r.get('recorder_gaps')}, lost s: {r.get('recorder_lost_s')}.",
          f"Engine heard-lag measurements (lagN max per deck): {r.get('engine_lagN_max')}; ticks with an audio offset: {r.get('engine_audio_offset_seen')}.",
          f"Stream requests: {len(r['requests'])}, TTFB {r.get('ttfb_ms')}, throughput Mbit/s {r.get('mbit_s')}. Rescues: {r['rescues']}.", ""]
+    if r.get("perf"):
+        L += ["Performance: " + json.dumps(r["perf"], default=str)[:1500], ""]
     if r.get("summary"):
         s = r["summary"]
         L += [f"**Acceptance**: {s['measured']} measured of {s['transitions']}; heard kick offset median of medians "
@@ -724,7 +928,10 @@ def main():
     ap.add_argument("--steady", type=float, default=8.0, help="seconds of steady play after a mix before Skip")
     ap.add_argument("--no-skip", dest="skip", action="store_false", help="let the set run as planned")
     ap.add_argument("--throttle", default="", help="latency_ms,mbit (CDP network emulation), e.g. 20,30")
-    ap.add_argument("--no-visuals", dest="visuals", action="store_false")
+    ap.add_argument("--no-visuals", dest="visuals", action="store_false", help="(kept for old commands) same as --visuals-mode none")
+    ap.add_argument("--visuals-mode", default="none", help="open the visuals window on this look: none, auto, studio, classic, flow, upgraded")
+    ap.add_argument("--decks-view", action="store_true", help="open the decks and mixer view")
+    ap.add_argument("--kicktime", default="", help="a directory holding scripts/dj/kicktime.py (the grid agent's template detector)")
     ap.add_argument("--no-keylock", dest="keylock", action="store_false", help="untick Key lock (vinyl: pitch follows tempo)")
     ap.add_argument("--secure", action="store_true", help="treat the player's origin as secure (AudioWorklet on), as https would")
     ap.add_argument("--timeout", type=float, default=900)
@@ -735,10 +942,15 @@ def main():
     ap.add_argument("--lead", type=float, default=28.0, help="with --replay: seconds of track A before its mix")
     ap.add_argument("--notes", default="", help="JSON {\"A-B\": \"listener note\"} to print next to the verdicts")
     a = ap.parse_args()
+    a.plan = a.plan.replace("_", " ")          # perf.sh passes plan texts without spaces
+    if not a.visuals:
+        a.visuals_mode = "none"
+    a.visuals = a.visuals_mode != "none"
     os.makedirs(a.out, exist_ok=True)
     if not a.analyze_only:
         acc, taps = asyncio.run(play(a))
         save(a.out, acc, taps)
+    load_kicktime(a.kicktime)
     rep = analyze_run(a.out)
     with open(os.path.join(a.out, "report.json"), "w") as f:
         json.dump(rep, f, indent=1, default=lambda o: o.item() if hasattr(o, "item") else str(o))
