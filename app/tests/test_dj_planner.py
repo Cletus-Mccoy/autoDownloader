@@ -1540,3 +1540,27 @@ def test_techno_varies_its_everyday_move():
             prev, best = key, max(best, run)
         runs.append(best)
     assert max(runs) <= 2, runs
+
+
+def test_vary_runs_breaks_runs_without_new_level_faults():
+    """A run of three same moves in a lively phase is found, and the swap repair never adds a level fault
+    or loses more than VARY_SLACK of the set's critic score; the windowed rebuild equals a full rebuild
+    where it rejoins the old set."""
+    fake = [{"set_time": 60.0 * k, "transition": {"technique": "cut", "bars": 1}} for k in range(5)] + [{"set_time": 300.0}]
+    event = {"phases": [{"name": "peak", "minutes": 60, "energy": 0.9}]}
+    assert planner._runs(event, fake) == [2, 3, 4]
+    calm = {"phases": [{"name": "easy", "minutes": 60, "energy": 0.3}]}
+    assert planner._runs(calm, fake) == []
+    pool = _real_pool()
+    names = sorted({t["playlist"] for t in pool})
+    for seed in range(3):
+        ev = planner.keyword_event("hard techno 1h go loco", names, bpms=planner.library_bpms(pool))
+        rng = random.Random(seed)
+        seq = planner.order_tracks(ev, pool, None, rng)
+        tracks = planner.build_plan(ev, seq, None, random.Random(seed))
+        seq2, after = planner.vary_runs(ev, seq, tracks, None, seed)
+        assert sorted(t["track_id"] for t in seq2) == sorted(t["track_id"] for t in seq)
+        b, a = planner._plan_verdict(tracks), planner._plan_verdict(after)
+        assert a[0] <= b[0] and a[1] >= b[1] - planner.VARY_SLACK * planner.VARY_TRIES
+        assert len(planner._runs(ev, after)) <= len(planner._runs(ev, tracks))
+        assert [t["track_id"] for t in after] == [t["track_id"] for t in seq2]

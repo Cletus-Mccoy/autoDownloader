@@ -2497,8 +2497,26 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
     because the beats before it are irregular."""
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
-    tracks, clock, last_explored, entry = [], start_seconds, False, None
-    for i, t in enumerate(sequence):
+    return _build_from(event, sequence, learner, rng, [], 0, start_seconds, None, False)
+
+
+def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_explored, old=None, resume=None):
+    """build_plan's walk from sequence[i0] on, after the built `tracks` (sequence[:i0]). With `old` (an
+    earlier build of the same tracks from index `resume` on): once the walk reaches `resume` with the same
+    entry and phase as before, the rest is that old build moved in time (vary_runs: only a window changes)."""
+    for i in range(i0, len(sequence)):
+        t = sequence[i]
+        if old is not None and resume is not None and i >= resume and entry is not None:
+            o = old[i]
+            if (o["track_id"] == t["track_id"] and abs(float(o["play_from"]) - entry) < 1e-3
+                    and all(phase_at(event, float(x["set_time"]) + clock - float(o["set_time"])) is
+                            phase_at(event, float(x["set_time"])) for x in old[i:])):
+                shift = clock - float(o["set_time"])
+                for x in old[i:]:
+                    y = dict(x)
+                    y["set_time"] = round(float(x["set_time"]) + shift, 1)
+                    tracks.append(y)
+                return tracks
         nxt = sequence[i + 1] if i + 1 < len(sequence) else None
         phase = phase_at(event, clock)
         play_from, mix_out = mix_points(t, phase)
@@ -2527,6 +2545,23 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
         if transition and transition.get("technique") == "segue":      # a pause between two songs
             clock += float((transition.get("fx") or {}).get("gap_seconds") or 0.0)
     return tracks
+
+
+def _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds):
+    """The set with sequence[k] and sequence[k + 1] swapped: rebuilt from track k - 1 (whose transition
+    changes) until the walk joins the old build again, then the old build moved in time."""
+    seq2 = list(sequence)
+    seq2[k], seq2[k + 1] = seq2[k + 1], seq2[k]
+    j = max(0, k - 1)
+    prefix = [dict(x) for x in tracks[:j]]
+    if j == 0:
+        built = _build_from(event, seq2, learner, random.Random(seed), [], 0, start_seconds, None, False,
+                            old=tracks, resume=k + 3)
+    else:
+        built = _build_from(event, seq2, learner, random.Random(seed), prefix, j, float(tracks[j]["set_time"]),
+                            float(tracks[j]["play_from"]), bool((tracks[j - 1].get("transition") or {}).get("explore")),
+                            old=tracks, resume=k + 3)
+    return seq2, built
 
 
 VARY_TRIES = 8       # swaps the run repair tries per set (each rebuilds the set once)
@@ -2569,9 +2604,7 @@ def vary_runs(event, sequence, tracks, learner, seed, start_seconds=0.0):
             if tries >= VARY_TRIES or k < 1 or k + 1 >= len(sequence):
                 continue
             tries += 1
-            seq2 = list(sequence)
-            seq2[k], seq2[k + 1] = seq2[k + 1], seq2[k]
-            built = build_plan(event, seq2, learner, random.Random(seed), start_seconds)
+            seq2, built = _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds)
             v = _plan_verdict(built)
             r2 = _runs(event, built)
             if v[0] <= base[0] and v[1] >= base[1] - VARY_SLACK and len(r2) < len(runs):
