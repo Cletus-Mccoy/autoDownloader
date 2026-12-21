@@ -888,9 +888,13 @@ def analyze_run(out):
             reasons.append(f"drift {r['drift_ms']:+.0f} ms over the mix")
         if r["stalls_heard"]:
             reasons.append(f"{len(r['stalls_heard'])} stall(s) while heard")
-        if r["technique"] not in ("cut",) and abs(r.get("step_db_max") or 0) > 2.5:
+        # a cut may step either way; a deliberate drop_in or breakdown_swap may only step UP (onto a drop)
+        rise_ok = r["technique"] in ("drop_in", "breakdown_swap")
+        def _level_fault(v, lim):
+            return r["technique"] != "cut" and abs(v or 0) > lim and not (rise_ok and (v or 0) > 0)
+        if _level_fault(r.get("step_db_max"), 2.5):
             reasons.append(f"loudness step {r['step_db_max']:+.1f} dB in one beat at {r['step_at']:+.1f} s (cutaway)")
-        if r["technique"] not in ("cut",) and abs(r.get("bass_step_db_max") or 0) > 6:
+        if _level_fault(r.get("bass_step_db_max"), 6):
             reasons.append(f"bass step {r['bass_step_db_max']:+.1f} dB in one beat at {r['bass_step_at']:+.1f} s (bass cutaway)")
         if r.get("hole_beats"):
             reasons.append(f"hole: {r['hole_beats']} beat(s) > 8 dB under the level before the mix")
