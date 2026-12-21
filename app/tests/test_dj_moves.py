@@ -244,14 +244,26 @@ def test_double_drop_aligned():
             assert res["hole"] == 0 and res["silence"] == 0 and res["clash"] == 0, res
             assert res["step_min"] >= -levels.STEP_DB                      # the drop may rise, never dip
             times.append((e["set_time"] + e["mix_out"] - e["play_from"], i))
-        assert all(b[0] - a[0] >= 8 * 60 - 1 and b[1] - a[1] >= 2 for a, b in zip(times, times[1:]))
-        assert all(t >= moves.DOUBLE_DROP_FIRST * total - 200 for t, _ in times)
+        gap = moves.DOUBLE_DROP_GAP_MIN["hardcore"] * 60      # hardcore's own spacing (setstats: ~one in 10 min)
+        assert all(b[0] - a[0] >= gap - 1 and b[1] - a[1] >= 2 for a, b in zip(times, times[1:]))
+        assert all(t >= moves.DOUBLE_DROP_FIRST_STYLE["hardcore"] * total - 200 for t, _ in times)
     assert n >= 3
 
 
 def test_double_drop_needs_keys_and_tempo():
-    assert not any(e["transition"] and e["transition"].get("shape") for _, p in      # key unknown: no double drop
-                   _double_drops("Hardcore Gabber", 170.0, range(6), camelot=None) for e in p)
+    assert not any(e["transition"] and e["transition"].get("shape") for _, p in      # techno, key unknown: none
+                   _double_drops("Techno", 132.0, range(6), camelot=None) for e in p)
+    # hardcore: kick-bass drops, a key one step off or not found still plays (DOUBLE_DROP_KEYS); a clash never
+    assert any(e["transition"] and e["transition"].get("shape") for _, p in
+               _double_drops("Hardcore Gabber", 170.0, range(6), camelot=None) for e in p)
+    adjacent = 0
+    for seed in range(4):
+        seq, plan = _set("Hardcore Gabber", 170.0, 24, ["bass_swap"])
+        for k, t in enumerate(seq):
+            t["camelot"] = "8A" if k % 2 else "9A"           # adjacent on the wheel
+        moves.plan_moves(_ctx(seq, plan, seed=seed))
+        adjacent += sum(1 for e in plan if e["transition"] and e["transition"].get("shape"))
+    assert adjacent
     clash = []
     for seed in range(6):
         seq, plan = _set("Hardcore Gabber", 170.0, 24, ["bass_swap"])
@@ -437,9 +449,9 @@ def test_plan_stats_rates_per_genre():
         agg[style] = {k: round(tot[k] / max(1, tot["transitions"]), 3) for k in ("double_drop", "quick_cut")}
         agg[style]["jumps_per_hour"] = round((tot["extend"] + tot["skip"]) / (tot["seconds"] / 3600), 2)
     print(agg)
-    assert 0.04 <= agg["hardcore"]["double_drop"] <= 0.25
-    assert 0.1 <= agg["hardcore"]["quick_cut"] <= 0.4
-    assert agg["techno"]["double_drop"] <= 0.12 and agg["techno"]["quick_cut"] == 0
+    assert 0.09 <= agg["hardcore"]["double_drop"] <= 0.22         # measured 3 of 21 (14%)
+    assert 0.16 <= agg["hardcore"]["quick_cut"] <= 0.32           # measured 5 of 21 (24%)
+    assert 0.025 <= agg["techno"]["double_drop"] <= 0.1 and agg["techno"]["quick_cut"] == 0   # measured 1 of 19 (5%)
     assert agg["house"]["double_drop"] == 0 and agg["house"]["quick_cut"] == 0
 
 
