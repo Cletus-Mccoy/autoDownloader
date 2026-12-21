@@ -34,7 +34,7 @@ if [ -n "${KICKTIME_DIR:-}" ] && [ -z "${KICKTIME_HOST_DIR:-}" ]; then   # a loc
   tar -C "$KICKTIME_DIR" -czf - scripts/dj | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/kicktime"
   KICKTIME_HOST_DIR=$R/kicktime
 fi
-tar -C "$here" -czf - lagscope.py probe.js deckkicks.py | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/lagscope"
+tar -C "$here" -czf - lagscope.py probe.js deckkicks.py perform_measures.py | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/lagscope"
 tar -C "$here/../audit" -czf - analyze.py Dockerfile | ssh -o BatchMode=yes "$H" "tar -xzf - -C $R/audit"
 args=$(printf '%q ' "$@")
 rc=0
@@ -45,7 +45,7 @@ sum=\$(sha1sum $R/audit/Dockerfile | cut -c1-12)
 if [ "\$(docker image inspect -f '{{index .Config.Labels "audit.sum"}}' djpro-audit-runner 2>/dev/null || true)" != "\$sum" ]; then
   nice docker build -q --label audit.sum="\$sum" -t djpro-audit-runner $R/audit >/dev/null
 fi
-timeout 2400 docker run --rm --name $id --network host --cpus 2 --shm-size 512m \
+timeout ${LAGSCOPE_TIMEOUT:-2400} docker run --rm --name $id --network host --cpus 2 --shm-size 512m \
   -v $R/lagscope:/lagscope:ro -v $R/audit:/audit:ro -v $R/out:/out ${DATA_DIR:+-v $DATA_DIR:/data:ro} ${KICKTIME_HOST_DIR:+-v $KICKTIME_HOST_DIR:/kicktime:ro} \
   djpro-audit-runner python /lagscope/lagscope.py --base $BASE --out /out ${KICKTIME_HOST_DIR:+--kicktime /kicktime} $args
 REMOTE
