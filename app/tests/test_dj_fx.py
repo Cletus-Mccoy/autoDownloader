@@ -198,7 +198,7 @@ def test_fx_peak_techno_in_range():
     lo = sum(taste.DENSITY["techno"][f][0] for f in fx.FX_FAMILIES)
     hi = sum(taste.DENSITY["techno"][f][1] for f in fx.FX_FAMILIES)
     assert lo <= statistics.mean(rates) <= hi, rates
-    assert min(rates) >= 2, rates
+    assert min(st["effects"] for st in stats) >= 2, rates      # never a dry peak (layers now share the room)
     mean_echo = statistics.mean(st["family_per_hour"].get("echo", 0) for st in stats)
     assert mean_echo <= taste.DENSITY["techno"]["echo"][1], mean_echo
     assert all(not st["faults"] for st in stats), [st["faults"] for st in stats]
@@ -415,3 +415,58 @@ def test_fx_fills_around_tricks_and_is_deterministic():
             for t in a.tracks[it.i].get("tricks") or []:
                 land = t.get("land", t["at"])
                 assert not (t["at"] < it.eff["at"] + (it.beats + it.tail) * it.wb and it.eff["at"] < land)
+
+
+# ── set level (perform.set_checks -> fx.set_notes) ───────────────────────────
+
+def _bare(style, kind="peak", minutes=60):
+    seq, tracks, vocals = _set(style, minutes, 0)
+    event = _event(kind, minutes)
+    return perform.Context(event, seq, tracks, 0, {}, vocals, planner.phase_at)
+
+
+def test_set_desert_counts_the_whole_ledger():
+    """NO_FX_DESERT at a techno peak with nothing performed; layers and scratches every few minutes
+    (other steps' ledger spans, transition tricks) are performance too: no desert."""
+    ctx = _bare("techno")
+    assert any(n.startswith("NO_FX_DESERT") for n in perform.set_checks(ctx))
+    for k in range(0, 60, 6):
+        ctx.ledger.add(k * 60 + 30, k * 60 + 60, "C", "layer", "layer", track=k * 60 // 200)
+    tr = ctx.tracks[3]["transition"]
+    tr["tricks"] = [{"name": "scratch", "at_beat": -4, "beats": 4}]
+    assert not any(n.startswith("NO_FX_DESERT") for n in perform.set_checks(ctx))
+    calm = _bare("techno", "dinner")
+    assert not any(n.startswith("NO_FX_DESERT") for n in perform.set_checks(calm))
+
+
+def test_set_overuse_is_per_genre():
+    """One family at 90%: hard techno's measured echo habit passes, house is flagged."""
+    for style, flagged in (("hard_techno", False), ("house", True)):
+        ctx = _bare(style)
+        for k in range(10):
+            fam = "echo" if k else "filter"
+            ctx.ledger.add(k * 300 + 10, k * 300 + 12, f"t{k}", fam, fam, track=min(k, len(ctx.tracks) - 1),
+                           ref={"effect": True, "owner": "fx", "recipe": f"{fam}_{k % 2}"})
+        notes = perform.set_checks(ctx)
+        assert any(n.startswith("FX_OVERUSE") for n in notes) == flagged, (style, notes)
+    for style, (share, mark) in taste.OVERUSE_SHARE_BY_STYLE.items():
+        assert style in taste.DENSITY and 0 < share <= 1 and mark in ("S", "M", "E")
+
+
+def test_set_variety_and_restraint():
+    """The same recipe 3 times in a row at the peak is noted; fx never places it so; arc plans keep the
+    calm phases restrained over everything performed."""
+    ctx = _bare("techno")
+    for k in range(3):
+        ctx.ledger.add(600 + k * 60, 602 + k * 60, "t3", "echo", "echo", track=3,
+                       ref={"effect": True, "owner": "fx", "recipe": "echo_throw"})
+    assert any(n.startswith("FX_VARIETY") for n in perform.set_checks(ctx))
+    for style in ("techno", "hard_techno", "tech_house", "trance"):
+        for seed in range(5):
+            ctx, _ = _placed(style, "hard" if style == "hard_techno" else "peak", seed)
+            recipes = [it.recipe for it in fx.items(ctx)]
+            assert not any(recipes[k:k + 3] == [recipes[k]] * 3 for k in range(len(recipes) - 2)), (style, recipes)
+    for style in ("techno", "house"):
+        for seed in range(5):
+            _, out = _placed(style, "arc", seed, minutes=120)
+            assert not any(n.startswith("FX_RESTRAINT") for n in out["notes"]), out["notes"]

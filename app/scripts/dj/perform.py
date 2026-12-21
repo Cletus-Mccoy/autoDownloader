@@ -131,8 +131,9 @@ def _ledger_tricks(ctx):
 
 
 def set_checks(ctx):
-    """Set-level taste notes (variety, overuse, restraint, deserts); none until the steps place things."""
-    return []
+    """Set-level taste notes over the whole ledger: NO_FX_DESERT at the peak, overuse per genre,
+    restraint (calm vs peak), variety. HOOK(B2): the rules live in fx.set_notes."""
+    return fx.set_notes(ctx)   # HOOK(B2)
 
 
 CHECKS = (keys.check, moves.check, layers.check, fx.check, set_checks)
