@@ -8,7 +8,7 @@ import math
 
 import pytest
 
-from scripts.dj import critic, layers, perform, planner, rulebook, tricks
+from scripts.dj import critic, keys, layers, perform, planner, rulebook, tricks
 
 KEYS = ("8A", "9A", "8A", "7A", "8B", "8A", "9A", "8A")
 
@@ -353,6 +353,9 @@ def test_layers_level_hp():
             auto = layer["auto"]
             assert auto[0][0] == 0 and auto[-1][1] == "fader" and auto[-1][2] == 0.0
             assert auto[-1][0] == pytest.approx(4 * layer["bars"])
+            if layer["kind"] == "hook":       # keys.acapella_layer: a 1/16 gate on the ones
+                assert auto[1][0] == pytest.approx(keys.ACAPELLA_GATE_BEATS) and layer["hp"] == keys.ACAPELLA_HP_HZ
+                continue
             kills = [p for p in auto if p[1] == "high" and p[2] == layers.KILL]
             mids = [p for p in auto if p[1] == "mid" and p[2] == layers.KILL and p[0] > 0]
             assert kills and mids and kills[-1][0] <= mids[-1][0]
@@ -550,3 +553,31 @@ def test_plan_stats_per_genre(capsys):
     assert rows["techno peak"]["accents_h"] >= 4 and rows["techno peak"]["layers_h"] <= 20
     assert rows["techno peak"]["heard"] <= 0.25
     assert all(not r["faults"] for r in rows.values())
+
+
+def test_moves_double_drop_gets_the_3_deck_build():
+    """B5's moves.py re-places a bass swap as a double drop (shape, drop_beat); the layer step
+    then builds a third record into it, and plan_stats counts both."""
+    from tests import test_dj_moves as M
+    dd = built = 0
+    for seed in range(6):
+        seq, plan = M._set("Hardcore Gabber", 170.0, 24, ["bass_swap"])
+        out = perform.place({"x": 1}, seq, plan, seed, {}, {}, M._phase(0.9))
+        assert not [n for n in out["notes"] if n.startswith("LAYER_")], out["notes"]
+        st = layers.plan_stats(plan, seq, out["notes"])
+        dd += st["hardcore"]["double_drops"]
+        built += st["hardcore"]["double_drops_3_deck"]
+        for i, e in enumerate(plan[:-1]):
+            tr = e["transition"]
+            for layer in tr.get("layers") or []:
+                if layer["role"] == "double_drop":
+                    assert tr.get("shape") == "double_drop" and layer["drop_beat"] == tr["drop_beat"]
+                    assert layer["at_beat"] < tr["drop_beat"] < layer["until_beat"] and layer["eq"]["low"] == layers.KILL
+    with capsys_off():
+        print(f"\nmoves double drops {dd}, built on 3 decks {built} (6 hardcore sets)")
+    assert dd >= 3 and built >= 1
+
+
+def capsys_off():
+    import contextlib
+    return contextlib.nullcontext()

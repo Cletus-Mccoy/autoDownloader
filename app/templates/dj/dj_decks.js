@@ -440,6 +440,14 @@ class Layers {
         d.setKnobs(Object.assign({}, R.start, { fader: 0 }), t);
         d.setRate(this.baseRate(R, pos, posH), t);
         el.currentTime = pos;
+        // HOOK(B4): the layer's key_shift (keys.py / layers.py) on its own deck, set while it is still silent
+        if (root.DJKeys) {
+            const K = root.DJKeys, st = K.clampSt((R.L && R.L.key_shift) || 0);
+            if (st || K.deckPitch(el)) {
+                if (K.setDeckPitch(el, st)) { if (st) this.counts.keyShifted = (this.counts.keyShifted || 0) + 1; }
+                else if (st) this.counts.keySkipped = (this.counts.keySkipped || 0) + 1;
+            }
+        }
         d.started = true; d.lastLock = null;
         R.state = 'playing'; R.lastPh = null; R.t0 = this.tAt(R, 0); R.startedAt = t;
         const entry = d.entry;
