@@ -312,6 +312,54 @@ def test_lock_grid_bridges_a_breakdown_without_kicks():
     assert err[~played].max() < 6.0
 
 
+def test_an_intro_without_kicks_goes_on_at_the_tracks_tempo_not_the_trackers():
+    # an intro of 32 beats without the kick, where the tracker drifted to a
+    # slower tempo: the grid carries the track's own tempo into it, and the
+    # first kicks after it are not bent towards the tracker
+    true = 0.5 + np.arange(320) * 0.4
+    played = np.arange(len(true)) >= 32
+    audio = _kick_track(true, true[-1] + 1.0, kicks_from=played)
+    tracker = _tracker_beats(true)
+    tracker[:32] = tracker[32] - (32 - np.arange(32)) * 0.405        # 148.1 bpm guesses
+    grid, info = analysis.lock_grid(tracker, audio)
+    err = np.abs(grid - true) * 1000
+    assert np.percentile(err[32:], 99) < 1.0
+    assert err[:32].max() < 2.0
+    assert info["grid_error_ms"] < 1.0 and info["grid_off_spans"] == []
+
+
+def test_local_error_shows_a_stretch_on_its_own_timing():
+    residual = np.full(320, 0.0001)
+    residual[::3] = np.nan
+    residual[40:60] = 0.012                   # 20 beats 12 ms off, too few for the 90th percentile
+    assert np.nanpercentile(np.abs(residual), 90) * 1000 < 0.2
+    assert analysis.local_error_ms(residual) == pytest.approx(12.0, abs=0.5)
+    assert analysis.local_error_ms(np.full(320, np.nan)) == 0.0
+    times = np.arange(320) * 0.5
+    spans = analysis.off_spans(times, residual)
+    assert len(spans) == 1
+    start, end, ms = spans[0]
+    assert start <= times[40] and end >= times[59] and end - start < 20 and ms == pytest.approx(-12.0, abs=0.5)
+    assert analysis.off_spans(times, np.full(320, 0.0001)) == []
+
+
+def test_the_attack_does_not_depend_on_where_the_tracker_put_the_beat():
+    # a clear kick, then a softer hit of its own 60 ms later (a second
+    # resting point for the attack): started from beats on the soft hit, on
+    # the kick or before it, the attack lands on the kick every time
+    true = 0.5 + np.arange(256) * 60 / 144.0
+    audio = _kick_track(true, true[-1] + 1.0, hard=True)
+    soft = 0.35 * _kick(hard=True)
+    for tk in true + 0.06:
+        i = int(tk * SR)
+        m = min(len(soft), len(audio) - i)
+        audio[i:i + m] += soft[:m]
+    for start in (true + 0.06, true + 0.035, true, true - 0.02):
+        att, spread = analysis._settled_attack(audio, start, SR)
+        assert att is not None
+        assert abs((start[0] + att) - true[0]) * 1000 < 2.0, start[0] - true[0]
+
+
 def test_lock_grid_gives_up_without_a_beat():
     t = np.arange(int(60 * SR)) / SR
     pad = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.01 * np.random.default_rng(1).standard_normal(len(t))
