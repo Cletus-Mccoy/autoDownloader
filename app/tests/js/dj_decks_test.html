@@ -194,6 +194,7 @@ async function twoDeck(withPlugin) {
     const tag = withPlugin ? 'plugin, no layers' : 'no plugin';
     const E = window.DJEngine, saved = E.plugins.slice();
     if (!withPlugin) E.plugins.length = 0;
+    else { const only = saved.filter(p => p.name === 'decks'); E.plugins.length = 0; E.plugins.push(...only); }   // HOOK(B4): the other plugins (fx rack, keys) make their own nodes since the merge
     const A = kickTrack(124, 0.3, 40), B = kickTrack(120, 0.5, 40);
     const gA = gridOf(A, 124, 40), gB = gridOf(B, 120, 40);
     const plan = { plan_id: 'two', event: { title: 'two' }, tracks: [

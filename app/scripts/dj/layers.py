@@ -33,7 +33,7 @@ over a hard limit removes the layer); plan_stats(...) measures a plan per style.
 import math
 import re
 
-from . import critic, rulebook, tricks
+from . import critic, keys, rulebook, tricks
 
 # ── deck roles (research 2.2; contract 2.1) ──────────────────────────────
 DECK_OF = {"tool": "C", "perc": "C", "carpet": "C", "double_drop": "C", "rapid": "C",
@@ -66,6 +66,10 @@ RATES = {
     "afro": {"accent": (0, 0, "E"), "moment": (0, 2, "E research 6.1: a percussion layer"), "four": (0, 0, "E")},
     "latin_club": {"accent": (0, 0, "E"), "moment": (0, 1, "E research 6.1"), "four": (0, 0, "E")},
 }
+# Acapella / mashup moments an hour at most (research 6.1, the acapella column; E): they count inside the
+# moments above, and these keep the vocal ones rare where the research says 0-1.
+VOCAL_PER_HOUR = {"techno": 1, "hard_techno": 1, "hardcore": 3, "tech_house": 1, "house": 1, "trance": 1, "dnb": 1,
+                  "hiphop": 2, "pop": 2, "disco": 1, "funk_soul": 1, "afro": 1, "latin_club": 1}
 # research 6.5: downtempo and the full-song styles are never multi-deck; reggae dub 0 (6.1)
 NO_LAYER_STYLES = ("reggae", "downtempo", "ambient", "jazz", "classical", "songs", "world", "rock", "metal_punk",
                    "country", "latin_live", "other")
@@ -92,7 +96,6 @@ MOMENTS = {
 PHASE_SCALE = {"warm-up": 0.4, "build": 0.8, "peak": 1.0, "wind-down": 0.6, "cool-down": 0.6, "close": 0.6,
                "late": 0.6, "deeper": 0.6, "end": 0.6, "high": 1.0}                   # (E research 5.2, 6)
 ACCENT_SCALE = {"warm-up": 1.0, "build": 1.0, "peak": 0.75}     # (M setstats 4); other phases 0.8
-CLUB_WARMUP_ACCENT = 0.6        # a calm-ish warm-up of a club set still gets DJ Rush's early layers (M setstats 4)
 DD_CREDIT = 0.5                 # a planned double drop takes the third deck at this much moment credit (E)
 CREDIT_CAP = 1.6                # carried credit never builds a burst (E)
 
@@ -182,11 +185,8 @@ def tempo_gap(a, b):
 
 
 def camelot_after(key, st):
-    """The Camelot key after a shift of `st` semitones (7 wheel steps a semitone), or None."""
-    m = re.fullmatch(r"\s*(\d{1,2})([ABab])\s*", str(key or ""))
-    if not m or not 1 <= int(m.group(1)) <= 12:
-        return None
-    return f"{(int(m.group(1)) - 1 + 7 * int(st)) % 12 + 1}{m.group(2).upper()}"
+    """keys.camelot_after (B6): the Camelot key moved by `st` semitones, or None."""
+    return keys.camelot_after(key, int(st or 0))
 
 
 def key_fits(layer_key, host_key):
@@ -211,11 +211,9 @@ def hook_bars(hook):
 
 
 def shift_for(layer_key, host_key, max_st):
-    """The smallest key shift (0, +-1, +-2 up to max_st) that makes a pitched layer fit, or None."""
-    for st in (0, 1, -1, 2, -2):
-        if abs(st) <= max_st and key_fits(camelot_after(layer_key, st), host_key):
-            return st
-    return None
+    """keys.shift_for (B6), with the layer's key first: the smallest shift of the layer to sit
+    same, relative or adjacent with the host, or None."""
+    return keys.shift_for(host_key, layer_key, max_st)
 
 
 def grid_ok(track, t0=None, t1=None):
@@ -454,8 +452,9 @@ def _sings(track, t0, t1, hooks, vocals, style):
 
 
 def _host_key(walk, i):
-    s = walk.seq(i)
-    return camelot_after(s.get("camelot"), int(_f(walk.entry(i).get("key_shift"), 0))) or s.get("camelot")
+    """The key a listener hears from track i (keys.heard_key: its own key moved by its shift)."""
+    return keys.heard_key({**walk.seq(i), **walk.entry(i), "camelot": walk.seq(i).get("camelot")
+                           or walk.entry(i).get("camelot")})
 
 
 def _source_loop(walk, host_i, kind, exclude=()):
@@ -567,57 +566,66 @@ def acapella_max_shift(style, role="acapella"):
     return 2 if role == "acapella" and style in DRUM_STYLES else 1
 
 
-def _hook_for(walk, i, host_key, host_bpm, prefer, style=None):
-    """(hook, key_shift, role, why, source track) for a hook over track i: the neighbours'
-    first (callback / tease: role acapella), else any usable hook outside the set (mashup)."""
-    hooks = walk.ctx.hooks or {}
+def _hook_for(walk, i, prefer, style=None):
+    """(candidate, role, why, source track) for a hook over track i, through keys.acapella_candidates
+    (B6: tempo gap, key after the shift, bars and passes): the neighbours' hooks first (callback /
+    tease: role acapella), else a hook from a record outside the set (a mashup: a known hook, so at
+    most 1 semitone, research 6.5). Hooks of other set tracks stay for their own moment."""
+    host = {**walk.entry(i), "track_id": walk.seq(i).get("track_id"), "bpm": _bpm(walk.seq(i))}
+    hk = _host_key(walk, i)
     in_set = {walk.seq(j).get("track_id") for j in range(walk.n)}
-
-    def fit(h, src, role="acapella"):
-        if tempo_gap(_f(h.get("bpm")) or _bpm(src or {}), host_bpm) > tricks.MAX_HOOK_GAP:
-            return None
-        return shift_for(hook_key(h, src), host_key, acapella_max_shift(style, role))
-
+    drums = acapella_max_shift(style, "acapella") > 1
+    cands = keys.acapella_candidates(host, walk.ctx.hooks, host_key=hk, over_drums=drums)
+    by_tid = {}
+    for c in cands:
+        by_tid.setdefault(c["track_id"], c)
     for j, why in prefer:
-        if not 0 <= j < walk.n or j == i:
-            continue
-        src = walk.seq(j)
-        for h in hooks.get(src.get("track_id"), []):
-            st = fit(h, src)
-            if st is not None:
-                return h, st, "acapella", why.format(title=src.get("title") or "a set record"), src
-    foreign = []
-    for tid, hs in hooks.items():
-        if tid in in_set:
-            continue
-        for h in hs:
-            st = fit(h, None, "mashup")
-            if st is not None:
-                foreign.append((abs(st), round(tempo_gap(_f(h.get("bpm")), host_bpm), 1), str(tid), h, st))
+        if 0 <= j < walk.n and j != i and walk.seq(j).get("track_id") in by_tid:
+            src = walk.seq(j)
+            return by_tid[src.get("track_id")], "acapella", why.format(title=src.get("title") or "a set record"), src
+    foreign = [c for c in keys.acapella_candidates(host, walk.ctx.hooks, host_key=hk, over_drums=False)
+               if c["track_id"] not in in_set]
     if foreign:
-        foreign.sort(key=lambda x: x[:3])
-        _, _, _, h, st = foreign[walk.rng.randrange(min(3, len(foreign)))]
-        return h, st, "mashup", "a hook from outside the set over the groove (mashup)", {"track_id": h.get("track_id")}
+        c = foreign[walk.rng.randrange(min(3, len(foreign)))]
+        return c, "mashup", "a hook from outside the set over the groove (mashup)", {"track_id": c["track_id"]}
     return None
+
+
+def _hook_layer(walk, cand, role, at, bar_seconds, why, passes=None, loop_bars=None, src=None):
+    """keys.acapella_layer (B6: deck D, whole passes up to 16 bars, HP 140, key_shift, a 1/16 gate on
+    the ones) with this step's role, why and the fields the critic reads."""
+    layer = keys.acapella_layer(cand, at, bar_seconds, passes=passes)
+    layer.pop("id", None)
+    layer["role"] = role
+    layer["source"]["camelot"] = hook_key(cand["hook"])
+    for k in ("title", "artist"):
+        if (src or {}).get(k):
+            layer["source"][k] = src[k]
+    if loop_bars:                         # a tease: one short loop of the hook (tech house <= 1 bar)
+        layer["loop"] = {"bars": int(loop_bars)}
+    layer["bars"] = int(round((layer["until"] - layer["at"]) / bar_seconds))
+    layer["why"] = f"{why} ({layer['bars']} bars{', ' + format(layer['key_shift'], '+d') + ' st' if layer['key_shift'] else ''})"
+    return layer
 
 
 def _acapella(walk, i, style):
     """A vocal hook over an instrumental groove: the host does not sing there (one vocal owner)."""
-    bars = walk.rng.choice(ACAPELLA_BARS)
+    found = _hook_for(walk, i, ((i - 1, "the hook of {title} comes back over the groove"),
+                                (i + 1, "the hook of {title} teased over the groove")), style)
+    if not found:
+        return None
+    cand, role, why, src = found
+    hb = max(1, int(cand["bars"]))
+    passes = max(1, min(int(cand.get("passes") or 1), keys.ACAPELLA_MAX_BARS // hb))
+    if passes > 1 and walk.rng.random() < 0.35:
+        passes = 1                        # one pass is often enough (research 3.6: 1-2 phrases)
+    bars = hb * passes
     slot = _track_slot(walk, i, bars, vocal=True, style=style)
     if not slot:
         return None
     _, t0, t1 = slot
-    found = _hook_for(walk, i, _host_key(walk, i), _bpm(walk.seq(i)),
-                      ((i - 1, "the hook of {title} comes back over the groove"),
-                       (i + 1, "the hook of {title} teased over the groove")), style)
-    if not found:
-        return None
-    h, st, role, why, src = found
-    hb = hook_bars(h)
-    layer = _layer(role, src, 0.0, bars, hb if bars > hb else None, f"{why} ({bars} bars)", key_shift=st, hook=h)
-    layer.update(at=round(t0, 3), until=round(t1, 3))
-    return layer, walk.ctx.set_time(i, t0), walk.ctx.set_time(i, t1)
+    layer = _hook_layer(walk, cand, role, t0, _bar(walk.seq(i)), why, passes=passes, src=src)
+    return layer, walk.ctx.set_time(i, t0), walk.ctx.set_time(i, layer["until"])
 
 
 def _tease(walk, i, style):
@@ -640,20 +648,25 @@ def _tease(walk, i, style):
     if not walk.ledger_free(st0, st1, "D"):
         return None
     nxt = walk.seq(i + 1)
-    for h in (walk.ctx.hooks or {}).get(nxt.get("track_id"), []):
-        if tempo_gap(_f(h.get("bpm")) or _bpm(nxt), _bpm(s)) > tricks.MAX_HOOK_GAP:
-            continue
-        st = shift_for(hook_key(h, nxt), _host_key(walk, i), 1)
-        if st is None:
-            continue
-        loop = 1 if style == "tech_house" else None
-        name = nxt.get("title") or "the next record"
-        why = (f"a 1-bar vocal loop of {name} teases it for {bars} bars" if loop
-               else f"the vocal of {name} over the last {bars} bars before the cut")
-        layer = _layer("acapella", nxt, 0.0, bars, loop, why, key_shift=st, hook=h)
-        layer.update(at=round(t0, 3), until=round(t1, 3), belongs="transition")
-        return layer, st0, st1
-    return None
+    host = {**e, "track_id": s.get("track_id"), "bpm": _bpm(s)}
+    mine = {nxt.get("track_id"): (walk.ctx.hooks or {}).get(nxt.get("track_id"), [])}
+    cands = keys.acapella_candidates(host, mine, host_key=_host_key(walk, i), over_drums=False)
+    if not cands:
+        return None
+    cand = cands[0]
+    loop = 1 if style == "tech_house" else None
+    if not loop and cand["bars"] < bars:
+        return None
+    name = nxt.get("title") or "the next record"
+    why = (f"a 1-bar vocal loop of {name} teases it" if loop else f"the vocal of {name} over the last bars before the cut")
+    c = dict(cand, bars=bars if loop else cand["bars"])       # the tease's length: its bars, the loop 1 bar
+    layer = _hook_layer(walk, c, "acapella", t0, _bar(s), why, passes=1, loop_bars=loop, src=nxt)
+    layer["source"]["bars"] = int(cand["bars"])
+    g, beats = keys.ACAPELLA_GATE_BEATS, 4 * bars
+    layer.update(until=round(t1, 3), bars=bars, belongs="transition",
+                 auto=[[0, "fader", 0, "step"], [g, "fader", 1, "lin"], [beats - g, "fader", 1, "hold"],
+                       [beats, "fader", 0, "lin"]])
+    return layer, st0, st1
 
 
 # ── transition layers (at_beat / until_beat from the transition's first downbeat) ──
@@ -873,6 +886,11 @@ def _under_ceiling(walk, style, fam, t0):
     return n + 1 <= _ceiling(style, fam, walk.total)
 
 
+def _vocals_in_hour(ledger, t0):
+    return sum(1 for s in ledger.overlapping(t0 - 3600.0, t0 + 1e-6)
+               if s.kind == "layer" and s.ref and s.ref.get("role") in VOCAL_ROLES and t0 - 3600.0 < s.t0 <= t0)
+
+
 def _vocal_busy(walk, t0, t1):
     return any(s.kind in ("acapella", "vocal_chop", "word_cut", "layer_vocal") or (s.deck == "D" and s.kind == "layer")
                for s in walk.ctx.ledger.overlapping(t0, t1))
@@ -896,8 +914,6 @@ def plan_layers(ctx):
         peak = energy >= rulebook.PEAK_ENERGY
         # ── accents: DJ Rush's short tool layers ──
         acc_scale = phase_scale(phase, accent=True)
-        if not acc_scale and style in ("techno", "hard_techno") and _peak_event(ctx.event) and energy >= 0.3:
-            acc_scale = CLUB_WARMUP_ACCENT
         rate = walk.rate(style, "accent")
         if rate and acc_scale:
             walk.credit["accent"] = min(CREDIT_CAP, walk.credit["accent"] + rate * acc_scale * hours)
@@ -942,7 +958,8 @@ def plan_layers(ctx):
             showpiece = layer["role"] in SHOWPIECE_ROLES
             if not _spacing_ok(walk, i, style, t0, showpiece, peak) or not _under_ceiling(walk, style, "moment", t0):
                 continue
-            if layer["role"] in VOCAL_ROLES and (t0 - walk.last_acapella < ACAPELLA_GAP_S or _vocal_busy(walk, t0, t1)):
+            if layer["role"] in VOCAL_ROLES and (t0 - walk.last_acapella < ACAPELLA_GAP_S or _vocal_busy(walk, t0, t1)
+                                                 or _vocals_in_hour(walk.ctx.ledger, t0) >= VOCAL_PER_HOUR.get(style, 0)):
                 continue
             heard_with_mix = where == "transition" or layer.get("belongs") == "transition"
             if _decks_heard(walk, t0, t1, heard_with_mix, layer) >= 4:
@@ -993,8 +1010,10 @@ def _drops_near(ctx, i):
     """Set seconds of the drops around track i: its rises, its transition's drop, the incoming's rises."""
     n = min(len(ctx.tracks), len(ctx.sequence))
     s, e = ctx.sequence[i], ctx.tracks[i]
-    drops = [ctx.set_time(i, rulebook.bar_time(s, r)) for r in critic.sections(s)["rises"]]
     tr = e.get("transition") or {}
+    heard_until = _f(e.get("mix_out")) + 4 * _f(tr.get("bars")) * _bar(s) / 4      # the outgoing is gone after its mix
+    drops = [ctx.set_time(i, rulebook.bar_time(s, r)) for r in critic.sections(s)["rises"]
+             if _f(e.get("play_from")) <= rulebook.bar_time(s, r) <= heard_until]
     if tr:
         d = tr.get("drop_beat", tricks.drop_beat(tr))
         if d is not None:
@@ -1067,8 +1086,7 @@ def check(ctx):
         elif style in NO_LAYER_STYLES or style not in RATES or \
                 not (RATES[style]["moment"][1] or RATES[style]["accent"][1]):
             drop(item, "LAYER_STYLE", 1.0, f"{style} is never multi-deck")
-        elif _f(phase.get("energy"), 0.5) < rulebook.CALM_ENERGY and not (
-                _family(layer) == "accent" and style in ("techno", "hard_techno") and _peak_event(ctx.event)):
+        elif _f(phase.get("energy"), 0.5) < rulebook.CALM_ENERGY:      # contract 4.3: nothing in calm phases
             drop(item, "LAYER_CALM", 0.8, "a calm phase")
         elif (t0 - first) / total < FIRST_USE - 1e-6 and not (_family(layer) == "accent" and style == "techno"):
             drop(item, "LAYER_FIRST_USE", 0.3, f"at {100 * (t0 - first) / total:.0f}% of the set")
@@ -1182,6 +1200,11 @@ def check(ctx):
         if len(same) > allowed:
             drop(item, "LAYER_OVERUSE", 0.5, f"{len(same)} {fam} layers in an hour, ceiling {allowed} ({style})")
             continue
+        if layer.get("role") in VOCAL_ROLES and sum(
+                1 for o in live if id(o[2]) not in removed and o[2].get("role") in VOCAL_ROLES
+                and t0 - 3600 < o[0] <= t0) > VOCAL_PER_HOUR.get(style, 0):
+            drop(item, "LAYER_OVERUSE", 0.4, f"more than {VOCAL_PER_HOUR.get(style, 0)} acapellas in an hour ({style})")
+            continue
         if layer.get("role") in VOCAL_ROLES and any(
                 o is not item and id(o[2]) not in removed and o[2].get("role") in VOCAL_ROLES
                 and 0 <= t0 - o[0] < ACAPELLA_GAP_S for o in live):
@@ -1207,7 +1230,10 @@ def plan_stats(tracks, sequence=None, notes=None, event=None, phase_at=None):
         phase = phase_at(event, _f(e.get("set_time"))) if phase_at and event else {}
         style = sub_style(s, phase, event)
         d = per.setdefault(style, {"seconds": 0.0, "bars": [], "roles": {}, "decks": {},
-                                   "accent": 0, "moment": 0, "four": 0})
+                                   "accent": 0, "moment": 0, "four": 0, "dd": 0, "dd3": 0})
+        if (e.get("transition") or {}).get("shape") == "double_drop":      # moves.py's double drops ...
+            d["dd"] += 1
+            d["dd3"] += any(x.get("role") == "double_drop" for x in e["transition"].get("layers") or [])  # ... built on 3 decks
         d["seconds"] += max(0.0, _f(e.get("mix_out")) - _f(e.get("play_from")))
         bar = _bar(s)
         ts = _f(e.get("set_time")) - _f(e.get("play_from"))
@@ -1244,6 +1270,7 @@ def plan_stats(tracks, sequence=None, notes=None, event=None, phase_at=None):
         out[style] = {"hours": round(h, 2), "layers": count, "per_hour": round(count / h, 2),
                       "accents_per_hour": round(d["accent"] / h, 2), "moments_per_hour": round(d["moment"] / h, 2),
                       "four_per_hour": round(d["four"] / h, 2), "bars_p25_50_75": [q(0.25), q(0.5), q(0.75)],
-                      "roles": d["roles"], "decks": d["decks"]}
+                      "roles": d["roles"], "decks": d["decks"], "double_drops": d["dd"],
+                      "double_drops_3_deck": d["dd3"]}
     out["_set"] = {"minutes": round(total / 60, 1), "layer_heard_share": round(heard / total, 3), "faults": faults}
     return out
