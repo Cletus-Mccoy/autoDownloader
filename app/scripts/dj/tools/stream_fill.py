@@ -1,7 +1,7 @@
 """Add stream_damaged (dj/streamcheck.py: holes in the MP3 stream) to stored
 analyses that lack it.
 
-    python -m dj.tools.stream_fill --store /app/data/dj/dj.db [--workers 2] [--track-id 12] [--limit 0]
+    python -m dj.tools.stream_fill --store /app/data/dj/dj.db [--workers 2] [--track-id 12] [--ids-file f] [--limit 0]
 
 New and regridded analyses get the flag on their own (dj/analysis.py
 Analyzer); this fills the rows made before that. Reads each file once (no
@@ -49,13 +49,17 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--store", required=True)
     ap.add_argument("--track-id", type=int, action="append", default=[])
+    ap.add_argument("--ids-file", help="only these track ids, whitespace separated")
     ap.add_argument("--workers", type=int, default=2, help="files read at once")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--every", type=int, default=100, help="a progress line about every this many tracks")
     ap.add_argument("--no-cooldown", dest="cooldown", action="store_false")
     args = ap.parse_args(argv)
     con = sqlite3.connect(args.store, timeout=30)
-    rows = todo(con, set(args.track_id))
+    wanted = set(args.track_id)
+    if args.ids_file:
+        wanted |= {int(x) for x in open(args.ids_file).read().split() if x.isdigit()}
+    rows = todo(con, wanted)
     if args.limit:
         rows = rows[:args.limit]
     workers = max(1, args.workers)

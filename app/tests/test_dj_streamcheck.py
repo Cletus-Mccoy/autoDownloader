@@ -85,6 +85,16 @@ def test_the_fill_flags_damaged_files_and_skips_done_rows(tmp_path):
     assert get(3)["stream_damaged"] == done                 # already filled: left alone
 
 
+def test_the_fill_can_take_a_list_of_ids(tmp_path):
+    from dj.tools import stream_fill
+    (tmp_path / "ok.mp3").write_bytes(_mp3(20))
+    store, con = _store(tmp_path, [(1, "ok.mp3", {}), (2, "ok.mp3", {})])
+    (tmp_path / "ids").write_text("2\n")
+    assert stream_fill.main(["--store", store, "--ids-file", str(tmp_path / "ids"), "--workers", "1", "--no-cooldown"]) == 0
+    get = lambda t: json.loads(con.execute("SELECT data FROM analysis WHERE track_id=?", (t,)).fetchone()[0])
+    assert "stream_damaged" not in get(1) and get(2)["stream_damaged"]["blocks"] == 0
+
+
 def test_a_damaged_track_stays_out_of_the_pool(tmp_path):
     from dj import planner
     from dj.store import Store
