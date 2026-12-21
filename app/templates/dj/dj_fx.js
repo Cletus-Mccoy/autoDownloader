@@ -599,11 +599,15 @@ function dryLane(u, h) {
 /** A send (input -> send gain) that opens FX_SEND_EARLY before beat 0 and
  * shuts FX_SEND_SHUT before the end, and a wet gain that fades over the last
  * tail beat to 0 on beatTime(beats + tail). */
-function sendAndWet(u, h, wetLevel) {
+function sendAndWet(u, h, wetLevel, open) {
     const send = gain(u, h, 0), wet = gain(u, h, wetLevel);
     tapIn(u, h, send);
     wet.connect(u.output);
-    h.sendLane = new Lane(send.gain, 0).add(0, 1, 'end', { dt: -FX_SEND_EARLY }).add(h.beats, 0, 'end', { dt: -FX_SEND_SHUT });
+    h.sendLane = new Lane(send.gain, 0);
+    // `open` beats: the send fades in over them from beat 0 (a wash enters, it does not jump in)
+    if (open > 0) laneCurve(h.sendLane, 0, 0, open, 1, 'eqp');
+    else h.sendLane.add(0, 1, 'end', { dt: -FX_SEND_EARLY });
+    h.sendLane.add(h.beats, 0, 'end', { dt: -FX_SEND_SHUT });
     h.wetLane = new Lane(wet.gain, wetLevel);
     const te = h.beats + h.tail;
     h.wetLane.add(Math.max(0, te - 1), wetLevel, 'hold').add(te, 0, 'ramp');
@@ -627,19 +631,30 @@ function crossfade(u, h, wetIn, wetOut, level) {
     h.auto = { wet: { lane: h.wetLane } };
     return wet;
 }
-/** Flanger/phaser mix: the dry goes down to 1 - wet/2 and the modulated copy
- * up to wet/2 over the first beat, back over the last one. */
-function modMix(u, h, modOut, w) {
+/** Equal loudness: the dry level d that keeps the sum's power where the dry
+ * alone was, for a wet copy at `m` whose power is `g` times the input's and
+ * whose correlation with the dry is `rho` (d^2 + 2 d m rho sqrt(g) + m^2 g = 1;
+ * rho 0: a delayed comb or a room, the copies add as power; a phaser's
+ * all-pass copy stays mostly in phase, rho about 0.85, measured). */
+const makeupDry = (m, g, rho) => {
+    const r = (rho || 0) * m * Math.sqrt(g);
+    return Math.max(0.2, -r + Math.sqrt(Math.max(0, r * r - m * m * g + 1)));
+};
+/** Flanger/phaser mix: the modulated copy goes up to wet/2 and the dry down
+ * to equal power (`g` = the copy's power gain, e.g. a feedback
+ * comb's 1/(1-fb^2)) over the first beat, back over the last one: the level
+ * a listener hears stays put. */
+function modMix(u, h, modOut, w, g, rho) {
     const wet = gain(u, h, 0);
     modOut.connect(wet).connect(u.output);
-    const ramp = Math.min(1, h.beats / 4), half = clamp(w, 0, 1) / 2;
+    const ramp = Math.min(1, h.beats / 4), m = clamp(w, 0, 1) / 2, half = m, dryTo = makeupDry(m, g || 1, rho);
     h.wetLane = new Lane(wet.gain, 0);
     laneCurve(h.wetLane, 0, 0, ramp, half, 'lin');
     laneCurve(h.wetLane, h.beats - ramp, half, h.beats, 0, 'lin');
     h.lanes.push(h.wetLane);
     const dl = dryLane(u, h);
-    laneCurve(dl, 0, 1, ramp, 1 - half, 'lin');
-    laneCurve(dl, h.beats - ramp, 1 - half, h.beats, 1, 'lin');
+    laneCurve(dl, 0, 1, ramp, dryTo, 'lin');
+    laneCurve(dl, h.beats - ramp, dryTo, h.beats, 1, 'lin');
     h.wet = wet; h.wetScale = 2;
     h.auto = { wet: { lane: h.wetLane, f: v => clamp(v, 0, 1) / 2 } };
 }
@@ -680,7 +695,12 @@ const BUILD = {
         h.knobs = { beat: p.beat, feedback: p.feedback };
     },
     reverb(u, h, p) {
-        const ctx = u.ctx, { send, wet } = sendAndWet(u, h, p.wet);
+        // the send opens over a beat; the dry gives way to equal power while the wash builds (the room's
+        // IR has unit energy: its wet adds wet^2 of the input's power) and is whole again on the end beat
+        const open = Math.min(1, h.beats / 2), ctx = u.ctx, { send, wet } = sendAndWet(u, h, p.wet, open);
+        const dryTo = makeupDry(p.wet, 1), dl = dryLane(u, h);
+        laneCurve(dl, 0, 1, open, dryTo, 'lin');
+        laneCurve(dl, h.beats - open, dryTo, h.beats, 1, 'lin');
         const key = `djfx:${p.room}:${p.decay.toFixed(2)}:${ctx.sampleRate}`;
         let ir = u.irCache[key];
         if (!ir) {
@@ -780,7 +800,7 @@ const BUILD = {
         lfo.connect(depth).connect(d.delayTime);
         tapIn(u, h, d);
         d.connect(fb).connect(d);
-        modMix(u, h, d, p.wet);
+        modMix(u, h, d, p.wet, 1 / (1 - p.feedback * p.feedback));
         h.sources.push(lfo); h.lfo = lfo; h.lfos.push({ param: lfo.frequency, beats: p.cycle });
         h.shots.push({ b: 0, fn: T => lfo.start(T) });
         h.knobs = { cycle: p.cycle, depth_ms: p.depth_ms, feedback: p.feedback };
@@ -799,7 +819,7 @@ const BUILD = {
             last = ap;
         }
         tapIn(u, h, first);
-        modMix(u, h, last, p.wet);
+        modMix(u, h, last, p.wet, 1, 0.85);
         h.sources.push(lfo); h.lfo = lfo; h.lfos.push({ param: lfo.frequency, beats: p.cycle });
         h.shots.push({ b: 0, fn: T => lfo.start(T) });
         h.knobs = { cycle: p.cycle, stages: n, feedback: p.feedback };
@@ -929,43 +949,62 @@ function rendered(u, h, p, name) {
 // ── the rack ─────────────────────────────────────────────────────────────
 class FxRack {
     /** engine: the DJ engine (or anything with ctx, decks [{name, fxPre,
-     * fader, fxPost}], masterIn and volume). Splices a colour and a beat unit
-     * into every deck and a beat unit onto the master. */
+     * fader, fxPost}], masterIn and volume). Builds nothing up front: a
+     * deck's colour or beat unit (or the master's) is made and spliced in
+     * the first time a move is armed on it, so a plan without effects plays
+     * on step 0's plain chain, node for node and bit for bit. */
     constructor(engine) {
         this.engine = engine; this.ctx = engine.ctx; this.irCache = engine.irCache || (engine.irCache = {});
-        this.units = {}; this.master = null; this.dropped = 0; this.drops = []; this.armed = 0;
-        this.tickMs = []; this.tickN = 0; this.nDecks = 0;
-        loadWorklets(this.ctx).catch(() => {});
-        this.attachAll();
-        if (engine.masterIn && engine.volume) {
-            let wired = true;
-            try { engine.masterIn.disconnect(engine.volume); } catch (e) { wired = false; this.drops.push('masterIn is not wired to the volume, no master unit'); }
-            if (wired) {
-                this.master = new FxUnit(this.ctx, { name: 'master', kind: 'beat', irCache: this.irCache, rack: this });
-                engine.masterIn.connect(this.master.input); this.master.output.connect(engine.volume);
-            }
-        }
+        this.units = {}; this.master = null; this.masterRefused = false; this.dropped = 0; this.drops = []; this.armed = 0;
+        this.tickMs = []; this.tickN = 0;
+        loadWorklets(this.ctx).catch(() => {});     // modules, not nodes: ready before the first pitch/crush/tape move
     }
-    /** Splice the two units into a deck (A-D), once. */
-    attach(d) {
-        if (!d || !d.name || this.units[d.name] || !d.fxPre || !d.fxPost || !d.fader) return;
+    /** The deck object for a name (A-D) or a Deck. */
+    deckOf(deck) {
+        if (deck && typeof deck === 'object') return deck;
+        return (this.engine.decks || []).find(d => d && d.name === deck) || null;
+    }
+    /** Make and splice one unit (kind 'color': fxPre -> unit -> fader; 'beat': fxPost -> unit -> master),
+     * once. Only where the plain chain is as step 0 built it (a second path would double the deck). The new
+     * path is connected and the old one cut in the same task; the unit's dry gain is 1: bit for bit the same. */
+    attach(d, kind) {
+        if (!d || !d.name || !d.fxPre || !d.fxPost || !d.fader) return null;
+        const slot = this.units[d.name] || (this.units[d.name] = { color: null, beat: null });
+        if (slot[kind]) return slot[kind];
+        if (slot['refused_' + kind]) return null;
         const ctx = this.ctx, eng = this.engine, dest = eng.masterIn || eng.volume;
+        const from = kind === 'color' ? d.fxPre : d.fxPost, to = kind === 'color' ? d.fader : dest;
         const trickDeck = () => (eng.trickDeck && d.insert ? eng.trickDeck(d) : null);
-        const color = new FxUnit(ctx, { name: d.name, kind: 'color', irCache: this.irCache, rack: this, deck: d, trickDeck });
-        const beat = new FxUnit(ctx, { name: d.name, kind: 'beat', irCache: this.irCache, rack: this, deck: d, trickDeck });
-        // splice only where the plain chain is as step 0 built it: a second path would double the deck
-        try { d.fxPre.disconnect(d.fader); } catch (e) { this.drops.push(`${d.name}: fxPre is not wired to the fader, no units`); return; }
-        try { d.fxPost.disconnect(dest); } catch (e) { d.fxPre.connect(d.fader); this.drops.push(`${d.name}: fxPost is not wired to the master, no units`); return; }
-        d.fxPre.connect(color.input); color.output.connect(d.fader);
-        d.fxPost.connect(beat.input); beat.output.connect(dest);
-        this.units[d.name] = { color, beat };
+        const u = new FxUnit(ctx, { name: d.name, kind, irCache: this.irCache, rack: this, deck: d, trickDeck });
+        u.output.connect(to);
+        from.connect(u.input);
+        try { from.disconnect(to); } catch (e) {
+            from.disconnect(u.input); u.output.disconnect();
+            slot['refused_' + kind] = true;
+            this.drops.push(`${d.name}: ${kind === 'color' ? 'fxPre is not wired to the fader' : 'fxPost is not wired to the master'}, no ${kind} unit`);
+            return null;
+        }
+        slot[kind] = u;
+        return u;
     }
-    attachAll() { const ds = this.engine.decks || []; if (ds.length !== this.nDecks) { for (const d of ds) this.attach(d); this.nDecks = ds.length; } }
+    attachMaster() {
+        const eng = this.engine;
+        if (this.master || this.masterRefused) return this.master;
+        if (!eng.masterIn || !eng.volume) { this.masterRefused = true; return null; }
+        const u = new FxUnit(this.ctx, { name: 'master', kind: 'beat', irCache: this.irCache, rack: this });
+        u.output.connect(eng.volume);
+        eng.masterIn.connect(u.input);
+        try { eng.masterIn.disconnect(eng.volume); } catch (e) {
+            eng.masterIn.disconnect(u.input); u.output.disconnect();
+            this.masterRefused = true; this.drops.push('masterIn is not wired to the volume, no master unit');
+            return null;
+        }
+        this.master = u;
+        return u;
+    }
     unitFor(deck, kind) {
-        if (deck === 'master') return this.master;
-        if (deck && typeof deck === 'object') this.attach(deck);
-        const u = this.units[typeof deck === 'string' ? deck : deck && deck.name];
-        return u ? (kind === 'color' ? u.color : u.beat) : null;
+        if (deck === 'master') return this.attachMaster();
+        return this.attach(this.deckOf(deck), kind === 'color' ? 'color' : 'beat');
     }
     noteDrop(unit, why) { this.dropped++; this.drops.push(`${unit.name}/${unit.kind}: ${why}`); if (this.drops.length > 20) this.drops.shift(); }
     /** Arm an EFFECT on `deck` (a Deck, its name or 'master') with `clock`.
@@ -984,7 +1023,7 @@ class FxRack {
     }
     allUnits() {
         const out = [];
-        for (const k of Object.keys(this.units)) out.push(this.units[k].color, this.units[k].beat);
+        for (const k of Object.keys(this.units)) for (const u of [this.units[k].color, this.units[k].beat]) if (u) out.push(u);
         if (this.master) out.push(this.master);
         return out;
     }
@@ -1014,7 +1053,7 @@ class FxRack {
         const tt = t == null ? this.ctx.currentTime : t, decks = {};
         for (const n of ['A', 'B', 'C', 'D']) {
             const u = this.units[n];
-            decks[n] = { color: u ? u.color.readState(tt) : null, beat: u ? u.beat.readState(tt) : null };
+            decks[n] = { color: u && u.color ? u.color.readState(tt) : null, beat: u && u.beat ? u.beat.readState(tt) : null };
         }
         return { decks, master: this.master ? this.master.readState(tt) : null, dropped: this.dropped };
     }
@@ -1129,7 +1168,6 @@ const plugin = {
         const r = e.rack;
         if (!r) return;
         const a = nowMs();
-        r.attachAll();
         armTrackEffects(e, r, t, posA);
         armTransitionEffects(e, r, t);
         armLayerEffects(e, r, t);
@@ -1152,6 +1190,6 @@ if (root.DJEngine && typeof root.DJEngine.use === 'function') root.DJEngine.use(
 root.DJFx = {
     TYPES, UNIT_OF, TIME_TYPES, NEEDS_WORKLET, ROOMS, PARAMS, TAIL_DEFAULT,
     FX_LOOKAHEAD, FX_ARM_AHEAD, FX_ARM_AHEAD_REVERB, FX_MIN_LEAD, MIN_RAMP, STOP_FADE, FX_SEND_EARLY, FX_SEND_SHUT, MAX_CHANNELS_WITH_FX,
-    FxUnit, FxRack, Lane, plugin, makeClock, gridClock, loadWorklets, workletReady, reverbIR, resolveParams, curvePoints, phraseTail,
+    FxUnit, FxRack, Lane, plugin, makeClock, gridClock, loadWorklets, workletReady, reverbIR, resolveParams, curvePoints, phraseTail, makeupDry,
 };
 })(typeof window !== 'undefined' ? window : globalThis);
