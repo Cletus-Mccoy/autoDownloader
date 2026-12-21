@@ -199,6 +199,36 @@ function grid(bpm, start, n, phase = 0, extra = {}) {
 // 0.88 while the phase error grew past a second.
 const trueBeats = (bpm, first, n) => Array.from({ length: n }, (_, i) => first + i * 60 / bpm);
 const frames = b => b.map(x => Math.round(x / 0.02) * 0.02);
+
+// ── stretch decks on attack grids: the lock holds the beat within a fraction of a ms ──
+(() => {
+    // analysis v4 marks its grid as sitting on the hits' attacks; older ones do not
+    const mk = (bpm, first, n, extra) => C.normalizeGrid(Object.assign({ bpm, beats: trueBeats(bpm, first, n), downbeats: trueBeats(bpm / 4, first, n / 4), duration: first + n * 60 / bpm }, extra), null);
+    ok(mk(143, 0.3, 400, { version: 4, grid_confidence: 0.7, grid_error_ms: 0.1 }).onAttack === true, 'a locked v4 grid is an attack grid');
+    ok(!mk(143, 0.3, 400, { version: 4, grid_confidence: 0 }).onAttack && !mk(143, 0.3, 400, { version: 4 }).onAttack, 'a v4 grid whose kick lock failed is not');
+    ok(!mk(143, 0.3, 400, { version: 5, grid_confidence: 0.7, grid_error_ms: 6.4 }).onAttack, 'a locked grid with an error over 3 ms is not');
+    ok(!mk(143, 0.3, 400, { version: 3 }).onAttack && !mk(143, 0.3, 400, {}).onAttack, 'v3 and unversioned grids are not');
+    ok(!C.normalizeGrid(null, { bpm: 128, play_from: 3, duration: 200 }).onAttack, 'a made-up grid is not');
+    // Two v4 grids (143 out, 141.18 in, the mix at 143), the incoming deck entering 2 ms ahead (a seek that
+    // landed a little off): stretch decks read their positions back without noise, so the lock pulls the error
+    // under half a ms within a bar and keeps it there; the read-back dead band (3 ms) leaves the 2 ms standing.
+    const A = mk(143, 0.31, 600, { version: 4, grid_confidence: 0.8, grid_error_ms: 0.1 }), B = mk(141.18, 0.17, 600, { version: 4, grid_confidence: 0.8, grid_error_ms: 0.1 });
+    const tw = C.transitionWindow({ mix_out: A.downbeats[100], transition: { bars: 16, technique: 'bass_swap', tempo: 143 } }, A, { play_from: B.downbeats[8] }, B);
+    const run = dead => {
+        let posA = tw.startOut - 4 * tw.rateOut, posB = tw.targetIn(posA) + 0.002, rateB = tw.baseIn(posA), last = -1, worst = 0;
+        for (let t = 0; posA < tw.endOut; t += 0.025) {
+            const err = posB - tw.targetIn(posA);
+            if (t - last >= C.LOCK_STEP - 1e-3) { last = t; rateB = C.lockRate(rateB, tw.baseIn(posA), err, C.beatLength(B.beats, posB) / rateB, dead); }
+            if (tw.barAt(posA) >= 1) worst = Math.max(worst, Math.abs(err) / rateB);
+            posA += tw.rateOut * 0.025; posB += rateB * 0.025;
+        }
+        return worst;
+    };
+    const tight = run(C.LOCK_DEAD_EXACT), loose = run(undefined);
+    log(`exact lock: worst beat offset from bar 1 ${(tight * 1000).toFixed(2)} ms (read-back dead band: ${(loose * 1000).toFixed(2)} ms)`);
+    ok(tight < 0.0005, `stretch decks: the lock holds the grids within 0.5 ms from the first bar on (${(tight * 1000).toFixed(2)} ms)`);
+    ok(loose > 0.0015, `the read-back dead band would leave the entry error standing (${(loose * 1000).toFixed(2)} ms)`);
+})();
 /** An analysed grid from frame-rounded beats with some missing: `missing` are true beat indices the model did not find,
  * `extras` times of beats it made up, `extraDownbeats` those of them it also called a downbeat (instead of the true one next to it). */
 function analysed(trueB, bpm, { missing = [], upTo = trueB.length, extras = [], extraDownbeats = [] } = {}) {
@@ -355,7 +385,15 @@ function lockChecks(name, r) {
     ok(v(bs, 'out', 'fader', 12) > 0.69 && v(bs, 'out', 'fader', 12) < 0.72, 'bass swap: outgoing falls equal-power over the whole second half (no late cut)');
     ok(v(bs, 'out', 'high', 12) < -10 && v(bs, 'out', 'high', 12) > -16, 'bass swap: outgoing highs sink gradually after the swap');
     near(v(bs, 'out', 'lp', 16), 700, 1e-6, 'bass swap: outgoing rolled off by a lowpass at the end');
-    ok(v(bs, 'in', 'fader', 4) > 0.69 && v(bs, 'in', 'fader', 4) < 0.72, 'equal power: sin(45°) halfway up');
+    ok(v(bs, 'in', 'fader', 2) > 0.69 && v(bs, 'in', 'fader', 2) < 0.72, 'equal power: sin(45°) halfway up');
+    near(v(bs, 'in', 'fader', 4), 1, 1e-9, 'bass swap: incoming fader up within a quarter (lows still cut)');
+    const bq = C.techniqueCurves('bass_swap', 16, 122, { swap_at: 0.25 });
+    near(v(bq, 'in', 'low', 3.99), K, 1e-9, 'bass swap at a quarter: incoming lows killed before bar 4');
+    near(v(bq, 'in', 'low', 4), 0, 1e-9, 'bass swap at a quarter: incoming lows in on bar 4');
+    near(v(bq, 'out', 'low', 4), K, 1e-9, 'bass swap at a quarter: outgoing lows out on bar 4');
+    near(v(bq, 'out', 'fader', 4), 1, 1e-9, 'bass swap at a quarter: outgoing fades from bar 4');
+    ok(v(bq, 'out', 'fader', 10) > 0.69 && v(bq, 'out', 'fader', 10) < 0.72, 'bass swap at a quarter: equal-power fade to the end');
+    near(v(C.techniqueCurves('bass_swap', 16, 122, { swap_at: 7 }), 'in', 'low', 8), 0, 1e-9, 'bass swap: a swap_at out of range means the middle');
     ok(C.hasStepAt(bs.in.low, 8, 0) && !C.hasStepAt(bs.in.low, 4, 0), 'step detection');
 
     const bl = C.techniqueCurves('blend', 32, 120);
@@ -583,6 +621,8 @@ function lockChecks(name, r) {
     ok(e.plan_id === 'p-1' && e.type === 'feedback' && e.value === 'good' && e.position === 12.3 && e.at === 1766180000.123 && !('junk' in e), 'event payload');
     near(C.trimGain(-6), Math.pow(10, -6 / 20), 1e-12, 'trim from replay gain');
     near(C.trimGain(-40), Math.pow(10, -15 / 20), 1e-12, 'trim clamped');
+    near(C.normalizeGrid({ energy: -6.4, replay_gain: -13.4, beats: [] }).replayGain, C.LOUD_TARGET_DB + 6.4, 1e-9, 'trim from the loud part, not the whole track');
+    near(C.normalizeGrid({ replay_gain: -13.4, beats: [] }).replayGain, -13.4, 1e-9, 'trim from replay gain without a loud level');
 })();
 
 // ── the knobs on a real Web Audio clock (OfflineAudioContext) ─────────────

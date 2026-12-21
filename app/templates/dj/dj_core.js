@@ -37,6 +37,12 @@ const HP_OFF = 10;             // highpass this low lets everything through
 const LP_OFF = 22000;          // lowpass this high lets everything through
 const MAX_RATE_DEV = 0.12;     // never stretch a track more than 12%: it starts to sound wrong
 const DEFAULT_REPLAY_GAIN = -7;
+// Deck trim target for a track's loud part (analysis `energy`: dBFS of its loud
+// bars). Replay gain measures the whole track, intros and breakdowns included, so
+// two tracks' grooves could meet up to 6 dB apart; trimming the loud parts to one
+// level makes a bass swap or a blend change the sound, not the loudness.
+const LOUD_TARGET_DB = -20;
+const ATTACK_GRID_VERSION = 4;  // analysis version from which a grid's beats sit on the hits' attacks
 
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const dbToGain = db => Math.pow(10, db / 20);
@@ -282,10 +288,18 @@ function normalizeGrid(analysis, track) {
     return {
         bpm, beats, downbeats, barSeconds, duration,
         phrases: Array.isArray(a.phrases) && a.phrases.length ? a.phrases : downbeats.filter((_, i) => i % 8 === 0),
-        replayGain: typeof a.replay_gain === 'number' ? a.replay_gain : DEFAULT_REPLAY_GAIN,
+        replayGain: typeof a.energy === 'number' && a.energy > -60 ? LOUD_TARGET_DB - a.energy
+            : typeof a.replay_gain === 'number' ? a.replay_gain : DEFAULT_REPLAY_GAIN,
         camelot: a.camelot || (track && track.camelot) || null,
         key: a.key ? `${a.key}${a.scale === 'minor' ? 'm' : ''}` : null,
         synthetic: !(analysis && Array.isArray(analysis.beats) && analysis.beats.length >= 2),
+        // analysis v4 and later put every beat on its hit's attack (the same
+        // measurement the kick timing tests use): the grid is where the kick
+        // sounds, nothing needs to be guessed on top of it. Only when the kick lock
+        // held (grid_confidence > 0, error within 3 ms): a fallback grid (swung
+        // hip hop, soft house kicks) keeps the heard correction.
+        onAttack: (a.version || 0) >= ATTACK_GRID_VERSION && Array.isArray(a.beats) && a.beats.length >= 2
+            && (a.grid_confidence || 0) > 0 && !(typeof a.grid_error_ms === 'number' && a.grid_error_ms > 3),
     };
 }
 
@@ -384,13 +398,15 @@ function nudgeRate(base, errSec, opts) {
 
 const LOCK_STEP = 0.1;         // seconds between rate decisions of the phase lock
 const LOCK_SLEW = 0.004;       // the most the incoming rate moves per decision (4% a second)
+const LOCK_DEAD_EXACT = 0.0001; // the lock's dead band (s) when both decks' positions are read back exact (stretch decks; nudgeRate's 3 ms is for the others)
 
 /** One decision of the phase lock, made every LOCK_STEP seconds whatever the
  * beat grid does (a hole in the grid must not freeze the rate): the nudged
  * rate, moved at most LOCK_SLEW from the rate the deck runs at now, so a
- * correction is a smooth glide and never a jump. */
-function lockRate(current, base, errSec, beatWall) {
-    const target = nudgeRate(base, errSec, { horizon: 2 * beatWall });
+ * correction is a smooth glide and never a jump. `deadband` (s) overrides
+ * nudgeRate's 3 ms (stretch decks hold much tighter). */
+function lockRate(current, base, errSec, beatWall, deadband) {
+    const target = nudgeRate(base, errSec, deadband != null ? { horizon: 2 * beatWall, deadband } : { horizon: 2 * beatWall });
     return clampRate(clamp(target, current - LOCK_SLEW, current + LOCK_SLEW));
 }
 
@@ -616,19 +632,27 @@ function techniqueCurves(technique, bars, tempo, fx) {
         // Mids and highs blend over the first half, the lows swap hard on the
         // middle downbeat (two kick drums at once is what sounds muddy), then
         // the outgoing deck fades away over the second half.
-        inn.fader = [[0, 0, 'step'], [mid, 1, 'eqp']];
-        inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
-        out.low = [[mid, KILL_DB, 'step']];
+    {
+        // The planner may move the low swap (fx.swap_at, a share of the mix) to
+        // where the outgoing drops its kick, so no bar is left without bass.
+        // The incoming fader is up within a quarter (its low still cut), so the
+        // swap is the only change heard and the outgoing never plays alone thin.
+        const sa = fx && Number(fx.swap_at) > 0 && Number(fx.swap_at) < 1 ? Number(fx.swap_at) : 0.5;
+        const sw = B > 1 ? Math.min(B - 1, Math.max(1, Math.round(B * sa))) : 1;
+        inn.fader = [[0, 0, 'step'], [Math.min(sw, q), 1, 'eqp']];
+        inn.low = [[0, KILL_DB, 'step'], [sw, 0, 'step']];
+        out.low = [[sw, KILL_DB, 'step']];
         // After the swap the outgoing track leaves so you do not hear it go: its
         // highs and mids sink on the EQ over the whole second half, a lowpass
         // rolls it off over the last bars, and its fader falls equal-power from
         // the swap to the end, never a step in loudness (only cut, chop and the
         // echo and FX techniques may be heard on purpose).
-        out.high = [[mid, 0, 'hold'], [B, KILL_DB, 'lin']];
-        out.mid = [[mid, 0, 'hold'], [B, -18, 'lin']];
-        out.lp = [[Math.max(mid, B - Math.max(2, q)), LP_OFF, 'hold'], [B, 700, 'exp']];
-        out.fader = [[mid, 1, 'hold'], [B, 0, 'eqp']];
+        out.high = [[sw, 0, 'hold'], [B, KILL_DB, 'lin']];
+        out.mid = [[sw, 0, 'hold'], [B, -18, 'lin']];
+        out.lp = [[Math.max(sw, B - Math.max(2, q)), LP_OFF, 'hold'], [B, 700, 'exp']];
+        out.fader = [[sw, 1, 'hold'], [B, 0, 'eqp']];
         break;
+    }
     case 'filter':
         // The outgoing track thins out under a rising highpass while the
         // incoming one opens up from behind a lowpass.
@@ -954,9 +978,9 @@ root.DJCore = {
     BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, MAX_RATE_DEV, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
     beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint,
     clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
-    LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
+    LOCK_STEP, LOCK_SLEW, LOCK_DEAD_EXACT, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
-    firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
+    firstAudible, automationEvents, initialValues, trimGain, LOUD_TARGET_DB, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
     FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
     scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, SEGUE_GAP, BREAKDOWN_TECHNIQUES, isSegueLike,

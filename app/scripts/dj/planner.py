@@ -48,7 +48,10 @@ import sys
 import time
 import uuid
 
+import numpy as np
+
 from . import critic
+from . import levels
 from . import occasions
 from . import rulebook
 from . import tricks as dj_tricks
@@ -819,7 +822,7 @@ def load_pool(library_db, store_path, current_only=None):
             (ANALYSIS_VERSION,) if current_only else ()).fetchall()
     finally:
         dj.close()
-    pool = []
+    pool, bands = [], _BandSource(store_path)
     for r in rows:
         m = meta.get(r["track_id"])
         if not m or not r["bpm"] or not r["bar_seconds"]:
@@ -832,9 +835,29 @@ def load_pool(library_db, store_path, current_only=None):
         track = {**dict(r), "title": m["title"], "artist": m["artist"], "playlist": playlist}
         track["phrases"] = json.loads(r["phrases"]) if r["phrases"] else []
         track["bar_energy"] = json.loads(track.pop("bar_energy_json")) if r["bar_energy_json"] else []
+        track["_bands"] = bands
         pool.append(track)
     add_energy_scores(pool)
     return pool
+
+
+class _BandSource:
+    """A track's measured per-beat bands (beat_k_db, beat_low_db), read when the level
+    model first asks for that track: a few hundred of a pool are ever heard, and all of
+    them in memory would cost more than the rest of the pool together."""
+
+    def __init__(self, store_path):
+        self.path, self.conn = store_path, None
+
+    def __call__(self, track_id):
+        try:
+            if self.conn is None:
+                self.conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, check_same_thread=False)
+            row = self.conn.execute("SELECT json_extract(data, '$.beat_k_db'), json_extract(data, '$.beat_low_db') "
+                                    "FROM analysis WHERE track_id=?", (track_id,)).fetchone()
+            return (json.loads(row[0]), json.loads(row[1])) if row and row[0] and row[1] else None
+        except (sqlite3.Error, TypeError, ValueError):
+            return None
 
 
 def _ranks(values):
@@ -931,6 +954,16 @@ def _breakdown_after(track, at):
 
 
 def mix_points(track, phase=None):
+    """(play_from, mix_out), remembered on the track per phase energy and hardness
+    (_mix_points: the planner asks for the same track thousands of times)."""
+    key = (phase.get("energy"), bool(phase.get("hard")), phase.get("name")) if phase else None
+    memo = track.setdefault("_mix_points", {})
+    if key not in memo:
+        memo[key] = _mix_points(track, phase)
+    return memo[key]
+
+
+def _mix_points(track, phase=None):
     """(play_from, mix_out) in seconds. The track starts at its mix-in. It is
     mixed out on a phrase start (phrases sit on downbeats) near the phase's play
     target (play_target), never before MIN_PLAY_SECONDS nor before MAIN_BARS
@@ -979,8 +1012,12 @@ def mix_points(track, phase=None):
 
 
 def track_style(track):
-    """The rulebook style of a track (its playlist, its tempo)."""
-    return rulebook.track_style(track.get("playlist"), track.get("bpm_work") or track.get("bpm"))
+    """The rulebook style of a track (its playlist, its tempo), remembered on the track."""
+    key = (track.get("playlist"), track.get("bpm_work") or track.get("bpm"))
+    memo = track.get("_style")
+    if memo is None or memo[0] != key:
+        memo = track["_style"] = (key, rulebook.track_style(*key))
+    return memo[1]
 
 
 def song_points(track, rule):
@@ -1320,7 +1357,8 @@ def mix_score(prev, track, learner, switching=False, before=None, hard=False):
 
 UNSURE_GRID = 1.0     # a track whose downbeats are not trusted is never beat-matched, in or out:
                       # it waits until the beat-matchable ones of its phase are used up
-PAIR_CHECK = 10       # this many best candidates per step are asked how the transition would go
+MIX_CANDIDATES = 120  # per step, the tracks that fit the phase best on their own are scored as the next mix
+PAIR_CHECK = 6        # this many best candidates per step are asked how the transition would go
 UNMATCHED = 1.5       # what a pair costs when the transition cannot be beat-matched (echo out or cut)
 
 
@@ -1349,7 +1387,7 @@ def _pair_choice(cache, prev, track, phase):
         try:
             t = choose_transition(prev, track, NeutralLearner(), random.Random(0), explore_allowed=False,
                                   phase=phase.get("name"), mix_out=mix_out, play_from=play_from,
-                                  hard=bool(phase.get("hard")), phase_energy=phase.get("energy"))
+                                  hard=bool(phase.get("hard")), phase_energy=phase.get("energy"), quick=True)
             cache[key] = (t["technique"], float((t.get("critic") or {}).get("score") or 0.0))
         except Exception:
             cache[key] = ("cut", 0.0)
@@ -1452,12 +1490,14 @@ def _reserved_for_peak(event, candidates):
     return peak, {t["track_id"] for t in hottest}
 
 
-def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=0.0, exclude=(), prefs=None):
+def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=0.0, exclude=(), prefs=None,
+                 max_tracks=None):
     """Beam search for an order that fills event['minutes'].
 
     `start`: a track already playing (re-plans continue from it); `start_seconds`
     is how far into the set we already are; `prefs`: the learner's
-    event_preferences for this description (see pref_score).
+    event_preferences for this description (see pref_score); `max_tracks`: stop
+    at this many tracks (the head of a set, to start playing while the rest plans).
     """
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
@@ -1489,7 +1529,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     while beams:
         grown = []
         for score, seq, elapsed, last_index in beams:
-            if elapsed >= target or len(seq) > 200:
+            if elapsed >= target or len(seq) > 200 or (max_tracks and len(seq) >= max_tracks):
                 finished.append((score, seq, elapsed, last_index))
                 continue
             index = _phase_index(event, elapsed)
@@ -1531,6 +1571,9 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             hard = bool(phase.get("hard"))
             before = seq[-2] if len(seq) >= 2 else None
             options = []
+            if len(free) > MIX_CANDIDATES:
+                # the mix score only for the tracks that fit this phase best on their own
+                free = sorted(free, key=lambda t: own[t["track_id"]], reverse=True)[:MIX_CANDIDATES]
             for t in free:
                 s = own[t["track_id"]]
                 if seq:
@@ -1568,7 +1611,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
 
 
 REFINE_PASSES = 3     # rounds of the path polish (the same seed gives the same set) ...
-REFINE_SECONDS = 3.0  # ... and a safety stop on a very slow host
+REFINE_SECONDS = 1.0  # ... and a safety stop on a slow host
 MOVE_REACH = 6        # a record may move this many places up or down
 
 
@@ -1798,12 +1841,15 @@ def entry_points(track):
     phrase starts in its intro (or its first 16 bars when it has no intro), at
     most LATE_ENTRY_BARS in, and always leaving two minimum mixes of track.
     A later entry is used only when the earlier ones have an irregular grid."""
+    if track.get("_entries") is not None:
+        return list(track["_entries"])
     play_from, mix_out = mix_points(track)
     bar = float(track.get("bar_seconds") or 2.0)
     limit = min(max(float(track.get("intro_end") or 0.0), play_from + 16 * bar),
                 play_from + LATE_ENTRY_BARS * bar, mix_out - 2 * MIN_MIX_SECONDS)
     later = sorted(float(p) for p in track.get("phrases") or [] if play_from + 1e-6 < float(p) <= limit + 1e-6)
-    return [play_from] + later
+    track["_entries"] = [play_from] + later
+    return list(track["_entries"])
 
 
 # Loop techniques: the outgoing's last `loop_bars` bars before the mix (ending one bar
@@ -1887,6 +1933,13 @@ def groove_time(track):
     return None
 
 
+def _swap_at(out, inc, technique, bars, start, entry):
+    """A bass swap's swap point (share of the mix, critic.swap_point); 0.5 otherwise."""
+    if technique != "bass_swap":
+        return 0.5
+    return critic.swap_point(out, inc, bars, start, entry, _window_level(out, start, bars) < BASSLESS)
+
+
 def _window_level(track, start, bars):
     """Mean bar energy of `track` over `bars` bars from `start` (1.0 without bar energy)."""
     energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
@@ -1928,6 +1981,8 @@ def groove_entry_for(track, entry, size, in_bar):
     return later if later <= g + 1e-6 else entry
 
 
+PRUNE_PLACES = 4         # placements per move the whole critic hears (the rest: heard level only)
+QUICK_PLACES = 3         # placements per move the order search's estimate tries
 RULE_STEP = 0.15         # what each place down the rulebook's order costs in the ranking
 REPEAT = 0.3             # what a third same move in a row costs (not the style's everyday move)
 CRITIC_WEIGHT = 1.0      # the transition critic's score (critic.py) counts this much (0: rules only)
@@ -1945,8 +2000,71 @@ def learner_bonus(score):
     return LEARNER_WEIGHT * s if abs(s) >= LEARNER_CLEAR else 0.0
 
 
+LEVEL_NOTES = ("level step", "bass step", "hole of", "silence in", "two full basslines")
+
+
+def _level_faulted(notes):
+    """True when the critic's notes hold a level fault (critic.level_faults)."""
+    return any(n.startswith(LEVEL_NOTES) for n in notes)
+
+
+GROOVE_DB = 4.0       # a bar is in the groove when its next 4 bars are this close to the track's loud level
+GROOVE_BARS = 32      # how far into the incoming the groove start is looked for
+
+
+def _groove_start(track, start, limit):
+    """The first downbeat from `start` (at most GROOVE_BARS bars on, before `limit`)
+    whose next 4 bars play within GROOVE_DB of the track's loud level (its measured
+    beats, steady), or None when that is already `start` or nowhere near."""
+    downs = rulebook._energy_downbeats(track)
+    if not downs:
+        return None
+    K = levels.steady(track)[0]
+    if not len(K):
+        return None
+    kdb = 10 * np.log10(np.maximum(K, 1e-12))
+    loud = float(np.percentile(kdb, 75))
+    k0 = rulebook.bar_index(track, start)
+    for k in range(k0, min(k0 + GROOVE_BARS, len(downs) - 4)):
+        t = float(downs[k])
+        if t > limit:
+            return None
+        b = levels.beat_index(track, t)
+        part = kdb[b:b + 4 * levels.BEATS]
+        if len(part) and float(np.mean(part)) >= loud - GROOVE_DB:
+            return None if k == k0 else t
+    return None
+
+
+REPAIR_MOVES = 3      # moves (in rank order) the level repair tries other placements for
+
+
+def _level_repair(ranked, placed, verdicts, level_only, places, critique):
+    """The ranked choice is level-faulted (a step, a hole, a bass drop the listener
+    hears): the best-ranked placed move that is clean, else the first of the top
+    moves (and a cut) at another start or entry that is clean. Updates placed and
+    verdicts; returns the move, the original choice when nothing is clean."""
+    for tb in ranked:
+        if tb[0] != "segue" and not _level_faulted(verdicts[tb][1]):
+            return tb
+    tries = [tb for tb in ranked[:REPAIR_MOVES]]
+    if ("cut", 1) not in tries:
+        tries.append(("cut", 1))
+    for tb in tries:
+        for s, e, size in places(*tb):
+            if level_only(tb[0], size, s, e) < 0:
+                continue
+            key = (tb[0], size)
+            v = critique(key, (s, e))
+            if not _level_faulted(v[1]):
+                placed[key] = (s, e, None)
+                verdicts[key] = v
+                return key
+    return ranked[0]
+
+
 def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
-                      play_from=None, hard=False, phase_energy=None, recent=()):
+                      play_from=None, hard=False, phase_energy=None, recent=(), quick=False):
     """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
 
     `mix_out`: where the planner mixes `out` out (mix_points; long tracks earlier
@@ -1964,6 +2082,9 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     (echo throw, cut, ...) only when no beat-matched move fits. The learner then
     reorders the placed moves, bounded (learner_bonus): it never adds a move the
     rulebook left out. Exploration picks among the same moves.
+
+    `quick`: the order search's estimate (thousands of pairs): placements and
+    moves are judged on the heard level alone (levels.checks), not the whole critic.
     """
     learner = learner or NeutralLearner()
     rng = rng or random.Random()
@@ -2027,14 +2148,27 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         size = rulebook.clamp_length(style, size)
         allowed = [(tech, size if tech in ("blend", "bass_swap", "loop_blend") else bars) for tech, bars in allowed]
 
+    heard = {}
+
+    def level_only(tech, bars, start, entry):
+        key = (tech, bars, start, entry)
+        if key not in heard:
+            swap = _swap_at(out, inc, tech, bars, start, entry)
+            heard[key] = -critic.LEVEL_STEP * len(critic.level_faults(out, inc, tech, bars, start, entry, swap))
+        return heard[key]
+
     def judge(tech, bars, start, entry):
-        swap = 0.25 if tech == "bass_swap" and _window_level(out, start, bars) < BASSLESS else 0.5
+        if quick:
+            return level_only(tech, bars, start, entry) * CRITIC_WEIGHT
+        swap = _swap_at(out, inc, tech, bars, start, entry)
         return critic.critique(out, inc, tech, bars, start, entry, swap, style)[0] * CRITIC_WEIGHT
 
     def place_no_grid(tech, bars, into):
         # the latest start with room, unless the critic hears a better one (not a few bars after a drop)
         entry = groove_entry(inc, entries)
         options = [s for s in starts if (end - s) / bar >= bars - 0.01] or starts[-1:]
+        if quick:
+            options = options[-QUICK_PLACES:]      # the search's estimate: the latest starts only
         best = max(enumerate(options), key=lambda o: (judge(tech, bars, o[1], entry), -o[0]))[1]
         into.setdefault((tech, bars), (best, entry, None))
 
@@ -2066,6 +2200,8 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         return regular_in[(e, size)]
     spots = None
     for tech, bars in allowed:
+        if quick and placed:
+            break               # the search's estimate: the first move that fits is enough
         if tech in critic.BREAKDOWN_MOVES:
             if spots is None:
                 in_end = mix_points(inc)[1] - 2 * MIN_MIX_SECONDS
@@ -2104,10 +2240,39 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                 if out_ok(s, size):
                     candidates.append((size, s, entry))
         if candidates:
+            if quick:
+                candidates = candidates[:QUICK_PLACES]      # the search's estimate: the rule's first placements
+            elif len(candidates) > PRUNE_PLACES:
+                # the whole critic only for the placements the heard level likes best
+                by_level = sorted(enumerate(candidates), key=lambda c: (-level_only(tech, *c[1]), c[0]))
+                candidates = [c for _, c in sorted(by_level[:PRUNE_PLACES])]
             ranked_places = sorted(enumerate(candidates),
                                    key=lambda c: (-judge(tech, c[1][0], c[1][1], c[1][2]), c[0]))
             size, s, entry = ranked_places[0][1]
             placed.setdefault((tech, size), (s, entry, None))
+    def repair_places(tech, bars):
+        # every placement of the move the grids allow: (start, entry, bars) latest start
+        # first; the incoming may also come in where its groove starts (past a quiet intro;
+        # a beat-matched move so that the groove arrives at the mix end)
+        if tech in critic.BREAKDOWN_MOVES or tech in LOOPS or tech == "segue":
+            return []
+        found, groove = [], _groove_start(inc, entries[0], mix_points(inc)[1] - 2 * MIN_MIX_SECONDS)
+        options = list(entry_options if tech in BEAT_MATCHED else entries)
+        if groove is not None:
+            lead = rulebook.bar_time(inc, rulebook.bar_index(inc, groove) - bars) if tech in BEAT_MATCHED else groove
+            if lead >= entries[0] - 1e-6 and all(abs(lead - e) > 0.05 for e in options):
+                options.append(lead)
+        for entry in options:
+            size = fit(bars, room_from(entry)) if tech in BEAT_MATCHED else bars
+            if tech in BEAT_MATCHED:
+                entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar)
+                if not in_ok(entry, size):
+                    continue
+            for s in reversed([s for s in starts if (end - s) / bar >= size - 0.01]):
+                if tech not in BEAT_MATCHED or out_ok(s, size):
+                    found.append((s, entry, size))
+        return found
+
     matched = any(tech in BEAT_MATCHED or tech in critic.BREAKDOWN_MOVES for tech, _ in placed)
     if not matched:
         # no beat-matched move fits (tempo, key, confidence or irregular beats in a
@@ -2169,8 +2334,9 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     verdicts = {}
     for tb in allowed:
         s0, e0 = placed[tb][0], placed[tb][1]
-        swap = 0.25 if tb in bassless else 0.5
-        verdicts[tb] = critic.critique(out, inc, tb[0], tb[1], s0, e0, swap, style)
+        swap = _swap_at(out, inc, tb[0], tb[1], s0, e0)
+        verdicts[tb] = ((level_only(tb[0], tb[1], s0, e0), []) if quick
+                        else critic.critique(out, inc, tb[0], tb[1], s0, e0, swap, style))
     # never the same move three times in a row (`recent`: the last techniques of the set),
     # unless it is the style's everyday move (a techno bass swap, a hip hop blend)
     default = (rulebook.moves(style, sit) or [(None, 0)])[0][0]
@@ -2179,6 +2345,10 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                     + learner_bonus(_call(learner, "technique_score", tb[0], context))
                     - (REPEAT if tb[0] in tired else 0.0), reverse=True)
     technique, bars = ranked[0]
+    if not quick and technique != "segue" and _level_faulted(verdicts[(technique, bars)][1]):
+        technique, bars = _level_repair(ranked, placed, verdicts, level_only, repair_places,
+                                        lambda tb, p: critic.critique(out, inc, tb[0], tb[1], p[0], p[1],
+                                                                      _swap_at(out, inc, tb[0], tb[1], p[0], p[1]), style))
     explore = False
     # an experiment stays close to the rules: one of the next two options, and only
     # when the keys agree (a chop or loop into a clashing key is a test of nothing)
@@ -2202,8 +2372,10 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         if critic.level(inc, k_in) < critic.QUIET and critic.drop_bar(inc, k_in + 1, k_in + bars) == k_in + int(bars):
             result["shape"] = "intro_layer"     # the outgoing's groove carries the beatless intro to its drop
     fx = rulebook.fx_for(technique)
-    if (technique, bars) in bassless:
-        fx = {"swap_at": 0.25}              # bring the incoming low in after a quarter, not halfway
+    if technique == "bass_swap":
+        sa = _swap_at(out, inc, technique, bars, start, entry)
+        if sa != 0.5:
+            fx = dict(fx or {}, swap_at=sa)    # the lows swap where the outgoing drops its kick
     if technique == "segue":
         # in time, not on the grid: a crossfade over the outgoing fade-out, or a gap
         if out_full:
@@ -2276,9 +2448,15 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
 SHORT_SET_SECONDS = 180    # a set this much shorter than asked says why
 
 
+HEAD_TRACKS = 5      # most tracks a head plan (plan(head=...)) holds
+
+
 def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, previous=None,
-         learner=None, llm=None, ask=ask_llm, seed=None):
-    """The whole planner: request in, contract response out."""
+         learner=None, llm=None, ask=ask_llm, seed=None, head=None):
+    """The whole planner: request in, contract response out. `head`: only the
+    first few tracks of the set (fast, "partial": true), so the music starts
+    while the whole set plans; the view then asks again with played = the track
+    playing and applies the whole set."""
     pool = load_pool(library_db, store_path)
     if not pool:
         raise LookupError("no analysed tracks yet: run scripts/dj_analyze.py first")
@@ -2294,12 +2472,13 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     elapsed = sum(playable_seconds(by_id[i]) if i in by_id else 240.0 for i in before)
     prefs = _call(learner, "event_preferences", text, default=None) if learner else None
     prefs = prefs if isinstance(prefs, dict) else None
+    head = max(2, min(int(head), HEAD_TRACKS)) if head else None
     sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played,
-                            prefs=prefs)
+                            prefs=prefs, max_tracks=head)
     tracks = build_plan(event, sequence, learner, rng, elapsed)
     # mixes that start on an earlier phrase make the set a little shorter than the
     # search planned: top it up from the last track (a few rounds at most)
-    for _ in range(3):
+    for _ in range(0 if head else 3):
         if not tracks:
             break
         last = tracks[-1]
@@ -2312,7 +2491,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
             break
         sequence = sequence + more[1:]
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
-    if tracks:
+    if tracks and not head:
         last = tracks[-1]
         end = last["set_time"] + last["mix_out"] - last["play_from"]
         if end < event["minutes"] * 60 - SHORT_SET_SECONDS:
@@ -2327,7 +2506,10 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     dj_tricks.place_tricks(event, sequence, tracks, random.Random(f"tricks-{seed}") if seed is not None else random.Random(),
                            hooks, vocals, phase_at=phase_at)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
-    return {"plan_id": plan_id, "event": event, "tracks": tracks}
+    result = {"plan_id": plan_id, "event": event, "tracks": tracks}
+    if head:
+        result["partial"] = True
+    return result
 
 
 def save_plan(store_path, request, result):

@@ -24,7 +24,7 @@ sections are cached on the track ("_critic").
 """
 import math
 
-from . import rulebook
+from . import levels, rulebook
 
 LOUD = 0.75          # bar energy (1.0 = the track's loud level) from which a bar is groove
 QUIET = 0.5          # under this a bar has no kick or bass worth the name: a breakdown, an intro
@@ -150,6 +150,55 @@ def _gains(technique, bars, i, swap_at):
     if technique == "chop":
         return 0.8, 0.8
     return math.cos(x * math.pi / 2), math.sin(x * math.pi / 2)
+
+
+# ── the heard level: what lagscope measures in the master (dj/levels.py) ──
+LEVEL_STEP = 1.0     # what each kind of level fault costs (a step, a bass step, a hole, silence, a bass clash):
+                     # a heard cutaway outweighs every other note
+
+
+def swap_bar(bars, swap_at=0.5):
+    """The mix bar of a bass swap's low swap: fx.swap_at of the mix on a whole bar
+    (as the engine places it), else the middle."""
+    B = max(1, int(bars))
+    return min(B - 1, max(1, int(round(B * (swap_at if swap_at else 0.5))))) if B > 1 else 1
+
+
+def level_faults(out, inc, technique, bars, start, entry, swap_at=0.5, looped=False, loop_bars=None):
+    """[(kind, text)]: the level checks lagscope would fail on this mix, from the
+    tracks' measured per-beat loudness and low band (levels.checks)."""
+    r = levels.checks(out, inc, technique, bars, start, entry, swap_at if technique == "bass_swap" else None,
+                      loop_bars or (8 if looped else None))
+    texts = {"step": f"level step {r['step']:+.1f} dB in one beat", "bass": f"bass step {r['bass']:+.1f} dB in one beat",
+             "hole": f"hole of {r['hole']} beat(s)", "silence": "silence in the master",
+             "clash": f"two full basslines for {r['clash']} beats"}
+    return [(k, texts[k]) for k in r["faults"]]
+
+
+def swap_point(out, inc, bars, start, entry, bassless=False):
+    """Where a bass swap should swap the lows, as a share of the mix: on the bar the
+    outgoing drops its kick (a fall under QUIET) when that comes before the middle,
+    else on the incoming's drop before the middle, else the middle. An outgoing
+    without bass over the window swaps after a quarter."""
+    B = max(1, int(bars))
+    if B < 4 or not out.get("bar_energy"):
+        return 0.25 if bassless else 0.5
+    ko, ki = rulebook.bar_index(out, start), rulebook.bar_index(inc, entry)
+    half = swap_bar(B)
+    fall = next((i for i in range(1, half) if level(out, ko + i) < QUIET <= level(out, ko + i - 1)), None)
+    if fall is not None:
+        return round(fall / B, 4)
+    if bassless:
+        return 0.25
+    rise = drop_bar(inc, ki + 1, ki + half - 1) if inc.get("bar_energy") else None
+    return round((rise - ki) / B, 4) if rise is not None else 0.5
+
+
+def critic_drop(inc, entry, i):
+    """True when mix bar i is where the incoming drops (a rise in its sections)."""
+    return rulebook.bar_index(inc, entry) + i in set(sections(inc)["rises"]) if inc.get("bar_energy") else False
+
+
 
 
 def _bar_lengths_even(track, k0, k1):
@@ -297,21 +346,13 @@ def critique(out, inc, technique, bars, start, entry, swap_at=0.5, style=None):
             else:
                 score -= DROP_OFF_PHRASE
                 notes.append(f"incoming drops on bar {off} of {span}: off the outgoing's phrase")
-    # 3. the heard level
-    if overlap and technique not in BREAKDOWN_MOVES:
-        ref = _mean(out.get("bar_energy"), ko - 4, ko) or 1.0
-        holes = two_full = 0
-        for i in range(span):
-            eo, ei = out_level(i), level(inc, ki + i)
-            go, gi = _gains(technique, span, i, swap_at)
-            if max(eo * go, ei * gi) < HOLE:
-                holes += 1
-            if technique in BLENDS and eo >= FULL and ei >= FULL and min(go, gi) >= 0.5:
-                two_full += 1
-        if holes:
-            cost = min(HOLE_MAX, holes * HOLE_BAR) * (1.0 if ref >= 0.6 else 0.5)
-            score -= cost
-            notes.append(f"{holes} bars of hole in the mix")
+    # 3. the heard level: steps, bass steps and holes in the master (the engine's curves, bar by bar)
+    for kind, text in level_faults(out, inc, technique, bars, start, entry, swap_at, looped):
+        score -= LEVEL_STEP
+        notes.append(text)
+    if overlap and technique in BLENDS:
+        two_full = sum(1 for i in range(span) if out_level(i) >= FULL and level(inc, ki + i) >= FULL
+                       and min(_gains(technique, span, i, swap_at)) >= 0.5)
         if two_full >= 8:
             score -= TWO_FULL
             notes.append(f"two full tracks without EQ for {two_full} bars")

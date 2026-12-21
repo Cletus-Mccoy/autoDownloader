@@ -55,23 +55,42 @@ el('dj-form').addEventListener('submit', async e => {
     planMinutes = parseInt(el('dj-minutes').value, 10) || null;
     if (!planText) return;
     el('dj-start').disabled = true; msg('Planning the set…');
+    const set = ++setRequest;
     try {
-        const body = { text: planText };
+        // The first tracks first (a quick plan), so the music starts while the whole set plans.
+        const body = { text: planText, head: HEAD_TRACKS };
         if (planMinutes) body.minutes = planMinutes;
         const plan = await requestPlan(body);
         planId = plan.plan_id;
-        const notes = plan.event && Array.isArray(plan.event.notes) ? plan.event.notes.filter(n => typeof n === 'string') : [];
-        msg(`${plan.tracks.length} tracks planned${plan.event && plan.event.source ? ' (' + plan.event.source + ')' : ''}.${notes.length ? ' ' + notes.join(' ') : ''} Loading…`);
+        msg('Loading…');
         await engine.start(plan);
-        msg('');
+        msg('Planning the rest of the set…');
+        await planRest(set, plan);
     } catch (err) {
-        msg(err.message || String(err));
+        if (set === setRequest) msg(err.message || String(err));
     } finally {
         el('dj-start').disabled = false;
     }
 });
 
-el('dj-stop').addEventListener('click', () => { engine.stop(); msg('Stopped.'); });
+const HEAD_TRACKS = 3;      // tracks in the quick first plan
+let setRequest = 0;         // a newer start or stop makes an older set request stale
+
+/** The whole set, continued from the track playing now, applied when it comes. */
+async function planRest(set, head) {
+    if (!head.partial) return;
+    const played = engine.played.length ? engine.played.slice() : [head.tracks[0].track_id];
+    const body = { text: planText, plan_id: planId, played };
+    if (planMinutes) body.minutes = planMinutes;
+    const plan = await requestPlan(body);
+    if (set !== setRequest || engine.mode !== 'playing') return;
+    planId = plan.plan_id || planId;
+    engine.applyPlan(plan);
+    const notes = plan.event && Array.isArray(plan.event.notes) ? plan.event.notes.filter(n => typeof n === 'string') : [];
+    msg(`${played.length - 1 + plan.tracks.length} tracks planned${plan.event && plan.event.source ? ' (' + plan.event.source + ')' : ''}.${notes.length ? ' ' + notes.join(' ') : ''}`);
+}
+
+el('dj-stop').addEventListener('click', () => { setRequest++; engine.stop(); msg('Stopped.'); });
 el('dj-skip').addEventListener('click', () => { if (!engine.skip()) msg('Already mixing, or nothing to skip to yet.'); });
 
 function feedback(verdict) {

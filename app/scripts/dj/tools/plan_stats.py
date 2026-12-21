@@ -16,6 +16,8 @@ import tempfile
 
 from dj import critic, planner, rulebook
 
+level_faults = critic.level_faults
+
 TEXTS = ("afternoon coding disco funky 1h uptempo", "deep house dinner 90 min", "techno warehouse 2h",
          "industrial hard techno fast mixing 1h", "hip hop party 1h", "drum and bass 1h", "trance night 1h",
          "sunday morning jazz 1h", "classical dinner 90 min", "rock party 1h", "latin reggaeton night 1h",
@@ -39,7 +41,8 @@ def why_no_grid(a, b, by_id):
 def stats(text, library, store, seeds):
     techniques, styles, why, n = collections.Counter(), collections.Counter(), collections.Counter(), 0
     verdict = {"sum": 0.0, "faults": 0, "bad": 0, "intro_layer": 0, "notes": collections.Counter(),
-               "accents": collections.Counter(), "seconds": 0.0}
+               "accents": collections.Counter(), "seconds": 0.0,
+               "levels": collections.Counter(), "level_any": 0}
     full = tracks_total = 0
     by_id = {t["track_id"]: t for t in planner.load_pool(library, store)}
     for seed in seeds:
@@ -68,6 +71,11 @@ def stats(text, library, store, seeds):
             # the critic's verdict on the move as planned (the same judge before and after)
             score, notes = critic.critique(by_id[a["track_id"]], by_id[b["track_id"]], tr["technique"], tr["bars"],
                                            a["mix_out"], b["play_from"], (tr.get("fx") or {}).get("swap_at", 0.5), style)
+            kinds = {k for k, _ in level_faults(by_id[a["track_id"]], by_id[b["track_id"]], tr["technique"], tr["bars"],
+                                                 a["mix_out"], b["play_from"], (tr.get("fx") or {}).get("swap_at", 0.5),
+                                                 loop_bars=tr.get("loop_bars"))}
+            verdict["levels"].update(kinds)
+            verdict["level_any"] += bool(kinds)
             verdict["sum"] += score
             verdict["faults"] += score < 0
             verdict["bad"] += score <= -0.3
@@ -113,6 +121,10 @@ def main(argv=None):
                   f"with a fault {verdict['faults'] / n:.0%}, clearly bad (<= -0.3) {verdict['bad'] / n:.0%}, "
                   f"intro layers {verdict['intro_layer'] / n:.0%}")
             print("   critic notes: " + ", ".join(f"{k} {v}" for k, v in verdict["notes"].most_common(6)))
+            lv = verdict["levels"]
+            print(f"   level faults (lagscope's checks, modelled): any {verdict['level_any'] / n:.0%}; "
+                  f"step {lv['step'] / n:.0%}, bass step {lv['bass'] / n:.0%}, hole {lv['hole'] / n:.0%}, "
+                  f"silence {lv['silence'] / n:.0%}, bass clash {lv['clash'] / n:.0%}")
             hours = max(1e-6, verdict["seconds"] / 3600)
             print("   tricks per hour (mix: = in a transition): " + (", ".join(f"{k} {v / hours:.1f}" for k, v in
                                                    verdict["accents"].most_common()) or "none")
@@ -121,8 +133,9 @@ def main(argv=None):
             inside = sum(verdict["accents"].values()) - mix
             print(f"   tricks per hour: in a track {inside / hours:.1f}, on a transition {mix / hours:.1f}, "
                   f"all {(inside + mix) / hours:.1f}")
-            for key in ("sum", "faults", "bad"):
+            for key in ("sum", "faults", "bad", "level_any"):
                 grand[key] += verdict[key]
+            grand.update({"lv_" + k: v for k, v in verdict["levels"].items()})
             total.update(techniques)
             all_n += n
         if all_n:
@@ -131,6 +144,8 @@ def main(argv=None):
                   + ", ".join(f"{k} {v / all_n:.0%}" for k, v in total.most_common()))
             print(f"ALL critic: mean {grand['sum'] / all_n:+.2f}, with a fault {grand['faults'] / all_n:.0%}, "
                   f"clearly bad {grand['bad'] / all_n:.0%}")
+            print(f"ALL level faults: any {grand['level_any'] / all_n:.0%}; step {grand['lv_step'] / all_n:.0%}, "
+                  f"bass step {grand['lv_bass'] / all_n:.0%}, hole {grand['lv_hole'] / all_n:.0%}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

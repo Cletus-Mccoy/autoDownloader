@@ -23,7 +23,7 @@ def test_player_has_the_dj_view(client):
     assert 'id="dj-view"' in html                                          # the partial is included
     assert "Describe the evening or event" in html
     assert "dj:'Resident DJ'" in html                                      # page title, same name as the button
-    for name in ("dj_core.js", "dj_engine.js", "dj_stretch.js", "dj_tricks.js", "dj_scenes.js", "dj_studio.js", "dj_visual.js", "dj_deckview.js", "dj_view.js"):
+    for name in ("dj_core.js", "dj_engine.js", "dj_stretch.js", "dj_tricks.js", "dj_scenes.js", "dj_visual.js", "dj_deckview.js", "dj_view.js"):
         assert f"/dj/assets/{name}" in html
 
 
@@ -51,7 +51,7 @@ def test_dj_hooks_are_served_read_only(client, flask_app):
 
 
 @pytest.mark.parametrize("name, marker", [
-    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_stretch.js", "root.DJStretch"), ("dj_tricks.js", "root.DJTricks"), ("dj_scenes.js", "root.DJScenes"), ("dj_studio.js", "root.DJStudio"), ("dj_visual.js", "root.DJVisual"), ("dj_deckview.js", "root.DJDeckView"), ("dj_view.js", "/api/dj/plan"),
+    ("dj_core.js", "root.DJCore"), ("dj_engine.js", "class DJEngine"), ("dj_stretch.js", "root.DJStretch"), ("dj_tricks.js", "root.DJTricks"), ("dj_scenes.js", "root.DJScenes"), ("dj_visual.js", "root.DJVisual"), ("dj_deckview.js", "root.DJDeckView"), ("dj_view.js", "/api/dj/plan"),
 ])
 def test_dj_scripts_are_served(client, name, marker):
     resp = client.get(f"/dj/assets/{name}")
@@ -243,17 +243,6 @@ def test_loop_techniques_have_a_base_and_a_recorder():
         assert call in engine
     assert engine.count("this.dropLoop(this.tw)") >= 4
     assert "registerProcessor('dj-recorder', DJRecorder);" in engine and "createScriptProcessor(2048, 2, 2)" in engine
-
-
-def test_dj_visuals_studio_in_a_browser(chrome):
-    """The Studio tab of the visuals window: every layout with every palette and
-    background draws (not blank, no error), layouts differ, the panel and the
-    presets set the controls and they persist, the album-art palette works, a
-    drop gives the biggest hit; the window stays closed on load and when a set
-    starts (only the Visuals button opens it), and the tab is remembered."""
-    result = _run_page(chrome, "dj_studio_test.html", 180)
-    print(result.replace(" | ", "\n"))
-    assert result.startswith("PASS"), result
 
 
 def test_dj_visuals_in_a_browser(chrome):
