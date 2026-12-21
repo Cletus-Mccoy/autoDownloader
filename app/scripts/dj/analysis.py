@@ -371,6 +371,9 @@ LOCK_PRE, LOCK_LEN = 0.15, 0.5  # the beat window: this share of a beat before t
                                # (the hit and its tail; the offbeat would tie the match to the tempo)
 MATCH_MIN = 0.5                # normalised match a beat needs to count
 GRID_HALF = 32                 # beats either side in the tempo and phase fit (16 bars)
+BAR_GROUP = 4                  # beats per unit when the track's average bar is matched instead
+STRAIGHT_RANGE = 0.04          # straight_beats looks for the period this share around the tracker's
+STRAIGHT_MIN_PEAK = 1.5        # ... and takes it when the onsets fold this much above their mean
 GRID_MIN_COVER = 0.15         # a beat is fitted when matched beats carry this share of its window
 GRID_EDGE = 32                 # beats whose tempo carries an intro or outro without matches
 ATTACK_STEPS = 4               # re-centre the template on its attack until it stays put
@@ -386,7 +389,8 @@ ENVELOPE_LEAD = 0.0016         # s the envelope rises before the hit starts (syn
 LOCK_SHARE_MIN = 0.3           # fewer matching beats than this share: no lock (refine_beats instead)
 GRID_TOLERANCE = 0.003         # s: a matching beat this close to the grid counts towards grid_confidence
 LOCK_MIN_CONFIDENCE = 0.3      # below this grid_confidence the lock is not used
-LOCK_MAX_ERROR_MS = 3.0        # ... nor when the matching beats' 90th percentile is further off (ms)
+LOCK_MAX_ERROR_MS = 3.0        # a lock holds when the matching units' 90th percentile is this close (ms)
+LOCK_GROUPS = (1, 4, 8)        # beats per matched unit, tried in turn: a beat, a bar, two bars
 
 
 def _envelope(x):
@@ -529,7 +533,7 @@ def _template_attack(audio, times, sample_rate):
     return (onset - w) / sample_rate + ENVELOPE_LEAD, float((rises[:, p] * counts).sum())
 
 
-def _fill_gaps(grid, anchored):
+def _fill_gaps(grid, anchored, edge=GRID_EDGE):
     """Beats with no matched beat near them (an intro or breakdown without the
     track's hit): between two anchored stretches the grid is interpolated over
     beat index; before the first and after the last it goes on at the tempo of
@@ -542,9 +546,9 @@ def _fill_gaps(grid, anchored):
     idx = np.arange(len(grid))
     inner = (idx > a[0]) & (idx < a[-1]) & ~anchored
     grid[inner] = np.interp(idx[inner], a, grid[a])
-    for edge, side in ((a[:GRID_EDGE], idx < a[0]), (a[-GRID_EDGE:], idx > a[-1])):
-        if side.any() and len(edge) >= 2:     # (one anchor only: the tracker's beats stay)
-            slope, icpt = np.polyfit(edge, grid[edge], 1)
+    for ends, side in ((a[:edge], idx < a[0]), (a[-edge:], idx > a[-1])):
+        if side.any() and len(ends) >= 2:     # (one anchor only: the tracker's beats stay)
+            slope, icpt = np.polyfit(ends, grid[ends], 1)
             grid[side] = icpt + slope * idx[side]
     return grid
 
@@ -577,7 +581,7 @@ def _settled_attack(audio, times, sample_rate):
     return attack, spread
 
 
-def fit_grid(beats, kicks, match):
+def fit_grid(beats, kicks, match, half=GRID_HALF, edge=GRID_EDGE):
     """(grid, residual): beat times from a robust local parabola over beat index
     through the matched positions (`kicks`, NaN where none): tempo and phase
     fitted together over GRID_HALF beats either side, tricube weights,
@@ -603,15 +607,15 @@ def fit_grid(beats, kicks, match):
         S = np.zeros((n, 5))
         R = np.zeros((n, 3))
         cover, full = np.zeros(n), np.zeros(n)       # matched (kept) beats' share of the window
-        for o in range(-GRID_HALF, GRID_HALF + 1):
+        for o in range(-half, half + 1):
             j = idx + o
             ok = (j >= 0) & (j < n)
             jj = np.clip(j, 0, n - 1)
-            tri = np.where(ok, (1 - (abs(o) / (GRID_HALF + 1.0)) ** 3) ** 3, 0.0)
+            tri = np.where(ok, (1 - (abs(o) / (half + 1.0)) ** 3) ** 3, 0.0)
             w = tri * base[jj] * robust[jj]
             # around the beat's own value and in window units, so the sums stay small numbers
             d = np.where(ok, y[jj] - y, 0.0)
-            u = o / float(GRID_HALF)
+            u = o / float(half)
             S += w[:, None] * u ** np.arange(5)[None, :]
             R += (w * d)[:, None] * u ** np.arange(3)[None, :]
             cover += np.where(clear[jj] & (robust[jj] > 0), tri, 0.0)
@@ -627,7 +631,7 @@ def fit_grid(beats, kicks, match):
             + (1e-9 * scale0)[:, None, None] * np.eye(3)[None]
         sol = np.linalg.solve(M, R[:, :, None])[:, :, 0]
         anchored = share >= GRID_MIN_COVER
-        grid = _fill_gaps(np.where(anchored, y + sol[:, 0], y), anchored)
+        grid = _fill_gaps(np.where(anchored, y + sol[:, 0], y), anchored, edge)
         r = y - grid
         scale = max(0.0005, 1.4826 * float(np.median(np.abs(r[clear]))))
         u = r / (6 * scale)
@@ -677,14 +681,27 @@ def off_spans(times, residual, span=16, least=8):
     return [[round(a, 2), round(b, 2), round(-float(np.median(ms)) * 1000.0, 1)] for a, b, ms, _j in out]
 
 
-def fit_to_sound(beats, audio, sample_rate=SAMPLE_RATE):
+def fit_to_sound(beats, audio, sample_rate=SAMPLE_RATE, group=1):
     """The rounds of lock_grid, without its verdict: a dict with grid (fitted,
-    at the template's zero), positions (each beat's matched place, NaN where
+    at the template's zero), positions (each unit's matched place, NaN where
     it does not match), score, residual (positions - grid), template, pre,
-    rate (of the template) and attack (s from the zero to the hit, or None);
-    None when too few beats match. dj.kicktime measures with it."""
-    grid = np.asarray(beats, dtype=float)
-    if len(grid) < 32:
+    rate (of the template), attack (s from the zero to the hit, or None),
+    attack_spread, group and beat_grid (grid spread back over every beat);
+    None when too few units match. dj.kicktime measures with it.
+    group=1: the unit is a beat, the template the track's average beat.
+    group=BAR_GROUP: the unit is a bar (every group-th beat starts one) and
+    the template the track's average bar, kick, snare, swing and all: music
+    whose beats differ (hip hop's kick and backbeat, a shuffle, a soft kick
+    under a loud groove) still repeats bar by bar. The beats inside a bar
+    are spread evenly between its fitted start and the next."""
+    beats = np.asarray(beats, dtype=float)
+    if group > 1:
+        grid = beats[::group]
+        pre_share, len_share, half, least_units = LOCK_PRE / group, 1.0, max(4, GRID_HALF // group), 16
+    else:
+        grid = beats
+        pre_share, len_share, half, least_units = LOCK_PRE, LOCK_LEN, GRID_HALF, 32
+    if len(grid) < least_units:
         return None
     x = _lowpass_resample(audio, sample_rate, LOCK_RATE)
     rate = sample_rate / max(1, int(round(sample_rate / LOCK_RATE)))
@@ -692,10 +709,10 @@ def fit_to_sound(beats, audio, sample_rate=SAMPLE_RATE):
     least = -1.0
     for round_, reach in enumerate(LOCK_REACH):
         period = float(np.median(np.diff(grid)))
-        pre, n = int(LOCK_PRE * period * rate), int(LOCK_LEN * period * rate)
+        pre, n = int(pre_share * period * rate), int(len_share * period * rate)
         starts = np.round(grid * rate).astype(int) - pre
         use = (starts >= 0) & (starts + n <= len(x)) & (score >= least)
-        if use.sum() < 16:
+        if use.sum() < least_units // 2:
             return None
         weights = np.clip(score[use], 0.05, 1.0)
         template = np.zeros(n)
@@ -715,37 +732,133 @@ def fit_to_sound(beats, audio, sample_rate=SAMPLE_RATE):
         if matched.mean() < LOCK_SHARE_MIN:
             return None
         positions = np.where(matched, before + np.nan_to_num(lags), np.nan)
-        grid, residual = fit_grid(before, positions, score)
+        grid, residual = fit_grid(before, positions, score, half, max(2, GRID_EDGE // group))
     matched = np.isfinite(residual)
-    attack, spread = _settled_attack(audio, grid[matched], sample_rate) if matched.sum() >= 8 else (None, None)
+    # the attack of the sound averaged at each unit's own matched place, not
+    # at the smooth grid: hits scattered a few ms around the grid would
+    # otherwise smear the average's rise and put the attack early
+    attack, spread = _settled_attack(audio, positions[matched], sample_rate) if matched.sum() >= 8 else (None, None)
     return {"grid": grid, "positions": positions, "score": score, "residual": residual,
-            "template": template, "pre": pre, "rate": rate, "attack": attack, "attack_spread": spread}
+            "template": template, "pre": pre, "rate": rate, "attack": attack, "attack_spread": spread,
+            "group": group, "beat_grid": grid if group == 1 else _spread_bars(grid, len(beats), group)}
+
+
+def _spread_bars(bars, n_beats, group):
+    """Beat times from bar starts (beat i*group starts bar i): evenly spaced
+    inside each bar, and on at the tempo of the nearest bars past either end."""
+    k = np.arange(len(bars)) * group
+    idx = np.arange(n_beats)
+    out = np.interp(idx, k, bars)
+    for ends, side in ((slice(0, 4), idx < k[0]), (slice(-4, None), idx > k[-1])):
+        if side.any() and len(bars) >= 2:
+            slope, icpt = np.polyfit(k[ends], bars[ends], 1)
+            out[side] = icpt + slope * idx[side]
+    return out
+
+
+def straight_beats(beats, audio, sample_rate=SAMPLE_RATE):
+    """A constant-tempo grid over the span of `beats`, its period and phase
+    folded out of the sound's onsets (the onset envelope summed modulo the
+    period, sharpest fold wins, searched within STRAIGHT_RANGE of the beats'
+    median spacing). For tracks whose tracker beats jitter too much to build
+    a template from (20 ms frames, +-100 ms phase slips) while the music
+    keeps one tempo. None when no period folds clearly (STRAIGHT_MIN_PEAK)."""
+    beats = np.asarray(beats, dtype=float)
+    if len(beats) < 32:
+        return None
+    x = _lowpass_resample(audio, sample_rate, LOCK_RATE)
+    hop = max(1, int(round(LOCK_RATE / 1000.0)))
+    fr = LOCK_RATE / hop
+    e = np.sqrt(np.convolve(x * x, np.ones(4 * hop) / (4 * hop), mode="same")[::hop]) + 1e-9
+    flux = np.maximum(np.diff(np.log(e), prepend=np.log(e[0])), 0.0)
+    flux = np.convolve(flux, np.ones(5) / 5, mode="same")
+    lo, hi = max(0, int(beats[0] * fr)), min(len(flux), int(beats[-1] * fr))
+    if hi - lo < 16 * fr:
+        return None
+    t = np.arange(lo, hi) / fr
+    w = flux[lo:hi]
+    p0 = float(np.median(np.diff(beats)))
+
+    def fold(period):
+        bins = max(8, int(round(period * 1000)))
+        h = np.bincount((np.mod(t, period) / period * bins).astype(int) % bins, weights=w, minlength=bins)
+        h = np.convolve(np.concatenate([h[-3:], h, h[:3]]), np.ones(7) / 7, mode="same")[3:-3]
+        k = int(np.argmax(h))
+        return h[k] / max(float(h.mean()), 1e-12), (k + 0.5) / bins * period
+
+    best = None
+    for step, span in ((0.0002, STRAIGHT_RANGE * p0), (0.00001, 0.0003)):
+        centre = p0 if best is None else best[2]
+        for period in np.arange(centre - span, centre + span + step / 2, step):
+            peak, phase = fold(period)
+            if best is None or peak > best[0]:
+                best = (peak, phase, period)
+    peak, phase, period = best
+    if peak < STRAIGHT_MIN_PEAK:
+        return None
+    k = np.arange(int(np.round((beats[0] - phase) / period)), int(np.round((beats[-1] - phase) / period)) + 1)
+    return phase + k * period
 
 
 def lock_grid(beats, audio, sample_rate=SAMPLE_RATE):
-    """(beats, stats), or (None, stats) when too few beats match the track's
-    average beat or they do not sit on one grid. stats: grid_confidence (share
-    of all beats matching within GRID_TOLERANCE of the grid), grid_error_ms
-    (the largest of: the matching beats' 90th percentile distance to the
-    grid; the worst 16-beat stretch's median, so a part on other timing
-    cannot hide behind the rest; the doubt about where the hit starts,
-    fit_to_sound's attack_spread) and grid_off_spans (off_spans: where the
-    hits sit more than GRID_TOLERANCE off). The lock is refused on the track-wide numbers only:
-    one bad stretch does not throw away a grid that holds everywhere else."""
-    none = {"grid_confidence": 0.0, "grid_error_ms": None, "grid_off_spans": None}
-    fit = fit_to_sound(beats, audio, sample_rate)
-    if fit is None or fit["attack"] is None:
-        return None, none
-    residual = fit["residual"]
-    matched = np.isfinite(residual)
-    p90 = float(np.percentile(np.abs(residual[matched]), 90)) * 1000
-    confidence = float(np.mean(matched & (np.abs(np.nan_to_num(residual, nan=1.0)) <= GRID_TOLERANCE)))
-    if confidence < LOCK_MIN_CONFIDENCE or p90 > LOCK_MAX_ERROR_MS:
-        return None, none
-    grid = np.maximum.accumulate(fit["grid"] + fit["attack"])
-    return grid, {"grid_confidence": round(confidence, 3),
-                  "grid_error_ms": round(max(p90, local_error_ms(residual), fit["attack_spread"] * 1000), 1),
-                  "grid_off_spans": off_spans(grid, residual)}
+    """(beats, stats), or (None, stats) when no lock holds. Tried in turn:
+    the tracker's beats matched beat by beat (the track's average beat), then
+    bar by bar (its average bar, fit_to_sound group BAR_GROUP: hip hop,
+    shuffles, soft kicks); then the same on a straight grid folded from the
+    onsets (straight_beats) when the tracker's beats are too rough to start
+    from. Each at LOCK_GROUPS: a beat, a bar, two bars (patterns that
+    repeat every other bar). The first attempt whose matching units sit
+    within LOCK_MAX_ERROR_MS (90th percentile) wins. No looser tier: on
+    loosely played music the fitted grid drifts several ms from the hits
+    while its residuals still look small. The returned beats can then differ
+    in number from `beats`.
+    stats: grid_lock ("beat", "bar" or "8 beats"), grid_source ("tracker" or "onsets"),
+    grid_confidence (share of the units, beats or bars, matching within
+    GRID_TOLERANCE of the grid), grid_error_ms (the largest of: the matching
+    units' 90th percentile distance to the grid; the worst 16-beat stretch's
+    median, so a part on other timing cannot hide behind the rest; the doubt
+    about where the hit starts, fit_to_sound's attack_spread) and
+    grid_off_spans (off_spans: where the hits sit more than GRID_TOLERANCE
+    off). The lock is refused on the track-wide numbers only: one bad
+    stretch does not throw away a grid that holds everywhere else."""
+    none = {"grid_confidence": 0.0, "grid_error_ms": None, "grid_off_spans": None, "grid_lock": None,
+            "grid_source": None}
+    sources = (("tracker", lambda: np.asarray(beats, dtype=float)),
+               ("onsets", lambda: straight_beats(beats, audio, sample_rate)))
+    for source, make in sources:
+        start = make()
+        if start is None:
+            continue
+        for group in LOCK_GROUPS:
+            fit = fit_to_sound(start, audio, sample_rate, group)
+            if fit is None or fit["attack"] is None:
+                continue
+            residual = fit["residual"]
+            matched = np.isfinite(residual)
+            p90 = float(np.percentile(np.abs(residual[matched]), 90)) * 1000
+            confidence = float(np.mean(matched & (np.abs(np.nan_to_num(residual, nan=1.0)) <= GRID_TOLERANCE)))
+            if confidence < LOCK_MIN_CONFIDENCE or p90 > LOCK_MAX_ERROR_MS:
+                continue
+            span, least = max(2, 16 // group), max(2, 8 // group)
+            units = np.maximum.accumulate(fit["grid"] + fit["attack"])
+            grid = np.maximum.accumulate(fit["beat_grid"] + fit["attack"])
+            error = max(p90, local_error_ms(residual, span, least), fit["attack_spread"] * 1000)
+            if group > 1:
+                # the bar says where the bars are; where the beats can be
+                # matched one by one too, they say how far each sits from it
+                # (a bar's place averages its hits, so hits scattered around
+                # the grid would leave its attack early) and the grid is theirs
+                beat = fit_to_sound(grid, audio, sample_rate, 1)
+                if beat is not None and beat["attack"] is not None:
+                    r1 = beat["residual"][np.isfinite(beat["residual"])]
+                    grid = np.maximum.accumulate(beat["beat_grid"] + beat["attack"])
+                    error = max(error, float(np.percentile(np.abs(r1), 90)) * 1000,
+                                local_error_ms(beat["residual"]), beat["attack_spread"] * 1000)
+            return grid, {"grid_lock": {1: "beat", BAR_GROUP: "bar"}.get(group, f"{group} beats"),
+                          "grid_source": source, "grid_confidence": round(confidence, 3),
+                          "grid_error_ms": round(error, 1),
+                          "grid_off_spans": off_spans(units, residual, span, least)}
+    return None, none
 
 
 def pick_phrase_offset(bar_energy):
@@ -818,8 +931,17 @@ def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=
         evidence = per_beat_energy(beats, low_frames[0], low_frames[1], duration)
     idx, regular = regular_downbeat_indices(beats, downbeats, evidence)
     locked, kick_stats = (lock_grid(beats, audio, sample_rate) if audio is not None
-                          else (None, {"grid_confidence": None, "grid_error_ms": None, "grid_off_spans": None}))
-    if locked is not None:
+                          else (None, {"grid_confidence": None, "grid_error_ms": None, "grid_off_spans": None,
+                                       "grid_lock": None, "grid_source": None}))
+    if locked is not None and len(locked) != len(beats):
+        # a grid folded from the onsets: other beats, so the bars and the
+        # energy per beat are carried over by time
+        downs = beats[idx] if len(idx) else np.array([])
+        beat_energy = beat_energy[np.clip(np.searchsorted(beats, locked + 1e-6) - 1, 0, len(beats) - 1)] \
+            if len(beat_energy) == len(beats) else beat_energy
+        idx = np.unique([_nearest_index(locked, float(d)) for d in downs]).astype(int) if len(downs) else idx
+        beats = locked
+    elif locked is not None:
         beats = locked
     elif onsets is not None:
         beats = refine_beats(beats, onsets)
@@ -857,6 +979,8 @@ def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=
         "grid_confidence": kick_stats["grid_confidence"],
         "grid_error_ms": kick_stats["grid_error_ms"],
         "grid_off_spans": kick_stats["grid_off_spans"],
+        "grid_lock": kick_stats["grid_lock"],
+        "grid_source": kick_stats["grid_source"],
         "phrase_offset": offset,
         "phrase_confidence": round(phrase_conf, 3),
         "beats": [round(float(t), 4) for t in beats],
@@ -917,18 +1041,27 @@ def regrid(data, audio, sample_rate=SAMPLE_RATE):
     About a tenth of the time of a full analysis."""
     old = np.asarray(data.get("beats") or [], dtype=float)
     locked, stats = lock_grid(old, audio, sample_rate) if len(old) >= 16 else (None, {
-        "grid_confidence": 0.0, "grid_error_ms": None, "grid_off_spans": None})
+        "grid_confidence": 0.0, "grid_error_ms": None, "grid_off_spans": None, "grid_lock": None,
+        "grid_source": None})
     out = {**data, **stats, "version": ANALYSIS_VERSION}
     if locked is None:
         return bands.add_bands(out, audio, sample_rate)
 
+    same = len(locked) == len(old)
+    half = 0.5 * float(np.median(np.diff(locked))) if len(locked) > 1 else 0.0
+
     def move(t):
         i = _nearest_index(old, float(t))
-        return round(float(locked[i]), 4) if abs(old[i] - t) < 0.002 else t     # not on a beat: the track's end
+        if abs(old[i] - t) >= 0.002:
+            return t                                     # not on a beat: the track's end
+        if same:
+            return round(float(locked[i]), 4)
+        j = _nearest_index(locked, float(t))             # a grid folded from the onsets: by time
+        return round(float(locked[j]), 4) if abs(locked[j] - t) <= half else t
 
     out["beats"] = [round(float(t), 4) for t in locked]
     for key in ("downbeats", "phrases"):
-        out[key] = [move(t) for t in data.get(key) or []]
+        out[key] = sorted(set(move(t) for t in data.get(key) or []))
     for key in ("intro_end", "outro_start", "mix_in", "mix_out"):
         if data.get(key) is not None:
             out[key] = move(data[key])

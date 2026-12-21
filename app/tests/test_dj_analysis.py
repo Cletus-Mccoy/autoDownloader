@@ -360,6 +360,101 @@ def test_the_attack_does_not_depend_on_where_the_tracker_put_the_beat():
         assert abs((start[0] + att) - true[0]) * 1000 < 2.0, start[0] - true[0]
 
 
+def _boom_bap(true, seed=11):
+    """Hip hop bars on the beats `true` (4 per bar): a soft kick on 1 and on
+    the swung 'and' of 2, a loud snare on 2 and 4, swung hats, a sample loop."""
+    rng = np.random.default_rng(seed)
+    n = int((true[-1] + 1.0) * SR)
+    audio = 0.01 * rng.standard_normal(n)
+    kick = 0.3 * _kick()
+    snare = rng.standard_normal(5000) * np.exp(-np.arange(5000) / 900) * 0.5
+    hat = rng.standard_normal(1500) * np.exp(-np.arange(1500) / 200) * 0.06
+    beat = float(np.median(np.diff(true)))
+    def put(sound, t):
+        i = int(round(t * SR))
+        m = min(len(sound), n - i)
+        if i >= 0 and m > 0:
+            audio[i:i + m] += sound[:m]
+    for b in range(0, len(true) - 3, 4):
+        t1, t2, t3, t4 = true[b:b + 4]
+        put(kick, t1)
+        put(kick, t2 + 0.62 * beat)                     # the swung 'and' of 2
+        put(snare, t2)
+        put(snare, t4)
+        for t in (t1, t2, t3, t4):
+            put(hat, t)
+            put(hat, t + 0.62 * beat)
+    t = np.arange(n) / SR
+    audio += 0.05 * np.sin(2 * np.pi * 220 * t) * (0.5 + 0.5 * np.sin(2 * np.pi * t / (4 * beat)))
+    return audio
+
+
+def test_lock_grid_locks_hip_hop_on_its_bars():
+    true = 0.4 + np.arange(256) * 60 / 90.0
+    audio = _boom_bap(true)
+    grid, info = analysis.lock_grid(_tracker_beats(true), audio)
+    assert grid is not None, info
+    err = np.abs(grid - true) * 1000
+    assert np.percentile(err, 95) < 2.0
+    assert info["grid_error_ms"] < 2.0 and info["grid_confidence"] >= 0.45
+    # the bar template on its own also puts every quarter on the grid
+    fit = analysis.fit_to_sound(_tracker_beats(true), audio, SR, group=analysis.BAR_GROUP)
+    bars = fit["beat_grid"] + fit["attack"]
+    assert np.percentile(np.abs(bars - true) * 1000, 95) < 2.0
+    assert np.mean(np.isfinite(fit["residual"])) > 0.9
+
+
+def test_bar_lock_refuses_beats_that_drift_inside_the_bar():
+    # a live drummer whose quarters wander 8-15 ms inside each bar: no bar
+    # template fits every bar, and no grid is claimed
+    true = 0.4 + np.arange(256) * 60 / 90.0
+    rng = np.random.default_rng(2)
+    played = true + rng.normal(0, 0.012, len(true))
+    audio = _boom_bap(played)
+    grid, info = analysis.lock_grid(_tracker_beats(true), audio)
+    assert grid is None or info["grid_error_ms"] > 3.0
+
+
+def test_a_grid_folded_from_the_onsets_ignores_the_trackers_slips():
+    # soft house kicks at a steady 124 bpm; the tracker's beats sit on 20 ms
+    # frames, jitter by up to 40 ms and slip by 120 ms for whole stretches
+    true = 0.37 + np.arange(400) * 60 / 124.0
+    audio = _kick_track(true, true[-1] + 1.0)
+    rng = np.random.default_rng(8)
+    rough = true + rng.uniform(-0.04, 0.04, len(true))
+    rough[60:110] += 0.12
+    rough[250:300] -= 0.12
+    rough = np.sort(np.round(rough / 0.02) * 0.02)
+    straight = analysis.straight_beats(rough, audio)
+    assert straight is not None
+    k = np.clip(np.searchsorted(true, straight), 1, len(true) - 1)
+    assert np.percentile(np.minimum(np.abs(straight - true[k]), np.abs(straight - true[k - 1])), 95) * 1000 < 5.0
+    grid, info = analysis.lock_grid(rough, audio)
+    assert grid is not None, info
+    near = true[np.clip(np.searchsorted(true, grid), 1, len(true) - 1)]
+    prev = true[np.clip(np.searchsorted(true, grid) - 1, 0, len(true) - 1)]
+    err = np.minimum(np.abs(grid - near), np.abs(grid - prev)) * 1000
+    assert np.percentile(err, 95) < 1.5 and info["grid_error_ms"] < 2.0
+
+
+def test_a_loosely_played_track_is_on_its_kicks_or_says_it_may_not_be():
+    # kicks scattered 2.5 ms around a steady grid (a played drum machine):
+    # either the grid sits on them or its error says it may not
+    true = 0.5 + np.arange(320) * 60 / 124.0
+    rng = np.random.default_rng(6)
+    audio = _kick_track(true + rng.normal(0, 0.0025, len(true)), true[-1] + 1.0)
+    grid, info = analysis.lock_grid(_tracker_beats(true), audio)
+    assert grid is None or np.median(np.abs(grid - true)) * 1000 < 2.0 or info["grid_error_ms"] > 3.0
+    if grid is not None and info["grid_error_ms"] <= 3.0:
+        assert np.median(np.abs(grid - true)) * 1000 < 2.0
+
+
+def test_no_straight_grid_without_a_steady_pulse():
+    rng = np.random.default_rng(1)
+    audio = 0.1 * rng.standard_normal(SR * 60)
+    assert analysis.straight_beats(0.5 + np.arange(100) * 0.5, audio) is None
+
+
 def test_lock_grid_gives_up_without_a_beat():
     t = np.arange(int(60 * SR)) / SR
     pad = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.01 * np.random.default_rng(1).standard_normal(len(t))
