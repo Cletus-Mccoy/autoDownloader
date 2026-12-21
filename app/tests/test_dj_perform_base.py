@@ -33,8 +33,10 @@ def _phase(event, seconds):
     return {"name": "peak", "energy": 0.9, "hard": False}
 
 
-def test_place_with_stubs_is_place_tricks():
+def test_place_with_stubs_is_place_tricks(monkeypatch):
     import copy
+    from scripts.dj import layers
+    monkeypatch.setattr(layers, "plan_layers", lambda ctx: {})   # HOOK(B4): layers.py is no stub any more
     seq, a = _set()
     b = copy.deepcopy(a)
     tricks.place_tricks({"x": 1}, seq, a, random.Random("tricks-7"), {}, {}, phase_at=_phase)
