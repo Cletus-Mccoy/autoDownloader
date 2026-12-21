@@ -60,46 +60,75 @@ function kickTrack(bpm, firstBeat, seconds, amp, pad = 0, padHz = 3000, sr = 220
 function onsets(rec, c, from, to, thr = 0.15, gap = 0.08) {
     const s = rec.ch[c], times = rec.t, out = [];
     let last = -1;
-    const peakN = Math.round(0.02 * rec.sr);
+    const peakN = Math.round(0.02 * rec.sr), pre = Math.round(0.003 * rec.sr);
     for (let i = rec.at(from), j = rec.at(to); i < j; i++) {
         const v = Math.abs(s[i]);
         if (v > thr && times[i] - last > gap) {
-            let p = 0; for (let k = i; k < Math.min(s.length, i + peakN); k++) p = Math.max(p, Math.abs(s[k]));
-            out.push([times[i], p]);
+            // a kick whose attack or peak fell into a dropped chunk is not measured (its start and level are lost)
+            if (!rec.gapIn(i - pre, i + peakN)) {
+                let p = 0; for (let k = i; k < Math.min(s.length, i + peakN); k++) p = Math.max(p, Math.abs(s[k]));
+                out.push([times[i], p]);
+            }
         }
         if (v > thr) last = times[i];
     }
     return out;
 }
 
-/** A 3-channel recorder on the context: chunks, flattened on demand. */
-function recorder(ctx, nodes) {
-    const merger = ctx.createChannelMerger(nodes.length), proc = ctx.createScriptProcessor(1024, nodes.length, nodes.length), sink = ctx.createGain();
+/** A recorder of nodes on the context (each one channel), in an AudioWorklet:
+ *  it runs on the audio thread, so a busy machine cannot make it drop chunks,
+ *  and every sample carries its exact context time (its frame number). A
+ *  ScriptProcessor recorder lost chunks and wandered up to ~60 ms on the busy
+ *  test host, which showed up as kicks a few ms off. */
+const REC_SRC = `class DJTestRec extends AudioWorkletProcessor {
+  constructor(o) { super(); this.n = o.processorOptions.n; this.block = 2048; this.fill = 0; this.f0 = 0; this.on = true;
+    this.buf = Array.from({ length: this.n }, () => new Float32Array(this.block));
+    this.port.onmessage = () => { this.flush(); this.on = false; this.port.postMessage({ done: true }); }; }
+  flush() { if (!this.fill) return; const ch = this.buf.map(b => b.slice(0, this.fill)); this.port.postMessage({ f0: this.f0, ch }, ch.map(c => c.buffer)); this.fill = 0; }
+  process(inputs) {
+    if (!this.on) return false;
+    const x = inputs[0], m = 128;
+    if (this.fill === 0) this.f0 = currentFrame;
+    for (let c = 0; c < this.n; c++) { const s = x && x[c]; if (s) this.buf[c].set(s, this.fill); else this.buf[c].fill(0, this.fill, this.fill + m); }
+    this.fill += m;
+    if (this.fill >= this.block) this.flush();
+    return true;
+  }
+}
+registerProcessor('dj-test-rec', DJTestRec);`;
+async function recorder(ctx, nodes) {
+    if (!ctx.__recLoaded) {
+        const url = URL.createObjectURL(new Blob([REC_SRC], { type: 'text/javascript' }));
+        await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url); ctx.__recLoaded = true;
+    }
+    const K = nodes.length, merger = ctx.createChannelMerger(K), sink = ctx.createGain();
+    const node = new AudioWorkletNode(ctx, 'dj-test-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1],
+                                                           channelCount: K, channelCountMode: 'explicit', channelInterpretation: 'discrete', processorOptions: { n: K } });
     sink.gain.value = 0;
     nodes.forEach((nd, i) => nd.connect(merger, 0, i));
-    merger.connect(proc).connect(sink).connect(ctx.destination);
+    merger.connect(node).connect(sink).connect(ctx.destination);
     const chunks = [];
-    proc.onaudioprocess = e => {
-        chunks.push({ t0: e.playbackTime, ch: nodes.map((_, i) => e.inputBuffer.getChannelData(i).slice()) });
-    };
+    let finished = null;
+    node.port.onmessage = e => { if (e.data.done) { if (finished) finished(); } else chunks.push(e.data); };
     return {
-        stop() { proc.onaudioprocess = null; },
+        stop() { return new Promise(res => { finished = res; node.port.postMessage('stop'); setTimeout(res, 500); }); },
         get() {
-            const len = chunks.reduce((s, c) => s + c.ch[0].length, 0), sr = ctx.sampleRate;
-            const ch = nodes.map(() => new Float32Array(len)), t = new Float64Array(len);
-            // Times by sample count: a chunk's playbackTime jitters by a render quantum (~3 ms),
-            // which would show up as kick jitter. Resync only on a real gap (a dropped chunk).
-            let o = 0, tt = chunks.length ? chunks[0].t0 : 0;
+            const sr = ctx.sampleRate, total = chunks.reduce((s, c) => s + c.ch[0].length, 0);
+            const ch = nodes.map(() => new Float32Array(total)), t = new Float64Array(total);
+            const gapIdx = [];            // places where frames are missing (should be none)
+            let o = 0, next = null;
             for (const c of chunks) {
                 const m = c.ch[0].length;
-                if (Math.abs(c.t0 - tt) > 0.01) tt = c.t0;
-                for (let i = 0; i < nodes.length; i++) ch[i].set(c.ch[i], o);
-                for (let k = 0; k < m; k++) t[o + k] = tt + k / sr;
-                o += m; tt += m / sr;
+                if (next != null && c.f0 !== next) gapIdx.push(o);
+                for (let i = 0; i < K; i++) ch[i].set(c.ch[i], o);
+                for (let k = 0; k < m; k++) t[o + k] = (c.f0 + k) / sr;
+                o += m; next = c.f0 + m;
             }
+            const len = total, gaps = gapIdx.length;
+            const gapIn = (a, b) => { let lo = 0, hi = gapIdx.length; while (lo < hi) { const md = (lo + hi) >> 1; if (gapIdx[md] <= a) lo = md + 1; else hi = md; } return lo < gapIdx.length && gapIdx[lo] <= b; };
             const at = x => { let lo = 0, hi = len; while (lo < hi) { const mid = (lo + hi) >> 1; if (t[mid] < x) lo = mid + 1; else hi = mid; } return lo; };
             const rms = (c, from, to) => { let s2 = 0, k = 0; for (let i = at(from), j = at(to); i < j; i++) { s2 += ch[c][i] * ch[c][i]; k++; } return Math.sqrt(s2 / Math.max(1, k)); };
-            return { ch, t, at, rms, sr };
+            return { ch, t, at, rms, sr, gaps, gapIn };
         },
     };
 }
@@ -143,7 +172,7 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
     const hp1 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' }), hp2 = Object.assign(ctx.createBiquadFilter(), { type: 'highpass' });
     hp1.frequency.value = 1000; hp2.frequency.value = 1000;
     dA.lp.connect(hp1).connect(hp2);
-    const rec = recorder(ctx, [dA.trim, dB.trim, hp2]);
+    const rec = await recorder(ctx, [dA.trim, dB.trim, hp2]);
     await engine.start(plan);
     const t0 = performance.now();
     let skipped = null, forced = false, srcGainMid = null, ended = false;
@@ -165,7 +194,7 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
         if (engine.inTransition && srcGainMid == null && tw.barAt(posA) > bars / 2 - 0.5) srcGainMid = dA.srcGain.gain.value;
     }
     await sleep(500);
-    rec.stop();
+    await rec.stop();
     const R = rec.get();
     const types = events.map(e => e.type + (e.track_id ? ':' + e.track_id : '')).join(' ');
     log(`${tag}: events: ${types}`);
@@ -214,6 +243,11 @@ async function loopMix({ technique, bars, loopBars = 4, keyLock = false, mode = 
     const L = atStart && atStart.loop;
     log(`${tag}: loop at the mix start: ${atStart && atStart.state}${atStart && atStart.loop && atStart.loop.why ? ' (' + atStart.loop.why + ')' : ''}; shift found by loopShift ${L && L.shift != null ? ms(L.shift) + ' ms' : 'n/a'}`);
     ok(atStart && atStart.state === 'on', `${tag}: loop armed at the mix start (${atStart && atStart.state})`);
+    if (L && L.n) {
+        const PL = loopBars * BAR, nL = L.n / ctx.sampleRate;
+        log(`${tag}: loop buffer ${L.n} samples = ${nL.toFixed(5)} s (${loopBars} bars at ${TEMPO} = ${PL.toFixed(5)} s); frames missing in the recording: ${R.gaps} places`);
+        ok(Math.abs(nL - PL) < 1.5 / ctx.sampleRate, `${tag}: the loop buffer is ${loopBars} bars at ${TEMPO} to the sample (${nL.toFixed(5)} vs ${PL.toFixed(5)} s)`);
+    }
     ok(Math.abs(wall - bars * BAR) < 0.15, `${tag}: mix is ${bars} bars at ${TEMPO} (${wall.toFixed(3)} s)`);
     const want = bars * 4 - 3;
     ok(kA.length >= want, `${tag}: deck A has kicks through the mix though its track is silent (${kA.length} >= ${want})`);

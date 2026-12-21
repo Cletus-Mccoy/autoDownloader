@@ -428,9 +428,10 @@ class StretchDeck {
     _post(m, transfer) {
         if (m.id == null) m.id = ++this._id;
         const p = new Promise(res => this._wait.set(m.id, res));
+        try { this.node.port.postMessage(m, transfer || []); }
+        catch (e) { this._wait.delete(m.id); throw e; }     // e.g. a buffer that cannot be moved: the caller copies it
         this._pending.add(p);
         p.then(() => this._pending.delete(p));
-        this.node.port.postMessage(m, transfer || []);
         return p;
     }
 
@@ -541,6 +542,8 @@ class StretchDeck {
     // A copy of the track from file second `from`, `seconds` long: Promise of [Float32Array per channel]
     // (the deck holds the only copy of the track; this is how tricks get at its audio).
     read(from, seconds) { return this._post({ type: 'read', from: from * this.sampleRate, n: seconds * this.sampleRate }).then(d => d.channels || []); }
+    // The same in samples: `n` samples from sample `from` (whole numbers, no rounding on the way).
+    readFrames(from, n) { return this._post({ type: 'read', from, n }).then(d => d.channels || []); }
     stats() { return this._post({ type: 'stats' }).then(d => d.stats); }
     trace() { return this._post({ type: 'stats' }).then(d => d.trace); }
     connect(...args) { return this.node.connect(...args); }

@@ -670,6 +670,36 @@ async function pauseHoldsTheSet() {
  *  0.3 s, the mix ends as an echo out / early finish, no moment of silence,
  *  no jump in level, never both decks audible out of step afterwards, and the
  *  set goes on with the incoming track. */
+/** A recorder in place of a ScriptProcessor: an AudioWorklet that hands the
+ * page every 2048 frames as {playbackTime, inputBuffer.getChannelData(c)}
+ * through node.onaudioprocess. It runs on the audio thread, so a busy machine
+ * cannot drop or blank a chunk (a ScriptProcessor did: a missing beat read as
+ * silence or a level jump), and playbackTime is the chunk's exact frame time. */
+const REC_SRC = `class DJTestRec extends AudioWorkletProcessor {
+  constructor(o) { super(); this.n = o.processorOptions.n; this.block = 2048; this.fill = 0; this.f0 = 0;
+    this.buf = Array.from({ length: this.n }, () => new Float32Array(this.block)); }
+  process(inputs) {
+    const x = inputs[0], m = 128;
+    if (this.fill === 0) this.f0 = currentFrame;
+    for (let c = 0; c < this.n; c++) { const s = x && x[c]; if (s) this.buf[c].set(s, this.fill); else this.buf[c].fill(0, this.fill, this.fill + m); }
+    this.fill += m;
+    if (this.fill >= this.block) { const ch = this.buf.map(b => b.slice()); this.port.postMessage({ f0: this.f0, ch }, ch.map(c => c.buffer)); this.fill = 0; }
+    return true;
+  }
+}
+registerProcessor('dj-test-rec', DJTestRec);`;
+async function recProc(ctx, n) {
+    if (!ctx.__recLoaded) {
+        const url = URL.createObjectURL(new Blob([REC_SRC], { type: 'text/javascript' }));
+        await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url); ctx.__recLoaded = true;
+    }
+    const node = new AudioWorkletNode(ctx, 'dj-test-rec', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], channelCount: n,
+                                                           channelCountMode: 'explicit', channelInterpretation: 'discrete', processorOptions: { n } });
+    node.onaudioprocess = null;
+    node.port.onmessage = e => { const d = e.data; if (node.onaudioprocess) node.onaudioprocess({ playbackTime: d.f0 / ctx.sampleRate, inputBuffer: { getChannelData: c => d.ch[c] } }); };
+    return node;
+}
+
 async function rescueMix(kind) {
     const A = clickTrack(124, 0.3, 50, 22050, 2500, 330), B = clickTrack(120, 0.5, 50, 22050, 2500, 523);
     const plain = (t, bpm) => ({ bpm, beats: t.beats.slice(), downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: 50, replay_gain: -3 });
@@ -692,7 +722,7 @@ async function rescueMix(kind) {
     engine.unlock();
     const ctx = engine.ctx;
     // record each deck after its fader, and the master
-    const merger = ctx.createChannelMerger(3), proc = ctx.createScriptProcessor(1024, 3, 3), sink = ctx.createGain();
+    const merger = ctx.createChannelMerger(3), proc = await recProc(ctx, 3), sink = ctx.createGain();
     sink.gain.value = 0;
     engine.decks[0].fader.connect(merger, 0, 0); engine.decks[1].fader.connect(merger, 0, 1); engine.volume.connect(merger, 0, 2);
     merger.connect(proc).connect(sink).connect(ctx.destination);
@@ -721,7 +751,7 @@ async function rescueMix(kind) {
     // never both decks audible out of step after the rescue
     const at = x => { let lo = 0, hi = recT.length; while (lo < hi) { const m = (lo + hi) >> 1; if (recT[m] < x) lo = m + 1; else hi = m; } return lo; };
     const peak = (c, from, to) => { let m = 0; for (let i = at(from), j = at(to); i < j; i++) m = Math.max(m, Math.abs(rec[c][i])); return m; };
-    // the recorder's clock runs a buffer or two off the audio (ScriptProcessor): keep 0.1 s clear of each edge
+    // keep 0.1 s clear of each edge
     const fadeEnd = R.at + 0.3, end = recT[recT.length - 1], M = 0.1;
     if (R.keepOut) {
         const inBefore = peak(1, fadeEnd + M, R.cutAt - M), outAfter = peak(0, R.cutAt + M, end);
@@ -802,6 +832,57 @@ async function plannedTricks() {
     await ctx.close();
 }
 
+/** Stretch decks keep no copy of the track in the page: the worklet holds
+ * the only one; a planned trick gets the part of it it reads, read back
+ * ahead (the same samples as the file); a stopped deck lets go of its track. */
+async function stretchMemory() {
+    const tag = 'stretch memory';
+    const A = clickTrack(124, 0.3, 80, 44100, 2000);
+    const gA = { bpm: 124, beats: A.beats.slice(), downbeats: A.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / 124, duration: 80, replay_gain: -3 };
+    const plan = { plan_id: 'mem', tracks: [
+        { track_id: 1, bpm: 124, play_from: gA.downbeats[2], mix_out: gA.downbeats[30], transition: null,
+          // a scratch of a sample far from the playhead: the deck reads that part ahead
+          tricks: [{ name: 'scratch', at: gA.beats[14], beats: 2, sample: { at: 40.0, len: 0.2 }, level: 0.7 }] }] };
+    const events = [];
+    let trickPart = null;
+    const engine = new window.DJEngine({
+        emit: (type, f) => {
+            events.push(Object.assign({ type, t: engine.ctx.currentTime }, f));
+            if (type === 'trick') trickPart = engine.decks[0].el.source(39.5, 41);
+        }, onState: () => {}, decks: 'stretch', keyLock: false,
+        loadGrid: () => Promise.resolve(gA), streamUrl: () => A.url,
+    });
+    engine.unlock();
+    const ctx = engine.ctx, dA = engine.decks[0], el = dA.el;
+    if (!el.want) { ok(false, `${tag}: stretch decks in this browser`); return; }
+    const ref = await ctx.decodeAudioData(await (await fetch(A.url)).arrayBuffer());
+    const X = ref.getChannelData(0), sr = ctx.sampleRate;
+    const same = (part, from, to) => {
+        const a = Math.round(from * sr), b = Math.round(to * sr);
+        if (!part || part.from > a || part.from + part.channels[0].length < b) return false;
+        for (let k = a; k < b; k++) if (part.channels[0][k - part.from] !== X[k]) return false;
+        return true;
+    };
+    await engine.start(plan);
+    await dA.ready;
+    ok(el.buffer === null && dA.buffer === null, `${tag}: the page keeps no decoded copy (buffer ${el.buffer}, view copy ${dA.buffer})`);
+    log(`${tag}: the decoded channels were ${el.moved ? 'moved' : 'copied'} into the worklet`);
+    const got = await el.want('test', 61, 65);
+    ok(same(got, 61, 65), `${tag}: a part read back from the worklet is the file's own samples`);
+    const src = el.source(61.5, 63);
+    ok(src && src.from === got.from && src.channels === got.channels, `${tag}: a trick at 61.5-63 s gets that part (from ${src && src.from})`);
+    ok((await el.want('other', 62, 64)) === got && !el.parts.has('other'), `${tag}: a part already held is not read again (${el.parts.size} parts)`);
+    const t0 = performance.now();
+    while (!events.some(e => e.type === 'trick') && performance.now() - t0 < 15000) await new Promise(r => setTimeout(r, 50));
+    const tr = events.find(e => e.type === 'trick');
+    ok(tr && tr.value === 'scratch', `${tag}: the planned scratch played (${tr && tr.value})`);
+    ok(trickPart && same(trickPart, 39.5, 41), `${tag}: it read its sample from a part of the track read ahead (from ${trickPart && (trickPart.from / sr).toFixed(2)} s)`);
+    ok(el.parts.size <= 4, `${tag}: a few parts at most (${el.parts.size})`);
+    engine.stop();
+    ok(el.parts.size === 0 && el.reading.size === 0 && !Number.isFinite(el.duration), `${tag}: a stopped deck lets go of its track (${el.parts.size} parts, duration ${el.duration})`);
+    await ctx.close();
+}
+
 /** The per-track offset of the heard beat against the grid, from the decoded audio
  * (no timing involved): kicks made of a click and a distorted low body 25 ms later,
  * on a grid that is `off` s early, with some beats missing and noise. */
@@ -831,6 +912,7 @@ function kickOffsets() {
 async function main() {
     kickOffsets();
     await plannedTricks();
+    await stretchMemory();
     await eqCompensation();
     await attackMix('stretch');
     await mix(false);
