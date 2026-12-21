@@ -299,6 +299,19 @@ async function offlineTests() {
         log(`reverb tail: ${db(before).toFixed(1)} dB 1.5 beats before tailEnd, ${db(after).toFixed(1)} dB after`);
         ok(before > 1e-4 && after < 1e-3, 'fx_reverb_tail_end');
     }
+    // shimmer: the reverb tail gains its octave (880 Hz from a 440 Hz burst)
+    {
+        const goertzel = (x, f, t0, t1) => { const w = 2 * Math.PI * f / SR; let s1 = 0, s2 = 0; for (let i = Math.round(t0 * SR); i < Math.round(t1 * SR); i++) { const s0 = x[i] + 2 * Math.cos(w) * s1 - s2; s2 = s1; s1 = s0; } return Math.sqrt(s1 * s1 + s2 * s2 - 2 * Math.cos(w) * s1 * s2); };
+        const burst = ctx => { const o = ctx.createOscillator(), g = ctx.createGain(); o.frequency.value = 440; g.gain.value = 0; g.gain.setValueAtTime(0.4, T0 + 0.05); g.gain.setValueAtTime(0, T0 + 0.35); o.connect(g); g.start = t => o.start(t); return g; };
+        const oct = [];
+        for (const shimmer of [0, 0.5]) {
+            const e = await unitRun(T0 + 6 * BS, 'beat', burst, [[{ type: 'reverb', beats: 2, tail_beats: 4, params: { room: 'hall', decay: 3, wet: 1, shimmer } }, T0]], { before: (ctx, unit) => { unit.dry.gain.value = 0; } });
+            const x = e.ch(0);
+            oct.push(goertzel(x, 880, T0 + 1.0, T0 + 2.0) / goertzel(x, 440, T0 + 1.0, T0 + 2.0));
+        }
+        log(`shimmer: octave / fundamental in the tail ${oct[0].toFixed(3)} without, ${oct[1].toFixed(3)} with`);
+        ok(oct[1] > 3 * oct[0], 'fx_reverb_shimmer');
+    }
     // tape stop: the pitch falls like the brake program (rate 1 - u)
     {
         const beats = 4, sec = beats * BS;
@@ -519,16 +532,27 @@ async function engineRun(withRack) {
     const ctx = engine.ctx, [dA, dB] = engine.decks;
     ok(!withRack || (engine.rack && engine.rack.units.A && engine.rack.master), `${tag}: the rack is built on unlock`);
     // record: A trim, B trim, A after its beat unit, B after its beat unit
-    const merger = ctx.createChannelMerger(4), proc = ctx.createScriptProcessor(1024, 4, 1), sink = ctx.createGain();
+    // an AudioWorklet recorder: every block stamped with its context frame (a ScriptProcessor's times jitter by a render quantum)
+    const merger = ctx.createChannelMerger(4), sink = ctx.createGain();
     sink.gain.value = 0;
     const postA = withRack ? engine.rack.units.A.beat.output : dA.fxPost, postB = withRack ? engine.rack.units.B.beat.output : dB.fxPost;
     dA.trim.connect(merger, 0, 0); dB.trim.connect(merger, 0, 1); postA.connect(merger, 0, 2); postB.connect(merger, 0, 3);
-    merger.connect(proc).connect(sink).connect(ctx.destination);
-    proc.channelCount = 4; proc.channelCountMode = 'explicit'; proc.channelInterpretation = 'discrete';
+    const recSrc = `class Rec extends AudioWorkletProcessor { constructor(){ super(); this.b = [[],[],[],[]]; this.f0 = null; this.n = 0; }
+      process(inputs){ const inp = inputs[0]; if (!inp || !inp.length) return true; if (this.f0 === null) this.f0 = currentFrame;
+        for (let c = 0; c < 4; c++) this.b[c].push(inp[c] ? inp[c].slice() : new Float32Array(inp[0].length));
+        this.n += inp[0].length; if (this.n >= 4096){ this.port.postMessage({ f0: this.f0, b: this.b }); this.b = [[],[],[],[]]; this.f0 = null; this.n = 0; } return true; } }
+      registerProcessor('fxtest-rec', Rec);`;
+    const recUrl = URL.createObjectURL(new Blob([recSrc], { type: 'text/javascript' }));
+    await ctx.audioWorklet.addModule(recUrl);
+    const rec = new AudioWorkletNode(ctx, 'fxtest-rec', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 4, channelCountMode: 'explicit', channelInterpretation: 'discrete' });
+    merger.connect(rec).connect(sink).connect(ctx.destination);
     const r = [[], [], [], []], recT = [];
-    proc.onaudioprocess = e => {
-        const ch = [0, 1, 2, 3].map(c => e.inputBuffer.getChannelData(c));
-        for (let i = 0; i < ch[0].length; i++) { for (let c = 0; c < 4; c++) r[c].push(ch[c][i]); recT.push(e.playbackTime + i / ctx.sampleRate); }
+    rec.port.onmessage = e => {
+        const { f0, b } = e.data; let f = f0;
+        for (let k = 0; k < b[0].length; k++) {
+            for (let i = 0; i < b[0][k].length; i++) { for (let c = 0; c < 4; c++) r[c].push(b[c][k][i]); recT.push((f + i) / ctx.sampleRate); }
+            f += b[0][k].length;
+        }
     };
     await engine.start(plan);
     const t0 = performance.now();
@@ -541,13 +565,14 @@ async function engineRun(withRack) {
             // B's last kicks and the gate's edges, each read off B's clock less than 0.45 s ahead (as the lanes are put on it):
             // after the mix B's tempo drifts back, so a time read seconds ahead would be stale
             const now = ctx.currentTime, pB = dB.started ? dB.pos(now) : 0;
-            if (engine.cur === dB) for (const x of [13.5, 14, 14.5, 15, 15.5, 16, 16.5]) if (!(x in kickPred) && x - pB > 0.05 && (x - pB) / dB.rate < 0.45) kickPred[x] = engine.deckTimeAt(dB, x);
+            // (read again on every poll until 70 ms before: the rack puts its points again when the tempo moves, until 60 ms before)
+            if (engine.cur === dB) for (const x of [13.5, 14, 14.5, 15, 15.5, 16, 16.5]) if ((x - pB) / dB.rate > 0.07 && (x - pB) / dB.rate < 0.45) kickPred[x] = engine.deckTimeAt(dB, x);
             const gh = engine.rack.units.B.beat.handles.find(h => h.type === 'gate');
             if (gh) {
                 gateH = gh; gateEdges = gateEdges || { close: {}, open: {} };
                 for (const [k, list] of [['close', gh.gateCloses], ['open', gh.gateOpens]]) for (const b of list) {
                     const tt = gh.clock.beatTime(b);
-                    if (!(b in gateEdges[k]) && tt - now > 0.03 && tt - now < 0.45) gateEdges[k][b] = tt;
+                    if (tt - now > 0.07 && tt - now < 0.45) gateEdges[k][b] = tt;
                 }
             }
         } else if (events.some(e => e.type === 'transition_end') && performance.now() - t0 > 16000) break;
@@ -596,7 +621,8 @@ async function engineRun(withRack) {
                 while (i > end && !quiet(i, -1)) i--;
                 if (i > end) { signed.push(recT[i] - to); errs.push(Math.abs(recT[i] - to)); }
             }
-            log(`engine gate on B: ${errs.length} edges measured, median signed ${ms(pct(signed, 0.5))} ms, p90 ${ms(pct(errs, 0.9))} ms, max ${ms(Math.max(...errs))} ms`);
+            log(`engine gate signed errors (ms): ${signed.map(v => (v * 1000).toFixed(2)).join(' ')}`);
+            log(`engine gate on B (re-aimed ${gateH.reaims || 0} times as B's tempo drifted back): ${errs.length} edges measured, median signed ${ms(pct(signed, 0.5))} ms, p90 ${ms(pct(errs, 0.9))} ms, max ${ms(Math.max(...errs))} ms`);
             ok(offs.length >= 4 && errs.length >= 20 && pct(errs, 0.9) <= 0.001, 'engine: track gate edges on the grid (real time, against B\'s kicks)');
         } else ok(false, 'engine: the track gate was armed');
         const ts2 = engine.rack.tickStats();

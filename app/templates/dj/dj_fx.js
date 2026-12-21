@@ -42,6 +42,8 @@ const FX_SEND_SHUT = 0.008;      // s it shuts before the end: the next downbeat
 const GATE_MIN_OPEN = 0.012;     // s: a gate slot open shorter than this doubles (two 5 ms ramps need room)
 const RERATE = 0.0005;           // a tempo move above 0.05 % re-aims delay times and LFOs
 const RERATE_TAU = 0.05;         // ... with this time constant
+const REAIM_MIN = 0.0002;        // s: points the clock has moved by more than this are put on it again
+const REAIM_SAFE = 0.06;         // ... those at least this far ahead (the audio thread renders ahead)
 const SUB_BEAT = 0.25;           // beats: continuous ramps are cut into pieces this long (they follow the clock)
 const ROLL_AUDIO_AHEAD = 8;      // s before a roll or masher its audio is asked of a stretch deck
 const MAX_CHANNELS_WITH_FX = 2;  // research 1.1: one Beat FX + colour FX on at most two channels
@@ -69,7 +71,7 @@ const PARAMS = {
     masher:    { size: [0.5, 1 / 8, 4], wet: [1, 0, 1] },
     crush:     { bits: [6, 3, 12], down: [4, 1, 16], hp: [0, 0, 2000], wet: [1, 0, 1] },
     noise:     { shape: ['riser', 'sweep_down'], from: [200, 20, 20000], to: [8000, 20, 20000], level: [0.12, 0, 0.5], wet: [1, 0, 1] },
-    reverb:    { room: ROOMS, decay: [3, 0.8, 8], predelay: [0, 0, 120], hp: [200, 150, 600], wet: [0.4, 0, 1] },
+    reverb:    { room: ROOMS, decay: [3, 0.8, 8], predelay: [0, 0, 120], hp: [200, 150, 600], shimmer: [0, 0, 0.6], wet: [0.4, 0, 1] },
     tape_stop: { wet: [1, 0, 1] },
     pitch:     { st: [12, -12, 12], glide: [1, 0, 1], wet: [1, 0, 1] },
     pump:      { depth_db: [6, 0, 12], release: [0.6, 0.1, 1], every: [1, 0.25, 4], wet: [1, 0, 1] },
@@ -316,24 +318,61 @@ class Lane {
         while (this.i < this.pts.length) {
             const q = this.pts[this.i], T = clock.beatTime(q.b) + (q.dt || 0);
             if (!(T < horizon)) break;
+            q.T = T;
             this.put(T, q.v, q.k, now, q.x);
             this.i++;
         }
     }
     pending() { return this.i < this.pts.length; }
+    /** How far the clock has moved the last point already put on it (when it is later than `after`). */
+    drift(clock, after) {
+        const q = this.i > 0 ? this.pts[this.i - 1] : null;
+        return q && q.T > after ? Math.abs(clock.beatTime(q.b) + (q.dt || 0) - q.T) : 0;
+    }
+    /** The tempo moved since the points were put on the clock: take back those after `at` (holding the
+     * value there) so the next run puts them again where the beats now fall. */
+    reaim(at) {
+        let j = this.i;
+        while (j > 0 && this.pts[j - 1].T > at) j--;
+        if (j === this.i) return false;
+        const v = this.valueAt(at), p = this.p;
+        if (p.cancelAndHoldAtTime) p.cancelAndHoldAtTime(at); else { p.cancelScheduledValues(at); p.setValueAtTime(v, at); }
+        this.segs = (this.segs || []).filter(g => g.a <= at);
+        const g = this.segs[this.segs.length - 1];
+        if (g && g.b > at) { g.b = at; g.v1 = v; }
+        this.s.v = v; this.s.t = at; this.i = j;
+        return true;
+    }
+    /** The value this lane put on its param for time `t` (from the segments it scheduled). */
+    valueAt(t) {
+        const segs = this.segs || [];
+        for (let k = segs.length - 1; k >= 0; k--) {
+            const g = segs[k];
+            if (g.a > t) continue;
+            if (t >= g.b || g.b <= g.a) return g.v1;
+            const f = (t - g.a) / (g.b - g.a);
+            return g.exp && g.v0 > 0 && g.v1 > 0 ? g.v0 * Math.pow(g.v1 / g.v0, f) : g.v0 + (g.v1 - g.v0) * f;
+        }
+        return this.s.v;
+    }
+    seg(a, b, v0, v1, exp) {
+        const segs = this.segs || (this.segs = []);
+        segs.push({ a, b, v0, v1, exp });
+        if (segs.length > 64) segs.splice(0, segs.length - 32);
+    }
     put(T, v, k, now, x) {
         const p = this.p, s = this.s, exp = x ? x === 'exp' : this.exp;
         const fix = val => (exp ? Math.max(1e-4, val) : val);
         const ramp = (val, at) => (exp ? p.exponentialRampToValueAtTime(fix(val), at) : p.linearRampToValueAtTime(val, at));
         if (k === 'hold') {
             const at = Math.max(T, now, s.t);
-            p.setValueAtTime(fix(s.v), at); s.t = at;
+            p.setValueAtTime(fix(s.v), at); this.seg(at, at, s.v, s.v, exp); s.t = at;
             return;
         }
         if (k === 'ramp') {
             if (s.t < now) { p.setValueAtTime(fix(s.v), now); s.t = now; }
             const at = Math.max(T, s.t + 1e-4);
-            ramp(v, at); s.t = at; s.v = v;
+            ramp(v, at); this.seg(s.t, at, s.v, v, exp); s.t = at; s.v = v;
             return;
         }
         if (v === s.v) return;
@@ -345,6 +384,7 @@ class Lane {
         if (a < s.t) { b += s.t - a; a = s.t; }
         if (a < now) { b += now - a; a = now; }
         p.setValueAtTime(fix(s.v), a); ramp(v, b);
+        this.seg(a, b, s.v, v, exp);
         if (exp && v <= 1e-4) p.setValueAtTime(0, b + 1e-4);   // an exponential ramp never reaches 0: silent after it
         s.t = b; s.v = v;
     }
@@ -462,6 +502,12 @@ class FxUnit {
             const c = h.clock;
             if (!h.stopped) { h.t0 = c.beatTime(0); h.t1 = c.beatTime(h.beats); h.tailEnd = c.beatTime(h.beats + h.tail); }
             if (now >= h.t0) h.started = true;
+            if (!h.stopped) {
+                // the deck's tempo moved (a drift or glide step) since points were put on the clock: put them again
+                let moved = 0;
+                for (const l of h.lanes) moved = Math.max(moved, l.drift(c, now + REAIM_SAFE));
+                if (moved > REAIM_MIN) { for (const l of h.lanes) l.reaim(now + REAIM_SAFE); h.reaims = (h.reaims || 0) + 1; }
+            }
             for (const l of h.lanes) l.run(c, horizon, now);
             for (const s of h.shots) if (!s.done) { const T = c.beatTime(s.b); if (T < horizon) { s.done = true; s.fn(Math.max(T, now)); } }
             if (!h.stopped && (h.delays.length || h.lfos.length) && now < h.t1) {
@@ -647,7 +693,16 @@ const BUILD = {
         let last = send.connect(hp);
         if (p.predelay > 0) { const pd = mk(h, ctx.createDelay(0.2)); pd.delayTime.value = p.predelay / 1000; last = last.connect(pd); }
         last.connect(conv).connect(wet);
-        h.knobs = { room: p.room, decay: p.decay, hp: p.hp };
+        if (p.shimmer > 0 && workletReady(ctx)) {
+            // Shimmer (DJM-V10): the tail an octave up, fed back into the room, so it rises as it rings (breakdowns)
+            const ps = mk(h, new AudioWorkletNode(ctx, 'djfx-pitch', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2] }));
+            h.worklets.push(ps);
+            ps.parameters.get('st').value = 12;
+            const shp = biquad(u, h, 'highpass', 600, 0), fbk = gain(u, h, p.shimmer), gap = mk(h, ctx.createDelay(0.1));
+            gap.delayTime.value = 0.03;
+            conv.connect(ps).connect(shp).connect(fbk).connect(gap).connect(conv);
+        }
+        h.knobs = { room: p.room, decay: p.decay, hp: p.hp, shimmer: p.shimmer };
     },
     filter(u, h, p) {
         const ctx = u.ctx, type = { lp: 'lowpass', hp: 'highpass', bp: 'bandpass' }[p.mode];
@@ -883,9 +938,12 @@ class FxRack {
         loadWorklets(this.ctx).catch(() => {});
         this.attachAll();
         if (engine.masterIn && engine.volume) {
-            this.master = new FxUnit(this.ctx, { name: 'master', kind: 'beat', irCache: this.irCache, rack: this });
-            try { engine.masterIn.disconnect(engine.volume); } catch (e) { /* not connected */ }
-            engine.masterIn.connect(this.master.input); this.master.output.connect(engine.volume);
+            let wired = true;
+            try { engine.masterIn.disconnect(engine.volume); } catch (e) { wired = false; this.drops.push('masterIn is not wired to the volume, no master unit'); }
+            if (wired) {
+                this.master = new FxUnit(this.ctx, { name: 'master', kind: 'beat', irCache: this.irCache, rack: this });
+                engine.masterIn.connect(this.master.input); this.master.output.connect(engine.volume);
+            }
         }
     }
     /** Splice the two units into a deck (A-D), once. */
@@ -895,9 +953,10 @@ class FxRack {
         const trickDeck = () => (eng.trickDeck && d.insert ? eng.trickDeck(d) : null);
         const color = new FxUnit(ctx, { name: d.name, kind: 'color', irCache: this.irCache, rack: this, deck: d, trickDeck });
         const beat = new FxUnit(ctx, { name: d.name, kind: 'beat', irCache: this.irCache, rack: this, deck: d, trickDeck });
-        try { d.fxPre.disconnect(d.fader); } catch (e) { /* not connected */ }
+        // splice only where the plain chain is as step 0 built it: a second path would double the deck
+        try { d.fxPre.disconnect(d.fader); } catch (e) { this.drops.push(`${d.name}: fxPre is not wired to the fader, no units`); return; }
+        try { d.fxPost.disconnect(dest); } catch (e) { d.fxPre.connect(d.fader); this.drops.push(`${d.name}: fxPost is not wired to the master, no units`); return; }
         d.fxPre.connect(color.input); color.output.connect(d.fader);
-        try { d.fxPost.disconnect(dest); } catch (e) { /* not connected */ }
         d.fxPost.connect(beat.input); beat.output.connect(dest);
         this.units[d.name] = { color, beat };
     }
