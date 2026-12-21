@@ -8,7 +8,8 @@
 #        KICKTIME_DIR (a local app/ holding scripts/dj/kicktime.py: the grid agent's template detector;
 #        default ~/platform-work/autoDownloader-dj-grid/app when it exists), OUT (local report dir),
 #        PHASES (only these phase names, space separated), IGNORE_COOLDOWN=1,
-#        PLAYER (the player's container name for its request log and CPU, default djviz-test), BASE_REF (perform mode)
+#        PLAYER (the player's container name for its request log and CPU, default djviz-test), BASE_REF (perform mode),
+#        EXTRA_PHASE ("name|args;..." run first), BUILD (label of the player's build in builds.txt)
 #
 # Phases (full): quality = the 7 mixes Rainer rated (replayed exactly) + 4 fresh sets planned by the
 # current planner; load = 20-transition sets (Skip) with visuals off / Auto / Studio / the decks view,
@@ -110,13 +111,15 @@ scp -q "$here/perf_sampler.sh" "$H:$R/"
 ssh -o BatchMode=yes "$H" "nohup bash $R/perf_sampler.sh $R/host.txt >/dev/null 2>&1 & echo \$! > $R/sampler.pid"
 start_iso=$(ssh -o BatchMode=yes "$H" 'date -u +%Y-%m-%dT%H:%M:%S')
 
-# EXTRA_PHASE="name|args": one more phase first (a resumed run)
-[ -n "${EXTRA_PHASE:-}" ] && phases=("$EXTRA_PHASE" "${phases[@]}")
+# EXTRA_PHASE="name|args[;name|args...]": more phases first (a resumed run, reruns on a new build)
+extra=()
+if [ -n "${EXTRA_PHASE:-}" ]; then IFS=';' read -r -a extra <<< "$EXTRA_PHASE"; phases=("${extra[@]}" "${phases[@]}"); fi
+is_extra() { local e; for e in "${extra[@]}"; do [[ $1 == "$e" ]] && return 0; done; return 1; }
 i=0
 while [ $i -lt ${#phases[@]} ]; do
   ph=${phases[$i]}; i=$((i + 1))
   name=${ph%%|*}; args=${ph#*|}
-  if [ -n "${PHASES:-}" ] && [[ " $PHASES " != *" ${name%-2} "* ]] && [[ $ph != "${EXTRA_PHASE:-}" ]]; then continue; fi
+  if [ -n "${PHASES:-}" ] && [[ " $PHASES " != *" ${name%-2} "* ]] && ! is_extra "$ph"; then continue; fi
   # the hourly cool-down: wait for the hour to turn rather than start a phase in :50-:59
   while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ "$(date +%M)" -ge 50 ]; do echo "  cool-down, waiting for the hour"; sleep 60; done
   # a phase that stops itself at :45 starts only before :39 (room for planning plus a mix or two)
@@ -142,12 +145,13 @@ while [ $i -lt ${#phases[@]} ]; do
     echo "  $name: $got of $want transitions before the cool-down, the rest after the hour as $name-2"
   fi
   echo "$name $t0 $(date +%s)" >> "$out/phases.txt"
+  echo "$name ${BUILD:-?}" >> "$out/builds.txt"      # BUILD: the player's build, for the report rows
   grep -h "^\*\*Acceptance\|^Performance\|^Effects armed" "$out/$name/report.md" 2>/dev/null | cut -c1-300 || true
 done
 
 ssh -o BatchMode=yes "$H" "kill \$(cat $R/sampler.pid) 2>/dev/null; docker logs --since $start_iso ${PLAYER:-djviz-test} 2>&1 | awk '\$6 ~ /(GET|POST)\$/ {m=\"GET\"; if (\$6 ~ /POST\$/) m=\"POST\"; print \$1, m, \$7}' > $R/requests.txt || true"
 for d in "$out"/*/; do n=$(basename "$d"); [ -f "$d/report.json" ] && scp -q "$d/report.json" "$H:$R/$n.json"; done
-scp -q "$out/phases.txt" "$H:$R/"
+scp -q "$out/phases.txt" "$H:$R/"; [ -f "$out/builds.txt" ] && scp -q "$out/builds.txt" "$H:$R/"
 ssh -o BatchMode=yes "$H" "cd $R && python3 perf_report.py --dir $R --mode $mode --player ${PLAYER:-djviz-test} > perf-report.md"
 scp -q "$H:$R/perf-report.md" "$H:$R/host.txt" "$H:$R/requests.txt" "$out/"
 ssh -o BatchMode=yes "$H" "docker run --rm -v /tmp:/t alpine rm -rf /t/$id"
