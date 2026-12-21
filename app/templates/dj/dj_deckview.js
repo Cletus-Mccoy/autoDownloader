@@ -102,6 +102,9 @@ class Waveforms {
             // the <audio> decks stream; fetch the file once the deck itself has what it needs to play
             if (deck.ready) await deck.ready.catch(() => {});
             if (deck.entry !== entry) throw new Error('deck moved on');
+            buf = deck.buffer && deck.buffer.getChannelData ? deck.buffer : null;   // a stretch deck's copy, made while it loaded
+        }
+        if (!buf) {
             const url = deck.streamUrl ? deck.streamUrl(entry) : `/api/stream/${entry.track_id}`;
             const data = await (await fetch(url)).arrayBuffer();
             buf = await new OfflineAudioContext(1, 1, 22050).decodeAudioData(data);
@@ -197,6 +200,8 @@ class DeckView {
 
     show(on) {
         this.on = !!on;
+        // the one thing it tells the engine: keep a mono copy of each track for the waveforms while shown
+        if (this.engine && this.engine.setViewAudio) this.engine.setViewAudio(this.on);
         this.el.classList.toggle('hidden', !this.on);
         if (root.localStorage) localStorage.setItem('djDecks', this.on ? '1' : '0');
         if (this.on && !this.raf) this.raf = requestAnimationFrame(ts => this.frame(ts));

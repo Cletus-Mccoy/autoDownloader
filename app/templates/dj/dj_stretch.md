@@ -38,6 +38,7 @@ deck.stop(t3);                                 // silent from t3, sample-exact
 | `rate`, `length`, `duration`, `active`, `frame` | state. |
 | `sync()` | Promise: the worklet has every message sent so far. |
 | `stats()` | Promise `{frames, anchored, searched}` (for tests). |
+| `read(from, seconds)` / `readFrames(from, n)` | Promise of `[Float32Array per channel]`: a copy of part of the track (seconds, or whole samples). Keep reads short (the copy runs on the audio thread): the engine reads a second at a time. |
 | `dispose()` | free the worklet's copy of the track and disconnect. |
 
 The timeline (`deck.tl`, `DJStretch.Timeline`) is the same code on both sides
@@ -85,7 +86,12 @@ frame sits exactly, the next is off by its distance * (1 - 1/rate)).
   stereo minute at 44.1 kHz, ~150 MB for a 7-minute track) plus about 17% for
   its analysis (filled only where it played). `load` copies the
   AudioBuffer; use `loadChannels` with transferred arrays, or drop the
-  AudioBuffer after `load`, to avoid holding it twice.
+  AudioBuffer after `load`, to avoid holding it twice. The engine's
+  StretchPlayer moves the decoded channels into the worklet (no copy where
+  the browser allows it) and keeps nothing of the file in the page but
+  the part a planned trick reads (`want`, read back a second at a time
+  15 s ahead) and the scratch-in sample.
+  A finished deck unloads at the end of its mix.
 - Between transients (pads, vocals) the sound can sit up to `tolerance` off the
   timeline (measured: median 0.3-0.9 ms, max 6.4 ms on a real track at 4.7%).
 - Large ratios (beyond about 0.85..1.2) work but sound like any WSOLA: grainy

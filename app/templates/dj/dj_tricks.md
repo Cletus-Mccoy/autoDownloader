@@ -13,7 +13,8 @@ deckSource.connect(ins.input);            // the stretch deck (or any deck sourc
 ins.output.connect(trim);                 // the rest of the strip: trim -> EQ -> hp -> lp -> fader
 const deck = {
   insert: ins,
-  src: audioBuffer,                       // the decoded track (the stretch deck has it)
+  src: audioBuffer,                       // the decoded track, or a part of it: {channels, sampleRate, from}
+                                          // (from = file sample of channels[c][0]; outside the part it reads silence)
   sourceTimeAt: t => stretch.sourceTimeAt(t),      // file second heard at context time t
   contextTimeAt: f => stretch.contextTimeAt(f),    // context time of file second f
   bpm: currentTempo,                      // the deck's tempo now (update it on tempo changes)

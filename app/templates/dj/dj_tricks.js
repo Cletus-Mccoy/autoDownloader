@@ -5,7 +5,9 @@
  * dj_tricks.md next to it.
  *
  * Every trick is pure maths on a source (an AudioBuffer, or
- * {channels: [Float32Array...], sampleRate}) and the beat length at the set
+ * {channels: [Float32Array...], sampleRate}, or a part of a track:
+ * {channels, sampleRate, from} where from is the file sample of channels[0][0];
+ * the stretch decks keep only parts) and the beat length at the set
  * tempo: render* gives the trick's audio, plan* its timing; play() puts that
  * audio on the context clock, its first sample on the sample nearest `when`.
  * Grid times inside a trick are placed on the sample nearest their exact
@@ -23,13 +25,19 @@ const EDGE_IN = 0.001;         // ... and in at its start: short, so a kick's at
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 
 // ── reading a source ─────────────────────────────────────────────────────
-/** {channels, sampleRate, length} of an AudioBuffer or a plain object. */
+/** {channels, sampleRate, off, length} of an AudioBuffer or a plain object.
+ * off: the file sample of channels[c][0] (0 for a whole track); length: the
+ * file sample just after the last one held. Reads index channels at
+ * (file sample - off); outside the part they give 0. */
 function source(src) {
     if (!src) throw new Error('DJTricks: no source');
-    if (src.channels) return { channels: src.channels, sampleRate: src.sampleRate, length: src.channels[0].length };
+    if (src.channels) {
+        const off = Math.max(0, Math.round(src.from || 0));
+        return { channels: src.channels, sampleRate: src.sampleRate, off, length: off + src.channels[0].length };
+    }
     const channels = [];
     for (let c = 0; c < src.numberOfChannels; c++) channels.push(src.getChannelData(c));
-    return { channels, sampleRate: src.sampleRate, length: src.length };
+    return { channels, sampleRate: src.sampleRate, off: 0, length: src.length };
 }
 
 /** One sample of `x` at fractional index `pos` heard at speed `rate` (sign
@@ -249,7 +257,7 @@ function renderScratch(src, cue, pattern, sr, when, opts) {
         // the low-pass runs on every sample (its state must follow the record), cheap: one pole
         const fc = clamp(4000 * speed, 300, 18000), alpha = vinyl ? 1 - Math.exp(-2 * Math.PI * fc / sr) : 1;
         for (let c = 0; c < out.length; c++) {
-            const v = g > 0 || vinyl ? readAt(s.channels[c], p, a.rate * ssr / sr) : 0;
+            const v = g > 0 || vinyl ? readAt(s.channels[c], p - s.off, a.rate * ssr / sr) : 0;
             lp[c] += alpha * (v - lp[c]);
             out[c][k] = g * lp[c];
         }
@@ -262,7 +270,7 @@ function renderScratch(src, cue, pattern, sr, when, opts) {
  * {cue, len, score, kind: 'stab' | 'hit'} or null. Cheap: 5 ms frames. */
 function findScratchSample(src, from, to, beats) {
     const s = source(src), sr = s.sampleRate, hop = Math.round(0.005 * sr);
-    const a = Math.max(0, Math.floor(from * sr)), b = Math.min(s.length, Math.ceil(to * sr));
+    const a = Math.max(s.off, Math.floor(from * sr)), b = Math.min(s.length, Math.ceil(to * sr)), o0 = s.off;
     const nf = Math.floor((b - a) / hop);
     if (nf < 20) return null;
     const env = new Float32Array(nf), hi = new Float32Array(nf);
@@ -270,7 +278,7 @@ function findScratchSample(src, from, to, beats) {
         let e = 0, h = 0, prev = 0;
         for (let k = a + i * hop; k < a + (i + 1) * hop; k++) {
             let v = 0;
-            for (const ch of s.channels) v += ch[k];
+            for (const ch of s.channels) v += ch[k - o0];
             v /= s.channels.length;
             e += v * v; h += (v - prev) * (v - prev); prev = v;
         }
@@ -303,9 +311,9 @@ function findScratchSample(src, from, to, beats) {
     // the exact attack: the 1 ms step with the biggest rise inside its frame
     const k0 = Math.round(best.cue * sr), step = Math.max(1, Math.round(0.001 * sr));
     let bestRise = -1, at = k0;
-    for (let k = Math.max(step, k0 - hop); k < Math.min(s.length - step, k0 + 2 * hop); k += step) {
+    for (let k = Math.max(o0 + step, k0 - hop); k < Math.min(s.length - step, k0 + 2 * hop); k += step) {
         let e1 = 0, e0 = 0;
-        for (let j = 0; j < step; j++) { const v = s.channels[0][k + j], w = s.channels[0][k - step + j]; e1 += v * v; e0 += w * w; }
+        for (let j = 0; j < step; j++) { const v = s.channels[0][k + j - o0], w = s.channels[0][k - step + j - o0]; e1 += v * v; e0 += w * w; }
         if (e1 - e0 > bestRise) { bestRise = e1 - e0; at = k; }
     }
     best.cue = Math.max(0, at - step) / sr;
@@ -387,7 +395,7 @@ function renderLoopRoll(src, srcAt, srcBeatSec, when, beatSec, bars, sr, opts) {
             for (let k = 0; k < len; k++) {
                 const env = gains[si] * Math.min(1, (k + 1) / fadeIn, (len - k) / fade);
                 const p = (from + rate * k / sr) * ssr;
-                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p, rate * ssr / sr);
+                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p - s.off, rate * ssr / sr);
             }
         }
     });
@@ -442,7 +450,7 @@ function renderChops(src, hook, hookBeatSec, name, when, beatSec, sr, opts) {
             for (let k = 0; k < want; k++) {
                 const env = level * Math.min(1, (k + 1) / edge, (want - k) / rel);
                 const p = (from + k / sr) * ssr;
-                for (let c = 0; c < out.length; c++) out[c][a + k] += env * readAt(s.channels[c], p, ssr / sr);
+                for (let c = 0; c < out.length; c++) out[c][a + k] += env * readAt(s.channels[c], p - s.off, ssr / sr);
             }
         }
     }
@@ -502,8 +510,9 @@ function renderAcapella(src, hook, hookBpm, when, bpm, bars, sr, opts) {
     const fit = [16, 8, 4, 2, 1].find(b => b * hookBeat <= hook.end - hook.start + 0.02 * hookBeat) || 1;
     const hookBeats = Math.min(fit, bars * BPB);
     // the hook at the source's rate, then stretched to the set tempo, then read at the context's rate
-    const a = Math.max(0, Math.floor(hook.start * ssr)), len = Math.min(s.length - a, Math.ceil(hookBeats * hookBeat * ssr) + 2);
-    const piece = s.channels.map(c => c.subarray(a, a + len));
+    const a = Math.max(s.off, Math.floor(hook.start * ssr)), len = Math.max(0, Math.min(s.length - a, Math.ceil(hookBeats * hookBeat * ssr) + 2));
+    if (len < 2) return null;
+    const piece = s.channels.map(c => c.subarray(a - s.off, a - s.off + len));
     const st = stretch(piece, bpm / hookBpm);
     const k0 = sampleOf(when, sr), kEnd = sampleOf(when + bars * BPB * beatSec, sr), n = Math.max(1, kEnd - k0);
     const out = s.channels.map(() => new Float32Array(n));
@@ -607,7 +616,7 @@ function renderSlicer(src, srcAt, srcBeatSec, when, beatSec, sr, opts) {
             onsets.push(a);
             for (let k = 0; k < len; k++) {
                 const env = Math.min(1, (k + 1) / edgeIn, (len - k) / edge), p = (from + k / sr) * ssr;
-                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p, ssr / sr);
+                for (let c = 0; c < out.length; c++) out[c][a + k] = env * readAt(s.channels[c], p - s.off, ssr / sr);
             }
         }
     }
@@ -947,6 +956,7 @@ function vocalChop(ctx, dest, src, hook, hookBpm, when, bpm, opts) {
 function acapella(ctx, dest, src, hook, hookBpm, when, bpm, bars, opts) {
     const o = opts || {};
     const r = renderAcapella(src, hook, hookBpm, when, bpm, bars, ctx.sampleRate, o);
+    if (!r) return null;                     // the hook is not in the part of the track held
     const hp = o.hp == null ? 160 : o.hp;
     return play(ctx, dest, r, { gain: 1, filter: hp ? { type: 'highpass', from: hp, to: hp, q: 0.7 } : null });
 }

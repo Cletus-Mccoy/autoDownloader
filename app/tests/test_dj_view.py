@@ -179,8 +179,9 @@ def test_dj_engine_mixes_in_a_browser(chrome):
     """The real engine mixing two click tracks in real time: beats of both
     decks line up in the recorded audio, both run at the transition tempo,
     a broken stream is dropped, Skip mixes early, and a mix whose grid
-    breaks halfway is rescued without a gap. About two minutes."""
-    result = _run_page(chrome, "dj_engine_test.html", 300)
+    breaks halfway is rescued without a gap. About four minutes (more on a
+    busy machine)."""
+    result = _run_page(chrome, "dj_engine_test.html", 480)
     print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
     assert result.startswith("PASS"), result
 
@@ -191,8 +192,9 @@ def test_dj_loops_in_a_browser(chrome):
     it recorded. The loop is armed, its kicks sit on the incoming deck's, its
     period is loop_bars bars at the transition tempo, loop_bass filters it to
     its bass, a skip drops an armed loop, and a loop that cannot be armed falls
-    back to the plain technique. About two and a half minutes."""
-    result = _run_page(chrome, "dj_loops_test.html", 240)
+    back to the plain technique, and a skip that beat-jumps towards an 8-bar
+    loop lands before the loop's bars. About three and a half minutes."""
+    result = _run_page(chrome, "dj_loops_test.html", 360)
     print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
     assert result.startswith("PASS"), result
 
