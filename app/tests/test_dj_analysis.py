@@ -476,6 +476,19 @@ def test_kicktime_grid_offsets_measure_bias_jitter_and_drift():
     assert drift["drift_ms_per_8_bars"] == pytest.approx(0.003 * 32 * 60 / 140.0 * 1000, rel=0.15)
 
 
+def test_kicktime_measures_hip_hop_bar_by_bar():
+    # beats that differ (soft kick, swung kick, loud snare) match only as whole
+    # bars: kicktime then measures the bar starts, as lock_grid locks them
+    from dj import kicktime
+    true = 0.4 + np.arange(256) * 60 / 90.0
+    audio = _boom_bap(true)
+    late = true + 0.004
+    got = kicktime.grid_offsets(audio, late)
+    assert got is not None and abs(got["median_ms"] - 4.0) < 1.0
+    tpl = kicktime.track_template(audio, true)
+    assert tpl is not None and tpl["group"] == analysis.BAR_GROUP
+
+
 def test_kicktime_finds_each_decks_beats_in_a_mix_with_its_own_template():
     from dj import kicktime
     a = 0.5 + np.arange(240) * 60 / 140.0

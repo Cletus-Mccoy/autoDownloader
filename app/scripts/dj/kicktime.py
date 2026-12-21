@@ -22,14 +22,32 @@ from . import analysis
 SAMPLE_RATE = analysis.SAMPLE_RATE
 
 
+def _fit(audio, beats, sample_rate):
+    """fit_to_sound at the first unit that matches, as lock_grid tries them
+    (analysis.LOCK_GROUPS: a beat, a bar, two bars): hip hop and soft-kick
+    house often match only bar by bar. None when no unit matches."""
+    for group in analysis.LOCK_GROUPS:
+        fit = analysis.fit_to_sound(beats, audio, sample_rate, group)
+        if fit is not None and fit["attack"] is not None:
+            return fit
+    return None
+
+
 def real_beats(audio, beats, sample_rate=SAMPLE_RATE):
     """(times, score): where each beat of `beats` really sounds (its matched
     place plus the template's attack; NaN where it does not match), and how
-    well it matches. None when the track has no beat to match."""
-    fit = analysis.fit_to_sound(beats, audio, sample_rate)
-    if fit is None or fit["attack"] is None:
+    well it matches. With a bar unit only the beats that start a unit (every
+    group-th, from the first) are measured; the rest are NaN. None when the
+    track has no beat to match."""
+    fit = _fit(audio, beats, sample_rate)
+    if fit is None:
         return None
-    return fit["positions"] + fit["attack"], fit["score"]
+    if fit["group"] == 1:
+        return fit["positions"] + fit["attack"], fit["score"]
+    times, score = np.full(len(beats), np.nan), np.zeros(len(beats))
+    times[::fit["group"]] = fit["positions"] + fit["attack"]
+    score[::fit["group"]] = fit["score"]
+    return times, score
 
 
 def _drift_ms_per_min(times, offsets_ms):
@@ -80,13 +98,14 @@ def grid_offsets(audio, beats, sample_rate=SAMPLE_RATE, real=None):
 
 
 def track_template(audio, beats, sample_rate=SAMPLE_RATE):
-    """A track's template for find_beats: {template, pre, rate, attack}
+    """A track's template for find_beats: {template, pre, rate, attack, group}
     (the template sampled at `rate`, its beat at index pre, the attack in s
-    after that beat), or None."""
-    fit = analysis.fit_to_sound(beats, audio, sample_rate)
-    if fit is None or fit["attack"] is None:
+    after that beat; group: the beats one template spans, 1 or a bar or two
+    of them, whose template only matches where such a unit starts), or None."""
+    fit = _fit(audio, beats, sample_rate)
+    if fit is None:
         return None
-    return {k: fit[k] for k in ("template", "pre", "rate", "attack")}
+    return {k: fit[k] for k in ("template", "pre", "rate", "attack", "group")}
 
 
 def find_beats(recording, sample_rate, template, expected, playback_rate=1.0, reach=0.06):
