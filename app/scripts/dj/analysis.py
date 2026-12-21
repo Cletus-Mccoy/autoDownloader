@@ -17,7 +17,7 @@ tracks whose grid is irregular (meter changes, breaks without drums).
 
 import numpy as np
 
-from . import bands
+from . import bands, streamcheck
 
 ANALYSIS_VERSION = 6           # bump when results change, so the nightly step redoes them
                                # 2: beats repaired like the player does, regular 4/4 downbeats,
@@ -1134,11 +1134,12 @@ class Analyzer:
         import essentia.standard as es
 
         audio = es.MonoLoader(filename=path, sampleRate=SAMPLE_RATE)()
-        return analyze_signal(audio, self.tracker, SAMPLE_RATE)
+        # holes in the MP3 stream (dj/streamcheck.py): the planner leaves the track out
+        return {**analyze_signal(audio, self.tracker, SAMPLE_RATE), "stream_damaged": streamcheck.check(path)}
 
     def regrid(self, path, data):
         """regrid() of a stored analysis of this same file."""
         import essentia.standard as es
 
         audio = es.MonoLoader(filename=path, sampleRate=SAMPLE_RATE)()
-        return regrid(data, audio, SAMPLE_RATE)
+        return {**regrid(data, audio, SAMPLE_RATE), "stream_damaged": streamcheck.check(path)}

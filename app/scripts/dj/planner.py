@@ -818,7 +818,8 @@ def load_pool(library_db, store_path, current_only=None):
             "json_extract(data, '$.bar_energy') AS bar_energy_json, "
             "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence, "
             "json_extract(data, '$.beats[#-1]') AS last_beat, json_extract(data, '$.beats') AS beats_json, "
-            "json_extract(data, '$.downbeats[#-1]') AS last_downbeat, json_extract(data, '$.downbeats') AS downbeats_json "
+            "json_extract(data, '$.downbeats[#-1]') AS last_downbeat, json_extract(data, '$.downbeats') AS downbeats_json, "
+            "json_extract(data, '$.stream_damaged.blocks') AS stream_damaged "
             "FROM analysis" + (" WHERE version >= ?" if current_only else ""),
             (ANALYSIS_VERSION,) if current_only else ()).fetchall()
     finally:
@@ -830,10 +831,13 @@ def load_pool(library_db, store_path, current_only=None):
             continue
         if (r["mix_out"] or 0) - (r["mix_in"] or 0) < MIN_MIX_SECONDS:
             continue        # skits and intros: nothing to mix
+        if r["stream_damaged"]:
+            continue        # holes in the MP3 (dj/streamcheck.py): music missing, Firefox plays it late after them
         playlist = m["playlist"] or (m["relpath"].split("/")[0] if "/" in m["relpath"] else "")
         if rulebook.is_dj_mix(m["title"], playlist, r["duration"], m["relpath"]):
             continue        # a recorded DJ set or mixtape: never one "track" in a set
         track = {**dict(r), "title": m["title"], "artist": m["artist"], "playlist": playlist}
+        track.pop("stream_damaged", None)
         track["phrases"] = json.loads(r["phrases"]) if r["phrases"] else []
         track["bar_energy"] = json.loads(track.pop("bar_energy_json")) if r["bar_energy_json"] else []
         track["_bands"] = bands
