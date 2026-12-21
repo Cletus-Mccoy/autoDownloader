@@ -319,7 +319,9 @@ def test_spacing_same_family_never_twice_in_a_row_and_big_ones_apart():
         assert t1 - t0 >= tricks.SMALL_GAP - 1e-6
     bigs = [t for t, a in found if a["big"]]
     assert all(b - a >= tricks.BIG_GAP - 1e-6 for a, b in zip(bigs, bigs[1:]))
-    assert all(a["pattern"] in tricks.SCRATCH_PATTERNS for _, a in found if a["name"] == "scratch_fill")
+    # a fill is a pattern or a routine [[name, beats], ...] (scratch.py, B7)
+    assert all(({a["pattern"]} if isinstance(a["pattern"], str) else {p[0] for p in a["pattern"]}) <= set(tricks.SCRATCH_PATTERNS)
+               for _, a in found if a["name"] == "scratch_fill")
 
 
 def test_a_calm_phase_gets_fewer_and_gentler_tricks_than_the_peak():
