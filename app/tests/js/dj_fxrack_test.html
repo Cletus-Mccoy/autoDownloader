@@ -366,6 +366,40 @@ async function offlineTests() {
             ok(e.h && pct(errs, 0.9) <= 0.001 && Math.max(...errs) <= 0.002, `fx_${type}_on_grid_ms`);
         }
     }
+    // a deck whose tempo steps on every beat (a glide): points are put again where the beats now fall, smoothly
+    {
+        let probe = null;
+        const e = await render(T0 + 9 * BS, async ctx => {
+            // tempo: +0.4 % on every beat after T0 (the clock is read at ctx.currentTime, like a deck's)
+            const clk = { beatTime(b) {
+                const now = ctx.currentTime; let t = T0, sec = BS, k = 0;
+                while (k < b && t + sec <= now + 1e-9) { t += sec; k++; sec = BS * Math.pow(0.996, k); }
+                return t + (b - k) * sec;
+            }, beatSec(b) { return this.beatTime(b + 1) - this.beatTime(b); } };
+            const flU = new F.FxUnit(ctx, { name: 'A', kind: 'beat' }), gU = new F.FxUnit(ctx, { name: 'B', kind: 'beat' });
+            const src = dc(ctx, 0.5), src2 = dc(ctx, 0.5), m = ctx.createChannelMerger(2);
+            src.connect(flU.input); src2.connect(gU.input);
+            flU.output.connect(m, 0, 0); gU.output.connect(m, 0, 1); m.connect(ctx.destination);
+            const hf = flU.arm({ type: 'flanger', beats: 8, params: { cycle: 8, feedback: 0, wet: 0.8 } }, clk);
+            const hg = gU.arm({ type: 'gate', beats: 8, params: { step: 0.5, duty: 0.5 } }, clk);
+            src.start(0); src2.start(0);
+            probe = { hf, hg, clk, truth: k => { let t = T0, sec = BS; for (let i = 0; i < k; i++) { t += sec; sec = BS * Math.pow(0.996, i + 1); } return t; } };
+            return { units: [flU, gU] };
+        });
+        const fl = e.ch(0), g = e.ch(1);
+        let dev = 0; for (let i = Math.round(T0 * SR); i < Math.round((T0 + 8 * BS) * SR); i++) dev = Math.max(dev, Math.abs(fl[i] - 0.5));
+        // the gate's closes on the real (stepping) grid: beat k + 0.25
+        const errs = [];
+        for (let k = 1; k < 7; k++) {
+            const tk = probe.truth(k), tk1 = probe.truth(k + 1);
+            const closeAt = tk + 0.25 * (tk1 - tk);   // step 1/2 beat, duty 1/2: closes 1/4 beat after the beat
+            let i = Math.round((closeAt - 0.006) * SR); while (g[i] > 1e-4) i++;
+            errs.push(Math.abs(i / SR - closeAt));
+        }
+        log(`tempo stepping every beat: flanger at DC off by ${dev.toExponential(2)} (re-aimed ${probe.hf.reaims || 0}x); gate closes off the stepping grid ${errs.map(ms).join(' ')} ms (re-aimed ${probe.hg.reaims || 0}x)`);
+        ok(dev < 2e-3, 'fx_reaim_smooth (no jump when points are put again)');
+        ok(Math.max(...errs) <= 0.001, 'fx_reaim_on_the_moving_grid');
+    }
     // the rack in a made-up engine: bypass bit-identical, master unit, channel limit, busy unit, cleanup
     const fakeEngine = (ctx, names) => {
         const masterIn = ctx.createGain(), volume = ctx.createGain();
