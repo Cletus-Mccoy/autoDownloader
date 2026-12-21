@@ -513,7 +513,9 @@ function renderAcapella(src, hook, hookBpm, when, bpm, bars, sr, opts) {
     const a = Math.max(s.off, Math.floor(hook.start * ssr)), len = Math.max(0, Math.min(s.length - a, Math.ceil(hookBeats * hookBeat * ssr) + 2));
     if (len < 2) return null;
     const piece = s.channels.map(c => c.subarray(a - s.off, a - s.off + len));
-    const st = stretch(piece, bpm / hookBpm);
+    // HOOK(B6): opts.semitones moves the hook's key (keys.py): stretched longer by pf, then read pf faster
+    const pf = Number(o.semitones) ? Math.pow(2, Number(o.semitones) / 12) : 1;
+    const st = stretch(piece, bpm / hookBpm / pf);
     const k0 = sampleOf(when, sr), kEnd = sampleOf(when + bars * BPB * beatSec, sr), n = Math.max(1, kEnd - k0);
     const out = s.channels.map(() => new Float32Array(n));
     const edge = Math.max(4, Math.round(EDGE * sr)), fadeIn = (o.fadeBeats == null ? 1 : o.fadeBeats) * beatSec * sr, fadeOut = beatSec * sr;
@@ -524,8 +526,8 @@ function renderAcapella(src, hook, hookBpm, when, bpm, bars, sr, opts) {
         for (let k = 0; k < rb - ra && ra + k < n; k++) {
             const i = ra + k;
             const env = level * Math.min(1, (k + 1) / edge, (rb - ra - k) / edge, fadeIn > 0 ? (i + 1) / fadeIn : 1, (n - i) / fadeOut);
-            const p = k * ssr / sr;
-            for (let c = 0; c < out.length; c++) out[c][i] = env * readAt(st[c], p, ssr / sr);
+            const p = k * ssr / sr * pf;     // HOOK(B6): pf = 1 without a key shift
+            for (let c = 0; c < out.length; c++) out[c][i] = env * readAt(st[c], p, ssr / sr * pf);
         }
     }
     return { channels: out, sampleRate: sr, start: k0 / sr, end: kEnd / sr, onsets, hookBeats };
@@ -988,7 +990,7 @@ function fromPlan(ctx, dest, t, at, src, hookSrc, bpm, opts) {
         return vocalChop(ctx, dest, hs, hook, t.hook.bpm || bpm, when, bpm, { pattern: t.pattern, repeat: t.repeat, level: t.level });
     case 'acapella':
         if (!hook) return null;
-        return acapella(ctx, dest, hs, hook, t.hook.bpm || bpm, when, bpm, t.bars || 8, { level: t.level });
+        return acapella(ctx, dest, hs, hook, t.hook.bpm || bpm, when, bpm, t.bars || 8, { level: t.level, semitones: t.key_shift || 0 });   // HOOK(B6)
     default: return null;
     }
 }
@@ -1032,7 +1034,7 @@ function performPlanned(ctx, t, deck, at, extra) {
     case 'word_cut':
         return perform(ctx, t.name, deck, when, { ...base, hook: hook || undefined, pattern: t.pattern, repeat: t.repeat });
     case 'acapella':
-        return hook ? perform(ctx, 'acapella', deck, when, { ...base, hook, bars: t.bars || 8 }) : null;
+        return hook ? perform(ctx, 'acapella', deck, when, { ...base, hook, bars: t.bars || 8, semitones: t.key_shift || 0 }) : null;   // HOOK(B6)
     default: {
         // the in-track tricks: their fields are perform's params
         const p = { ...t, ...base };
