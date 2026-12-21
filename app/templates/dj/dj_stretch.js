@@ -54,12 +54,13 @@ function DJStretchTimeline() {
     return {
         reset() { ev = []; segs = []; },
         insert(e) { build(place(e)); return e; },
-        move(id, at) {
+        move(id, at, offset) {
             const i = ev.findIndex(e => e.id === id);
             if (i < 0) return;
             const e = ev[i];
             ev.splice(i, 1); segs.splice(i, 1);
             e.at = at;
+            if (offset != null) e.offset = offset;
             build(Math.min(i, place(e)));
         },
         segAt(n) {
@@ -145,25 +146,30 @@ function djStretchProcessor() {
                 this.d4 = new Float32Array(nb * 16);       // mono, averaged over 4 samples (filled with the energies)
                 reply({ type: 'loaded' });
             } else if (d.type === 'start' && !this.playing) {
-                let at = d.at;
+                let at = d.at, offset = d.offset;
                 const shifted = at < this.qNext;
-                if (shifted) at = this.qNext;
+                // arrived late (a busy main thread): start on the next sample still to come, the
+                // file moved on by what was missed, so every sample from there on is where it was asked
+                if (shifted) { offset += (this.qNext - at) * (d.r != null ? d.r : 1); at = this.qNext; }
                 this.reset();
-                this.tl.insert({ id: d.id, kind: 'seek', at, offset: d.offset, r: d.r });
+                this.tl.insert({ id: d.id, kind: 'seek', at, offset, r: d.r });
                 this.playing = true; this.startAt = at;
                 this.nextO = at - (this.N - this.H);     // full overlap from the first heard sample on
-                if (shifted) this.port.postMessage({ type: 'shifted', id: d.id, kind: 'start', at });
+                if (shifted) this.port.postMessage({ type: 'shifted', id: d.id, kind: 'start', at, offset });
                 reply();
             } else if (d.type === 'start' || d.type === 'seek' || d.type === 'rate') {
                 if (!this.playing) { reply(); return; }
-                let at = d.at;
+                let at = d.at, offset = d.offset;
                 // frames up to lastCenter are already made with the old timeline
                 if (at <= this.lastCenter) {
+                    const was = at;
                     at = Math.floor(this.lastCenter) + 1;
-                    this.port.postMessage({ type: 'shifted', id: d.id, kind: d.type, at });
+                    // a late jump keeps its timing too: the file moved on at the rate it plays there
+                    if (d.type !== 'rate') { const sg = this.tl.segAt(at); offset += (at - was) * (sg && sg.r > 0 ? sg.r : 1); }
+                    this.port.postMessage({ type: 'shifted', id: d.id, kind: d.type, at, offset: d.type !== 'rate' ? offset : undefined });
                 }
                 if (d.type === 'rate') this.tl.insert({ id: d.id, kind: 'rate', at, r: d.r });
-                else this.tl.insert({ id: d.id, kind: 'seek', at, offset: d.offset });
+                else this.tl.insert({ id: d.id, kind: 'seek', at, offset });
                 reply();
             } else if (d.type === 'stop') {
                 this.stopAt = Math.max(d.at, this.qNext);
@@ -583,7 +589,7 @@ class StretchDeck {
 
     _message(d) {
         if (d.type === 'shifted') {
-            this.tl.move(d.id, d.at);
+            this.tl.move(d.id, d.at, d.offset);
             if (d.kind === 'start') this.startAt = d.at;
             if (this.onshift) this.onshift({ kind: d.kind, time: d.at / this.sampleRate });
         } else if (d.type === 'ended') {

@@ -93,6 +93,7 @@ const FX_RING_SECONDS = 8;     // what the FX worklet keeps of a deck's sound (a
 const SEGUE_SILENT_DB = -48;   // a song's ending is over when its sound stays below this (dBFS, raw) ...
 const SEGUE_SILENT_FOR = 0.8;  // ... for this many seconds, or its file ends
 const SEGUE_LEAD = 0.02;       // seconds before its start the incoming song gets play() (it takes a moment to sound)
+const SEGUE_PRE = 0.25;        // s a crossfading segue's incoming runs muted before it is heard: a start that reaches the deck late lands in that stretch, not on the drop's first kick
 const END_FADE = 0.3;          // seconds the incoming deck takes to its own knobs when the outgoing file ends mid-mix
 const END_LEFT = 1.0;          // seconds of mix left when the outgoing file ends: up to this it plays out as planned
 
@@ -473,8 +474,9 @@ class BufferPlayer {
 
     seekAt(when, pos) {
         if (this.paused || !this.buffer) return false;
+        const asked = when;
         when = Math.max(when, this.ctx.currentTime);
-        this.startAt(pos, when);
+        this.startAt(pos + (when - asked) * this._rate, when);   // late: the file moved on with it
         return when;
     }
     /** Part of the track's audio (for tricks), as StretchPlayer.read. */
@@ -559,7 +561,8 @@ class BufferPlayer {
         if (!this.paused) return Promise.resolve();
         if (this.ended || this.p0 >= this.buffer.duration - 1e-3) { this.p0 = 0; this.ended = false; }
         this.paused = false;
-        this.startAt(this.p0, Math.max(this.ctx.currentTime, when || 0));
+        const at = Math.max(this.ctx.currentTime, when || 0);
+        this.startAt(this.p0 + (when && at > when ? (at - when) * this._rate : 0), at);
         this.emit('playing');
         return Promise.resolve();
     }
@@ -802,7 +805,9 @@ class StretchPlayer {
     /** Jump while playing: from context time `when` on, file second `pos` is heard (a 46 ms crossfade centred on it). */
     seekAt(when, pos) {
         if (this.paused || !this.sd) return false;
+        const asked = when;
         when = Math.max(when, this.ctx.currentTime + this.lead);
+        pos += (when - asked) * this._rate;      // too late to sound then: later, the file moved on with it (the timing holds)
         this.sd.seek(when, pos);
         this.p0 = pos; this.t0 = when; this.tStart = when;
         return when;
@@ -854,7 +859,9 @@ class StretchPlayer {
         if (!this.sd || !Number.isFinite(this.dur)) return Promise.reject(new Error('not loaded'));
         if (!this.paused) return Promise.resolve();
         if (this.ended || this.p0 >= this.dur - 1e-3) { this.p0 = 0; this.ended = false; }
+        const asked = when;
         when = Math.max(this.ctx.currentTime + this.lead, when || 0);
+        if (asked && when > asked) this.p0 += (when - asked) * this._rate;   // a start asked for a time already gone keeps its timing
         this.sd._rate = this._rate;
         this.sd.start(when, this.p0);
         this.t0 = when; this.tStart = when;
@@ -2696,15 +2703,17 @@ class DJEngine {
             nxt.el.currentTime = Math.max(0, tw.startIn + tw.kickCorr);
         }
         const ended = sg.endedAt != null || cur.el.ended || cur.el.currentTime >= (cur.el.duration || Infinity) - 0.02;
-        if (sg.state === 'wait' && (posA >= tw.startOut - (LEAD + 0.02) * cur.rate || ended)) {
+        // the muted run-in before the incoming is heard (not before the file start)
+        const pre = tw.bars > 0 ? Math.min(SEGUE_PRE, Math.max(0, nxt.el.currentTime)) : 0;
+        if (sg.state === 'wait' && (posA >= tw.startOut - (LEAD + pre + 0.02) * cur.rate || ended)) {
             this.inTransition = true; tw.startedEvent = true;
             this.emit('transition_start', { track_id: cur.entry.track_id, next_track_id: nxt.entry.track_id, technique: tw.technique, bars: tw.bars, position: posA });
             if (tw.bars > 0 && !ended) {
-                const tIn = t + Math.max(LEAD, (tw.startOut - posA) / cur.rate), n = Math.max(16, Math.ceil(tw.overlap * 200)), g = C.segueCurves(n);
+                const tIn = t + Math.max(LEAD + pre, (tw.startOut - posA) / cur.rate), n = Math.max(16, Math.ceil(tw.overlap * 200)), g = C.segueCurves(n);
                 if (tw.inFull) g.in = new Float32Array(n).fill(1);   // drop-in: the incoming lands on its drop at full level
                 for (const [d, c] of [[cur, g.out], [nxt, g.in]]) { holdAt(d.params.fader, t); d.params.fader.setValueAtTime(d === cur ? d.params.fader.value : 0, tIn - 0.001); d.params.fader.setValueCurveAtTime(c, tIn, tw.overlap); }
                 Object.assign(sg, { state: 'xfade', tIn, until: tIn + tw.overlap });
-                this.segueStart(t, tIn);
+                this.segueStart(t, tIn, pre);
             } else sg.state = 'tail';
         }
         if (sg.state === 'tail') {
@@ -2722,9 +2731,11 @@ class DJEngine {
         if ((sg.state === 'xfade' || sg.state === 'gap') && t >= sg.until + 0.02) this.finishTransition(t);
     }
 
-    /** The incoming song starts (it was cued paused on its first sound). */
-    segueStart(t, tIn) {
+    /** The incoming song starts (it was cued paused on its first sound), `pre`
+     * seconds before `tIn` and that far before its cue, its fader still down. */
+    segueStart(t, tIn, pre = 0) {
         const nxt = this.nxt, entry = nxt.entry;
+        if (pre > 0 && nxt.el.paused) { nxt.el.currentTime = nxt.el.currentTime - pre; tIn -= pre; }
         // a busy tick can leave too little lead: start that much further into the track, so
         // the beat it lands on stays where it was planned (a drop-in lines up kicks)
         const late = this.ctx.currentTime + (nxt.el.lead || 0) + 0.002 - tIn;

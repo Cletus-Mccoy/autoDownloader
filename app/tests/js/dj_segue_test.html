@@ -97,7 +97,7 @@ function recorder(ctx, taps) {
 /** Play `plan` (two tracks) and record. Taps: 0 A ramp (trim), 1 A sound (trim),
  *  2 B ramp (trim), 3 B sound (trim), 4 B sound after its fader, 5 A sound after
  *  its fader, 6/7 master L/R. Stops `after` seconds past transition_end. */
-async function playMix(tag, plan, songs, { after = 1.5, maxSeconds = 40, watch = null } = {}) {
+async function playMix(tag, plan, songs, { after = 1.5, maxSeconds = 40, watch = null, before = null } = {}) {
     const events = [];
     const engine = new window.DJEngine({
         emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)),
@@ -108,6 +108,7 @@ async function playMix(tag, plan, songs, { after = 1.5, maxSeconds = 40, watch =
     engine.unlock();
     const ctx = engine.ctx, dA = engine.decks[0], dB = engine.decks[1];
     const rec = recorder(ctx, [[dA.trim, 0], [dA.trim, 1], [dB.trim, 0], [dB.trim, 1], [dB.fader, 1], [dA.fader, 1], [engine.analyser, 0], [engine.analyser, 1]]);
+    if (before) before(engine);
     await engine.start(plan);
     const t0w = performance.now(), seen = [];
     while (performance.now() - t0w < maxSeconds * 1000) {
@@ -133,6 +134,7 @@ async function playMix(tag, plan, songs, { after = 1.5, maxSeconds = 40, watch =
     const res = { R, events, engine, ts, te, seen };
     return res;
 }
+let lateRestore = null;
 const done = async res => { res.engine.stop(); await res.engine.ctx.close(); };
 
 /** Position of a deck from its ramp channel (only where its envelope is 1), its trim gain taken out. */
@@ -259,7 +261,9 @@ async function main() {
     }
     // ── drop_in on the kick: B's grid sits 15 ms after its kicks (a fallback grid), A's on them; the
     // ── incoming must start where its kicks land on the outgoing's, not where its grid says
-    {
+    // late: the incoming's start message reaches the worklet 90 ms after it was sent (a busy
+    // machine; the deck asks for 60 ms of lead), so its frame is gone: it must keep its timing
+    for (const late of [0, 0.09]) {
         const bpm = 140, beat = 60 / bpm;
         const songs = { 1: song({ seconds: 24, freq: 0, amp: 0, kick: 0.5, bpm, first: 0.2 }), 2: song({ seconds: 24, freq: 0, amp: 0, kick: 0.5, bpm, first: 0.3 }) };
         const gB = songs[2].grid;
@@ -268,7 +272,11 @@ async function main() {
         const plan = { plan_id: 'dk', tracks: [
             { track_id: 1, bpm, play_from: fromA, mix_out: mixOut, transition: { technique: 'drop_in', bars: 1, tempo: bpm } },
             { track_id: 2, bpm, play_from: fromB, mix_out: 20, transition: null }] };
-        const res = await playMix('drop in on the kick', plan, songs, { after: 2.0 });
+        const res = await playMix(late ? 'drop in, start sent late' : 'drop in on the kick', plan, songs, { after: 2.0, before: late ? (() => {
+            const P = MessagePort.prototype, orig = P.postMessage;
+            P.postMessage = function (m, tr) { if (m && m.type === 'start') { setTimeout(() => orig.call(this, m, tr || []), late * 1000); return; } return orig.call(this, m, tr || []); };
+            lateRestore = () => { P.postMessage = orig; };
+        }) : null });
         const { R } = res;
         const tMix = timeAtPos(R, 0, mixOut, R.t[0] + 0.1, R.t[R.t.length - 1]);
         const kA = tMix ? R.firstAbove(1, tMix - 0.03, tMix + 0.03, 0.02) : null;
@@ -284,8 +292,9 @@ async function main() {
                 x = k + 0.2;
             }
         }
-        log(`drop in on the kick: B's kicks against A's beat: ${offs.map(ms).join(', ')} ms (grid 15 ms after B's kicks)`);
-        ok(offs.length >= 3 && offs.every(e => Math.abs(e) < 0.002), `drop in on the kick: the incoming kicks land on the outgoing's beat (${offs.map(ms).join(', ')} ms)`);
+        log(`${late ? 'drop in, start sent late' : 'drop in on the kick'}: B's kicks against A's beat: ${offs.map(ms).join(', ')} ms (grid 15 ms after B's kicks)`);
+        ok(offs.length >= 3 && offs.every(e => Math.abs(e) < 0.002), `${late ? 'drop in, start sent late' : 'drop in on the kick'}: the incoming kicks land on the outgoing's beat (${offs.map(ms).join(', ')} ms)`);
+        if (lateRestore) { lateRestore(); lateRestore = null; }
         await done(res);
     }
     // ── breakdown_swap: an equal-power crossfade over 2 bars of the outgoing from mix_out

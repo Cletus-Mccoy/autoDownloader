@@ -370,19 +370,22 @@ def clicks(rec, t0, t1):
         nfr = len(y) // fr
         pk = y[:nfr * fr].reshape(nfr, fr).max(axis=1)
         base = median_filter(pk, size=101, mode="nearest") + 1e-6
-        return pk / base, pk, start
+        return pk / base, pk, fr
 
-    rm, pm, _ = spikes(xm, srm, sm, 6000)
+    rm, pm, frm = spikes(xm, srm, sm, 6000)
     # the decks run at half rate: compare in the band both have (6 kHz up to their Nyquist)
     found = []
     for i in np.where((rm > 25) & (pm > 0.01))[0]:
-        t = sm + i / 1000
+        # a "1 ms" frame is int(sr / 1000) samples: at 44.1 kHz that is 0.998 ms, so
+        # frame i is at i * fr / sr, not i / 1000 (that drifted 2.3 ms per second and
+        # looked for the deck's own spike tens of ms away from the master's)
+        t = sm + i * frm / srm
         musical = False
         for d in ("A", "B"):
             x, sr, s = rec.tap("raw" + d, t - 0.06, t + 0.06)
             if len(x) > sr * 0.05:
-                r, p, _ = spikes(x, sr, s, 6000)
-                j = int(round((t - s) * 1000))
+                r, p, fr = spikes(x, sr, s, 6000)
+                j = int(round((t - s) * sr / fr))
                 if r[max(0, j - 4): j + 5].max(initial=0) > 5:
                     musical = True
         if not musical and (not found or t - found[-1] > 0.05):
