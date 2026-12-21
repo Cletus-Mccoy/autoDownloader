@@ -470,3 +470,34 @@ def test_set_variety_and_restraint():
         for seed in range(5):
             _, out = _placed(style, "arc", seed, minutes=120)
             assert not any(n.startswith("FX_RESTRAINT") for n in out["notes"]), out["notes"]
+
+
+def test_fx_on_silent_deck():
+    """FX_ON_SILENT_DECK (B1's real-music find: a reverb on the outgoing at beats 60-64 of a 16-bar
+    blend, fader already down): the levels fader at an effect's start must be at least AUDIBLE_DB. An
+    echo thrown while the deck is still heard rings on after the fader closes: fine. Placed plans
+    never put an effect on a silent deck."""
+    blend = {"technique": "blend", "bars": 16}
+    assert fx.fader_at(blend, "out", -8) == 1.0 and fx.fader_at(blend, "in", -8) == 0.0
+    assert fx.fader_at(blend, "out", 60) < 10 ** (fx.AUDIBLE_DB / 20)        # the reported reverb's start
+    assert fx.fader_at(blend, "in", 0) == 0.0 and fx.fader_at(blend, "in", 63) == pytest.approx(1.0, abs=0.05)
+    assert fx.fader_at({"technique": "cut", "bars": 1}, "out", 0) == 0.0
+    assert fx.fader_at(blend, "master", 60) == 1.0
+    reverb = {"type": "reverb", "deck": "out", "at_beat": 60, "beats": 4, "tail_beats": 4,
+              "params": {"decay": 2.0, "hp": 300, "wet": 0.5}}
+    it = _item(reverb)
+    it.gain = fx.fader_at(blend, "out", 60)
+    assert ("FX_ON_SILENT_DECK" in [r for r, _ in fx.faults(it, [], ())])
+    throw = {"type": "echo", "deck": "out", "at_beat": -2, "beats": 2, "tail_beats": 8,
+             "params": {"beat": 0.75, "feedback": 0.6, "wet": 0.7}}
+    it = _item(throw)
+    it.gain = fx.fader_at({"technique": "cut", "bars": 1}, "out", -2)        # thrown just before the cut
+    assert not fx.rule_silent_deck(it)
+    first = fx.first_audible_beat(blend, "in")
+    assert 0 < first < 64 and fx.fader_at(blend, "in", first - 1) < 10 ** (fx.AUDIBLE_DB / 20)
+    for style, kind in (("techno", "peak"), ("house", "peak"), ("trance", "peak"), ("deep_house", "arc"),
+                        ("hiphop", "peak"), ("hardcore", "hard")):
+        for seed in range(8):
+            ctx, _ = _placed(style, kind, seed)
+            for it in fx.items(ctx):
+                assert not fx.rule_silent_deck(it), (style, seed, it.name(), it.gain)
