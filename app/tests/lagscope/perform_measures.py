@@ -241,7 +241,8 @@ def fx_measures(B, raw, vocals):
         r = {k: rec.get(k) for k in ("deck", "type", "recipe", "unit", "beats", "tail", "stopped")}
         t0, t1, te, bs = rec["t0"], rec["t1"], rec["tailEnd"], rec.get("beatSec") or 0.5
         r["t0"] = round(t0, 2)
-        xin, xout, sr, s0 = pair_seg(B, "fxin" + n, "fxout" + n, t0 - 4 * bs - 0.2, te + 1.0)
+        pre = "fxc" if rec.get("unit") == "color" and n != "M" else "fx"
+        xin, xout, sr, s0 = pair_seg(B, pre + "in" + n, pre + "out" + n, t0 - 4 * bs - 0.2, te + 1.0)
         if xin is None or len(xin) < sr:
             r["note"] = "no unit taps"
             out.append(r)
@@ -313,12 +314,13 @@ def fx_measures(B, raw, vocals):
                         r["tail_over_vocal_db"] = round(float(db(np.max(rms_env(wet[j0:j1], sr, 50)[sing]) ** 2) - db(ref ** 2)), 1)
                 fo = np.interp(tw, t_series, np.nan_to_num(fader[other]))
                 heard = fo >= 0.1
-                xo2, _, so2 = tap_seg(B, "post" + other, t1, te)
-                if heard.sum() > sr * 0.2 and xo2 is not None and len(xo2) >= heard.sum():
-                    sos = signal.butter(4, 150, btype="low", fs=sr, output="sos")
-                    wl = signal.sosfilt(sos, wet[j0:j1])[heard]
-                    ol = signal.sosfilt(sos, xo2[:len(heard)])[heard[:len(xo2)]] if len(xo2) >= len(heard) else None
-                    if ol is not None and len(ol):
+                xo2, sr2, so2 = tap_seg(B, "post" + other, t1, te)
+                if heard.sum() > sr * 0.2 and xo2 is not None and len(xo2) > sr2 * 0.2:
+                    wl = signal.sosfilt(signal.butter(4, 150, btype="low", fs=sr, output="sos"), wet[j0:j1])[heard]
+                    ol = signal.sosfilt(signal.butter(4, 150, btype="low", fs=sr2, output="sos"), xo2)
+                    th = so2 + np.arange(len(ol)) / sr2
+                    ol = ol[np.interp(th, t_series, np.nan_to_num(fader[other])) >= 0.1]
+                    if len(ol):
                         r["tail_lows_vs_other_kick_db"] = round(float(db(np.mean(wl ** 2)) - db(np.mean(ol ** 2))), 1)
         fails = []
         if r.get("repeat_error_ms") is not None and abs(r["repeat_error_ms"]) > 2:
@@ -454,7 +456,8 @@ def tick_costs(raw):
     lay = pl.get("layers") or {}
     return {"rack_tick_median_ms": round(float(np.median(rt)), 3) if len(rt) else None,
             "rack_tick_p99_ms": round(float(np.percentile(rt, 99)), 3) if len(rt) else None,
-            "layers_tick_median_ms": lay.get("tickMedianMs"), "layers_tick_p99_ms": lay.get("tickP99Ms"),
+            "layers_tick_median_ms": None if lay.get("tickMedianMs") is None else round(float(lay["tickMedianMs"]), 3),
+            "layers_tick_p99_ms": None if lay.get("tickP99Ms") is None else round(float(lay["tickP99Ms"]), 3),
             "layers_counts": lay.get("counts"), "layers_peak_bytes": lay.get("peakBytes"),
             "plugin_errors": pl.get("pluginErrors"), "rack_dropped": pl.get("rackDropped"), "rack_drops": pl.get("rackDrops"),
             "decks": pl.get("nDecks")}

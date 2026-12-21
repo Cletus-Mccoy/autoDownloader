@@ -346,6 +346,12 @@ async def play(a):
                 print(f"  transition {ends} done ({time.time() - t_start:.0f} s)", flush=True)
             if ends >= a.transitions or time.time() - t_start > a.timeout:
                 break
+            # the hourly cool-down (no heavy jobs :50-:00): stop between mixes from end_by_minute, hard 2 minutes later
+            mnow = time.localtime().tm_min
+            if a.end_by_minute and (a.end_by_minute <= mnow < 50 or mnow >= 50) and (not state.get("inTransition") or mnow >= a.end_by_minute + 2):
+                acc["notes"].append(f"stopped at minute {mnow} for the cool-down after {ends} transitions")
+                print(f"  cool-down: stopping after {ends} transitions", flush=True)
+                break
             plan_failed = [v.get("failed") for v in acc["plans"].values() if v.get("failed") and v["ts"] and not v.get("retried")]
             if plan_failed and state.get("mode") != "playing":
                 for v in acc["plans"].values():
@@ -901,6 +907,9 @@ def client_load(raw, play_seconds):
     rss = [c["rss_mb"]["total"] for c in cl if c.get("rss_mb")]
     if rss:
         out["browser_rss_mb"] = {"start": rss[0], "max": max(rss), "end": rss[-1]}
+        tab = [c["rss_mb"].get("renderer") for c in cl if c.get("rss_mb") and c["rss_mb"].get("renderer")]
+        if tab:       # the tab's own processes (B9: tab memory with 4 decks <= 1.5 GB)
+            out["tab_rss_mb"] = {"start": tab[0], "max": max(tab), "end": tab[-1]}
         tw = [e["wall"] for e in raw.get("events") or [] if e["type"] == "track_start"]
         if len(tw) >= 4 and raw.get("timeOrigin"):
             # perf-clock track starts -> epoch, then the nearest sample
@@ -1439,6 +1448,7 @@ def main():
     ap.add_argument("--no-keylock", dest="keylock", action="store_false", help="untick Key lock (vinyl: pitch follows tempo)")
     ap.add_argument("--secure", action="store_true", help="treat the player's origin as secure (AudioWorklet on), as https would")
     ap.add_argument("--timeout", type=float, default=900)
+    ap.add_argument("--end-by-minute", type=int, default=0, help="stop between mixes from this minute of the hour (cool-down at :50)")
     ap.add_argument("--label", default="")
     ap.add_argument("--analyze-only", action="store_true")
     ap.add_argument("--replay", default="", help="a stored plan JSON: play its planned transitions exactly (no Skip)")

@@ -212,7 +212,8 @@ function startTaps(engine) {
         S.tapFx = () => {
             const r = engine.rack;
             if (!r || !r.units) return;
-            for (const n of Object.keys(r.units)) if (!S.taps['fxin' + n]) { tap('fxin' + n, [r.units[n].beat.input], 2); tap('fxout' + n, [r.units[n].beat.output], 2); }
+            for (const n of Object.keys(r.units)) if (!S.taps['fxin' + n]) { tap('fxin' + n, [r.units[n].beat.input], 2); tap('fxout' + n, [r.units[n].beat.output], 2);
+                if (r.units[n].color) { tap('fxcin' + n, [r.units[n].color.input], 2); tap('fxcout' + n, [r.units[n].color.output], 2); } }
             if (r.master && !S.taps.fxinM) { tap('fxinM', [r.master.input], 2); tap('fxoutM', [r.master.output], 2); }
             const peak = (name, node) => {
                 if (S.peaks[name] || !node) return;

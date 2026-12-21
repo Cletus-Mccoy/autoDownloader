@@ -107,10 +107,11 @@ def perform_rows(reps, cl, fmt):
     if b.get("cpu_pct_total") and q.get("cpu_pct_total"):
         ratio = round(q["cpu_pct_total"] / b["cpu_pct_total"], 2)
         L.append(f"| Browser CPU with every deck and effect vs plain 2 decks | {ratio}x ({q['cpu_pct_total']}% vs {b['cpu_pct_total']}%) | <= 1.5x |")
-    mem = [(c.get("browser_rss_mb") or {}).get("max") for n, c in cl.items() if n.startswith("q-") and c]
+    mem = [(c.get("tab_rss_mb") or {}).get("max") for n, c in cl.items() if n.startswith("q-") and c]
     mem = [m for m in mem if m]
+    base = (b.get("tab_rss_mb") or {}).get("max")
     if mem:
-        L.append(f"| Browser memory with the extra decks | {max(mem)} MB at most | <= 1500 MB |")
+        L.append(f"| Tab memory with the extra decks (renderer processes) | {max(mem)} MB at most (plain 2 decks: {fmt(base, ' MB')}) | <= 1500 MB |")
     for ref, mine in (("r-ref-techno", "b-strip-techno"), ("r-ref-house", "b-strip-house")):
         if ref in reps and mine in reps:
             a_, b_ = reps[ref]["run"].get("summary") or {}, reps[mine]["run"].get("summary") or {}
@@ -198,7 +199,7 @@ def main():
     L.append(f"| Loading the next track | {fmt(round(st.median(loads) / 1000, 1) if loads else None, ' s')} typical | well before the mix |")
     L.append(f"| Planning a set | {fmt(round(st.median(plans) / 1000, 1) if plans else None, ' s')} typical, slowest {fmt(round(max(plans) / 1000, 1) if plans else None, ' s')} | under 10 s |")
     if allsrv:
-        L.append(f"| Server work while playing (djviz-test, 100% = one core) | {round(st.mean(s['cpu_avg'] for s in allsrv))}% on average, "
+        L.append(f"| Server work while playing ({a.player}, 100% = one core) | {round(st.mean(s['cpu_avg'] for s in allsrv))}% on average, "
                  f"peak {round(max(s['cpu_max'] for s in allsrv))}%, memory {max(s['mem_max_mb'] for s in allsrv)} MB | small |")
     hs = [h for h in hst.values() if h]
     if hs:

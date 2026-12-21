@@ -33,27 +33,31 @@ P7=1860-1915,1915-1783,1783-1910,1910-1940,1940-1331,1282-1344,1344-1756
 if [ "$mode" = perform ]; then
   # B9 (dj-perform-contract.md 6): fresh sets per style with every perform step, the rated 7, and the same
   # techno set with the perform parts stripped (2 decks, no FX) for the browser cost ratio. Decks view on in both
-  # techno phases so the ratio compares the engine, not the view. BASE_REF (a player on 5ca0153) adds the
-  # regression gate: 8 techno + 8 house transitions there, compared with b-strip-techno and q-house.
+  # techno phases so the ratio compares the engine, not the view. Perform phases play through (--no-skip: effects
+  # and layers sit in the track bodies Skip jumps over) and stop between mixes at :45 (analysis done before :50) for the cool-down; the rest
+  # of their 8 transitions runs after the hour as <name>-2 (a fresh set from the same words).
+  # BASE_REF (a player on 5ca0153) adds the regression gate: 8 techno + 8 house transitions with Skip there and here.
+  PF="--secure --no-skip --end-by-minute 45 --timeout 3300"
   phases=(
-    "b-strip-techno|--plan techno_warehouse_1_hour --transitions 8 --secure --decks-view --strip-perform"
-    "q-techno|--plan techno_warehouse_1_hour --transitions 8 --secure --decks-view"
-    "q-hardtechno|--plan hard_techno_1_hour --transitions 8 --secure"
-    "q-hardcore|--plan hardcore_rave_1_hour --transitions 8 --secure"
-    "q-hiphop|--plan hip_hop_party_1_hour --transitions 8 --secure"
-    "q-deephouse|--plan deep_house_dinner_1_hour --transitions 8 --secure"
-    "q-pop|--plan pop_party_1_hour --transitions 8 --secure"
+    "b-strip-techno|--plan techno_warehouse_1_hour --transitions 4 $PF --decks-view --strip-perform"
+    "q-techno|--plan techno_warehouse_1_hour --transitions 8 $PF --decks-view"
+    "q-hardtechno|--plan hard_techno_1_hour --transitions 8 $PF"
+    "q-hardcore|--plan hardcore_rave_1_hour --transitions 8 $PF"
+    "q-hiphop|--plan hip_hop_party_1_hour --transitions 8 $PF"
+    "q-deephouse|--plan deep_house_dinner_1_hour --transitions 8 $PF"
+    "q-pop|--plan pop_party_1_hour --transitions 8 $PF"
     "q-rated|--replay /data/plan-rainer.json --notes /data/notes.json --pairs $P7 --secure"
   )
   if [ -n "${BASE_REF:-}" ]; then
     phases+=("r-ref-techno|--plan techno_warehouse_1_hour --transitions 8 --secure"
              "r-ref-house|--plan house_party_1_hour --transitions 8 --secure"
-             "b-strip-house|--plan house_party_1_hour --transitions 8 --secure --strip-perform")
+             "b-skip-techno|--plan techno_warehouse_1_hour --transitions 8 --secure --strip-perform"
+             "b-skip-house|--plan house_party_1_hour --transitions 8 --secure --strip-perform")
   fi
 elif [ "$mode" = perform-quick ]; then
   phases=(
-    "b-strip-techno|--plan techno_warehouse_1_hour --transitions 2 --secure --decks-view --strip-perform"
-    "q-techno|--plan techno_warehouse_1_hour --transitions 3 --secure --decks-view"
+    "b-strip-techno|--plan techno_warehouse_1_hour --transitions 2 --secure --no-skip --end-by-minute 45 --decks-view --strip-perform"
+    "q-techno|--plan techno_warehouse_1_hour --transitions 3 --secure --no-skip --end-by-minute 45 --decks-view"
   )
 elif [ "$mode" = quick ]; then
   phases=(
@@ -106,16 +110,30 @@ scp -q "$here/perf_sampler.sh" "$H:$R/"
 ssh -o BatchMode=yes "$H" "nohup bash $R/perf_sampler.sh $R/host.txt >/dev/null 2>&1 & echo \$! > $R/sampler.pid"
 start_iso=$(ssh -o BatchMode=yes "$H" 'date -u +%Y-%m-%dT%H:%M:%S')
 
-for ph in "${phases[@]}"; do
+i=0
+while [ $i -lt ${#phases[@]} ]; do
+  ph=${phases[$i]}; i=$((i + 1))
   name=${ph%%|*}; args=${ph#*|}
-  if [ -n "${PHASES:-}" ] && [[ " $PHASES " != *" $name "* ]]; then continue; fi
+  if [ -n "${PHASES:-}" ] && [[ " $PHASES " != *" ${name%-2} "* ]]; then continue; fi
   # the hourly cool-down: wait for the hour to turn rather than start a phase in :50-:59
   while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ "$(date +%M)" -ge 50 ]; do echo "  cool-down, waiting for the hour"; sleep 60; done
+  # a phase that cannot stop itself (replays, Skip sets: about 20 min) starts only before :28 in perform mode
+  if [[ $mode == perform && $args != *--end-by-minute* ]]; then
+    while [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ $((10#$(date +%M))) -ge 28 ]; do
+      echo "  $name needs ~20 min before the cool-down, waiting for the hour"; sleep 60; done
+  fi
   echo "== $name: $args"
   t0=$(date +%s)
   base=${BASE:-http://100.84.185.87:8099}; [[ $name == r-ref-* ]] && base=$BASE_REF
-  BASE="$base" OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 \
+  BASE="$base" OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 LAGSCOPE_TIMEOUT=3600 \
     bash "$ls_sh" $args --label "$name" > "$out/$name.log" 2>&1 || echo "  $name: lagscope exit $? (see $out/$name.log)"
+  # stopped for the cool-down: the rest of its transitions after the hour, as <name>-2
+  want=$(sed -n 's/.*--transitions \([0-9]*\).*/\1/p' <<< "$args")
+  got=$(python3 -c "import json,sys; print(len(json.load(open(sys.argv[1]))['transitions']))" "$out/$name/report.json" 2>/dev/null || echo 0)
+  if [[ $args == *--end-by-minute* ]] && [ -n "$want" ] && [ "$got" -lt "$want" ] && [[ $name != *-2 ]] && [ "$got" -gt 0 ]; then
+    phases=("${phases[@]:0:$i}" "$name-2|${args/--transitions $want/--transitions $((want - got))}" "${phases[@]:$i}")
+    echo "  $name: $got of $want transitions before the cool-down, the rest after the hour as $name-2"
+  fi
   echo "$name $t0 $(date +%s)" >> "$out/phases.txt"
   grep -h "^\*\*Acceptance\|^Performance\|^Effects armed" "$out/$name/report.md" 2>/dev/null | cut -c1-300 || true
 done
