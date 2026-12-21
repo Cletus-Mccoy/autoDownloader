@@ -496,6 +496,35 @@ def silence_runs(x, sr, t0, ref_db, below=20.0, min_len=0.08):
     return [(round(t0 + i * hop / sr, 3), round(ln, 3)) for ln, i in analyze.runs(low, hop / sr) if ln >= min_len]
 
 
+def _rms_db(x):
+    return 10 * np.log10(np.mean(np.asarray(x, dtype=np.float64) ** 2) + 1e-12) if len(x) else float("nan")
+
+
+def gap_cause(B, view, od, idk, tt, ln, fader_at, w, t):
+    """Why the master went silent at tt for ln s: compare its dip with the heard deck's own signal
+    (raw tap before EQ and fader, and the decoded file at the deck's position) over the same span."""
+    mid = tt + ln / 2
+    dk = od if fader_at[od](mid) >= fader_at[idk](mid) else idk
+    b0, b1 = tt - 0.55, tt - 0.05
+    def dip(name):
+        x, sr, st = B.taps[name]
+        seg = lambda a, b: x[max(0, int((a - st) * sr)):max(0, int((b - st) * sr))]
+        return _rms_db(seg(b0, b1)) - _rms_db(seg(tt, tt + ln)), float(np.max(np.abs(seg(tt, tt + ln)))) if len(seg(tt, tt + ln)) else 0.0
+    m_dip, _ = dip("master")
+    r_dip, r_peak = dip("raw" + dk)
+    s_dip = float("nan")
+    tid = w.get("outTrack") if dk == od else w.get("inTrack")
+    pos = B.series("pos" + dk)
+    sel = np.isfinite(pos) & (t >= tt - 3) & (t <= tt + ln + 3)
+    if solo_filtered(tid) is not None and sel.sum() >= 2:
+        pt, pp = t[sel], pos[sel]
+        span = lambda a, b: solo_span(tid, np.array([np.interp(a, pt, pp)]), np.array([np.interp(b, pt, pp)]), np.array([True]), b - a)[0][0]
+        s_dip = span(b0, b1) - span(tt, tt + ln)
+    cause = deckkicks.classify_gap(m_dip, r_dip, r_peak, s_dip)
+    return {"cause": cause, "deck": "out" if dk == od else "in", "master_dip_db": round(m_dip, 1),
+            "deck_raw_dip_db": round(r_dip, 1), "solo_dip_db": None if s_dip != s_dip else round(s_dip, 1)}
+
+
 def starved(x, sr, t0, fader_at):
     """Digital-zero runs inside loud audio while the deck is heard: the media element ran dry."""
     lvl = analyze.moving_mean(np.abs(x), sr * 0.05)
@@ -1064,8 +1093,13 @@ def analyze_run(out):
         xm, srm, sm = view.tap("master", T0 - 6, T1 + 4)
         if len(xm) > srm:
             ref = 10 * np.log10(np.median(analyze.moving_mean(xm ** 2, srm * 0.4)[:: int(srm * 0.1)]) + 1e-12)
-            r["master_gaps"] = [{"t": round(tt - T0, 2), "s": ln} for tt, ln in silence_runs(xm, srm, sm, ref)
-                                if tt >= T0 - 0.5 and not B.in_gap(tt) and not B.in_gap(tt + ln)]
+            gaps_all = [(tt, ln) for tt, ln in silence_runs(xm, srm, sm, ref)
+                        if tt >= T0 - 0.5 and not B.in_gap(tt) and not B.in_gap(tt + ln)]
+            r["master_gaps"], r["quiet_in_track"] = [], []
+            for tt, ln in gaps_all:
+                g = {"t": round(tt - T0, 2), "s": ln}
+                g.update(gap_cause(B, view, od, idk, tt, ln, fader_at, w, t))
+                (r["quiet_in_track"] if g["cause"] == "quiet in the track" else r["master_gaps"]).append(g)
         try:
             r["clicks"] = [round(c - T0, 3) for c in analyze.clicks(view, T0 - 1, T1 + 3) if not B.in_gap(c)]
         except Exception as ex:      # the measurement must not stop the report
@@ -1251,6 +1285,8 @@ def markdown(rep):
             bits.append("starved: " + ", ".join(f"{s['deck']} {s['ms']} ms at {s['t']:+.2f}" for s in t["starved"][:6]))
         if t.get("master_gaps"):
             bits.append("master gaps: " + ", ".join(f"{g['s']:.2f} s at {g['t']:+.2f}" for g in t["master_gaps"][:6]))
+        if t.get("quiet_in_track"):
+            bits.append("quiet in the track (not a fault): " + ", ".join(f"{g['s']:.2f} s at {g['t']:+.2f}" for g in t["quiet_in_track"][:6]))
         if t["clicks"]:
             bits.append("clicks at " + ", ".join(str(c) for c in t["clicks"][:6]))
         if any(t.get("recorder_lost_ms", {}).values()):

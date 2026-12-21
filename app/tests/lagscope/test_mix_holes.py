@@ -43,3 +43,21 @@ def test_outgoing_past_its_end_excuses_and_unknown_does_not():
 
 def test_injected_dip_in_a_steady_mix_is_a_hole():
     assert deckkicks.mix_holes([0, -9, 0], [0, 0, 0], [0, 0, 0], [True, True, True]).tolist() == [False, True, False]
+
+
+# master silences: the song's own quiet is no fault, an engine gap is
+
+def test_silence_in_the_song_itself_is_quiet_in_the_track():
+    # 1587 at 3.45 s: the master drops 41 dB, the deck's raw tap and the decoded file drop as much, not zero
+    assert deckkicks.classify_gap(41.0, 40.0, 0.004, 41.0) == "quiet in the track"
+    assert deckkicks.classify_gap(41.0, 38.5, 0.004) == "quiet in the track"      # raw tap alone is enough
+
+
+def test_master_silent_while_the_track_is_loud_is_a_gap():
+    # a fader or the engine silenced the master; the deck itself played on loud
+    assert deckkicks.classify_gap(40.0, 0.5, 0.6, 0.3) == "gap"
+
+
+def test_digital_zero_on_the_deck_is_a_gap_even_if_the_file_is_quiet():
+    # a starved buffer: exact zeros on the deck, whatever the file does there
+    assert deckkicks.classify_gap(60.0, 60.0, 0.0, 41.0) == "gap"

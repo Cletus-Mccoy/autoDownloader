@@ -249,3 +249,14 @@ def mix_holes(level_rel, out_short, in_short, out_playing, limit=8.0):
     excuse = np.where(np.isfinite(excuse), np.minimum(excuse, 0.0), 0.0)
     return (np.asarray(level_rel, dtype=float) - excuse) < -limit
 
+
+def classify_gap(master_dip_db, raw_dip_db, raw_peak, solo_dip_db=float("nan"), slack_db=6.0, zero=1e-6):
+    """A silence in the master: "quiet in the track" when the heard deck's own signal (its raw tap,
+    before EQ and fader, or the decoded file at the same position) dips by about as much and is not
+    digital zero; otherwise "gap" (the engine or the mix made it: a fader, a starved buffer).
+    Dips are dB under the level just before (positive = quieter)."""
+    if not (raw_peak > zero):                 # digital zero on the deck itself: nothing was played
+        return "gap"
+    own = max(v for v in (raw_dip_db, solo_dip_db, -1e9) if v == v)
+    return "quiet in the track" if own >= master_dip_db - slack_db else "gap"
+
