@@ -54,9 +54,12 @@ function kickTrack(bpm, firstBeat, seconds, tone = 0) {
     for (let b = firstBeat, i = 0; b < seconds - 0.2; b += 60 / bpm, i++) {
         beats.push(b);
         const s0 = Math.round(b * SR), amp = i % 4 === 0 ? 0.73 : 0.5;
-        for (let k = 0; k < SR * 0.12 && s0 + k < n; k++) {
-            const x = k / SR;
-            data[s0 + k] += amp * Math.min(1, x / 0.008) * Math.exp(-Math.max(0, x - 0.008) / 0.04) * Math.cos(2 * Math.PI * 70 * x);
+        // the last 10 ms fade to zero: a kick cut off at 120 ms leaves a step of 0.036 x amp in the file itself,
+        // which the click check below then finds on whichever deck plays it (a test-signal artefact, not the engine)
+        const K = Math.round(SR * 0.12), F = Math.round(SR * 0.01);
+        for (let k = 0; k < K && s0 + k < n; k++) {
+            const x = k / SR, fade = k < K - F ? 1 : 0.5 * (1 + Math.cos(Math.PI * (k - (K - F)) / F));
+            data[s0 + k] += amp * fade * Math.min(1, x / 0.008) * Math.exp(-Math.max(0, x - 0.008) / 0.04) * Math.cos(2 * Math.PI * 70 * x);
         }
     }
     if (tone) for (let i = 0; i < n; i++) data[i] += tone * Math.sin(2 * Math.PI * 5000 * i / SR);
