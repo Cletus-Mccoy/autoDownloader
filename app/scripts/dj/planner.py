@@ -1887,6 +1887,13 @@ def groove_time(track):
     return None
 
 
+def _swap_at(out, inc, technique, bars, start, entry):
+    """A bass swap's swap point (share of the mix, critic.swap_point); 0.5 otherwise."""
+    if technique != "bass_swap":
+        return 0.5
+    return critic.swap_point(out, inc, bars, start, entry, _window_level(out, start, bars) < BASSLESS)
+
+
 def _window_level(track, start, bars):
     """Mean bar energy of `track` over `bars` bars from `start` (1.0 without bar energy)."""
     energy, bar = track.get("bar_energy") or [], float(track.get("bar_seconds") or 0.0)
@@ -2028,7 +2035,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         allowed = [(tech, size if tech in ("blend", "bass_swap", "loop_blend") else bars) for tech, bars in allowed]
 
     def judge(tech, bars, start, entry):
-        swap = 0.25 if tech == "bass_swap" and _window_level(out, start, bars) < BASSLESS else 0.5
+        swap = _swap_at(out, inc, tech, bars, start, entry)
         return critic.critique(out, inc, tech, bars, start, entry, swap, style)[0] * CRITIC_WEIGHT
 
     def place_no_grid(tech, bars, into):
@@ -2169,7 +2176,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     verdicts = {}
     for tb in allowed:
         s0, e0 = placed[tb][0], placed[tb][1]
-        swap = 0.25 if tb in bassless else 0.5
+        swap = _swap_at(out, inc, tb[0], tb[1], s0, e0)
         verdicts[tb] = critic.critique(out, inc, tb[0], tb[1], s0, e0, swap, style)
     # never the same move three times in a row (`recent`: the last techniques of the set),
     # unless it is the style's everyday move (a techno bass swap, a hip hop blend)
@@ -2202,8 +2209,10 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         if critic.level(inc, k_in) < critic.QUIET and critic.drop_bar(inc, k_in + 1, k_in + bars) == k_in + int(bars):
             result["shape"] = "intro_layer"     # the outgoing's groove carries the beatless intro to its drop
     fx = rulebook.fx_for(technique)
-    if (technique, bars) in bassless:
-        fx = {"swap_at": 0.25}              # bring the incoming low in after a quarter, not halfway
+    if technique == "bass_swap":
+        sa = _swap_at(out, inc, technique, bars, start, entry)
+        if sa != 0.5:
+            fx = dict(fx or {}, swap_at=sa)    # the lows swap where the outgoing drops its kick
     if technique == "segue":
         # in time, not on the grid: a crossfade over the outgoing fade-out, or a gap
         if out_full:

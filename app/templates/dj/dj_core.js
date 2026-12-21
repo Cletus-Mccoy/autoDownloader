@@ -37,6 +37,11 @@ const HP_OFF = 10;             // highpass this low lets everything through
 const LP_OFF = 22000;          // lowpass this high lets everything through
 const MAX_RATE_DEV = 0.12;     // never stretch a track more than 12%: it starts to sound wrong
 const DEFAULT_REPLAY_GAIN = -7;
+// Deck trim target for a track's loud part (analysis `energy`: dBFS of its loud
+// bars). Replay gain measures the whole track, intros and breakdowns included, so
+// two tracks' grooves could meet up to 6 dB apart; trimming the loud parts to one
+// level makes a bass swap or a blend change the sound, not the loudness.
+const LOUD_TARGET_DB = -20;
 
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
 const dbToGain = db => Math.pow(10, db / 20);
@@ -282,7 +287,8 @@ function normalizeGrid(analysis, track) {
     return {
         bpm, beats, downbeats, barSeconds, duration,
         phrases: Array.isArray(a.phrases) && a.phrases.length ? a.phrases : downbeats.filter((_, i) => i % 8 === 0),
-        replayGain: typeof a.replay_gain === 'number' ? a.replay_gain : DEFAULT_REPLAY_GAIN,
+        replayGain: typeof a.energy === 'number' && a.energy > -60 ? LOUD_TARGET_DB - a.energy
+            : typeof a.replay_gain === 'number' ? a.replay_gain : DEFAULT_REPLAY_GAIN,
         camelot: a.camelot || (track && track.camelot) || null,
         key: a.key ? `${a.key}${a.scale === 'minor' ? 'm' : ''}` : null,
         synthetic: !(analysis && Array.isArray(analysis.beats) && analysis.beats.length >= 2),
@@ -616,19 +622,27 @@ function techniqueCurves(technique, bars, tempo, fx) {
         // Mids and highs blend over the first half, the lows swap hard on the
         // middle downbeat (two kick drums at once is what sounds muddy), then
         // the outgoing deck fades away over the second half.
-        inn.fader = [[0, 0, 'step'], [mid, 1, 'eqp']];
-        inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
-        out.low = [[mid, KILL_DB, 'step']];
+    {
+        // The planner may move the low swap (fx.swap_at, a share of the mix) to
+        // where the outgoing drops its kick, so no bar is left without bass.
+        // The incoming fader is up within a quarter (its low still cut), so the
+        // swap is the only change heard and the outgoing never plays alone thin.
+        const sa = fx && Number(fx.swap_at) > 0 && Number(fx.swap_at) < 1 ? Number(fx.swap_at) : 0.5;
+        const sw = B > 1 ? Math.min(B - 1, Math.max(1, Math.round(B * sa))) : 1;
+        inn.fader = [[0, 0, 'step'], [Math.min(sw, q), 1, 'eqp']];
+        inn.low = [[0, KILL_DB, 'step'], [sw, 0, 'step']];
+        out.low = [[sw, KILL_DB, 'step']];
         // After the swap the outgoing track leaves so you do not hear it go: its
         // highs and mids sink on the EQ over the whole second half, a lowpass
         // rolls it off over the last bars, and its fader falls equal-power from
         // the swap to the end, never a step in loudness (only cut, chop and the
         // echo and FX techniques may be heard on purpose).
-        out.high = [[mid, 0, 'hold'], [B, KILL_DB, 'lin']];
-        out.mid = [[mid, 0, 'hold'], [B, -18, 'lin']];
-        out.lp = [[Math.max(mid, B - Math.max(2, q)), LP_OFF, 'hold'], [B, 700, 'exp']];
-        out.fader = [[mid, 1, 'hold'], [B, 0, 'eqp']];
+        out.high = [[sw, 0, 'hold'], [B, KILL_DB, 'lin']];
+        out.mid = [[sw, 0, 'hold'], [B, -18, 'lin']];
+        out.lp = [[Math.max(sw, B - Math.max(2, q)), LP_OFF, 'hold'], [B, 700, 'exp']];
+        out.fader = [[sw, 1, 'hold'], [B, 0, 'eqp']];
         break;
+    }
     case 'filter':
         // The outgoing track thins out under a rising highpass while the
         // incoming one opens up from behind a lowpass.
@@ -956,7 +970,7 @@ root.DJCore = {
     clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
     LOCK_STEP, LOCK_SLEW, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
-    firstAudible, automationEvents, initialValues, trimGain, energyPoints, setLength,
+    firstAudible, automationEvents, initialValues, trimGain, LOUD_TARGET_DB, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
     FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
     scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, SEGUE_GAP, BREAKDOWN_TECHNIQUES, isSegueLike,

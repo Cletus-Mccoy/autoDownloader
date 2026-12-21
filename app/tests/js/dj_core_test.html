@@ -355,7 +355,15 @@ function lockChecks(name, r) {
     ok(v(bs, 'out', 'fader', 12) > 0.69 && v(bs, 'out', 'fader', 12) < 0.72, 'bass swap: outgoing falls equal-power over the whole second half (no late cut)');
     ok(v(bs, 'out', 'high', 12) < -10 && v(bs, 'out', 'high', 12) > -16, 'bass swap: outgoing highs sink gradually after the swap');
     near(v(bs, 'out', 'lp', 16), 700, 1e-6, 'bass swap: outgoing rolled off by a lowpass at the end');
-    ok(v(bs, 'in', 'fader', 4) > 0.69 && v(bs, 'in', 'fader', 4) < 0.72, 'equal power: sin(45°) halfway up');
+    ok(v(bs, 'in', 'fader', 2) > 0.69 && v(bs, 'in', 'fader', 2) < 0.72, 'equal power: sin(45°) halfway up');
+    near(v(bs, 'in', 'fader', 4), 1, 1e-9, 'bass swap: incoming fader up within a quarter (lows still cut)');
+    const bq = C.techniqueCurves('bass_swap', 16, 122, { swap_at: 0.25 });
+    near(v(bq, 'in', 'low', 3.99), K, 1e-9, 'bass swap at a quarter: incoming lows killed before bar 4');
+    near(v(bq, 'in', 'low', 4), 0, 1e-9, 'bass swap at a quarter: incoming lows in on bar 4');
+    near(v(bq, 'out', 'low', 4), K, 1e-9, 'bass swap at a quarter: outgoing lows out on bar 4');
+    near(v(bq, 'out', 'fader', 4), 1, 1e-9, 'bass swap at a quarter: outgoing fades from bar 4');
+    ok(v(bq, 'out', 'fader', 10) > 0.69 && v(bq, 'out', 'fader', 10) < 0.72, 'bass swap at a quarter: equal-power fade to the end');
+    near(v(C.techniqueCurves('bass_swap', 16, 122, { swap_at: 7 }), 'in', 'low', 8), 0, 1e-9, 'bass swap: a swap_at out of range means the middle');
     ok(C.hasStepAt(bs.in.low, 8, 0) && !C.hasStepAt(bs.in.low, 4, 0), 'step detection');
 
     const bl = C.techniqueCurves('blend', 32, 120);
@@ -583,6 +591,8 @@ function lockChecks(name, r) {
     ok(e.plan_id === 'p-1' && e.type === 'feedback' && e.value === 'good' && e.position === 12.3 && e.at === 1766180000.123 && !('junk' in e), 'event payload');
     near(C.trimGain(-6), Math.pow(10, -6 / 20), 1e-12, 'trim from replay gain');
     near(C.trimGain(-40), Math.pow(10, -15 / 20), 1e-12, 'trim clamped');
+    near(C.normalizeGrid({ energy: -6.4, replay_gain: -13.4, beats: [] }).replayGain, C.LOUD_TARGET_DB + 6.4, 1e-9, 'trim from the loud part, not the whole track');
+    near(C.normalizeGrid({ replay_gain: -13.4, beats: [] }).replayGain, -13.4, 1e-9, 'trim from replay gain without a loud level');
 })();
 
 // ── the knobs on a real Web Audio clock (OfflineAudioContext) ─────────────
