@@ -936,6 +936,8 @@ def analyze_run(out):
         run["mbit_s"] = {"median": round(float(np.median(mb)), 1), "min": round(float(min(mb)), 1)}
     run["perf"] = perf
     rep = {"run": run, "transitions": trans}
+    if TM is not None:      # per track: the template's hit against the grid in Chrome's decode, the grid against its own file
+        rep["track_templates"] = {str(k): v for k, v in TM.info.items()}
     notes_arg = raw["args"].get("notes")
     if notes_arg:
         try:
