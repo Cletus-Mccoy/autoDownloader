@@ -37,6 +37,7 @@ for p in (os.path.join(HERE, "..", "audit"), "/audit"):
         sys.path.insert(0, p)
         break
 import analyze  # noqa: E402  (the audit's measurements: onset envelopes, sound_beats, clicks)
+import deckkicks  # noqa: E402  (per-deck channels + each track's own template)
 
 PREROLL = 4.0
 BLOCK = ("/api/dj/event", "/api/dj/notes")
@@ -308,6 +309,15 @@ async def play(a):
         await asyncio.sleep(0.5)
         merge(await ev(page, "window.__lagscope.drain()"))
         await ev(page, "window.__lagscope.engine && window.__lagscope.engine.stop(true)")
+        if a.kicktime:
+            # each mixed track as Chrome decodes it (the deck's own samples): its template for the per-deck kick measurement
+            acc["_tracks"] = {}
+            ids = {tid for w in acc["windows"] for tid in (w.get("outTrack"), w.get("inTrack")) if tid is not None}
+            for tid in sorted(ids):
+                try:
+                    acc["_tracks"][tid] = await ev(page, deckkicks.TRACK_JS, tid, timeout=180)
+                except Exception as ex:
+                    acc["notes"].append(f"track {tid} not fetched for its template: {str(ex)[:80]}")
         await browser.close()
     acc["play_seconds"] = round(time.time() - t_start, 1)
     acc["args"] = vars(a)
@@ -332,6 +342,14 @@ def load_replay(a):
 
 
 def save(out, acc, taps):
+    tracks = acc.pop("_tracks", None) or {}
+    if tracks:
+        z = {}
+        for tid, d in tracks.items():
+            z[f"pcm_{tid}"] = np.frombuffer(base64.b64decode(d["pcm"]), dtype=np.int16)
+            z[f"beats_{tid}"] = np.asarray(d["beats"], dtype=float)
+            z[f"sr_{tid}"] = np.array([d["sr"]])
+        np.savez(os.path.join(out, "tracks.npz"), **z)
     arrays, meta = {}, {}
     sr = float(next((c["sr"] for c in acc["ctx"] if c.get("sr")), 48000))
     for name, chunks in taps.items():
@@ -367,6 +385,8 @@ class View:
         self.sr = base.sr
         o, i = out_deck, "B" if out_deck == "A" else "A"
         self.taps = {"rawA": base.taps["raw" + o], "rawB": base.taps["raw" + i], "master": base.taps["master"]}
+        if "post" + o in base.taps and "post" + i in base.taps:     # each deck after its EQ and fader (secure pages)
+            self.taps.update(postA=base.taps["post" + o], postB=base.taps["post" + i])
 
     def tap(self, name, t0, t1):
         x, sr, start = self.taps[name]
@@ -561,6 +581,48 @@ def kick_offsets_template(view, beats_out, beats_in, t0, t1, beat_wall):
     return res, so, si
 
 
+def load_templates(out):
+    """deckkicks.Templates for the run's tracks (tracks.npz, saved at the end of the run), or None."""
+    path = os.path.join(out, "tracks.npz")
+    if KT is None or not os.path.exists(path):
+        return None
+    z = np.load(path)
+    tm = deckkicks.Templates(KT)
+    for k in z.files:
+        if k.startswith("pcm_"):
+            tid = int(k[4:])
+            try:
+                tm.add(tid, z[k].astype(np.float64) / 32767.0, z[f"beats_{tid}"], float(z[f"sr_{tid}"][0]))
+            except Exception as ex:
+                print(f"template for track {tid} failed: {ex}", flush=True)
+    return tm
+
+
+def deck_kicks(view, tm, w, beats_out, beats_in, rates, t0, t1, beat_wall):
+    """Per channel kind (post = after each deck's EQ and fader, raw = before
+    the EQ): each deck's hits found in its own channel with its own track's
+    template, paired across decks. {kind: {pairs, so, si, found}}; so/si are
+    (believed hit, found hit) like kick_offsets gives."""
+    tO, tI = tm.tpl.get(w["outTrack"]), tm.tpl.get(w["inTrack"])
+    if tO is None or tI is None:
+        return {}
+    eo = np.array([b for b in beats_out if t0 <= b <= t1])
+    ei = np.array([b for b in beats_in if t0 <= b <= t1])
+    res = {}
+    for kind in ("post", "raw"):
+        if kind + "A" not in view.taps or not len(eo) or not len(ei):
+            continue
+        xa, sra, sta = view.tap(kind + "A", t0 - 1, t1 + 1)
+        xb, srb, stb = view.tap(kind + "B", t0 - 1, t1 + 1)
+        fo = deckkicks.find_deck(KT, xa, sra, sta, tO, eo, rates[0])
+        fi = deckkicks.find_deck(KT, xb, srb, stb, tI, ei, rates[1])
+        so = [(float(e + tO["attack"] / rates[0]), float(f)) for e, f in zip(eo, fo) if np.isfinite(f)]
+        si = [(float(e + tI["attack"] / rates[1]), float(f)) for e, f in zip(ei, fi) if np.isfinite(f)]
+        res[kind] = {"pairs": deckkicks.pair(fo, fi, beat_wall), "so": so, "si": si,
+                     "found": [len(so), len(eo), len(si), len(ei)]}
+    return res
+
+
 def client_load(raw, play_seconds):
     """The browser's own load: frame rate, JS heap over time and per track, CPU per process."""
     out = {}
@@ -618,7 +680,12 @@ def client_load(raw, play_seconds):
     return out
 
 
+TM = None     # deckkicks.Templates of the run's tracks, when --kicktime and tracks.npz are there
+
+
 def analyze_run(out):
+    global TM
+    TM = load_templates(out)
     B = Base(out)
     raw = B.raw
     p2c = B.perf_to_ctx()
@@ -691,7 +758,28 @@ def analyze_run(out):
         beatsI = [v for v in (tI(b) for b in gI["beats"] if w["startIn"] - 20 <= b <= w["endIn"] + 20) if v is not None]
         offs, so, si = kick_offsets(view, beatsO, beatsI, T0 - 2 * bar_wall, T1, beat_wall)
         kick_method = "lagscope onsets"
-        if KT is not None:
+        dk_res = {}
+        if TM is not None:
+            keylock = (raw.get("args") or {}).get("keylock", True)
+            rates = [1.0, 1.0]
+            if not keylock:       # vinyl: the hit itself is squeezed; with key lock the stretcher keeps it as it is
+                sel_w = (t >= T0) & (t <= T1)
+                rates = [float(np.nanmedian(B.series("rate" + dk)[sel_w])) if np.isfinite(B.series("rate" + dk)[sel_w]).any() else 1.0
+                         for dk in (od, idk)]
+            try:
+                dk_res = deck_kicks(view, TM, w, beatsO, beatsI, rates, T0 - 2 * bar_wall, T1, beat_wall)
+            except Exception as ex:
+                kick_method = f"lagscope onsets (deck channels failed: {str(ex)[:60]})"
+            for kind in ("post", "raw"):
+                got = dk_res.get(kind)
+                if got and len(got["pairs"]) >= 3:
+                    offs, so, si = got["pairs"], got["so"], got["si"]
+                    kick_method = f"deck channels ({'after EQ and fader' if kind == 'post' else 'before EQ'}) + track templates"
+                    break
+            else:
+                if dk_res:
+                    kick_method = "lagscope onsets (deck channels found " + ", ".join(f"{k} {v['found']} pairs {len(v['pairs'])}" for k, v in dk_res.items()) + ")"
+        if KT is not None and TM is None:
             try:
                 o2, so2, si2 = kick_offsets_template(view, beatsO, beatsI, T0 - 2 * bar_wall, T1, beat_wall)
                 if len(o2) >= 3:
@@ -712,6 +800,15 @@ def analyze_run(out):
              # where each deck's kicks sound against where the engine believes its beats are (same constant on both = fine)
              "sound_vs_belief_ms": [round(float(np.median([v - g for g, v in so])) * 1000, 1) if so else None,
                                     round(float(np.median([v - g for g, v in si])) * 1000, 1) if si else None]}
+        if dk_res:       # both channel kinds side by side, and each deck against where the engine believes its hits are
+            r["deck_channels"] = {}
+            for kind, got in dk_res.items():
+                hp = [d for tt, d in got["pairs"] if min(fader_at[od](tt), fader_at[idk](tt)) >= 0.1 and T0 <= tt <= T1 and not B.in_gap(tt, 0.1)]
+                r["deck_channels"][kind] = {"found_out_in": got["found"], "pairs": len(got["pairs"]),
+                                            "heard_in_minus_out": deckkicks.stat_ms(hp),
+                                            "all_in_minus_out": deckkicks.stat_ms([d for _, d in got["pairs"]]),
+                                            "out_vs_belief": deckkicks.stat_ms([v - g for g, v in got["so"]]),
+                                            "in_vs_belief": deckkicks.stat_ms([v - g for g, v in got["si"]])}
         if use:
             d = np.array([x[1] for x in use]) * 1000
             ad = np.abs(d)
@@ -920,6 +1017,27 @@ def markdown(rep):
     return "\n".join(L) + "\n"
 
 
+async def synthetic(a):
+    from playwright.async_api import async_playwright
+    ids = [int(x) for x in a.synthetic.split(",")]
+    offs = []
+    for o in a.offsets.split(","):
+        ms, _, rate = o.partition("@")
+        offs.append((float(ms), float(rate) if rate else None))
+    async with async_playwright() as p:
+        base = await forward_local(a.base) if a.secure else a.base
+        browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio"])
+        page = await browser.new_page()
+        await page.route("**/api/dj/*", lambda r: r.fulfill(status=204, body="") if r.request.method == "POST" else r.continue_())
+        await page.goto(base + "/", wait_until="load")
+        if not await page.evaluate("window.isSecureContext"):
+            sys.exit("--synthetic needs a secure page (--secure): AudioWorklet")
+        rep = await deckkicks.run_synthetic(page, KT, ids, offs, ev=ev)
+        await browser.close()
+    rep["ids"] = ids
+    return rep
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://100.84.185.87:8099")
@@ -943,7 +1061,22 @@ def main():
     ap.add_argument("--pairs", default="", help="with --replay: only these pairs, e.g. 1860-1915,1915-1783")
     ap.add_argument("--lead", type=float, default=28.0, help="with --replay: seconds of track A before its mix")
     ap.add_argument("--notes", default="", help="JSON {\"A-B\": \"listener note\"} to print next to the verdicts")
+    ap.add_argument("--synthetic", default="", help="check the per-deck kick measurement: two track ids, e.g. 1860,1915 (needs --secure, --kicktime)")
+    ap.add_argument("--offsets", default="0,5,15", help="with --synthetic: grid offsets in ms, each optionally @rate for deck B, e.g. 0,5,15,5@1.03")
     a = ap.parse_args()
+    if a.synthetic:
+        os.makedirs(a.out, exist_ok=True)
+        load_kicktime(a.kicktime)
+        if KT is None:
+            sys.exit("--synthetic needs --kicktime")
+        rep = asyncio.run(synthetic(a))
+        md = deckkicks.synthetic_markdown(rep)
+        with open(os.path.join(a.out, "report.json"), "w") as f:
+            json.dump(rep, f, indent=1, default=str)
+        with open(os.path.join(a.out, "report.md"), "w") as f:
+            f.write(md)
+        print(md)
+        return
     a.plan = a.plan.replace("_", " ")          # perf.sh passes plan texts without spaces
     if not a.visuals:
         a.visuals_mode = "none"

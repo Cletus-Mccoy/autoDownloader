@@ -142,6 +142,8 @@ function startTaps(engine) {
         }
         return Promise.resolve();
     }
+    // each deck after its own gain, EQ, filters and fader, before the sum (a side branch: the heard path is unchanged)
+    plan.push(['postA', [dA.fader], 2], ['postB', [dB.fader], 2]);
     return ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP_JS], { type: 'text/javascript' }))).then(() => {
         for (const [name, nodes, dec] of plan) {
             const node = new AudioWorkletNode(ctx, 'lag-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { dec } });
