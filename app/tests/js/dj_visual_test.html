@@ -21,6 +21,7 @@
 <script src="../../templates/dj/dj_stretch.js"></script>
 <script src="../../templates/dj/dj_tricks.js"></script>
 <script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_scenes_wonder.js"></script>
 <script src="../../templates/dj/dj_scenes.js"></script>
 <script src="../../templates/dj/dj_visual.js"></script>
 </head>
@@ -108,11 +109,13 @@ function seeded(seed) {
 const smoothstep = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
 const nextFrames = async (vis, n = 2) => { const f = vis.debug.frames; const t = performance.now(); while (vis.debug.frames < f + n && performance.now() - t < 2000) await sleep(8); };
 
+const packScenes = () => (window.DJScenePacks || []).reduce((n, p) => n + (Array.isArray(p) ? p.length : 0), 0);   // scene packs loaded above
+
 function scenesLibrary() {
     const D = window.DJScenes;
     ok(D && typeof D.createRenderer === 'function', 'DJScenes is loaded before DJVisual');
     if (!D) return;
-    ok(D.SCENES.length === 16, `16 scenes (${D.SCENES.length})`);
+    ok(D.SCENES.length === 16 + packScenes(), `16 built-in scenes + ${packScenes()} from packs (${D.SCENES.length})`);
     ok(D.SCENES.some(s => s.soft) && D.SCENES.some(s => !s.soft), 'scenes are both soft (Flow) and hard (Upgraded only)');
     ok(D.TRANSITIONS.length === 21 && D.TRANSITIONS[0] === 'Crossfade', `21 transitions, the first a crossfade (${D.TRANSITIONS.join(',')})`);
     log(`scenes: ${D.SCENES.map(s => s.name + (s.soft ? '*' : '')).join(', ')} (* = soft)`);
@@ -171,7 +174,7 @@ async function mixWithVisuals() {
         const tw = performance.now(), failed = vis.glx.warmAll();
         log(`warmAll: ${vis.glx.scenes.length} scenes compiled in ${(performance.now() - tw).toFixed(0)} ms, failed: [${failed.join(', ')}]`);
         ok(Array.isArray(failed) && failed.length === 0, `every scene shader compiles (failed: ${failed.join(', ')})`);
-        ok(vis.glx.scenes.length === 16 && vis.glx.transitions.length === 21, 'the renderer has 16 scenes and 21 transitions');
+        ok(vis.glx.scenes.length === 16 + packScenes() && vis.glx.transitions.length === 21, `the renderer has ${16 + packScenes()} scenes and 21 transitions`);
     }
 
     // What the director does: every transition it starts, and the state after each frame.
