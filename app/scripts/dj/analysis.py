@@ -17,6 +17,8 @@ tracks whose grid is irregular (meter changes, breaks without drums).
 
 import numpy as np
 
+from . import bands
+
 ANALYSIS_VERSION = 5           # bump when results change, so the nightly step redoes them
                                # 2: beats repaired like the player does, regular 4/4 downbeats,
                                #    beats placed below the 20 ms frame (refine_beats)
@@ -918,7 +920,7 @@ def regrid(data, audio, sample_rate=SAMPLE_RATE):
         "grid_confidence": 0.0, "grid_error_ms": None, "grid_off_spans": None})
     out = {**data, **stats, "version": ANALYSIS_VERSION}
     if locked is None:
-        return out
+        return bands.add_bands(out, audio, sample_rate)
 
     def move(t):
         i = _nearest_index(old, float(t))
@@ -934,7 +936,7 @@ def regrid(data, audio, sample_rate=SAMPLE_RATE):
     downs = np.asarray(out["downbeats"], dtype=float)
     if len(downs) > 1:
         out["bar_seconds"] = round(float(np.median(np.diff(downs))), 3)
-    return out
+    return bands.add_bands(out, audio, sample_rate)      # the level model's per-beat bands, on the new beats
 
 
 # ── the whole track ──────────────────────────────────────────────────────
@@ -968,6 +970,7 @@ def analyze_signal(audio, tracker, sample_rate=SAMPLE_RATE):
     grid = grid_of_signal(audio, beats, downbeats, sample_rate)
     times, rms = frame_rms(audio, sample_rate)
     loud_rms = float(np.percentile(rms, 90)) if len(rms) else 0.0
+    k_db, low_db = bands.beat_bands(audio, sample_rate, grid.get("beats") or [])
     return {
         "version": ANALYSIS_VERSION,
         "beat_tracker": getattr(tracker, "name", "custom"),
@@ -981,6 +984,8 @@ def analyze_signal(audio, tracker, sample_rate=SAMPLE_RATE):
         # dBFS of the loud part: comparable between tracks, used for the energy curve of a set
         "energy": round(float(20 * np.log10(loud_rms)) if loud_rms > 0 else -120.0, 2),
         **grid,
+        "beat_k_db": k_db,        # per-beat loudness for the level model (dj/bands.py)
+        "beat_low_db": low_db,
     }
 
 
