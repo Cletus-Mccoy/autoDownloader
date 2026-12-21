@@ -159,3 +159,37 @@ OVERUSE_SHARE_BY_STYLE = {
 }
 OVERUSE_MIN_ITEMS = 6            # judge a genre's share only from this many performed items on (E)
 VARIETY_RUN = 3                  # at the peak: the same recipe this many times in a row reads as a loop (E)
+
+# ── the front of a set (Rainer 2026-12-21: "go loco" opened with three plain bass swaps) ─────────────
+# A set whose first phase is this hot starts at or near the peak (planner SHAPES "peak-start"): layers,
+# moves and effects may show from the first mixes instead of waiting for a share of the set (E, research 5.3:
+# a peak-time slot plays like one from the first record).
+HOT_START_ENERGY = 0.6
+# A dancefloor set: its hottest phase reaches this (a dinner or chill set never does) (E).
+DANCEFLOOR_ENERGY = 0.7
+# A dancefloor set opens with at most this many plain mixes (a bass swap or blend with nothing on top) before
+# something is heard: an FX throw or build, a layer, a quick cut, a double drop (lead decision 12-21, E).
+OPENING_PLAIN_MAX = 1
+# A hot start: the share of the set before the first layer / showpiece, instead of the layers' own (E).
+HOT_FIRST_USE = 0.04
+HOT_FIRST_SHOWPIECE = 0.15
+
+
+def _energies(event):
+    return [float(p.get("energy") or 0.0) for p in (event or {}).get("phases") or []]
+
+
+def starts_hot(event):
+    """The set starts at or near the peak: its first phase is HOT_START_ENERGY or hotter."""
+    e = _energies(event)
+    return bool(e) and e[0] >= HOT_START_ENERGY
+
+
+def dancefloor(event):
+    """A set for dancing: its hottest phase reaches DANCEFLOOR_ENERGY (dinner and chill sets never do)."""
+    e = _energies(event)
+    return bool(e) and max(e) >= DANCEFLOOR_ENERGY
+# A hot start has its first moves ready: the effect, layer and move budgets start with this many minutes of
+# credit instead of 0, so the first ones can come in the first mixes (they are not extra: the set's hourly
+# rate is unchanged, only its first part is not empty) (E).
+HOT_PRELOAD_MIN = 10

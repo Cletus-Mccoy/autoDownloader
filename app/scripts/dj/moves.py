@@ -469,12 +469,15 @@ def _quick_cut(ctx, i, rng):
     return {"bars": bars, "start": start, "entry": entry_t, "chop": pat, "from": tech}
 
 
-def _showpiece_ok(i, when, last, total, phase, slack=0.0, style=None):
+def _showpiece_ok(i, when, last, total, phase, slack=0.0, style=None, hot=False):
     """Showpiece spacing (contract 4.3): not before DOUBLE_DROP_FIRST of the set, 8
     minutes after the last at the peak (15 elsewhere), 2 tracks apart; hardcore and dnb
     from their own tables (DOUBLE_DROP_FIRST_STYLE, DOUBLE_DROP_GAP_MIN). `slack`: seconds
     a re-placement may still move it (a first, cheap look)."""
-    if total and when + slack < DOUBLE_DROP_FIRST_STYLE.get(style, DOUBLE_DROP_FIRST) * total:
+    first = DOUBLE_DROP_FIRST_STYLE.get(style, DOUBLE_DROP_FIRST)
+    if hot:                                    # HOOK(B2, front density): a hot start shows from early on
+        first = min(first, taste.HOT_FIRST_SHOWPIECE)
+    if total and when + slack < first * total:
         return False
     if last is None:
         return True
@@ -519,6 +522,7 @@ def plan_moves(ctx):
     rng = ctx.rng("moves")
     total = _set_len(ctx.tracks)
     last_show, last_quick = None, -9
+    hot = taste.starts_hot(ctx.event)         # HOOK(B2, front density)
     for i in range(n - 1):
         entry, tr = ctx.tracks[i], ctx.tracks[i].get("transition")
         if not tr:
@@ -530,10 +534,10 @@ def plan_moves(ctx):
             continue
         when = float(entry.get("set_time") or 0.0) + float(entry["mix_out"]) - float(entry["play_from"])
         share = DOUBLE_DROP.get(style, (0.0,))[0] * scale
-        if share and tr.get("technique") == "bass_swap" and _showpiece_ok(i, when, last_show, total, phase, 120.0, style) \
+        if share and tr.get("technique") == "bass_swap" and _showpiece_ok(i, when, last_show, total, phase, 120.0, style, hot) \
                 and rng.random() < share:
             dd = _double_drop(ctx, i, style)
-            if dd and not _showpiece_ok(i, set_at(ctx, i, dd["start"]), last_show, total, phase, style=style):
+            if dd and not _showpiece_ok(i, set_at(ctx, i, dd["start"]), last_show, total, phase, style=style, hot=hot):
                 dd = None                     # its re-placed start comes too close to the last showpiece
             if dd:
                 entry["mix_out"], ctx.tracks[i + 1]["play_from"] = _r(dd["start"]), _r(dd["entry"])

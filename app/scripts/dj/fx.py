@@ -950,7 +950,7 @@ class _Run:
             # the desert floor borrows at most one effect ahead of a family's budget
             if (credit < 1.0 and not (credit >= 0.0 and due(t))) or not self.recipe_ok(r.name, t):
                 continue
-            if self.recent[-(taste.VARIETY_RUN - 1):] == [r.name] * (taste.VARIETY_RUN - 1):
+            if self.makes_run(r.name, t):
                 continue                                          # VARIETY: not a third time in a row
             fresh = 1.0 if r.family != self.last_family else VARIETY_REPEAT
             out.append((c, w * max(0.25, credit) * fresh))
@@ -1007,16 +1007,20 @@ class _Run:
                     out.append((name, f, 0.0, 16 if room >= 16 and self.rng.random() < 0.5 else 8))
         return out
 
-    def track(self, i):
+    def track(self, i, accrue=True, limit=None):
         ctx = self.ctx
         entry, seq = ctx.tracks[i], ctx.sequence[i]
         phase = ctx.phase(i)
         style = _track_style(ctx, i)
         pf, mo = float(entry.get("play_from") or 0), float(entry.get("mix_out") or 0)
-        self.accrue(style, max(0.0, mo - pf), scale_for(ctx.event, phase))
+        if accrue:
+            # a hot start (taste.starts_hot) begins with HOT_PRELOAD_MIN of credit: its first effect can come early
+            pre = taste.HOT_PRELOAD_MIN * 60 if i == 0 and taste.starts_hot(ctx.event) else 0.0
+            self.accrue(style, max(0.0, mo - pf) + pre, scale_for(ctx.event, phase))
         cands = self.track_moments(i)
         energy = phase.get("energy")
-        limit = 1 if energy is not None and float(energy) < rulebook.CALM_ENERGY else MAX_IN_TRACK
+        if limit is None:
+            limit = 1 if energy is not None and float(energy) < rulebook.CALM_ENERGY else MAX_IN_TRACK
         beat = _beat_s(seq)
         t_of = lambda c: ctx.set_time(i, rulebook.bar_time(seq, c[1]) + c[2] * beat)
         due = lambda t: self.desert_due(t, style, phase)
@@ -1133,8 +1137,10 @@ class _Run:
                 for k in tr.get("tricks") or []]
         nxt = (ctx.tracks[i + 1].get("transition") or {}) if i + 2 < min(len(ctx.tracks), len(ctx.sequence)) else {}
         nxt_family = TECHNIQUE_FAMILY.get(nxt.get("technique"))      # the planner's next move, if it is an effect
+        # an effect already on the next transition (the opening pass places out of order) counts the same
+        nxt_fams = {nxt_family} | {RECIPES[e["recipe"]].family for e in nxt.get("effects") or [] if e.get("recipe") in RECIPES}
         cands = [c for c in self.transition_moments(tr)                                          # FX_REPEAT
-                 if RECIPES[c[0]].family not in (self.last_trans_family, nxt_family)]
+                 if RECIPES[c[0]].family != self.last_trans_family and RECIPES[c[0]].family not in nxt_fams]
         placed = None
         while cands and not placed:
             c = _pick(self.rng, self.pool(style, cands, lambda c: t_start, due))
@@ -1165,6 +1171,70 @@ class _Run:
                 self.breath(i)
         self.last_trans_family = placed.family if placed else None
 
+    def opening(self):
+        """OPENING_PLAIN_MAX: a dancefloor set whose first mixes would all be plain (nothing heard on top
+        from any step) gets one fitting effect there, ahead of its budget (it borrows one credit): in the
+        second mix, the track between, the third mix, ..., the first mix. Every critic rule still applies."""
+        ctx = self.ctx
+        n = min(len(ctx.tracks), len(ctx.sequence)) - 1
+        k = min(taste.OPENING_PLAIN_MAX + 1, n)
+        if k < 1 or not opening_due(ctx) or any(heard_at(ctx, i) for i in range(k)):
+            return
+        saved = dict(self.credit)
+        order = [x for x in ((1, "t"), (1, "x"), (2, "t"), (2, "x"), (0, "t"), (0, "x")) if x[0] < k]
+        # only families with room left under the style's ceiling for this set (taste.DENSITY hi: the hour's ceiling holds)
+        t0 = float(ctx.tracks[0].get("set_time") or 0)
+        last = ctx.tracks[n]
+        hours = max(0.1, (float(last.get("set_time") or 0) + float(last.get("mix_out") or 0)
+                          - float(last.get("play_from") or 0) - t0) / 3600.0)
+        style = _track_style(ctx, min(1, n))
+        scale = scale_for(ctx.event, ctx.phase(min(1, n)))
+        try:
+            for fam in FX_FAMILIES:
+                if self.counts.get(fam, 0) + 1 <= density(style, fam)[1] * max(1.0, scale) * hours:
+                    self.credit[fam] = max(self.credit[fam], 1.0)
+            for i, kind in order:
+                before = self.counts["placed"]
+                if kind == "t":
+                    prev = (ctx.tracks[i - 1].get("transition") or {}) if i else {}
+                    fams = [RECIPES[e["recipe"]].family for e in prev.get("effects") or [] if e.get("recipe") in RECIPES]
+                    self.last_trans_family = fams[0] if fams else TECHNIQUE_FAMILY.get(prev.get("technique"))
+                    self.transition(i)
+                else:
+                    self.track(i + 1, accrue=False, limit=1)        # the track the mix brought in
+                if self.counts["placed"] > before and self._breaks_variety(self.placed[-1]):
+                    self._take_back(self.placed[-1])
+                if self.counts["placed"] > before:
+                    fam = self.placed[-1].family
+                    saved[fam] = saved.get(fam, 0.0) - 1.0
+                    self.counts["opening"] = 1
+                    break
+        finally:
+            self.credit = saved
+
+    def makes_run(self, name, t):
+        """VARIETY_RUN in time order: placing `name` at set time t would make a run of one recipe."""
+        timed = sorted(((p.t0, p.recipe) for p in self.placed), key=lambda x: x[0])
+        names = [r for x, r in timed if x < t] + [name] + [r for x, r in timed if x >= t]
+        k = sum(1 for x, _ in timed if x < t)
+        run = taste.VARIETY_RUN
+        return any(names[j:j + run] == [name] * run for j in range(max(0, k - run + 1), k + 1))
+
+    def _breaks_variety(self, it):
+        """VARIETY_RUN in time order: an effect placed out of order must not make a run of one recipe."""
+        names = [p.recipe for p in sorted(self.placed, key=lambda p: p.t0)]
+        run = taste.VARIETY_RUN
+        return any(names[k:k + run] == [names[k]] * run for k in range(len(names) - run + 1))
+
+    def _take_back(self, it):
+        holder = self.ctx.tracks[it.i] if it.owner == "track" else (self.ctx.tracks[it.i].get("transition") or {})
+        lst = holder.get("effects") or []
+        if it.eff in lst:
+            lst.remove(it.eff)
+        if "effects" in holder and not lst:
+            holder.pop("effects")
+        self.uncommit(it)
+
     def breath(self, i):
         """breath_before_top_moment: the track before a showpiece keeps at most one effect of its own."""
         entry = self.ctx.tracks[i]
@@ -1188,10 +1258,37 @@ def place_effects(ctx):
     for i in range(n):
         run.track(i)
         run.transition(i)
+    run.opening()
     return {k: v for k, v in run.counts.items() if v} if run.counts["placed"] else {}
 
 
 # ── the check (contract 4.4) ───────────────────────────────────────────────
+
+PLAIN_TECHNIQUES = ("bass_swap", "blend")
+
+
+def heard_at(ctx, i):
+    """What a listener hears performed at mix i+1 (track i -> i+1) and in the track it brings in, before
+    the next mix: an effect technique, a quick cut, a double drop, transition effects, layers, tricks,
+    and the incoming track's effects, layers, tricks and jumps. [] = a plain mix."""
+    t = ctx.tracks[i]
+    tr = t.get("transition") or {}
+    nxt = ctx.tracks[i + 1] if i + 1 < len(ctx.tracks) else {}
+    out = []
+    if tr.get("technique") in TECHNIQUE_FAMILY or (tr.get("technique") in rulebook.ACCENTS
+                                                    and tr.get("technique") != "segue"):
+        out.append(tr["technique"])
+    if (tr.get("fx") or {}).get("chop"):
+        out.append("quick_cut")
+    if tr.get("shape") == "double_drop":
+        out.append("double_drop")
+    for key in ("effects", "layers", "tricks"):
+        out += [f"{key}:{x.get('recipe') or x.get('role') or x.get('name') or x.get('type')}" for x in tr.get(key) or []]
+        out += [f"in:{key}:{x.get('recipe') or x.get('role') or x.get('name') or x.get('type')}"
+                for x in nxt.get(key) or []]
+    out += [f"jump:{j.get('kind')}" for j in nxt.get("jumps") or []]
+    return out
+
 
 def _remove(ctx, it):
     holder = ctx.tracks[it.i] if it.owner == "track" else (ctx.tracks[it.i].get("transition") or {})
@@ -1367,6 +1464,22 @@ def _track_at(ctx, t):
     return k
 
 
+def opening_due(ctx):
+    """The opening rule applies: a dancefloor set that does not open in a calm phase (a warehouse
+    warm-up at 0.35 may stay plain; contract 4.3: nothing in calm phases)."""
+    e = ctx.phase(0).get("energy") if ctx.tracks else None
+    return taste.dancefloor(ctx.event) and (e is None or float(e) >= rulebook.CALM_ENERGY)
+
+
+def opening_note(ctx):
+    """PLAIN_OPENING: a dancefloor set whose first OPENING_PLAIN_MAX + 1 mixes are all plain."""
+    n = min(len(ctx.tracks), len(ctx.sequence)) - 1
+    k = min(taste.OPENING_PLAIN_MAX + 1, n)
+    if k > taste.OPENING_PLAIN_MAX and opening_due(ctx) and not any(heard_at(ctx, i) for i in range(k)):
+        return [f"PLAIN_OPENING: the first {k} mixes have nothing heard on top"]
+    return []
+
+
 def set_notes(ctx):
     """Set-level taste over the whole performance (contract 4.4 "set"):
     NO_FX_DESERT (a peak block of a desert-prone style this long with nothing performed), FX_OVERUSE (one
@@ -1428,4 +1541,4 @@ def set_notes(ctx):
         prev = name
         if run == taste.VARIETY_RUN:
             notes.append(f"FX_VARIETY: {name} {taste.VARIETY_RUN} times in a row at {t / 60:.1f} min")
-    return notes
+    return notes + opening_note(ctx)

@@ -54,6 +54,7 @@ from . import critic
 from . import levels
 from . import occasions
 from . import rulebook
+from . import taste
 from . import perform
 from . import tricks as dj_tricks
 from .analysis import ANALYSIS_VERSION, camelot_compatible
@@ -309,7 +310,14 @@ _CALM = {"chill", "dinner", "relax", "relaxed", "lounge", "background", "sunday"
          "brunch", "cosy", "cozy", "quiet", "study", "work", "focus", "rustig"}
 # Relaxed but not flat: people talk, eat and now and then dance (a mild arc).
 _MILD = {"bbq", "barbecue", "barbeque", "garden", "picnic", "afternoon", "borrel", "drinks", "birthday"}
-_HOT = {"party", "club", "rave", "peak", "banging", "hard", "dance", "dancing", "wild", "festival", "feest"}
+_HOT = {"party", "club", "rave", "peak", "banging", "hard", "dance", "dancing", "wild", "festival", "feest",
+        "loco", "crazy", "insane", "mental", "nuts", "bangers", "banger", "raving", "losgaan", "knallen"}
+# "go loco", "go crazy", "go off", "full power", "all out": a peak request in so many words
+_GO_HARD = r"\b(?:go(?:ing)? (?:loco|crazy|nuts|wild|mental|off|hard|all out)|full (?:power|gas|on)|all out|no warm[- ]?up)\b"
+PEAK_START_MINUTES = 120     # a hot request up to this long starts at or near the peak (a short warm-up) ...
+PEAK_START_OPENER_MIN = 5    # a peak-start set: the opener and the lift take about this long (E) ...
+PEAK_START_LIFT_MIN = 7
+SHORT_SET_MINUTES = 60       # ... and so does any dancefloor set this short: no time for a slow arc (E)
 
 # Energy shapes: (phase name, share of the time, energy). The keyword reader picks one from the words.
 SHAPES = {
@@ -319,6 +327,13 @@ SHAPES = {
     "warm-up": [("warm-up", 0.5, 0.3), ("build", 0.5, 0.5)],          # opening for someone else: no peak
     "rising": [("warm-up", 0.3, 0.35), ("build", 0.35, 0.6), ("peak", 0.35, 0.82)],
     "rising-hard": [("warm-up", 0.25, 0.5), ("build", 0.3, 0.72), ("peak", 0.45, 0.95)],
+    # a peak request ("go loco", "banging", a 1 h party): one opener, a short build, then the peak to the end;
+    # the final energies, no hot shift on top (E: research 5.3, a peak-time slot starts hot)
+    "peak-start": [("warm-up", 0.08, 0.68), ("build", 0.12, 0.8), ("peak", 0.8, 0.9)],
+    # a short set (an hour or less) with no hot words: no time for a slow arc; a short opener, then the arc's peak
+    "short": [("warm-up", 0.1, 0.6), ("build", 0.1, 0.72), ("peak", 0.8, 0.82)],
+    # longer hot sets: a short warm-up and build, a long peak, a short close (E)
+    "hot-arc": [("warm-up", 0.1, 0.62), ("build", 0.15, 0.76), ("peak", 0.6, 0.9), ("cool-down", 0.15, 0.7)],
     "steady": [("start", 0.25, 0.4), ("main", 0.55, 0.5), ("end", 0.2, 0.4)],       # occasions: a steady level
     "wind-down": [("high", 0.35, 0.8), ("deeper", 0.4, 0.62), ("late", 0.25, 0.45)],  # after-party, sunset
 }
@@ -347,6 +362,8 @@ def pick_shape(text):
         return "flat-low"
     if words & _MILD and not hot:
         return "mild"
+    if (hot and not calm) or re.search(_GO_HARD, low):
+        return "hot"            # keyword_event picks peak-start or hot-arc from the length; "start chill": arc
     return "arc"
 
 
@@ -531,9 +548,9 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
     words = _tokens(text)
     low = text.lower()
     shape_name = pick_shape(text)
-    calm, hot = bool(words & _CALM), bool(words & _HOT)
+    calm, hot = bool(words & _CALM), bool(words & _HOT) or bool(re.search(_GO_HARD, low))
     tempo = _tempo_wish(text)
-    shift = (0.1 if hot and not calm and shape_name in ("arc", "rising") else 0.0) + TEMPO_ENERGY * tempo
+    shift = (0.1 if hot and not calm and shape_name == "rising" else 0.0) + TEMPO_ENERGY * tempo
     negative = r"\b(?:no|without|avoid|not|geen|zonder)\s+([a-z0-9& -]+)"
     avoid = []
     for phrase in re.findall(negative, low):
@@ -578,6 +595,9 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
     named_any = bool(everything[0])         # placed genres alone leave the rest to the occasion
     # the words say the shape themselves ("chill start", "peak at midnight", "build up")
     explicit = bool(re.search("|".join((_BUILD, _WARM, _LOW, _PRE)), low) or "peak" in words or hot or calm)
+    said_length = bool(minutes or _minutes_from_text(low) or any(s[0] for s in segments))
+    if shape_name == "arc" and not explicit and said_length and total <= SHORT_SET_MINUTES:
+        shape_name = "short"    # a dancefloor hour has no time for a slow arc; an occasion may still say otherwise
     calm_arc = None
     if not named_any and not occasions.says_mixed(text):
         found = occasions.infer(text)
@@ -589,7 +609,14 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
         hint = occasions.infer(text)
         if hint and hint.get("arc") in ("wind-down", "steady"):
             shape_name, shift, calm_arc = ARC_SHAPES[hint["arc"]], TEMPO_ENERGY * tempo, hint["energy"]
-    shape = [(name, share, max(0.1, min(0.95, energy + shift))) for name, share, energy in SHAPES[shape_name]]
+    if shape_name == "hot":
+        shape_name = "peak-start" if total <= PEAK_START_MINUTES else "hot-arc"
+    base = SHAPES[shape_name]
+    if shape_name in ("peak-start", "short"):
+        # the opener and the lift last minutes, not a share: about 5 and 7 minutes, also in a 2 h set
+        w, b = min(base[0][1], PEAK_START_OPENER_MIN / total), min(base[1][1], PEAK_START_LIFT_MIN / total)
+        base = [(base[0][0], w, base[0][2]), (base[1][0], b, base[1][2]), (base[2][0], 1.0 - w - b, base[2][2])]
+    shape = [(name, share, max(0.1, min(0.95, energy + shift))) for name, share, energy in base]
     if calm_arc:
         lo, hi = calm_arc
         shape = [(name, share, round(max(0.05, min(0.95, lo + (e - 0.25) / 0.7 * (hi - lo))), 2))
@@ -621,6 +648,7 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
     raw = {"title": title, "minutes": total, "phases": phases, "avoid": avoid, "source": "keywords"}
     event = normalize_event(raw, playlists, minutes=total)
     event["notes"] = notes
+    event["shape"] = shape_name
     if found and not styles:
         styles = found["styles"][:2]
     # the styles a phase filled from the table stands for: a top-up stays near them
@@ -1986,6 +2014,16 @@ PRUNE_PLACES = 4         # placements per move the whole critic hears (the rest:
 QUICK_PLACES = 3         # placements per move the order search's estimate tries
 RULE_STEP = 0.15         # what each place down the rulebook's order costs in the ranking
 REPEAT = 0.3             # what a third same move in a row costs (not the style's everyday move)
+# The everyday move (a techno bass swap) a third time in a row outside calm phases: at the same length it
+# costs REPEAT_DEFAULT, at another length half of it; a DJ who performs varies move and length (E, research
+# 2.1/5.3: Awakenings 19 transitions, bass swaps 21%, no run of three alike). Calm phases keep their habit.
+REPEAT_DEFAULT = 0.45
+REPEAT_SAME = 1.0         # any move at the same length a third time in a row, outside calm phases (E)
+NOVELTY = 0.3             # a move not among the last NOVELTY_WINDOW mixes, in a lively phase (E: a performing DJ
+NOVELTY_WINDOW = 3        # varies cut, swap, loop, filter and breakdown moves; setstats 3: 3-4 techniques per set)
+NOVELTY_FRONT = 0.6       # ... in the first FRONT_MIXES mixes of a hot start: a performing DJ shows the range early (E)
+FRONT_MIXES = 8
+LIVELY_ENERGY = 0.5       # phases from this energy on get the variety push
 CRITIC_WEIGHT = 1.0      # the transition critic's score (critic.py) counts this much (0: rules only)
 LEARNER_WEIGHT = 0.6     # a learner technique score (-1..1) counts this much ...
 LEARNER_CLEAR = 0.2      # ... and only from this size on: weaker evidence leaves the rulebook's order alone
@@ -2010,10 +2048,11 @@ def _level_faulted(notes):
 
 
 GROOVE_DB = 4.0       # a bar is in the groove when its next 4 bars are this close to the track's loud level
+GROOVE_REPAIR_BARS = 96  # ... for a no-grid move the level repair looks this far (a long build-up intro)
 GROOVE_BARS = 32      # how far into the incoming the groove start is looked for
 
 
-def _groove_start(track, start, limit):
+def _groove_start(track, start, limit, bars=None):
     """The first downbeat from `start` (at most GROOVE_BARS bars on, before `limit`)
     whose next 4 bars play within GROOVE_DB of the track's loud level (its measured
     beats, steady), or None when that is already `start` or nowhere near."""
@@ -2026,7 +2065,7 @@ def _groove_start(track, start, limit):
     kdb = 10 * np.log10(np.maximum(K, 1e-12))
     loud = float(np.percentile(kdb, 75))
     k0 = rulebook.bar_index(track, start)
-    for k in range(k0, min(k0 + GROOVE_BARS, len(downs) - 4)):
+    for k in range(k0, min(k0 + (bars or GROOVE_BARS), len(downs) - 4)):
         t = float(downs[k])
         if t > limit:
             return None
@@ -2040,7 +2079,7 @@ def _groove_start(track, start, limit):
 REPAIR_MOVES = 3      # moves (in rank order) the level repair tries other placements for
 
 
-def _level_repair(ranked, placed, verdicts, level_only, places, critique):
+def _level_repair(ranked, placed, verdicts, level_only, places, critique, extra=()):
     """The ranked choice is level-faulted (a step, a hole, a bass drop the listener
     hears): the best-ranked placed move that is clean, else the first of the top
     moves (and a cut) at another start or entry that is clean. Updates placed and
@@ -2051,6 +2090,8 @@ def _level_repair(ranked, placed, verdicts, level_only, places, critique):
     tries = [tb for tb in ranked[:REPAIR_MOVES]]
     if ("cut", 1) not in tries:
         tries.append(("cut", 1))
+    # the style's other no-grid moves last: an echo throw or reverb wash covers a quiet intro a cut leaves as a hole
+    tries += [tb for tb in extra if tb not in tries]
     for tb in tries:
         for s, e, size in places(*tb):
             if level_only(tb[0], size, s, e) < 0:
@@ -2065,7 +2106,8 @@ def _level_repair(ranked, placed, verdicts, level_only, places, critique):
 
 
 def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
-                      play_from=None, hard=False, phase_energy=None, recent=(), quick=False):
+                      play_from=None, hard=False, phase_energy=None, recent=(), quick=False, recent_bars=(),
+                      front=False):
     """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
 
     `mix_out`: where the planner mixes `out` out (mix_points; long tracks earlier
@@ -2251,13 +2293,17 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                                    key=lambda c: (-judge(tech, c[1][0], c[1][1], c[1][2]), c[0]))
             size, s, entry = ranked_places[0][1]
             placed.setdefault((tech, size), (s, entry, None))
+    wide = [False]      # set below: the repair of a no-grid choice looks further for the groove
+
     def repair_places(tech, bars):
         # every placement of the move the grids allow: (start, entry, bars) latest start
         # first; the incoming may also come in where its groove starts (past a quiet intro;
         # a beat-matched move so that the groove arrives at the mix end)
         if tech in critic.BREAKDOWN_MOVES or tech in LOOPS or tech == "segue":
             return []
-        found, groove = [], _groove_start(inc, entries[0], mix_points(inc)[1] - 2 * MIN_MIX_SECONDS)
+        # a cut into a long quiet intro (hardcore: 64 bars of build) may come in where the groove is (B2: hole fix)
+        found, groove = [], _groove_start(inc, entries[0], mix_points(inc)[1] - 2 * MIN_MIX_SECONDS,
+                                         GROOVE_REPAIR_BARS if tech not in BEAT_MATCHED and wide[0] else None)
         options = list(entry_options if tech in BEAT_MATCHED else entries)
         if groove is not None:
             lead = rulebook.bar_time(inc, rulebook.bar_index(inc, groove) - bars) if tech in BEAT_MATCHED else groove
@@ -2328,6 +2374,15 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             if blend in allowed and allowed.index(blend) > allowed.index(key):
                 allowed.remove(blend)
                 allowed.insert(allowed.index(key), blend)
+    # the same move at the same length twice in a row in a lively phase: the style's no-grid moves (an echo
+    # throw, a reverb wash, a cut) join the options, so a third one is never forced by the grid (REPEAT_SAME)
+    if (not quick and len(recent) >= 2 and len(recent_bars) >= 2 and recent[-1] == recent[-2]
+            and recent_bars[-1] == recent_bars[-2] and phase_energy is not None
+            and float(phase_energy) >= rulebook.CALM_ENERGY + 0.1):
+        for tb in rulebook.fallbacks(style, sit):
+            if tb != (recent[-1], recent_bars[-1]) and tb not in placed:
+                place_no_grid(tb[0], tb[1], placed)
+                allowed.append(tb)
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
                "key_ok": key_ok, "phase": phase or "?", "style": style,
                "energy_step": round(step, 2)}
@@ -2342,14 +2397,40 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     # unless it is the style's everyday move (a techno bass swap, a hip hop blend)
     default = (rulebook.moves(style, sit) or [(None, 0)])[0][0]
     tired = {t for t in recent[-2:] if len(recent) >= 2 and recent[-1] == recent[-2] == t and t != default}
+    # the everyday move a third time in a row, outside calm phases (REPEAT_DEFAULT)
+    awake = phase_energy is not None and float(phase_energy) >= rulebook.CALM_ENERGY + 0.1
+    lively = phase_energy is not None and float(phase_energy) >= LIVELY_ENERGY
+    habit = awake and len(recent) >= 2 and recent[-1] == recent[-2] == default and default is not None
+    last_bars = recent_bars[-1] if recent_bars else None
+    same2 = (awake and len(recent) >= 2 and len(recent_bars) >= 2 and recent[-1] == recent[-2]
+             and recent_bars[-1] == recent_bars[-2])
+    window = set(recent[-NOVELTY_WINDOW:])
+
+    def habit_cost(tb):
+        cost = 0.0
+        if same2 and (tb[0], tb[1]) == (recent[-1], recent_bars[-1]):
+            cost += REPEAT_SAME
+        elif habit and tb[0] == default:
+            cost += REPEAT_DEFAULT if tb[1] == last_bars or last_bars is None else REPEAT_DEFAULT / 2
+        if (awake and tb[0] in rulebook.BREAKDOWN_MOVES and len(recent) >= taste.BREAKDOWN_TRANSITIONS_IN_A_ROW
+                and all(r in rulebook.BREAKDOWN_MOVES for r in recent[-taste.BREAKDOWN_TRANSITIONS_IN_A_ROW:])):
+            cost += REPEAT_SAME      # taste.BREAKDOWN_TRANSITIONS_IN_A_ROW (moves.check BREAKDOWN_IN_A_ROW)
+        if (lively and recent and tb[0] not in window and not _level_faulted(verdicts[tb][1])
+                and not (tb[0] in rulebook.BREAKDOWN_MOVES and recent[-1] in rulebook.BREAKDOWN_MOVES)):
+            cost -= NOVELTY_FRONT if front else NOVELTY          # never towards a move the heard level faults, nor a second breakdown move
+        return cost
     ranked = sorted(allowed, key=lambda tb: -allowed.index(tb) * RULE_STEP + CRITIC_WEIGHT * verdicts[tb][0]
                     + learner_bonus(_call(learner, "technique_score", tb[0], context))
-                    - (REPEAT if tb[0] in tired else 0.0), reverse=True)
+                    - (REPEAT if tb[0] in tired else 0.0) - habit_cost(tb), reverse=True)
     technique, bars = ranked[0]
     if not quick and technique != "segue" and _level_faulted(verdicts[(technique, bars)][1]):
+        # a no-grid choice (a cut forced by a tempo step) that leaves a hole: the cut may come in at the groove of
+        # a long build-up intro, or an echo throw / reverb wash may cover it (B2: hardcore holes)
+        wide[0] = technique not in BEAT_MATCHED
         technique, bars = _level_repair(ranked, placed, verdicts, level_only, repair_places,
                                         lambda tb, p: critic.critique(out, inc, tb[0], tb[1], p[0], p[1],
-                                                                      _swap_at(out, inc, tb[0], tb[1], p[0], p[1]), style))
+                                                                      _swap_at(out, inc, tb[0], tb[1], p[0], p[1]), style),
+                                        extra=tuple(rulebook.fallbacks(style, sit)) if wide[0] else ())
     explore = False
     # an experiment stays close to the rules: one of the next two options, and only
     # when the keys agree (a chop or loop into a clashing key is a test of nothing)
@@ -2428,7 +2509,9 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
                                            phase=phase["name"], mix_out=mix_out, play_from=play_from,
                                            hard=bool(phase.get("hard")), phase_energy=phase.get("energy"),
-                                           recent=tuple(x["transition"]["technique"] for x in tracks[-2:]))
+                                           recent=tuple(x["transition"]["technique"] for x in tracks[-NOVELTY_WINDOW:]),
+                                           recent_bars=tuple(x["transition"]["bars"] for x in tracks[-NOVELTY_WINDOW:]),
+                                           front=i < FRONT_MIXES and taste.starts_hot(event))
             mix_out = transition.pop("start")
             entry = transition.pop("play_from")
             last_explored = transition["explore"]
@@ -2444,6 +2527,61 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
         if transition and transition.get("technique") == "segue":      # a pause between two songs
             clock += float((transition.get("fx") or {}).get("gap_seconds") or 0.0)
     return tracks
+
+
+VARY_TRIES = 8       # swaps the run repair tries per set (each rebuilds the set once)
+VARY_SLACK = 0.3     # the set's summed critic score may fall at most this much for a broken run (E)
+
+
+def _runs(event, tracks):
+    """Indices i where transitions i-2, i-1, i are the same move at the same length in a lively phase."""
+    out = []
+    for i in range(2, len(tracks) - 1):
+        keys = [((tracks[k].get("transition") or {}).get("technique"), (tracks[k].get("transition") or {}).get("bars"))
+                for k in (i - 2, i - 1, i)]
+        if keys[0] == keys[1] == keys[2] and keys[0][0] and \
+                float(phase_at(event, tracks[i]["set_time"]).get("energy") or 0) >= LIVELY_ENERGY:
+            out.append(i)
+    return out
+
+
+def _plan_verdict(tracks):
+    """(level-faulted transitions, summed critic score) of a built set."""
+    faulted, total = 0, 0.0
+    for t in tracks[:-1]:
+        c = (t.get("transition") or {}).get("critic") or {}
+        faulted += _level_faulted(c.get("notes") or [])
+        total += float(c.get("score") or 0.0)
+    return faulted, total
+
+
+def vary_runs(event, sequence, tracks, learner, seed, start_seconds=0.0):
+    """REPEAT_SAME's last resort: a run of three same moves the grid forced (hardcore's tempo steps: only a
+    cut is clean) is broken by swapping two neighbouring tracks, when the set gets no level fault more and
+    its critic score falls at most VARY_SLACK. Returns (sequence, tracks)."""
+    runs = _runs(event, tracks)
+    tries = 0
+    while runs and tries < VARY_TRIES:
+        i = runs[0]
+        base = _plan_verdict(tracks)
+        best = None
+        for k in (i, i + 1, i - 1):
+            if tries >= VARY_TRIES or k < 1 or k + 1 >= len(sequence):
+                continue
+            tries += 1
+            seq2 = list(sequence)
+            seq2[k], seq2[k + 1] = seq2[k + 1], seq2[k]
+            built = build_plan(event, seq2, learner, random.Random(seed), start_seconds)
+            v = _plan_verdict(built)
+            r2 = _runs(event, built)
+            if v[0] <= base[0] and v[1] >= base[1] - VARY_SLACK and len(r2) < len(runs):
+                best = (seq2, built, r2)
+                break
+        if not best:
+            runs = runs[1:]
+            continue
+        sequence, tracks, runs = best
+    return sequence, tracks
 
 
 SHORT_SET_SECONDS = 180    # a set this much shorter than asked says why
@@ -2493,6 +2631,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         sequence = sequence + more[1:]
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
     if tracks and not head:
+        sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
         last = tracks[-1]
         end = last["set_time"] + last["mix_out"] - last["play_from"]
         if end < event["minutes"] * 60 - SHORT_SET_SECONDS:

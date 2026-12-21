@@ -501,3 +501,33 @@ def test_fx_on_silent_deck():
             ctx, _ = _placed(style, kind, seed)
             for it in fx.items(ctx):
                 assert not fx.rule_silent_deck(it), (style, seed, it.name(), it.gain)
+
+
+def test_fx_opening_is_never_plain_on_a_dancefloor():
+    """OPENING_PLAIN_MAX (Rainer 12-21, "go loco" opened with plain bass swaps): a dancefloor set has something
+    heard on top by mix OPENING_PLAIN_MAX + 1; a calm opening (a warehouse warm-up at 0.35) and a dinner set
+    keep their restraint.
+    The opening effect obeys every critic rule (judge finds nothing)."""
+    k = fx.taste.OPENING_PLAIN_MAX + 1
+    for style, kind in (("techno", "peak"), ("hard_techno", "hard"), ("hardcore", "hard"),
+                        ("house", "peak"), ("hiphop", "peak")):
+        for seed in range(8):
+            ctx, out = _placed(style, kind, seed)
+            assert any(fx.heard_at(ctx, i) for i in range(k)), (style, kind, seed)
+            assert not fx.judge(ctx), (style, kind, seed)
+            assert not any(n.startswith("PLAIN_OPENING") for n in out["notes"])
+    for seed in range(8):
+        ctx, out = _placed("deep_house", "dinner", seed)
+        assert not list(_all_effects(ctx))
+        assert not fx.opening_note(ctx)
+    bare = _bare("techno")
+    assert fx.opening_note(bare) and fx.opening_note(bare)[0].startswith("PLAIN_OPENING")
+    assert not fx.opening_note(_bare("techno", "dinner")) and not fx.opening_note(_bare("techno", "arc"))
+
+
+def test_taste_front_helpers():
+    hot = {"phases": [{"energy": 0.68}, {"energy": 0.9}]}
+    arc = {"phases": [{"energy": 0.35}, {"energy": 0.82}]}
+    dinner = {"phases": [{"energy": 0.25}, {"energy": 0.32}]}
+    assert taste.starts_hot(hot) and not taste.starts_hot(arc) and not taste.starts_hot(dinner)
+    assert taste.dancefloor(hot) and taste.dancefloor(arc) and not taste.dancefloor(dinner)

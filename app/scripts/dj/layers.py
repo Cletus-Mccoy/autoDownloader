@@ -33,7 +33,7 @@ over a hard limit removes the layer); plan_stats(...) measures a plan per style.
 import math
 import re
 
-from . import critic, keys, rulebook, tricks
+from . import critic, keys, rulebook, taste, tricks
 
 # ── deck roles (research 2.2; contract 2.1) ──────────────────────────────
 DECK_OF = {"tool": "C", "perc": "C", "carpet": "C", "double_drop": "C", "rapid": "C",
@@ -96,6 +96,8 @@ MOMENTS = {
 PHASE_SCALE = {"warm-up": 0.4, "build": 0.8, "peak": 1.0, "wind-down": 0.6, "cool-down": 0.6, "close": 0.6,
                "late": 0.6, "deeper": 0.6, "end": 0.6, "high": 1.0}                   # (E research 5.2, 6)
 ACCENT_SCALE = {"warm-up": 1.0, "build": 1.0, "peak": 0.75}     # (M setstats 4); other phases 0.8
+FRONT_ACCENT = 2.0              # HOOK(B2): techno accents in the set's first FRONT_SECONDS (M setstats 4: 24/h vs 12/h)
+FRONT_SECONDS = 15 * 60.0
 DD_CREDIT = 0.5                 # a planned double drop takes the third deck at this much moment credit (E)
 CREDIT_CAP = 1.6                # carried credit never builds a burst (E)
 
@@ -142,6 +144,14 @@ MASTER_RISE_DB = 1.0                    # (E research 2.3.2)
 GRID_MIN = rulebook.LONG_CONF           # grid_confidence on every deck involved: layers expose drift (E)
 FIRST_USE = 0.25                        # no layer before this share of the set (E research 6.3) ...
 FIRST_SHOWPIECE = 0.35                  # ... no showpiece or 4-deck before this (E research 5.3)
+
+
+def first_use(event, showpiece=False):
+    """HOOK(B2, front density): a set that starts hot (taste.starts_hot: "go loco", a 1 h party) may layer
+    from its first mixes; others wait for FIRST_USE / FIRST_SHOWPIECE of the set."""
+    if taste.starts_hot(event):
+        return taste.HOT_FIRST_SHOWPIECE if showpiece else taste.HOT_FIRST_USE
+    return FIRST_SHOWPIECE if showpiece else FIRST_USE
 SPACING_TRACKS = {"house": 3, "trance": 3, "deep_house": 3, "disco": 3, "funk_soul": 3, "afro": 3}  # (E research 6.3)
 PEAK_SPACING_TRACKS = 2                 # peak techno/hard/hardcore/dnb: up to every 2nd transition (E research 6.3)
 ACAPELLA_GAP_S = 600.0                  # acapellas >= 10 minutes apart (E research 6.3)
@@ -496,7 +506,7 @@ def _spacing_ok(walk, i, style, t0, showpiece=False, peak=False):
         calm = style in ("house", "deep_house", "trance") or not peak
         if t0 - walk.last_showpiece < (SHOWPIECE_GAP_CALM_S if calm else SHOWPIECE_GAP_S):
             return False
-        if i - walk.last_showpiece_track < 2 or walk.pos(t0) < FIRST_SHOWPIECE:
+        if i - walk.last_showpiece_track < 2 or walk.pos(t0) < first_use(walk.ctx.event, True):
             return False
     return True
 
@@ -910,14 +920,19 @@ def plan_layers(ctx):
         if style in NO_LAYER_STYLES or style not in RATES or not s.get("bar_energy") or not grid_ok(s):
             continue
         hours = max(0.0, _f(e.get("mix_out")) - _f(e.get("play_from"))) / 3600.0
+        # HOOK(B2, front density): a hot start begins with taste.HOT_PRELOAD_MIN of credit
+        pre = taste.HOT_PRELOAD_MIN / 60.0 if not walk.counts.get("_pre") and taste.starts_hot(walk.ctx.event) else 0.0
+        walk.counts["_pre"] = 1
         energy = _f(phase.get("energy"), 0.5)
         peak = energy >= rulebook.PEAK_ENERGY
         # ── accents: DJ Rush's short tool layers ──
         acc_scale = phase_scale(phase, accent=True)
         rate = walk.rate(style, "accent")
         if rate and acc_scale:
-            walk.credit["accent"] = min(CREDIT_CAP, walk.credit["accent"] + rate * acc_scale * hours)
-            early = style != "techno" and walk.pos(_f(e.get("set_time"))) < FIRST_USE   # only DJ Rush's are early (M)
+            # HOOK(B2): DJ Rush layers twice as much in the first 15 minutes (M setstats 4: 24/h, then 12/h)
+            front = FRONT_ACCENT if style == "techno" and _f(e.get("set_time")) - walk.start < FRONT_SECONDS else 1.0
+            walk.credit["accent"] = min(CREDIT_CAP, walk.credit["accent"] + rate * acc_scale * (hours * front + pre))
+            early = style != "techno" and walk.pos(_f(e.get("set_time"))) < first_use(walk.ctx.event)   # only DJ Rush's are early (M)
             if walk.credit["accent"] >= 1.0 and not early:
                 got = _accent(walk, i, style)
                 if got and got[1] - walk.last_accent >= ACCENT_GAP_S and _under_ceiling(walk, style, "accent", got[1]) \
@@ -930,11 +945,11 @@ def plan_layers(ctx):
         mrate = walk.rate(style, "moment")
         if not mrate or not scale:
             continue
-        walk.credit["moment"] = min(CREDIT_CAP, walk.credit["moment"] + mrate * scale * hours)
+        walk.credit["moment"] = min(CREDIT_CAP, walk.credit["moment"] + mrate * scale * (hours + pre))
         walk.credit["four"] = min(CREDIT_CAP, walk.credit["four"] + walk.rate(style, "four") * scale * hours)
         planned_dd = (e.get("transition") or {}).get("shape") == "double_drop"
         # a double drop moves.py planned is an opening a DJ takes at half the credit: it fits the music there
-        if walk.credit["moment"] < (DD_CREDIT if planned_dd else 1.0) or walk.pos(_f(e.get("set_time"))) < FIRST_USE:
+        if walk.credit["moment"] < (DD_CREDIT if planned_dd else 1.0) or walk.pos(_f(e.get("set_time"))) < first_use(walk.ctx.event):
             continue
         choices, order = [(name, w) for name, w in MOMENTS.get(style, ()) if w > 0], []
         while choices:
@@ -963,7 +978,7 @@ def plan_layers(ctx):
                 continue
             heard_with_mix = where == "transition" or layer.get("belongs") == "transition"
             if _decks_heard(walk, t0, t1, heard_with_mix, layer) >= 4:
-                if walk.credit["four"] < 1.0 or walk.pos(t0) < FIRST_SHOWPIECE or _phase_key(phase) == "warm-up" \
+                if walk.credit["four"] < 1.0 or walk.pos(t0) < first_use(walk.ctx.event, True) or _phase_key(phase) == "warm-up" \
                         or not _spacing_ok(walk, i, style, t0, True, peak):
                     continue
             if not _full_ok(walk, layer, t0, t1, style, peak, where):
@@ -983,7 +998,7 @@ def plan_layers(ctx):
             if showpiece:
                 walk.last_showpiece, walk.last_showpiece_track = t0, i
             break
-    return dict(walk.counts)
+    return {k: v for k, v in walk.counts.items() if not k.startswith("_")}
 
 
 # ── the critic (contract 4.4, layers) ────────────────────────────────────
@@ -1088,7 +1103,7 @@ def check(ctx):
             drop(item, "LAYER_STYLE", 1.0, f"{style} is never multi-deck")
         elif _f(phase.get("energy"), 0.5) < rulebook.CALM_ENERGY:      # contract 4.3: nothing in calm phases
             drop(item, "LAYER_CALM", 0.8, "a calm phase")
-        elif (t0 - first) / total < FIRST_USE - 1e-6 and not (_family(layer) == "accent" and style == "techno"):
+        elif (t0 - first) / total < first_use(ctx.event) - 1e-6 and not (_family(layer) == "accent" and style == "techno"):
             drop(item, "LAYER_FIRST_USE", 0.3, f"at {100 * (t0 - first) / total:.0f}% of the set")
         elif not grid_ok(s):
             drop(item, "LAYER_GRID", 0.6, "the host grid is not trusted")

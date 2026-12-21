@@ -1300,7 +1300,9 @@ def test_house_evenings_are_beat_matched_from_start_to_end():
             assert max(steps) <= 6, (text, seed, max(steps))                            # was up to 7.7
 
 
-def test_a_track_with_untrusted_downbeats_waits_for_the_others():
+def test_a_track_with_untrusted_downbeats_waits_for_the_others(monkeypatch):
+    # the slow arc this pool was sized for (a 30 min set now starts near the peak: B2 front density)
+    monkeypatch.setattr(planner, "SHORT_SET_MINUTES", 0)
     pool = _real_pool()
     disco = [t for t in pool if t["playlist"] == "Disco funky jazzy groove house"]
     unsure = {t["track_id"] for t in disco[::2]}
@@ -1504,3 +1506,37 @@ def test_current_only_pool_leaves_out_older_analyses(tmp_path, monkeypatch):
     assert {t["track_id"] for t in planner.load_pool(lib, store_path)} == everyone
     monkeypatch.setenv("DJ_POOL_CURRENT_ONLY", "on")
     assert {t["track_id"] for t in planner.load_pool(lib, store_path)} == everyone - set(old)
+
+
+# ── the front of a set (B2, Rainer 2026-12-21: "techno set 1h go loco" opened with three plain bass swaps) ──
+def test_peak_requests_start_hot():
+    names = list(REAL)
+    shape = lambda text, **kw: planner.keyword_event(text, names, **kw)
+    for text in ("techno set 1h go loco", "banging techno 2h", "hard techno rave 1h", "hip hop party 1h",
+                 "techno 1h", "go crazy with dnb 90 min"):
+        ev = shape(text)
+        assert ev["shape"] == ("short" if text == "techno 1h" else "peak-start"), text
+        assert ev["phases"][0]["energy"] >= 0.6 and ev["phases"][0]["minutes"] <= 0.1 * ev["minutes"] + 0.01, text
+        assert max(p["energy"] for p in ev["phases"]) >= (0.8 if text == "techno 1h" else 0.85), text
+    assert shape("techno rave 3h")["shape"] == "hot-arc"
+    for text, want in (("techno warehouse 2h", "arc"), ("techno", "arc"), ("deep house dinner 90 min", "flat-low"),
+                       ("2 hours house party, start chill, peak at midnight", "arc"), ("chill 1h", "flat-low"),
+                       ("90 min techno, build up hard", "rising-hard"), ("warm up 30 min for a DNB set", "warm-up")):
+        assert shape(text)["shape"] == want, text
+
+
+def test_techno_varies_its_everyday_move():
+    """The everyday move (a techno bass swap) is not the third mix in a row at the same length outside
+    calm phases; a calm set keeps its habit (no cost there)."""
+    pool = _real_pool()
+    runs = []
+    for seed in range(6):
+        _, tracks = _evening(pool, "techno set 1h go loco", seed=seed)
+        best = run = 0
+        prev = None
+        for t in tracks[:-1]:
+            key = (t["transition"]["technique"], t["transition"]["bars"])
+            run = run + 1 if key == prev else 1
+            prev, best = key, max(best, run)
+        runs.append(best)
+    assert max(runs) <= 2, runs
