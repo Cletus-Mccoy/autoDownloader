@@ -106,7 +106,7 @@ function testScratchMaths() {
             forward: openFwd > 0 && openBack === 0 && opens === 2 * beats,
             backward: openFwd === 0 && openBack > 0,
             release: openBack === 0 && openFwd > 0,
-            chirp: openFwd > 0 && openBack > 0 && opens >= 8,
+            chirp: openFwd > 0 && openBack > 0 && opens >= 4 * beats,   // shut ~0.1 s around each far turn (research 4.1)
             transformer: opens === 4 * beats * 2 / 1 && longest < 0.05,
             tear: opens === 1 && openBack > 0,
             stab: openBack === 0 && opens === 2 * beats && longest < 0.08,
@@ -114,7 +114,8 @@ function testScratchMaths() {
             flare: opens === 2 * (2 * beats) + 1,          // 3 sounds a stroke, the turns open (merged)
             crab: opens === 4 * 2 * beats && longest < 0.02,
         }[name];
-        ok(rule, `${name}: fader rule (opens ${opens}, longest open ${ms(longest)} ms, fwd ${openFwd}, back ${openBack})`);
+        // the newer patterns (scribble, hydroplane, orbit ...) are measured in dj_scratch_test.html
+        if (rule !== undefined) ok(rule, `${name}: fader rule (opens ${opens}, longest open ${ms(longest)} ms, fwd ${openFwd}, back ${openBack})`);
         log(`${name}: ${p.strokes.length} strokes, ${opens} fader opens, top speed ${maxRate.toFixed(2)}x, longest open ${(longest * 1000).toFixed(0)} ms`);
     }
     // a routine of [name, beats]
@@ -497,7 +498,7 @@ async function testRenderedPerform() {
     ok(r.handles.every(h => h && h.end > h.start) && allFinite(r.L), 'word cut + scratch fill: played, finite');
     // unknown name
     r = await withDeck(1, sine(100, 2), async (ctx, d) => [T.perform(ctx, 'nope', d, 0.5, {})]);
-    ok(r.handles[0] === null && T.TRICK_NAMES.length === 19, 'perform: an unknown name gives null');
+    ok(r.handles[0] === null && T.TRICK_NAMES.length === 21, 'perform: an unknown name gives null');   // + juggle, backspin_in (B7)
     log(`perform: riser +${dB(late / early).toFixed(1)} dB, slicer worst ${ms(worst)} ms, vinyl start lands ${vEnd.toFixed(3)}, pitch roll ${hzLate.toFixed(0)} Hz, roll drop ${ms(dErr)} ms`);
 }
 

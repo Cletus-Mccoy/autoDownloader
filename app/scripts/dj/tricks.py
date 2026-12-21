@@ -34,11 +34,11 @@ import os
 from dataclasses import dataclass
 
 from . import critic, rulebook
+from . import scratch  # HOOK(B7): the turntablism step (scratch.py)
 
 TRICKS = ("scratch", "loop_roll", "vocal_chop", "acapella")
 # the names dj_tricks.js knows (PATTERNS, CHOPS)
-SCRATCH_PATTERNS = ("baby", "forward", "backward", "release", "chirp", "transformer", "tear", "stab",
-                    "flare1", "flare", "crab")
+SCRATCH_PATTERNS = scratch.PATTERN_NAMES      # HOOK(B7): the mirror of DJTricks.PATTERNS
 CHOP_PATTERNS = ("stutter", "stutter_word", "wordloop", "chop332", "call", "pulse", "roll16")
 BIG = ("loop_roll", "acapella")      # big moments: at most one per BIG_GAP seconds
 BIG_GAP = 150.0                      # research: one big trick per 2-3 minutes
@@ -374,7 +374,7 @@ def _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals):
             # the attack to scratch: found by the engine near the incoming entry (its first downbeat)
             trick["sample"] = {"at": round(play_from, 3), "find": [round(play_from, 3), round(play_from + 8 * in_beat, 3)]}
             trick["why"] = "scratches the incoming's first stab before the drop"
-        return trick
+        return scratch.refine_transition(trick, out, inc, transition, tags, calm, rng, hooks, vocals)   # HOOK(B7)
 
     if rule.trick == "loop_roll":
         if d is None or calm:
@@ -457,9 +457,11 @@ def _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals):
 #   + perform's parameters (delayBeats, feedback, type, to, hold, snap, pattern,
 #     order, step, hook, sample/find, restart ...), level, bpm, why.
 IN_TRACK = ("echo_throw", "ping_pong", "filter_dip", "bass_kill", "censor", "noise_riser", "loop_roll", "pitch_roll",
-            "gater", "ramp_delay", "slicer", "scratch_fill", "vocal_chop", "word_cut", "rewind", "flanger")
+            "gater", "ramp_delay", "slicer", "scratch_fill", "vocal_chop", "word_cut", "rewind", "flanger",
+            "juggle")                                          # HOOK(B7): a scratch_fill slot may become a juggle
 SMALL_TRICKS = ("echo_throw", "ping_pong", "filter_dip", "bass_kill", "censor")
-SLIP = ("scratch_fill", "word_cut", "slicer", "censor", "rewind", "pitch_roll", "loop_roll")   # replace the deck's sound
+SLIP = ("scratch_fill", "word_cut", "slicer", "censor", "rewind", "pitch_roll", "loop_roll",
+        "juggle")   # replace the deck's sound (HOOK(B7): juggle)
 LOUD_TRICKS = ("rewind", "pitch_roll", "slicer", "loop_roll", "noise_riser", "gater")      # not in a calm phase
 SMALL_GAP = 30.0          # seconds between any two tricks (in-track; a transition trick counts)
 EDGE_BARS = 16            # no in-track trick in a track's first bars after it came in ...
@@ -494,6 +496,7 @@ BUDGET = {
 BIG_TRICKS = tuple(n for n in IN_TRACK if n not in SMALL_TRICKS) + ("scratch", "acapella")
 # one family = one trick for "never twice in a row" (transition techniques included)
 FAMILY = {"scratch": "scratch", "scratch_fill": "scratch", "scratch_in": "scratch",
+          "juggle": "scratch", "backspin_in": "stop",                      # HOOK(B7)
           "echo_throw": "echo", "ping_pong": "echo", "echo_out": "echo",
           "vocal_chop": "vocal", "word_cut": "vocal", "acapella": "vocal",
           "loop_roll": "roll", "pitch_roll": "roll", "bass_kill": "kill", "eq_kill": "kill",
@@ -582,6 +585,9 @@ def _in_track(track, name, k, beat, rng, calm, hooks, vocals):
         pat = rng.choice(LIGHT_SCRATCH if calm else FILL_SCRATCH)
         a.update(beats=4.0, pattern=pat, level=0.55 if calm else 0.85,
                  find=[round(a["at"], 3), round(a["at"] + 8 * beat_s, 3)])
+        a = scratch.refine_fill(a, track, k, rng, calm, hooks, vocals)    # HOOK(B7): routine or beat juggle
+        if a is None:
+            return None
     elif name in ("vocal_chop", "word_cut"):
         hook = min((h for h in (hooks or {}).get(track.get("track_id"), [])), default=None,
                    key=lambda h: abs(h["start"] - a["at"]))
@@ -606,7 +612,7 @@ def _in_track(track, name, k, beat, rng, calm, hooks, vocals):
              "bass_kill": "before the next section", "slicer": "before the next section",
              "scratch_fill": "at the end of a 16-bar phrase", "flanger": "over the breakdown",
              "rewind": "after the drop", "word_cut": "on the hook", "vocal_chop": "into the next section"}
-    a["why"] = f"{name.replace('_', ' ')} {where.get(name, 'into the drop')}"
+    a["why"] = a.get("why") or f"{name.replace('_', ' ')} {where.get(name, 'into the drop')}"   # HOOK(B7): a juggle says its own
     a.pop("why_hook", None)
     return a
 
@@ -702,7 +708,7 @@ def place_tricks(event, sequence, tracks, rng, hooks=None, vocals=None, phase_at
                         continue
                     entry["tricks"].append(a)
                     entry.setdefault("reasons", []).append(a["why"])
-                    credit[a["name"]] -= 1.0
+                    credit[a.get("slot", a["name"])] -= 1.0      # HOOK(B7): a juggle spends its scratch_fill slot
                     counts["in_track"] += 1
                     last_fam, last_any = family(a["name"]), when
                     if a["big"]:
