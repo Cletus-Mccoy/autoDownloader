@@ -143,7 +143,17 @@ function startTaps(engine) {
         return Promise.resolve();
     }
     // each deck after its own gain, EQ, filters and fader, before the sum (a side branch: the heard path is unchanged)
-    plan.push(['postA', [dA.fader], 2], ['postB', [dB.fader], 2]);
+    const inj = window.__lagscopeInject;
+    if (inj) {
+        // TEST ONLY (--inject-dip): a gain after each fader, so a known level fault can be put into a mix
+        for (const d of [dA, dB]) {
+            const g = ctx.createGain();
+            d.fader.disconnect(); d.fader.connect(g); g.connect(engine.volume);
+            d.injGain = g;
+        }
+        S.injected = [];
+    }
+    plan.push(['postA', [inj ? dA.injGain : dA.fader], 2], ['postB', [inj ? dB.injGain : dB.fader], 2]);
     return ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([TAP_JS], { type: 'text/javascript' }))).then(() => {
         for (const [name, nodes, dec] of plan) {
             const node = new AudioWorkletNode(ctx, 'lag-tap', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { dec } });
@@ -166,6 +176,16 @@ function wrapTick(engine) {
         const e = engine, t = e.ctx.currentTime, tw = e.tw;
         if (tw && tw !== lastTw) {
             lastTw = tw;
+            const inj = window.__lagscopeInject;
+            if (inj && e.nxt.injGain && tw.durationWall) {
+                // the incoming deck held at inj.value for inj.beats beats, inj.at of the way into the mix
+                const b = e.cur.grid && e.cur.grid.beats, n = b ? b.length : 0;
+                const beat = n > 8 ? (b[n >> 1] - b[(n >> 1) - 4]) / 4 / (e.cur.rate || 1) : 0.47;
+                const t0 = t + inj.at * tw.durationWall, t1 = t0 + inj.beats * beat, g = e.nxt.injGain.gain;
+                g.setValueAtTime(1, t0 - 0.001); g.linearRampToValueAtTime(inj.value, t0 + 0.005);
+                g.setValueAtTime(inj.value, t1 - 0.005); g.linearRampToValueAtTime(1, t1);
+                S.injected.push({ t0, t1, deck: e.nxt.name, value: inj.value, at: t });
+            }
             S.windows.push({ t, technique: tw.technique, bars: tw.bars, tempo: tw.tempo, startOut: tw.startOut, endOut: tw.endOut,
                              startIn: tw.startIn, endIn: tw.endIn, durationWall: tw.durationWall, outDeck: e.cur.name,
                              outTrack: e.cur.entry && e.cur.entry.track_id, inTrack: e.nxt.entry && e.nxt.entry.track_id,
@@ -204,6 +224,7 @@ const b64 = pcm => { let s = ''; const bytes = new Uint8Array(pcm.buffer); for (
 S.drain = () => {
     const out = { taps: {} };
     for (const k of ['media', 'seeks', 'longtasks', 'ticks', 'events', 'windows', 'notes', 'tickGaps', 'loads']) { out[k] = S[k]; S[k] = []; }
+    if (S.injected) { out.injected = S.injected; S.injected = []; }
     out.frames = S.frames; out.wall = performance.now(); out.firstSoundWall = S.firstSoundWall; out.firstSoundCtx = S.firstSoundCtx;
     try { const m = performance.memory; if (m) out.heap = [m.usedJSHeapSize, m.totalJSHeapSize]; } catch (e) { /* not Chrome */ }
     for (const [name, tp] of Object.entries(S.taps)) {

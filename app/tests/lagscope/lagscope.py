@@ -124,6 +124,9 @@ async def play(a):
                                                 "--disable-backgrounding-occluded-windows"])
         ctx = await browser.new_context(viewport={"width": 1400, "height": 900})
         page = await ctx.new_page()
+        if a.inject_dip:      # TEST ONLY: a known level fault in each mix (value,beats,at)
+            v, nb, at = (float(x) for x in a.inject_dip.split(","))
+            await page.add_init_script(f"window.__lagscopeInject = {{ value: {v}, beats: {nb}, at: {at} }};")
         await page.add_init_script(probe)
 
         async def block(route):
@@ -173,6 +176,8 @@ async def play(a):
                 r["chunks"].append([round(e["timestamp"] - r["ts"], 3), e.get("dataLength", 0)])
 
         def on_end(e, failed=False):
+            if failed and e["requestId"] in acc["plans"]:
+                acc["plans"][e["requestId"]]["failed"] = e.get("errorText", "failed")
             r = net.get(e["requestId"])
             if r is not None:
                 r["end_ts"] = e["timestamp"]
@@ -189,7 +194,15 @@ async def play(a):
             await page.add_init_script("try { localStorage.setItem('dj-visual-v1', JSON.stringify({ closed: true })); } catch (e) {}")
         await cdp.send("Performance.enable")
         bcdp = await browser.new_browser_cdp_session()
-        await page.goto(a.base + "/", wait_until="load", timeout=60000)
+        for attempt in range(3):          # a network change on the host (a container starting) can abort the load
+            try:
+                await page.goto(a.base + "/", wait_until="load", timeout=60000)
+                break
+            except Exception as ex:
+                if attempt == 2:
+                    raise
+                acc["notes"].append(f"page load failed, again: {str(ex)[:80]}")
+                await asyncio.sleep(3)
         acc["timeOrigin"] = await page.evaluate("performance.timeOrigin")
         await page.click('button.nav-btn[data-view="dj"]')
         if not a.keylock:
@@ -206,6 +219,24 @@ async def play(a):
             acc["start_click_wall"] = await page.evaluate("performance.now()")
             await page.click("#dj-start")
         t_start = time.time()
+        start_tries = [1, time.time()]
+
+        async def retry_start(why):
+            """The plan request can die (net::ERR_NETWORK_CHANGED when a container starts on the host):
+            press Start again, up to 3 times, instead of giving up on the run."""
+            if start_tries[0] >= 3:
+                return False
+            start_tries[0] += 1
+            start_tries[1] = time.time()
+            acc["notes"].append(f"start again (try {start_tries[0]}): {why}")
+            print(f"  start again (try {start_tries[0]}): {why}", flush=True)
+            try:
+                await ev(page, "window.__lagscope.engine && window.__lagscope.engine.stop(true)")
+            except Exception:
+                pass
+            await page.fill("#dj-text", a.plan)
+            await page.click("#dj-start")
+            return True
 
         async def open_views():
             """The client load cases: the visuals window on a look, the decks view (both only read the engine)."""
@@ -249,6 +280,7 @@ async def play(a):
                 acc["first_sound_wall"] = d["firstSoundWall"]
             if d.get("ctx"):
                 acc["ctx"].append(d["ctx"])
+            acc.setdefault("injected", []).extend(d.get("injected") or [])
             for name, chunks in (d.get("taps") or {}).items():
                 taps.setdefault(name, []).extend(chunks)
 
@@ -270,6 +302,12 @@ async def play(a):
                     await metrics()
                     for n in d.get("notes") or []:
                         print("  note:", n, flush=True)
+                    if any("start failed" in n for n in d.get("notes") or []) and not pl.get("_retried"):
+                        pl["_retried"] = True
+                        acc["notes"].append(f"pair {k + 1}: start failed, starting it again")
+                        await ev(page, "p => { const e = window.__lagscope.engine; e.stop(true); e.start(p).catch(err => window.__lagscope.notes.push('start failed again: ' + err)); }", pl)
+                        t_pair = time.time()
+                        continue
                     if time.time() - t_pair > 45 and not any(e["type"] == "transition_start" for e in acc["events"][-50:]) and not acc["ticks"]:
                         acc["notes"].append(f"pair {k + 1}: no ticks and no transition after 45 s")
                     n_end = sum(1 for e in acc["events"] if e["type"] == "transition_end")
@@ -295,7 +333,15 @@ async def play(a):
                 print(f"  transition {ends} done ({time.time() - t_start:.0f} s)", flush=True)
             if ends >= a.transitions or time.time() - t_start > a.timeout:
                 break
-            if state.get("mode") not in ("playing", None) and time.time() - t_start > 30:
+            plan_failed = [v.get("failed") for v in acc["plans"].values() if v.get("failed") and v["ts"] and not v.get("retried")]
+            if plan_failed and state.get("mode") != "playing":
+                for v in acc["plans"].values():
+                    v["retried"] = True
+                if await retry_start("plan request failed: " + plan_failed[-1]):
+                    continue
+            if state.get("mode") not in ("playing", None) and time.time() - start_tries[1] > 45:
+                if state.get("mode") == "idle" and await retry_start("engine still idle 45 s after Start"):
+                    continue
                 acc["notes"].append(f"engine mode {state.get('mode')}")
                 break
             # a skip: steady play for a while after the last mix, the next track loaded, not mixing
@@ -309,8 +355,9 @@ async def play(a):
         await asyncio.sleep(0.5)
         merge(await ev(page, "window.__lagscope.drain()"))
         await ev(page, "window.__lagscope.engine && window.__lagscope.engine.stop(true)")
-        if a.kicktime:
-            # each mixed track as Chrome decodes it (the deck's own samples): its template for the per-deck kick measurement
+        if a.kicktime or a.secure:
+            # each mixed track as Chrome decodes it (the deck's own samples): its template for the per-deck kick
+            # measurement, and its solo levels for the mix-made level rule
             acc["_tracks"] = {}
             ids = {tid for w in acc["windows"] for tid in (w.get("outTrack"), w.get("inTrack")) if tid is not None}
             for tid in sorted(ids):
@@ -457,7 +504,7 @@ def starved(x, sr, t0, fader_at):
     return out
 
 
-def level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, technique):
+def level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, technique, w=None):
     """Per beat from 2 bars before the mix to 2 bars after: master loudness
     (K-weighted, one-beat windows), the largest beat-to-beat step, holes
     (> 8 dB under the 8 beats before the mix), and a bass clash (both decks'
@@ -520,7 +567,79 @@ def level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, technique):
         full[d] = np.nanpercentile(db_raw, 75)
     clash = (heard[od] >= full[od] - 6) & (heard[idk] >= full[idk] - 6) & (edges >= T0) & (edges <= T1)
     out["bass_clash_beats"] = int(np.nansum(clash))
+    if w is not None and "postA" in view.taps:
+        out.update(mix_made(B, view, od, idk, T0, T1, beat_wall, t, w, edges, tt, L, np.array(LB), ref, ok, okb))
     return out
+
+
+def mix_made(B, view, od, idk, T0, T1, bw, t, w, edges, tt, L, LB, ref, ok, okb):
+    """The level faults the MIX makes, not the tracks' own dynamics. Per beat: the master's step,
+    each deck's own level after its fader (postA/postB), and the step the solo track would make at
+    the same source position (tracks.npz). A step counts as the mix's when the master moves more than
+    the solo track that dominates the master at that beat would have moved by itself (the part of the
+    master step not explained by that track's solo step, never more than the step heard). A hole counts only where that track on its own
+    would not be that quiet: (master - ref) - min(0, solo - the track's own full level) < -8 dB.
+    The pre-compressor bus (both decks summed) is reported next to it."""
+    res = {}
+    P, PB = {}, {}
+    sos = signal.butter(4, 150, btype="low", fs=view.taps["postA"][1], output="sos")
+    for role, d in (("postA", od), ("postB", idk)):
+        x, sr, s0 = view.tap(role, T0 - 12 * bw, T1 + 8 * bw)
+        if len(x) < sr:
+            return res
+        yk = signal.sosfilt(analyze.k_weighting(sr), x)
+        yl = signal.sosfilt(sos, x)
+        pk, pl = [], []
+        for e0 in edges:
+            i0, i1 = int((e0 - s0) * sr), int((e0 + bw - s0) * sr)
+            good = 0 <= i0 < i1 <= len(x)
+            pk.append(np.mean(yk[i0:i1] ** 2) if good else np.nan)
+            pl.append(np.mean(yl[i0:i1] ** 2) if good else np.nan)
+        P[d], PB[d] = np.array(pk), np.array(pl)
+    tid = {od: w.get("outTrack"), idk: w.get("inTrack")}
+    S, SB, typ = {}, {}, {}
+    for d in (od, idk):
+        pos = B.series("pos" + d)
+        sel = np.isfinite(pos) & (t >= T0 - 14 * bw) & (t <= T1 + 10 * bw)
+        S[d], SB[d], typ[d] = solo_beats(tid[d], t[sel], pos[sel], edges, bw)
+    # the dominant deck: the louder after its fader over both beats of a step (K for loudness, low band for bass)
+    def dom(Pw):
+        a, b = np.nan_to_num(Pw[od][:-1] + Pw[od][1:]), np.nan_to_num(Pw[idk][:-1] + Pw[idk][1:])
+        return np.where(a >= b, od, idk)
+    dk, db = dom(P), dom(PB)
+    solo_st = np.array([S[d][j + 1] - S[d][j] for j, d in enumerate(dk)])
+    solo_sb = np.array([SB[d][j + 1] - SB[d][j] for j, d in enumerate(db)])
+    known = np.isfinite(solo_st)
+    res["mix_solo_known_share"] = round(float(np.mean(known[ok])) if ok.any() else 0.0, 2)
+    st_m, sb_m = np.diff(L), np.diff(LB)
+    bus = 10 * np.log10(np.nan_to_num(P[od]) + np.nan_to_num(P[idk]) + 1e-12)
+    busb = 10 * np.log10(np.nan_to_num(PB[od]) + np.nan_to_num(PB[idk]) + 1e-12)
+    def made(step, solo):
+        """The part of an audible step the mix made: the step itself when the solo track would not have
+        moved that way, at most the step (a mix that only softens a track's own jump made nothing),
+        0 when the mix moved against the track. Unknown solo: the whole step counts."""
+        rest = step - solo
+        eff = np.where(np.sign(step) == np.sign(rest), np.sign(step) * np.minimum(np.abs(step), np.abs(rest)), 0.0)
+        return np.where(np.isfinite(solo), eff, step)
+    for name, st, solo, mask in (("mix_step", made(st_m, solo_st), solo_st, ok),
+                                 ("mix_bass_step", made(sb_m, solo_sb), solo_sb, okb),
+                                 ("mix_bus_step", made(np.diff(bus), solo_st), solo_st, ok),
+                                 ("mix_bus_bass_step", made(np.diff(busb), solo_sb), solo_sb, okb)):
+        m = mask & np.isfinite(st)
+        if m.any():
+            k = int(np.nanargmax(np.where(m, np.abs(st), -1)))
+            res[name + "_db_max"] = round(float(st[k]), 1)
+            res[name + "_at"] = round(float(tt[k + 1] - T0), 2)
+            res[name + "_db_min"] = round(float(np.nanmin(np.where(m, st, np.inf))), 1)
+            res[name + "_solo_at_max"] = None if not np.isfinite(solo[k]) else round(float(solo[k]), 1)
+    # holes: the master far under the level before the mix, where the dominant track itself is not that quiet
+    dk1 = np.where(np.nan_to_num(P[od]) >= np.nan_to_num(P[idk]), od, idk)
+    short = np.array([0.0 if (not np.isfinite(S[d][j]) or typ[d] is None) else min(0.0, S[d][j] - typ[d]) for j, d in enumerate(dk1)])
+    hole = ((L - ref) - short < -8) & (tt >= T0) & (tt <= T1 + 8 * bw)
+    res["mix_hole_beats"] = int(np.nansum(hole))
+    res["mix_dominant"] = ["out" if d == od else "in" for d in dk1]
+    res["mix_solo_db"] = [None if not np.isfinite(S[d][j]) else round(float(S[d][j] - (typ[d] or 0)), 1) for j, d in enumerate(dk1)]
+    return res
 
 
 def kick_offsets(view, beats_out, beats_in, t0, t1, beat_wall):
@@ -598,6 +717,50 @@ def load_templates(out):
             except Exception as ex:
                 print(f"template for track {tid} failed: {ex}", flush=True)
     return tm
+
+
+SOLO = None    # the run's tracks as Chrome decodes them (tracks.npz): what each track does on its own
+_SOLO_CACHE = {}
+
+
+def solo_filtered(tid):
+    """(K-weighted, low band < 150 Hz, sample rate, typical K level dB) of track tid on its own, or None.
+    Kept for the last three tracks only (a whole track filtered is large)."""
+    if SOLO is None or f"pcm_{tid}" not in SOLO.files:
+        return None
+    if tid not in _SOLO_CACHE:
+        if len(_SOLO_CACHE) >= 3:
+            _SOLO_CACHE.pop(next(iter(_SOLO_CACHE)))
+        x = SOLO[f"pcm_{tid}"].astype(np.float32) / 32767.0
+        sr = float(SOLO[f"sr_{tid}"][0])
+        k = signal.sosfilt(analyze.k_weighting(sr), x).astype(np.float32)
+        lo = signal.sosfilt(signal.butter(4, 150, btype="low", fs=sr, output="sos"), x).astype(np.float32)
+        beats = SOLO[f"beats_{tid}"]
+        per = [10 * np.log10(np.mean(k[int(b0 * sr):int(b1 * sr)] ** 2) + 1e-12) for b0, b1 in zip(beats[:-1], beats[1:]) if b1 * sr <= len(k)]
+        typ = float(np.percentile(per, 75)) if per else None      # the track's own full level
+        _SOLO_CACHE[tid] = (k, lo, sr, typ)
+    return _SOLO_CACHE[tid]
+
+
+def solo_beats(tid, pos_t, pos_p, edges, bw):
+    """Per beat window (context time): the solo track's K level and low-band level (dB) over the
+    source span the deck played in that window (from the engine's positions); NaN where unknown."""
+    f = solo_filtered(tid)
+    n = len(edges)
+    if f is None or len(pos_t) < 2:
+        return np.full(n, np.nan), np.full(n, np.nan), None
+    k, lo, sr, typ = f
+    p0, p1 = np.interp(edges, pos_t, pos_p), np.interp(edges + bw, pos_t, pos_p)
+    inside = (edges >= pos_t[0]) & (edges + bw <= pos_t[-1])
+    K, LB = np.full(n, np.nan), np.full(n, np.nan)
+    for j in range(n):
+        if not inside[j] or not 0.3 * bw < p1[j] - p0[j] < 2.0 * bw:     # not playing, or a seek inside the beat
+            continue
+        i0, i1 = int(p0[j] * sr), int(p1[j] * sr)
+        if 0 <= i0 < i1 <= len(k):
+            K[j] = 10 * np.log10(np.mean(k[i0:i1].astype(np.float64) ** 2) + 1e-12)
+            LB[j] = 10 * np.log10(np.mean(lo[i0:i1].astype(np.float64) ** 2) + 1e-12)
+    return K, LB, typ
 
 
 def deck_kicks(view, tm, w, beats_out, beats_in, rates, t0, t1, beat_wall):
@@ -686,8 +849,10 @@ TM = None     # deckkicks.Templates of the run's tracks, when --kicktime and tra
 
 
 def analyze_run(out):
-    global TM
+    global TM, SOLO
     TM = load_templates(out)
+    SOLO = np.load(os.path.join(out, "tracks.npz")) if os.path.exists(os.path.join(out, "tracks.npz")) else None
+    _SOLO_CACHE.clear()
     B = Base(out)
     raw = B.raw
     p2c = B.perf_to_ctx()
@@ -868,7 +1033,7 @@ def analyze_run(out):
             r["clicks"] = [round(c - T0, 3) for c in analyze.clicks(view, T0 - 1, T1 + 3) if not B.in_gap(c)]
         except Exception as ex:      # the measurement must not stop the report
             r["clicks"] = [f"error {ex}"]
-        lvl = level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, w["technique"])
+        lvl = level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, w["technique"], w)
         r.update(lvl)
         r["stalls_heard"] = [x for x in r["stalls"] if (x["fader"] or 0) > 0.05 or T0 <= (x["t"] or 0) <= T1]
         reasons = []
@@ -898,12 +1063,34 @@ def analyze_run(out):
             if rise_ok:                                       # judge the worst drop, whatever the biggest rise was
                 return (worst_drop or 0) < -lim
             return abs(v or 0) > lim
+        # the raw rule (every master step) is kept for comparison; the mix-made rule decides where it can be measured
+        raw_faults = []
         if _level_fault(r.get("step_db_max"), 2.5, r.get("step_db_min")):
-            reasons.append(f"loudness step {(r['step_db_min'] if rise_ok else r['step_db_max']):+.1f} dB in one beat" + ("" if rise_ok else f" at {r['step_at']:+.1f} s") + " (cutaway)")
+            raw_faults.append(f"loudness step {(r['step_db_min'] if rise_ok else r['step_db_max']):+.1f} dB in one beat" + ("" if rise_ok else f" at {r['step_at']:+.1f} s") + " (cutaway)")
         if _level_fault(r.get("bass_step_db_max"), 6, r.get("bass_step_db_min")):
-            reasons.append(f"bass step {(r['bass_step_db_min'] if rise_ok else r['bass_step_db_max']):+.1f} dB in one beat" + ("" if rise_ok else f" at {r['bass_step_at']:+.1f} s") + " (bass cutaway)")
+            raw_faults.append(f"bass step {(r['bass_step_db_min'] if rise_ok else r['bass_step_db_max']):+.1f} dB in one beat" + ("" if rise_ok else f" at {r['bass_step_at']:+.1f} s") + " (bass cutaway)")
         if r.get("hole_beats"):
-            reasons.append(f"hole: {r['hole_beats']} beat(s) > 8 dB under the level before the mix")
+            raw_faults.append(f"hole: {r['hole_beats']} beat(s) > 8 dB under the level before the mix")
+        r["level_faults_raw"] = raw_faults
+        inj = [x for x in raw.get("injected") or [] if T0 - 1 <= x["t0"] <= T1 + 1]
+        if inj:
+            r["injected_dip"] = {"at_s": round(inj[0]["t0"] - T0, 2), "beats_s": round(inj[0]["t1"] - inj[0]["t0"], 2), "value": inj[0]["value"]}
+        if r.get("mix_step_db_max") is not None and (r.get("mix_solo_known_share") or 0) >= 0.5:
+            r["level_rule"] = "mix-made (the part of each master step the dominant track's solo step does not explain)"
+            mf = []
+            if _level_fault(r.get("mix_step_db_max"), 2.5, r.get("mix_step_db_min")):
+                v = r["mix_step_db_min"] if rise_ok else r["mix_step_db_max"]
+                mf.append(f"mix-made loudness step {v:+.1f} dB in one beat" + ("" if rise_ok else f" at {r['mix_step_at']:+.1f} s") + f" (raw {r.get('step_db_max'):+.1f})")
+            if _level_fault(r.get("mix_bass_step_db_max"), 6, r.get("mix_bass_step_db_min")):
+                v = r["mix_bass_step_db_min"] if rise_ok else r["mix_bass_step_db_max"]
+                mf.append(f"mix-made bass step {v:+.1f} dB in one beat" + ("" if rise_ok else f" at {r['mix_bass_step_at']:+.1f} s") + f" (raw {r.get('bass_step_db_max'):+.1f})")
+            if r.get("mix_hole_beats"):
+                mf.append(f"mix-made hole: {r['mix_hole_beats']} beat(s) > 8 dB under the level before the mix (raw {r.get('hole_beats')})")
+            r["level_faults_mix"] = mf
+            reasons += mf
+        else:
+            r["level_rule"] = "raw master steps (no deck channels or solo tracks for this mix)"
+            reasons += raw_faults
         if r.get("master_gaps"):
             reasons.append(f"{len(r['master_gaps'])} silence gap(s) in the master")
         if (r.get("bass_clash_beats") or 0) >= 4:
@@ -1084,6 +1271,7 @@ def main():
     ap.add_argument("--pairs", default="", help="with --replay: only these pairs, e.g. 1860-1915,1915-1783")
     ap.add_argument("--lead", type=float, default=28.0, help="with --replay: seconds of track A before its mix")
     ap.add_argument("--notes", default="", help="JSON {\"A-B\": \"listener note\"} to print next to the verdicts")
+    ap.add_argument("--inject-dip", default="", help="TEST ONLY: hold the incoming deck at VALUE for BEATS beats, AT of the way into each mix, e.g. 0.3,2,0.7")
     ap.add_argument("--synthetic", default="", help="check the per-deck kick measurement: two track ids, e.g. 1860,1915 (needs --secure, --kicktime)")
     ap.add_argument("--offsets", default="0,5,15", help="with --synthetic: grid offsets in ms, each optionally @rate for deck B, e.g. 0,5,15,5@1.03")
     a = ap.parse_args()
