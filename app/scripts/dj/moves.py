@@ -372,6 +372,11 @@ def double_drop_score(out, inc, bars, start, entry, swap_at, style, N):
         ends = set(critic.sections(out)["rises"]) | set(critic.sections(out)["falls"])
         ko = rulebook.bar_index(out, start)
         score += critic.CUTAWAY_PHRASE if any(abs(ko + bars - e) <= 1 for e in ends) else critic.CUTAWAY
+    # the notes keep what is still a fault: a step up on the drop and the outgoing back on the drop bar are the move
+    meant = set(res["faults"]) - rise_only(res)
+    notes = [n for n in notes if n != f"outgoing drops back in at bar {N} of the mix"
+             and not ("step" in meant and n.startswith("level step +"))
+             and not ("bass" in meant and n.startswith("bass step +"))]
     return round(score, 3), notes
 
 
@@ -444,6 +449,8 @@ def _quick_cut(ctx, i, rng):
     tech = tr.get("technique")
     if tech not in ("chop", "cut") or (tr.get("fx") or {}).get("chop"):
         return None
+    if tech == "cut" and rulebook.far_key_clash(out.get("camelot"), inc.get("camelot")):
+        return None             # a cut into a far key clash stays a cut, never a chop (rulebook.far_key_clash)
     start, entry_t, bars = float(entry["mix_out"]), float(nxt["play_from"]), int(tr.get("bars") or 1)
     if tech == "cut":
         if not (_downs(out) and _downs(inc) and _grid_ok(out) and _grid_ok(inc) and out.get("bpm")):
@@ -496,6 +503,17 @@ def _set_len(tracks):
         return 0.0
     last = tracks[-1]
     return float(last.get("set_time") or 0.0) + float(last.get("mix_out") or 0.0) - float(last.get("play_from") or 0.0)
+
+
+MIN_SOUNDING = 60.0     # s a record still sounds after a skip cuts its breakdown short (set flow: no 20 s plays)
+
+
+def _sounds_long_enough(entry, jump):
+    """True when the record still plays MIN_SOUNDING seconds with this jump added (a skip
+    jumps forward: the record plays shorter, and the set times after it move up)."""
+    from . import perform        # perform imports this module: at call time only
+    play = float(entry.get("mix_out") or 0.0) - float(entry.get("play_from") or 0.0)
+    return play + perform.jump_shift({"jumps": (entry.get("jumps") or []) + [jump]}) >= MIN_SOUNDING
 
 
 def _clear(ctx, i, jumps):
@@ -595,7 +613,7 @@ def plan_moves(ctx):
                 found = _skip(track, entry, rng, SKIP_BREAKDOWN[style] * scale, ctx.hooks, ctx.vocals)
             if not found and style in EXTEND:
                 found = _extend(track, entry, rng, EXTEND[style] * scale, style, ctx.hooks, ctx.vocals)
-        if found and _clear(ctx, i, [found]):
+        if found and _clear(ctx, i, [found]) and _sounds_long_enough(entry, found):
             t0 = set_at(ctx, i, found["at"])
             entry.setdefault("reasons", []).append(found.pop("why"))
             entry["jumps"] = sort_jumps((entry.get("jumps") or []) + [found])
