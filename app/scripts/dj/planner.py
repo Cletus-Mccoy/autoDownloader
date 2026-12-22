@@ -2848,10 +2848,18 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         sequence = sequence + more[1:]
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
     if tracks and not head:
-        tucked = setflow.tuck_tail(event, sequence, work_bpm, keep_first=bool(start))
-        if tucked:                  # slower leftovers at the end go where they fit the climb (setflow)
-            sequence = tucked
-            tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
+        # set flow (setflow): slower leftovers into the climb, each tempo block calm to hot, then a big
+        # record that landed in a breath trades with a calm one in the top; kept when the set stays long enough
+        keys = lambda a, b: harmonic_score(a.get("camelot"), b.get("camelot"))
+        tucked = setflow.tuck_tail(event, sequence, work_bpm, keep_first=bool(start)) or sequence
+        ripe = setflow.ripen(event, tucked, work_bpm, keys, keep_first=bool(start), seconds=playable_seconds,
+                             start=elapsed) or (tucked if tucked is not sequence else None)
+        for _ in range(2):
+            if ripe:
+                built = build_plan(event, ripe, learner, random.Random(seed), elapsed)
+                if _set_end(built) >= min(_set_end(tracks), event["minutes"] * 60 - 60):
+                    sequence, tracks = ripe, built
+            ripe = setflow.fit_moments(event, sequence, tracks, work_bpm, keys, keep_first=bool(start))
         sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
         n_before = len(sequence)
         sequence, tracks = mend_levels(event, sequence, tracks, learner, seed, elapsed)

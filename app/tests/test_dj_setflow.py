@@ -181,3 +181,31 @@ def test_slower_leftovers_at_the_end_move_into_the_climb():
     assert bpms == sorted(bpms)
     assert setflow.tuck_tail(ev, out, lambda t: t["bpm"]) is None
     assert setflow.tuck_tail({"phases": [{"name": "peak"}]}, seq, lambda t: t["bpm"]) is None
+
+
+def test_each_tempo_block_goes_calm_to_hot_and_half_time_first():
+    ev = {"phases": [{"name": "peak", "moment": "top"}]}
+    mk = lambda b, e, raw=None: {"bpm_work": b, "bpm": raw or b, "energy01": e, "camelot": "8A"}
+    seq = [mk(150, 0.5), mk(160, 0.9), mk(160, 0.4), mk(160, 0.6, raw=80), mk(165, 0.8), mk(165, 0.3), mk(165, 0.5, raw=82.5)]
+    out = setflow.ripen(ev, seq, lambda t: t["bpm_work"], lambda a, b: 0.0)
+    assert [t["energy01"] for t in out] == [0.5, 0.6, 0.4, 0.9, 0.5, 0.3, 0.8]
+    assert setflow.ripen({"phases": [{"name": "peak"}]}, seq, lambda t: t["bpm_work"], lambda a, b: 0.0) is None
+
+
+def test_a_half_time_record_costs_in_a_top_and_ends_no_set():
+    bpm = lambda t: t["bpm_work"]
+    top = {"moment": "top", "bpm": [165, 205], "bpm_aim": 195.0, "aimed": True}
+    seq = [{"bpm_work": 195, "bpm": 195}]
+    half = {"bpm_work": 196, "bpm": 98}
+    assert setflow.flow_cost(seq, half, top, bpm) > setflow.flow_cost(seq, {"bpm_work": 196, "bpm": 196}, top, bpm)
+    assert setflow.flow_cost(seq, half, dict(top, moment="breath"), bpm) < setflow.flow_cost(seq, half, top, bpm)
+
+
+def test_a_big_record_that_landed_in_a_breath_trades_with_a_calm_top_record():
+    ev = {"phases": [{"name": "peak", "moment": "top", "minutes": 4}, {"name": "peak", "moment": "breath", "minutes": 4},
+                     {"name": "peak", "moment": "top", "minutes": 4}]}
+    mk = lambda e, at: {"bpm_work": 145, "energy01": e, "camelot": "8A", "set_time": at}
+    seq = [mk(0.8, 0), mk(0.6, 120), mk(0.9, 250), mk(0.7, 400), mk(0.85, 500)]
+    out = setflow.fit_moments(ev, seq, seq, lambda t: t["bpm_work"], lambda a, b: 0.0)
+    assert out[2]["energy01"] == 0.6 and out[1]["energy01"] == 0.9
+    assert setflow.fit_moments({"phases": [{"name": "peak"}]}, seq, seq, lambda t: t["bpm_work"], lambda a, b: 0.0) is None
