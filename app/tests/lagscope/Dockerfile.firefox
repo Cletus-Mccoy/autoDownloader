@@ -1,0 +1,4 @@
+# lagscope in Firefox (Rainer's browser): the audit runner plus Playwright's Firefox.
+# Built on the test host as djpro-lagscope-ff when BROWSER=firefox (lagscope.sh), rebuilt when this file changes.
+FROM djpro-audit-runner
+RUN apt-get update -qq && python -m playwright install --with-deps firefox >/dev/null && rm -rf /var/lib/apt/lists/*

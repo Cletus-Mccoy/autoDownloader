@@ -71,7 +71,7 @@ def host_summary(hrows, t0, t1):
             "cpu_busy_pct": round(100 * busy, 1), "mem_free_min_gb": round(min(x[4] for x in r) / 1e6, 1)}
 
 
-def perform_rows(reps, cl, fmt):
+def perform_rows(reps, cl, fmt, builds=None):
     """B9's rows (dj-perform-contract.md 6): layer lock, FX sync, tails, clipping, ticks, browser cost, the plans."""
     P = {n: r.get("perform") or {} for n, r in reps.items()}
     if not any(P.values()):
@@ -125,7 +125,7 @@ def perform_rows(reps, cl, fmt):
             continue
         ph = pl.get("per_hour") or {}
         off = [f"{k} {ph.get(k, 0)}/h ({v})" for k, v in (pl.get("vs_target") or {}).items() if v != "in"]
-        L.append(f"| What the DJ did in {n[2:]} ({pl.get('style')}) | "
+        L.append(f"| What the DJ did in {n[2:]} ({pl.get('style')}, build {(builds or {}).get(n, '?')}) | "
                  f"{', '.join(f'{k} {v}' for k, v in ph.items() if v)}; double drops {pl.get('double_drops')}, scratches {pl.get('scratches')}, "
                  f"key shifts {pl.get('key_shifts')}, jumps {pl.get('jumps')}; top family {pl.get('largest_family')} {pl.get('largest_family_share')}; "
                  f"repeats in a row {pl.get('effect_repeats_in_a_row')} | inside the style's range{'; outside: ' + ', '.join(off) if off else ''} |")
@@ -150,6 +150,11 @@ def main():
         if os.path.exists(f):
             reps[n] = json.load(open(f))
     cont, hrows = host(os.path.join(D, "host.txt"), phases)
+    builds = {}
+    if os.path.exists(os.path.join(D, "builds.txt")):
+        for ln in open(os.path.join(D, "builds.txt")):
+            if len(ln.split()) >= 2:
+                builds[ln.split()[0]] = ln.split()[1]
 
     # ── quality over every quality phase ──
     q = [t for n, r in reps.items() if n.startswith("q-") for t in r["transitions"]]
@@ -216,12 +221,12 @@ def main():
                      f"browser memory {fmt((c.get('browser_rss_mb') or {}).get('max'), ' MB')} (JS heap {fmt((c.get('heap_mb') or {}).get('max'), ' MB')}) | smooth, steady |")
             if c.get("rss_slope_mb_per_track") is not None:
                 L.append(f"| Memory growth per track ({label}) | {c['rss_slope_mb_per_track']} MB | about 0 (no leak) |")
-    L += perform_rows(reps, cl, fmt)
+    L += perform_rows(reps, cl, fmt, builds)
     L += ["", f"Kick offsets measured with: {', '.join(f'{k} ({v})' for k, v in methods.items())}.", "",
           "## Details", ""]
     for n, t0, t1 in phases:
         r = reps.get(n)
-        L.append(f"### {n} ({t1 - t0} s)")
+        L.append(f"### {n} ({t1 - t0} s, build {builds.get(n, '?')})")
         if not r:
             L += ["no report (see its log)", ""]
             continue

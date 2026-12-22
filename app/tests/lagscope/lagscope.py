@@ -80,6 +80,32 @@ async def forward_local(base):
     return f"http://127.0.0.1:{srv.sockets[0].getsockname()[1]}"
 
 
+def firefox_procs():
+    """Firefox's processes in this container: CPU seconds per process (proc_cpu, as Chrome's process list gives it)
+    and resident MB by kind (rss_by_type_mb; content processes with "tab" = renderer, as Chrome's tab)."""
+    cpu, by = {}, {}
+    tck = os.sysconf("SC_CLK_TCK")
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            if not cmd or b"firefox" not in cmd[0]:
+                continue
+            if b"-contentproc" in cmd:
+                kind = next((c.decode() for c in reversed(cmd) if c in (b"tab", b"rdd", b"socket", b"utility", b"gpu", b"gmplugin", b"forkserver")), "content")
+                kind = "renderer" if kind == "tab" else kind
+            else:
+                kind = "browser"
+            st = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+            cpu[f"{kind}-{pid}"] = (int(st[11]) + int(st[12])) / tck
+            pages = int(open(f"/proc/{pid}/statm").read().split()[1])
+            by[kind] = by.get(kind, 0) + pages * os.sysconf("SC_PAGE_SIZE") // 2**20
+        except (OSError, ValueError, IndexError):
+            continue
+    return {"proc_cpu": cpu, "rss_by_type_mb": by, "rss_mb": dict(by, total=sum(by.values()))}
+
+
 def chrome_rss():
     """Resident memory (MB) of the browser's processes in this container, by kind (renderer, gpu, ...):
     the decoded tracks of the stretch decks live outside the JS heap, so this is the real client memory."""
@@ -89,7 +115,8 @@ def chrome_rss():
             continue
         try:
             cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
-            if not cmd or b"chrom" not in cmd[0]:
+            # children of the zygote start as /proc/self/exe: count every process with a chrome --type too
+            if not cmd or (b"chrom" not in cmd[0] and not any(c.startswith(b"--type=") for c in cmd)):
                 continue
             kind = next((c.split(b"=", 1)[1].decode() for c in cmd if c.startswith(b"--type=")), "browser")
             rss = next(int(ln.split()[1]) for ln in open(f"/proc/{pid}/status") if ln.startswith("VmRSS:"))
@@ -120,9 +147,15 @@ async def play(a):
             # http://127.0.0.1 counts as secure. Local to this container/host only.
             a.base = await forward_local(a.base)
             acc["notes"].append("secure via local forward " + a.base)
-        browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio",
-                                                "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
-                                                "--disable-backgrounding-occluded-windows"])
+        ff = a.browser == "firefox"
+        if ff:      # Rainer's browser: autoplay on, output muted; no CDP (network, heap and process data come from elsewhere)
+            browser = await p.firefox.launch(firefox_user_prefs={"media.autoplay.default": 0, "media.autoplay.blocking_policy": 0,
+                                                                 "media.volume_scale": "0.0", "dom.timeout.enable_budget_timer_throttling": False})
+        else:
+            browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required", "--mute-audio",
+                                                    "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+                                                    "--disable-backgrounding-occluded-windows"])
+        acc["notes"].append(f"browser {a.browser} {browser.version}")
         ctx = await browser.new_context(viewport={"width": 1400, "height": 900})
         page = await ctx.new_page()
         if a.strip_perform:   # the 2-deck baseline: plans without effects, layers, key shifts and jumps
@@ -141,9 +174,10 @@ async def play(a):
         page.on("console", lambda m: acc["console"].append(m.text[:200]) if m.type in ("error", "warning") else None)
         page.on("pageerror", lambda e: acc["console"].append("pageerror: " + str(e)[:200]))
 
-        cdp = await ctx.new_cdp_session(page)
-        await cdp.send("Network.enable")
-        if a.throttle:
+        cdp = None if ff else await ctx.new_cdp_session(page)
+        if cdp is not None:
+            await cdp.send("Network.enable")
+        if a.throttle and cdp is not None:
             lat, mbit = (float(x) for x in a.throttle.split(","))
             await cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": lat,
                                                                 "downloadThroughput": mbit * 1e6 / 8, "uploadThroughput": mbit * 1e6 / 8})
@@ -187,16 +221,19 @@ async def play(a):
                 if failed:
                     r["failed"] = e.get("errorText", "failed") + (" (canceled)" if e.get("canceled") else "")
 
-        cdp.on("Network.requestWillBeSent", on_req)
-        cdp.on("Network.responseReceived", on_resp)
-        cdp.on("Network.dataReceived", on_data)
-        cdp.on("Network.loadingFinished", on_end)
-        cdp.on("Network.loadingFailed", lambda e: on_end(e, True))
+        if cdp is not None:
+            cdp.on("Network.requestWillBeSent", on_req)
+            cdp.on("Network.responseReceived", on_resp)
+            cdp.on("Network.dataReceived", on_data)
+            cdp.on("Network.loadingFinished", on_end)
+            cdp.on("Network.loadingFailed", lambda e: on_end(e, True))
 
         if a.visuals_mode == "none":      # older builds open the visuals by themselves; they remember "closed"
             await page.add_init_script("try { localStorage.setItem('dj-visual-v1', JSON.stringify({ closed: true })); } catch (e) {}")
-        await cdp.send("Performance.enable")
-        bcdp = await browser.new_browser_cdp_session()
+        bcdp = None
+        if cdp is not None:
+            await cdp.send("Performance.enable")
+            bcdp = await browser.new_browser_cdp_session()
         for attempt in range(3):          # a network change on the host (a container starting) can abort the load
             try:
                 await page.goto(a.base + "/", wait_until="load", timeout=60000)
@@ -262,6 +299,11 @@ async def play(a):
             if time.time() - last_metrics[0] < 5:
                 return
             last_metrics[0] = time.time()
+            if cdp is None:     # Firefox: CPU time and memory of its processes from /proc
+                row = {"wall": time.time()}
+                row.update(firefox_procs())
+                acc["client"].append(row)
+                return
             try:
                 m = {x["name"]: x["value"] for x in (await asyncio.wait_for(cdp.send("Performance.getMetrics"), 10))["metrics"]}
                 row = {"wall": time.time(), "heap_used": m.get("JSHeapUsedSize"), "heap_total": m.get("JSHeapTotalSize"),
@@ -273,6 +315,17 @@ async def play(a):
                 except Exception as e:      # not every build has it
                     row["proc_err"] = str(e)[:80]
                 row["rss_mb"] = chrome_rss()
+                # the same by Chrome's own process list (renderers may not show as chrome in /proc cmdline)
+                by = {}
+                for k in row.get("proc_cpu") or {}:
+                    kind, pid = k.rsplit("-", 1)
+                    try:
+                        pages = int(open(f"/proc/{pid}/statm").read().split()[1])
+                        by[kind] = by.get(kind, 0) + pages * os.sysconf("SC_PAGE_SIZE") // 2**20
+                    except (OSError, ValueError, IndexError):
+                        by["unreadable"] = by.get("unreadable", 0) + 1
+                if by:
+                    row["rss_by_type_mb"] = by
                 acc["client"].append(row)
             except Exception as e:
                 acc["notes"].append("metrics failed: " + str(e)[:80])
@@ -907,7 +960,16 @@ def client_load(raw, play_seconds):
     rss = [c["rss_mb"]["total"] for c in cl if c.get("rss_mb")]
     if rss:
         out["browser_rss_mb"] = {"start": rss[0], "max": max(rss), "end": rss[-1]}
-        tab = [c["rss_mb"].get("renderer") for c in cl if c.get("rss_mb") and c["rss_mb"].get("renderer")]
+        # renderers fork from the zygote and keep its command line: renderer + zygote = the tab's processes;
+        # Chrome's own process list (rss_by_type_mb) first, when the build has it
+        tab = [c["rss_by_type_mb"].get("renderer", 0) if c.get("rss_by_type_mb") else
+               c["rss_mb"].get("renderer", 0) + c["rss_mb"].get("zygote", 0) for c in cl if c.get("rss_mb")]
+        bt = [c["rss_by_type_mb"] for c in cl if c.get("rss_by_type_mb")]
+        if bt:
+            out["rss_by_type_max_mb"] = {k: max(b.get(k, 0) for b in bt) for k in sorted({k for b in bt for k in b})}
+        tab = [v for v in tab if v]
+        out["rss_kinds_max_mb"] = {k: max(c["rss_mb"].get(k, 0) for c in cl if c.get("rss_mb"))
+                                   for k in sorted({k for c in cl if c.get("rss_mb") for k in c["rss_mb"]})}
         if tab:       # the tab's own processes (B9: tab memory with 4 decks <= 1.5 GB)
             out["tab_rss_mb"] = {"start": tab[0], "max": max(tab), "end": tab[-1]}
         tw = [e["wall"] for e in raw.get("events") or [] if e["type"] == "track_start"]
@@ -1298,6 +1360,24 @@ def perform_block(B, raw):
             res[k], res[k + "_skipped"] = v
         elif v is not None:
             res[k] = v
+    # what the plan asked for in the tracks this run played (to tell "not placed" from "placed but not heard")
+    try:
+        played = [w.get("outTrack") for w in raw.get("windows") or []] + [w.get("inTrack") for w in raw.get("windows") or []]
+        plans = [q["plan"] for q in raw.get("plansSeen") or [] if q.get("plan")]
+        pl = max(plans, key=lambda q: len(q.get("tracks") or [])) if plans else {}
+        asked = []
+        for k, tr in enumerate(pl.get("tracks") or []):
+            if tr.get("track_id") not in played:
+                continue
+            x = tr.get("transition") or {}
+            for L in (tr.get("layers") or []) + (x.get("layers") or []):
+                asked.append({"track": tr.get("track_id"), "kind": L.get("kind"), "role": L.get("role"), "deck": L.get("deck"),
+                              "at": L.get("at", L.get("at_beat")), "until": L.get("until", L.get("until_beat")), "in_transition": L in (x.get("layers") or [])})
+        res["played_tracks_plan"] = {"layers_asked": asked, "effects_asked": sum(len(tr.get("effects") or []) + len((tr.get("transition") or {}).get("effects") or [])
+                                                                            for tr in pl.get("tracks") or [] if tr.get("track_id") in played),
+                                     "layer_rows_logged": len(raw.get("layerRows") or []), "fx_armed_logged": len(raw.get("fx") or [])}
+    except Exception as ex:
+        res["played_tracks_plan"] = {"error": str(ex)[:120]}
     fx = [f for f in res.get("fx") or [] if isinstance(f, dict)]
     lk = [l for l in res.get("layer_lock") or [] if isinstance(l, dict) and "pass" in l]
     clip = res.get("clipping") or {}
@@ -1453,6 +1533,7 @@ def main():
     ap.add_argument("--decks-view", action="store_true", help="open the decks and mixer view")
     ap.add_argument("--kicktime", default="", help="a directory holding scripts/dj/kicktime.py (the grid agent's template detector)")
     ap.add_argument("--no-keylock", dest="keylock", action="store_false", help="untick Key lock (vinyl: pitch follows tempo)")
+    ap.add_argument("--browser", default="chromium", choices=("chromium", "firefox"))
     ap.add_argument("--secure", action="store_true", help="treat the player's origin as secure (AudioWorklet on), as https would")
     ap.add_argument("--timeout", type=float, default=900)
     ap.add_argument("--end-by-minute", type=int, default=0, help="stop between mixes from this minute of the hour (cool-down at :50)")
