@@ -153,7 +153,8 @@ KICK_HEAVY = ("techno", "hard_techno", "hardcore", "house", "deep_house", "tech_
 OVERUSE_SHARE_BY_STYLE = {
     "hard_techno": (0.95, "M"),  # Brutalismus: the echo throw was the only DJ-attributable effect (setstats 1)
     "hardcore": (0.5, "M"),      # Thunderdome: echo, filter, gate, riser, spinback each ~1-3/h, none dominant
-    "techno": (0.6, "M"),        # Awakenings: the extra layer ~14/h dominates what the DJ adds (setstats 2)
+    "techno": (0.8, "M"),        # Awakenings: the extra layer 13.6/h against echo <=1/h and no gate/roll/riser
+                                 # (setstats 1-2): layers are ~0.9 of what the DJ adds; 0.6 flagged 5 of 10 sets
     "hiphop": (0.5, "E"),        # scratches 6-12/h next to echo outs 6-10/h (research 6.1)
     "open_format": (0.5, "E"),
 }

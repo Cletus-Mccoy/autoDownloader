@@ -589,3 +589,23 @@ def test_fx_throws_sit_on_the_musical_moment():
     assert anchored and cut_ok
     weights = fx.THROW_ANCHOR_WEIGHT
     assert weights["stop_before_drop"] > weights["stop"] >= weights["fill"] > weights["phrase"]
+
+
+def test_set_notes_layers_by_role():
+    """performed() names a layer by its role: three different layers in a row are no FX_VARIETY, three of one
+    role are; FX_OVERUSE still counts the whole layer family, techno allows it up to 0.8 (setstats: layering
+    13.6/h against echo <=1/h at Awakenings)."""
+    def ctx_with(roles):
+        ctx = _bare("techno")
+        for k, role in enumerate(roles):
+            t0 = 60.0 + 40.0 * k
+            ctx.ledger.add(t0, t0 + 8, "C", "layer", "layer", track=k % 3, ref={"role": role})
+        return ctx
+    mixed = ctx_with(["tool", "perc", "carpet"])
+    names = [x[2] for x in fx.performed(mixed)]
+    assert {"layer:tool", "layer:perc", "layer:carpet"} <= set(names)
+    assert not any(n.startswith("FX_VARIETY") for n in fx.set_notes(mixed))
+    same = ctx_with(["tool", "tool", "tool"])
+    assert any(n.startswith("FX_VARIETY: layer:tool") for n in fx.set_notes(same))
+    assert {x[1] for x in fx.performed(same) if x[2].startswith("layer:")} == {"layer"}
+    assert taste.OVERUSE_SHARE_BY_STYLE["techno"][0] == 0.8

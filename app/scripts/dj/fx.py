@@ -1532,6 +1532,8 @@ def performed(ctx):
             out.append((t, fam, name, i))
     for s in ctx.ledger.spans:
         name = (s.ref or {}).get("recipe") if (s.ref or {}).get("owner") == "fx" else s.kind
+        if s.family == "layer" and (s.ref or {}).get("role"):
+            name = f"layer:{s.ref['role']}"     # a tool, a perc loop and a hook are three moves (FX_VARIETY); the family stays "layer"
         add(s.t0, s.family, name or s.kind, s.track)
     n = min(len(ctx.tracks), len(ctx.sequence))
     accents = rulebook.ACCENTS + ("echo_out",)
