@@ -956,3 +956,321 @@ def half_time_in_peak(event, sequence, tracks, bpm):
 
 
 SHORT_OK = 300              # a small crate may end this much (s) short rather than play half-time records in the peak
+
+
+# ── a hot club peak built by construction (go loco / peak: techno, hard techno, hardcore) ──
+# Repairing an order after the search does not converge on the arc rules, so a hot club
+# request is built the way a DJ prepares one: a slot template first (lift, tops, one-record
+# breaths, a final), each slot with a tempo that never falls under the tempo reached and a
+# heat order, then records assigned to the slots; the transitions are planned on that fixed
+# order afterwards (planner.plan).
+HOT_STYLES = ("techno", "hard_techno", "hardcore")
+SLOT_ENERGY = {"warm-up": 0.7, "lift": 0.8, "top": 1.0, "breath": 0.7, "final": 1.0}
+SLOT_WINDOW = 1.0           # % a slot's records span in tempo (calm to hot inside never drops more)
+SLOT_STEP = 3.5             # % the tempo may step up into a slot ...
+SLOT_STEP_MAX = 5.0         # ... and, where a sparse crate (hardcore) leaves no other way up, this much (a cut)
+TOP_STEP_UP = 1.4           # % each top aims above the top before it
+FINAL_SHARE_FAST = 0.8      # the final's records come from the crate's fastest fifth ...
+CLASH_COST = 12.0            # a far key clash between neighbours weighs like a cold top: avoided where any other fits
+VARIETY = 0.4               # weight of the night's luck in a slot's pick (the heat counts 2.0)
+HOT_STRETCH_MAX = 1.5       # a thin hot crate's records play up to this much longer (two minutes of a hardcore record)
+CRATE_USE = 0.9             # a set plans at most this share of its crate (the rest: room for the rules)
+# a slot's search, step by step wider: (the tempo ceiling x, the slot's tempo span %, the floor: the
+# tempo reached (True) instead of the slot's aim). A sparse crate (hardcore) needs the wider ones.
+SLOT_TRIES = ((1.0, 1.0, False, SLOT_STEP), (1.02, 1.0, False, SLOT_STEP), (1.04, 1.0, False, SLOT_STEP),
+              (1.04, 2.0, False, SLOT_STEP), (1.04, 3.0, False, SLOT_STEP), (1.04, 2.0, True, SLOT_STEP),
+              (1.04, 3.0, True, SLOT_STEP), (1.06, 3.0, True, SLOT_STEP_MAX))
+BREATH_SPAN = 3.0           # % above the tempo reached a breath may sit (the widest SLOT_TRIES span)
+FINAL_JUMP = 4.5            # % the final may jump above the climb's tempo before a closer pair is looked for
+LAST_RAW = 0.6              # ... and the last record has at least this measured energy (or is the anthem)
+LENGTH_TRIES = 2
+
+
+def hot_club(event):
+    """A hot club request (it starts hot, its peak is techno, hard techno or hardcore)."""
+    phases = event.get("phases") or []
+    if not phases or not taste.starts_hot(event):
+        return False
+    peak = max(phases, key=lambda p: float(p.get("energy") or 0.0))
+    return style_of(peak) in HOT_STYLES
+
+
+def slot_template(n, warm_up):
+    """[(slot, size)] for a set of about n records: [warm-up 1-2], lift 2-3, tops of 2-3 with
+    a one-record breath between, a final of 2. At least two tops."""
+    w = (2 if n >= 24 else 1) if warm_up else 0
+    lift = 3 if n >= 14 else 2
+    rest = max(5, n - w - lift - 2)
+    k = max(2, int(round((rest + 1) / 4.0)))
+    while k > 2 and rest - (k - 1) < 2 * k:
+        k -= 1
+    while rest - (k - 1) > 3 * k:
+        k += 1
+    total = max(2 * k, rest - (k - 1))
+    sizes = [2] * k
+    for i in range(total - 2 * k):
+        sizes[-1 - (i % k)] += 1             # the later tops get the third record first
+    out = ([("warm-up", w)] if w else []) + [("lift", lift)]
+    for i, size in enumerate(sizes):
+        out.append(("top", size))
+        if i < k - 1:
+            out.append(("breath", 1))
+    return out + [("final", 2)]
+
+
+def _reach(tempos, t0):
+    """The highest tempo a climb from t0 reaches in steps of at most SLOT_STEP % through the
+    crate's tempos (sorted)."""
+    top = t0
+    for x in tempos:
+        if x <= top * (1 + SLOT_STEP / 100):
+            top = max(top, x)
+    return top
+
+
+def _window_pick(cands, size, bpm, key, lo, hi, span=SLOT_WINDOW):
+    """The best `size` records of cands whose tempos sit in [lo, hi] and inside one window of
+    `span` %: (score, records) of the best window, or None. `key(records)`: their score."""
+    inside = sorted((t for t in cands if lo <= bpm(t) <= hi), key=bpm)
+    best = None
+    for a in range(len(inside)):
+        top = bpm(inside[a]) * (1 + span / 100)
+        window = [t for t in inside[a:] if bpm(t) <= top]
+        if len(window) < size:
+            continue
+        got = key(window, size)
+        if got and (best is None or got[0] > best[0]):
+            best = got
+    return best
+
+
+def build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=None, rng=None):
+    """The whole hot club set by construction. `crate`: the records it may play (unique
+    songs, the request's playlists); `bpm`: planner.work_bpm; `keys(a, b)`: harmonic score;
+    `play(phase)`: planner.play_target; `start`: a record already playing (it opens the set);
+    `clash(a, b)`: a far key clash (rulebook.far_key_clash), kept out of every link it can;
+    `rng`: the plan's random source: two nights never play the same set (the rules hold either way).
+    Returns (records, slots, phases, notes): the order, each record's slot, the event phases
+    cut to the slots, and a note when the crate made the set shorter or its slots smaller."""
+    peak = max(event["phases"], key=lambda p: float(p.get("energy") or 0.0))
+    minutes = float(event.get("minutes") or 60)
+    per = per0 = max(45.0, play(dict(peak, energy=0.9)) * 0.92)
+    n = max(10, int(round(minutes * 60 / per)))
+    pool = [t for t in crate if t is not start]
+    have = int(len(pool) * CRATE_USE) + (1 if start else 0)
+    stretch, asked = 1.0, n
+    if have < n:
+        # a thin crate: its records play longer (up to HOT_STRETCH_MAX), and the set is cut to what it holds
+        stretch = min(HOT_STRETCH_MAX, n / max(1, have))
+        per *= stretch
+        n = max(10, min(have, int(round(minutes * 60 / per))))
+    template = slot_template(n - (1 if start else 0), warm_up)
+    half = lambda t: _half_time(t, bpm(t))
+    clashes = lambda a, b: bool(clash and clash(a, b))
+    luck = {id(t): (rng.random() if rng else 0.5) for t in pool}
+    tempos = sorted(bpm(t) for t in pool) or [bpm(start) if start else 140.0]
+    # the final first: the crate's fastest records, the anthem (the highest measured energy) last
+    ceiling = _reach(tempos, bpm(start) if start else _quantile(tempos, 0.05 if warm_up else 0.15))
+    reachable = [x for x in tempos if x <= ceiling] or tempos
+    fast = [t for t in pool if _quantile(reachable, FINAL_SHARE_FAST) <= bpm(t) <= ceiling and not half(t)]
+    final = []
+    if fast:
+        anthem = max(fast, key=lambda t: (float(t.get("energy01") or 0) >= LAST_RAW, rank(t), float(t.get("energy01") or 0)))
+        near = [t for t in fast if t is not anthem and t.get("_song") != anthem.get("_song")
+                and abs(_signed(bpm(anthem), bpm(t))) <= SLOT_WINDOW and rank(t) <= rank(anthem)]
+        mate = max(near, key=lambda t: (not clashes(t, anthem), rank(t) + VARIETY * luck[id(t)])) if near else None
+        final = ([mate] if mate else []) + [anthem]          # the hottest last, the anthem
+    final_heat = sum(map(rank, final)) / len(final) if final else None
+    cap = min(bpm(t) for t in final) * (1 + SLOT_WINDOW / 100) if final else tempos[-1]
+    used = {t.get("_song") for t in final} | ({start.get("_song")} if start else set())
+    order, slots, notes = ([start] if start else []), (["warm-up" if warm_up else "lift"] if start else []), []
+    reached = bpm(start) if start else None
+    climbing = [i for i, (m, _) in enumerate(template) if m in ("warm-up", "lift", "top")]
+    t0 = bpm(start) if start else _quantile(tempos, 0.05 if warm_up else 0.15)
+    t1 = cap / (1 + TOP_STEP_UP / 100)
+    aims = {}
+    for j, i in enumerate(climbing):
+        aims[i] = t0 * (t1 / t0) ** (j / max(1, len(climbing) - 1)) if t0 and t1 > t0 else t0
+    lift_heat, top_heat, prev_top, dropped, last_top_heat = None, [], None, 0, None
+    skip = None                              # a dropped top takes its breath along (and a dropped breath its next top)
+    for i, (moment, size) in enumerate(template):
+        if moment == "final":
+            break
+        if moment == skip:
+            skip = None
+            dropped += 1
+            continue
+        aim = aims.get(i) or (bpm(order[-1]) if order else t0)
+        if moment == "top" and prev_top:
+            aim = max(aim, prev_top * (1 + TOP_STEP_UP / 100))
+        last = bpm(order[-1]) if order else None
+        floor = reached * (1 - CLIMB_SAG / 100) if reached else 0.0
+        lo = max(floor, aim * 0.98 if moment != "breath" else 0.0)
+        hi = min(cap, (last * (1 + SLOT_STEP / 100)) if last else aim * 1.03)
+        if moment == "breath" and reached:
+            hi = min(hi, reached * (1 + SLOT_WINDOW / 100))
+        cands = [t for t in pool if t.get("_song") not in used and t not in final
+                 and not (moment == "top" and half(t))]
+
+        def score(window, k, moment=moment, aim=aim):
+            if moment in ("warm-up", "lift"):
+                chosen = sorted(window, key=rank)[:k]                  # calm records: every top beats them
+            elif moment == "breath":
+                cool = [t for t in window if prev_heat is None or rank(t) < prev_heat]
+                if not cool:
+                    return None
+                chosen = [min(cool, key=lambda t: abs(_signed(reached or aim, bpm(t))))]
+            else:
+                pick = [t for t in window if not capped or final_heat is None or rank(t) <= final_heat]
+                chosen = sorted(pick, key=rank)[-k:]                   # the hottest in reach (not above the final)
+                if len(chosen) < k or (lift_heat is not None and sum(map(rank, chosen)) / k <= lift_heat):
+                    return None
+            chosen = sorted(chosen, key=rank)                          # calm to hot inside
+            run = reached or 0.0
+            for t in chosen:                                           # ... and never a tempo drop over CLIMB_SAG
+                if bpm(t) < run * (1 - CLIMB_SAG / 100) - 1e-9:
+                    return None
+                run = max(run, bpm(t))
+            if moment == "top" and i + 1 < len(template) and template[i + 1][0] == "breath":
+                # a top leaves its breath a record: cooler than the top, at the tempo it reached
+                heat_k = sum(map(rank, chosen)) / len(chosen)
+                if not any(t not in chosen and run * (1 - CLIMB_SAG / 100) <= bpm(t) <= run * (1 + BREATH_SPAN / 100)
+                           and rank(t) < heat_k for t in cands):
+                    return None
+            link = keys(order[-1], chosen[0]) if order else 0.0
+            link += sum(keys(a, b) for a, b in zip(chosen, chosen[1:]))
+            pairs = ([(order[-1], chosen[0])] if order else []) + list(zip(chosen, chosen[1:]))
+            if i == len(template) - 2 and final:
+                pairs.append((chosen[-1], final[0]))                   # the last slot also meets the final
+            link -= CLASH_COST * sum(clashes(a, b) for a, b in pairs)
+            heat = sum(map(rank, chosen)) / len(chosen)
+            sign = -1.0 if moment in ("warm-up", "lift", "breath") else 1.0
+            near = -sum(abs(_signed(aim, bpm(t))) for t in chosen) / len(chosen)
+            lucky = VARIETY * sum(luck.get(id(t), 0.5) for t in chosen) / len(chosen)
+            return (sign * heat * 2.0 + 0.3 * link + 0.3 * near + lucky, chosen)
+        prev_heat = last_top_heat if moment == "breath" else None
+        got = None
+        for capped in (True, False):
+            for k in ([size] + ([size - 1] if moment == "top" and size > 2 else []) +
+                      ([size - 1] if moment == "lift" and size > 1 else [])):
+                for widen, span, low, step in SLOT_TRIES:
+                    reach_hi = min(cap, last * (1 + step / 100)) if last else cap
+                    top_hi = min(max(hi * widen, reach_hi if step > SLOT_STEP else 0.0), reach_hi) \
+                        if moment != "breath" else min((reached or hi) * (1 + span / 100), reach_hi)
+                    got = _window_pick(cands, k, bpm, score, floor if low else lo, top_hi, span)
+                    if got:
+                        break
+                if got:
+                    break
+            if got:
+                break
+        if not got:
+            dropped += 1                     # the crate holds nothing that keeps the rules here: the slot goes
+            skip = {"top": "breath", "breath": "top"}.get(moment)
+            continue
+        skip = None
+        chosen = got[1]
+        order += chosen
+        slots += [moment] * len(chosen)
+        used |= {t.get("_song") for t in chosen}
+        reached = max([reached or 0.0] + [bpm(t) for t in chosen])
+        if moment == "lift":
+            lift_heat = sum(map(rank, chosen)) / len(chosen)
+        if moment == "top":
+            prev_top = bpm(chosen[-1])
+            top_heat += [rank(t) for t in chosen]
+            last_top_heat = sum(map(rank, chosen)) / len(chosen)
+    if final and reached and min(bpm(t) for t in final) > reached * (1 + FINAL_JUMP / 100):
+        # the climb stopped short of the final's tempo: a closer pair the climb reaches, when one is as hot
+        near = [t for t in pool if t.get("_song") not in used and not half(t)
+                and reached * (1 - CLIMB_SAG / 100) <= bpm(t) <= reached * (1 + FINAL_JUMP / 100)]
+        tops_heat = sum(top_heat) / len(top_heat) if top_heat else 0.0
+        if len(near) >= 2:
+            anthem = max(near, key=lambda t: (float(t.get("energy01") or 0) >= LAST_RAW, rank(t)))
+            mates = [t for t in near if t is not anthem and t.get("_song") != anthem.get("_song")
+                     and rank(t) <= rank(anthem) and bpm(t) <= bpm(anthem) * (1 + SLOT_WINDOW / 100)]
+            mate = max(mates, key=lambda t: (not clashes(t, anthem), rank(t))) if mates else None
+            if mate and (rank(mate) + rank(anthem)) / 2 >= tops_heat \
+                    and float(anthem.get("energy01") or 0) >= LAST_RAW:
+                final = [mate, anthem]
+    if final:
+        if reached and min(bpm(t) for t in final) < reached * (1 - CLIMB_SAG / 100):
+            final = [t for t in final if bpm(t) >= reached * (1 - CLIMB_SAG / 100)]
+        order += final
+        slots += ["final"] * len(final)
+    planned = sum(size for _, size in template) + (1 if start else 0)
+    if dropped or len(order) < planned - 1 or have < asked:
+        notes.append(f"a small crate: {len(order)} records keep the set's rules (a set of {max(planned, asked)} was planned), "
+                     "so the set is shorter rather than repeat a record, drop the tempo or break its shape")
+    if order and len(order) * per < minutes * 60:
+        stretch = max(stretch, min(HOT_STRETCH_MAX, minutes * 60 / (len(order) * per0)))   # what the rules left plays longer
+        per = per0 * stretch
+    # the event phases follow the slots, so the plan's play lengths and moves read the moment
+    phases, run = [], None
+    for t, m in zip(order, slots):
+        if run is None or run["moment"] != m:
+            run = dict(peak, name="peak" if m not in ("warm-up",) else "warm-up", moment=m,
+                       energy=SLOT_ENERGY[m], minutes=0.0,
+                       play_scale=round(float(peak.get("play_scale") or 1.0) * stretch, 3))
+            phases.append(run)
+        run["minutes"] = round(run["minutes"] + per / 60.0, 2)
+        run.setdefault("_tempos", []).append(bpm(t))
+    for p in phases:
+        tempos_p = p.pop("_tempos")
+        p["bpm"] = [int(min(tempos_p) * 0.97), int(max(tempos_p) * 1.03) + 1]
+        p["bpm_aim"] = round(sum(tempos_p) / len(tempos_p), 1)
+    total = sum(p["minutes"] for p in phases)
+    if phases and total < minutes:
+        phases[-1]["minutes"] = round(phases[-1]["minutes"] + minutes - total, 2)
+    return order, slots, phases, notes
+
+
+def slot_faults(records, slots, bpm):
+    """The hot club rules on a built set, from each record's slot: tops of 3 records at most,
+    breaths of one, every top above the lift, each breath cooler than its top, no tempo drop
+    over CLIMB_SAG after the set opens, the final hottest-last and at least the tops' heat, the
+    last record's measured energy LAST_RAW or the set's highest. Returns rule -> [passed, checked]."""
+    runs = []
+    for i, m in enumerate(slots):
+        if runs and runs[-1][0] == m:                 # two breaths in a row are one breath of two records
+            runs[-1][1].append(i)
+        else:
+            runs.append((m, [i]))
+    heat = lambda ix: sum(rank(records[i]) for i in ix) / len(ix)
+    res = {k: [0, 0] for k in ("top_size", "breath_one", "top_beats_lift", "breath_cooler", "tops_build",
+                               "no_tempo_drop", "final_hot_last", "last_energy")}
+    lift = next((ix for m, ix in runs if m == "lift"), None)
+    prev = None
+    tops = []
+    for m, ix in runs:
+        if m == "top":
+            res["top_size"][1] += 1
+            res["top_size"][0] += len(ix) <= 3
+            res["tops_build"][1] += 1
+            res["tops_build"][0] += all(rank(records[a]) <= rank(records[b]) for a, b in zip(ix, ix[1:]))
+            if lift:
+                res["top_beats_lift"][1] += 1
+                res["top_beats_lift"][0] += heat(ix) > heat(lift)
+            prev, tops = ix, tops + ix
+        if m == "breath":
+            res["breath_one"][1] += 1
+            res["breath_one"][0] += len(ix) == 1
+            if prev:
+                res["breath_cooler"][1] += 1
+                res["breath_cooler"][0] += heat(ix) < heat(prev)
+    reached = None
+    for i, t in enumerate(records):
+        b = bpm(t)
+        if reached is not None:
+            res["no_tempo_drop"][1] += 1
+            res["no_tempo_drop"][0] += b >= reached * (1 - CLIMB_SAG / 100) - 1e-9
+        reached = max(reached or 0.0, b)
+    final = [ix for m, ix in runs if m == "final"]
+    if final:
+        ix = final[-1]
+        res["final_hot_last"] = [int(rank(records[ix[-1]]) >= max(rank(records[i]) for i in ix) - 1e-9
+                                     and (not tops or heat(ix) >= heat(tops))), 1]
+    if records:
+        raw = [float(t.get("energy01") or 0.0) for t in records]
+        res["last_energy"] = [int(raw[-1] >= LAST_RAW or raw[-1] >= max(raw) - 1e-9), 1]
+    return res

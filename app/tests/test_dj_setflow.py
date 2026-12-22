@@ -348,10 +348,77 @@ def test_the_finished_plan_passes_the_arc_gate(tmp_path):
     setflow.mark_songs(pool)
     setflow.mark_heat(pool, planner.work_bpm)
     by_id = {t["track_id"]: t for t in pool}
-    res = planner.plan("1 h techno go loco", lib, store, llm=False, seed=2)
+    res = planner.plan("house night 90 minutes", lib, store, llm=False, seed=2)   # the repair path (not a hot club set)
     ev, tracks = res["event"], res["tracks"]
+    assert not any("slot" in t for t in tracks)
     seq = [by_id[t["track_id"]] for t in tracks]
     clash = lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot"))
     before = setflow.fault_count(setflow.arc_faults(ev, seq, tracks, planner.work_bpm))
     seq2, tracks2 = planner._arc_gate(ev, seq, tracks, None, 2, 0.0, pool, [], by_id, clash)
     assert setflow.fault_count(setflow.arc_faults(ev, seq2, tracks2, planner.work_bpm)) == before
+
+
+# ── round 5: a hot club set by construction; its rules are hard checks ──────
+def test_slot_template():
+    for n in range(10, 45):
+        for warm in (True, False):
+            t = setflow.slot_template(n, warm)
+            names = [m for m, _ in t]
+            assert names[-1] == "final" and dict(t)["final"] == 2 and names.count("top") >= 2
+            assert all(2 <= k <= 3 for m, k in t if m == "top") and all(k == 1 for m, k in t if m == "breath")
+            assert ("warm-up" in names) == warm and 2 <= dict(t)["lift"] <= 3
+
+
+@pytest.mark.parametrize("text", ["1 h techno go loco", "1 h gabber go loco", "techno peak 1 h"])
+def test_a_hot_club_set_keeps_every_slot_rule(tmp_path, text):
+    from tests.test_dj_planner import _make_library
+    lib, store = _make_library(tmp_path, per_playlist=60)
+    pool = planner.load_pool(lib, store)
+    setflow.mark_songs(pool)
+    setflow.mark_heat(pool, planner.work_bpm)
+    by_id = {t["track_id"]: t for t in pool}
+    for seed in (1, 2, 3):
+        res = planner.plan(text, lib, store, llm=False, seed=seed)
+        tracks = res["tracks"]
+        if not all("slot" in t for t in tracks):
+            assert "go loco" not in text                  # a go loco hour is always built by construction
+            continue
+        records = [by_id[t["track_id"]] for t in tracks]
+        got = setflow.slot_faults(records, [t["slot"] for t in tracks], planner.work_bpm)
+        assert all(p == c for p, c in got.values()), (text, seed, got)
+        assert len({t["track_id"] for t in tracks}) == len(tracks)
+
+
+def test_the_slot_rules_fail_a_set_that_breaks_them():
+    rec = lambda heat, bpm, raw=0.7: {"heat": heat, "bpm": bpm, "energy01": raw}
+    bpm = lambda t: t["bpm"]
+    good = [rec(0.1, 140), rec(0.2, 140), rec(0.5, 142), rec(0.6, 142), rec(0.3, 142), rec(0.6, 144), rec(0.7, 144),
+            rec(0.8, 146), rec(0.9, 146)]
+    slots = ["lift", "lift", "top", "top", "breath", "top", "top", "final", "final"]
+    assert all(p == c for p, c in setflow.slot_faults(good, slots, bpm).values())
+    broken = {
+        "top_size": (good[:4] + [rec(0.65, 142), rec(0.7, 142)] + good[4:], slots[:4] + ["top", "top"] + slots[4:]),
+        "breath_one": (good[:5] + [rec(0.3, 142)] + good[5:], slots[:5] + ["breath"] + slots[5:]),
+        "no_tempo_drop": (good[:5] + [rec(0.6, 140)] + good[6:], slots),
+        "final_hot_last": (good[:7] + [rec(0.9, 146), rec(0.8, 146)], slots),
+        "last_energy": (good[:8] + [rec(0.9, 146, raw=0.3)], slots),
+        "tops_build": (good[:2] + [good[3], good[2]] + good[4:], slots),
+    }
+    for rule, (records, sl) in broken.items():
+        got = setflow.slot_faults(records, sl, bpm)
+        assert got[rule][0] < got[rule][1], rule
+
+
+def test_a_thin_hot_crate_makes_a_shorter_set_not_a_broken_one(tmp_path):
+    from tests.test_dj_planner import _make_library
+    lib, store = _make_library(tmp_path, per_playlist=14)
+    pool = planner.load_pool(lib, store)
+    setflow.mark_songs(pool)
+    setflow.mark_heat(pool, planner.work_bpm)
+    by_id = {t["track_id"]: t for t in pool}
+    res = planner.plan("1 h techno go loco", lib, store, llm=False, seed=1)
+    tracks = res["tracks"]
+    assert tracks and all("slot" in t for t in tracks)
+    got = setflow.slot_faults([by_id[t["track_id"]] for t in tracks], [t["slot"] for t in tracks], planner.work_bpm)
+    assert all(p == c for p, c in got.values()), got
+    assert any("small crate" in n for n in res["event"].get("_slot_notes") or [])
