@@ -55,6 +55,7 @@ from . import critic
 from . import levels
 from . import occasions
 from . import rulebook
+from . import setflow
 from . import taste
 from . import perform
 from . import tricks as dj_tricks
@@ -970,9 +971,10 @@ def play_target(phase):
     if not phase:
         return PLAY_NEUTRAL_SECONDS
     e = min(1.0, max(0.0, float(phase.get("energy", 0.5))))
+    scale = float(phase.get("play_scale") or 1.0)      # setflow.stretch_plays: a thin crate plays longer
     if phase.get("hard"):
-        return PLAY_HARD_CALM_SECONDS + (PLAY_HARD_PEAK_SECONDS - PLAY_HARD_CALM_SECONDS) * e
-    return PLAY_CALM_SECONDS + (PLAY_PEAK_SECONDS - PLAY_CALM_SECONDS) * e
+        return scale * (PLAY_HARD_CALM_SECONDS + (PLAY_HARD_PEAK_SECONDS - PLAY_HARD_CALM_SECONDS) * e)
+    return scale * (PLAY_CALM_SECONDS + (PLAY_PEAK_SECONDS - PLAY_CALM_SECONDS) * e)
 
 
 def _breakdown_after(track, at):
@@ -990,7 +992,7 @@ def _breakdown_after(track, at):
 def mix_points(track, phase=None):
     """(play_from, mix_out), remembered on the track per phase energy and hardness
     (_mix_points: the planner asks for the same track thousands of times)."""
-    key = (phase.get("energy"), bool(phase.get("hard")), phase.get("name")) if phase else None
+    key = (phase.get("energy"), bool(phase.get("hard")), phase.get("name"), phase.get("play_scale")) if phase else None
     memo = track.setdefault("_mix_points", {})
     if key not in memo:
         memo[key] = _mix_points(track, phase)
@@ -1064,6 +1066,12 @@ def song_points(track, rule):
         return 0.0, max(1.0, mix_out)
     play_from = float(track.get("mix_in") or 0.0)
     return play_from, float(track.get("mix_out") or track.get("duration") or 0.0)
+
+
+def least_play(track, phase=None):
+    """The shortest a record that comes in late may play before its mix-out (mix_points' floor)."""
+    hard = bool(phase and phase.get("hard"))
+    return (MIN_PLAY_HARD_SECONDS if hard else MIN_PLAY_SECONDS) * rulebook.play_scale(track_style(track))
 
 
 def playable_seconds(track, phase=None):
@@ -1294,7 +1302,7 @@ def fit_score(track, phase, prefs=None):
     # the tempo rides with the phases (the bands sit at the phase's energy): a pull to
     # the band's middle, so a set walks its tempo up into the peak instead of drifting
     if hi > lo and bpm:
-        centre = (lo + hi) / 2
+        centre = phase.get("bpm_aim") or (lo + hi) / 2      # setflow.shape_peaks: the tempo climbs
         score -= TEMPO_PULL * min(abs(bpm * k - centre) / centre * 100 for k in (0.5, 1.0, 2.0))
     return score
 
@@ -1399,7 +1407,7 @@ UNMATCHED = 1.5       # what a pair costs when the transition cannot be beat-mat
 def _points(cache, track, phase):
     """mix_points(track, phase), remembered in `cache` for one search (the search
     asks for the same track and phase thousands of times)."""
-    key = ("points", track["track_id"], phase.get("energy"), bool(phase.get("hard")))
+    key = ("points", track["track_id"], phase.get("energy"), bool(phase.get("hard")), phase.get("play_scale"))
     if key not in cache:
         cache[key] = mix_points(track, phase)
     return cache[key]
@@ -1527,6 +1535,8 @@ def _reserved_for_peak(event, candidates):
 def _song(t):
     """A record as a listener knows it: artist and title, case and spacing ignored (B2: one song kept
     as two files played twice in an hour)."""
+    if "_song" in t:                      # setflow.mark_songs: remixes, uploads, two playlists
+        return t["_song"]
     title = " ".join(str(t.get("title") or "").lower().split())
     if not title:
         return ("#", t.get("track_id"))
@@ -1546,7 +1556,10 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     rng = rng or random.Random()
     avoid = set(event.get("avoid") or [])
     banned = set(exclude)
-    candidates = [t for t in pool if t["playlist"] not in avoid and t["track_id"] not in banned]
+    setflow.mark_songs(pool)
+    setflow.mark_heat(pool, work_bpm)
+    gone = {_song(t) for t in pool if t["track_id"] in banned}      # a played song never comes back as another file
+    candidates = [t for t in pool if t["playlist"] not in avoid and t["track_id"] not in banned and _song(t) not in gone]
     target = event["minutes"] * 60
     noise = {t["track_id"]: rng.uniform(-0.15, 0.15) for t in candidates}   # sets differ night to night
     learned = {t["track_id"]: _call(learner, "track_score", t["track_id"]) for t in candidates}
@@ -1601,7 +1614,9 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             if not inside and wanted:
                 # the asked playlists ran out: top up only from their closest styles; when
                 # those run out too, the set ends here: a shorter set beats wrong music
-                inside = [t for t in free if _neighbour_style(t, wanted, phase.get("styles"))]
+                # a thin crate (setflow.stretch_plays) ends the set first; neighbours only when it would end far short
+                inside = [] if phase.get("thin") and not event.get("borrow") else \
+                    [t for t in free if _neighbour_style(t, wanted, phase.get("styles"))]
                 if not inside:
                     finished.append((score, seq, elapsed, last_index))
                     continue
@@ -1622,6 +1637,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                 s = own[t["track_id"]]
                 if seq:
                     s += mix_score(seq[-1], t, learner, switching, before, hard)
+                    s -= setflow.flow_cost(seq, t, phase, work_bpm)
                 options.append((s, t))
             if not options:
                 finished.append((score, seq, elapsed, last_index))
@@ -1686,6 +1702,7 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
                              and not _related_genre(prev, wanted[k]))
             score += mix_score(prev, t, learner, switching, seq[k - 2] if k >= 2 else None, bool(phase.get("hard")))
             score -= _pair_cost(pairs, prev, t, phases[places[k - 1]])
+            score -= setflow.flow_cost(seq[:k], t, phase, work_bpm)
         return score
 
     def fits(k, t):
@@ -2150,7 +2167,7 @@ def _level_repair(ranked, placed, verdicts, level_only, places, critique, extra=
 
 def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
                       play_from=None, hard=False, phase_energy=None, recent=(), quick=False, recent_bars=(),
-                      front=False, lengths=(), hour=()):
+                      front=False, lengths=(), hour=(), no_clash=False):
     """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
 
     `hour`: the techniques of the set's transitions in the last hour (an accent move such as an echo
@@ -2441,6 +2458,14 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         place_no_grid("cut", 1, placed)
         if ("cut", 1) in placed:
             allowed.append(("cut", 1))
+    if no_clash and rulebook.far_key_clash(out.get("camelot"), inc.get("camelot")):
+        # a hot club set's order is fixed by its slots: a far key clash it could not avoid is never blended,
+        # the style's cuts and throws join the options (rulebook.far_key_clash)
+        for tb in rulebook.fallbacks(style, sit):
+            if tb[0] in NO_GRID and tb not in placed:
+                place_no_grid(tb[0], tb[1], placed)
+            if tb in placed and tb not in allowed:
+                allowed.append(tb)
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
                "key_ok": key_ok, "phase": phase or "?", "style": style,
                "energy_step": round(step, 2)}
@@ -2495,6 +2520,12 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                                         lambda tb, p: critic.critique(out, inc, tb[0], tb[1], p[0], p[1],
                                                                       _swap_at(out, inc, tb[0], tb[1], p[0], p[1]), style),
                                         extra=tuple(rulebook.fallbacks(style, sit)) if wide[0] else ())
+    if rulebook.far_key_clash(out.get("camelot"), inc.get("camelot")) and technique not in NO_GRID:
+        # a far key clash is never mixed with a long overlap: the best cut or throw (rulebook.far_key_clash)
+        # (and never one that leaves a level hole: then the repaired choice stays, B2)
+        safe = [tb for tb in ranked if tb[0] in NO_GRID and tb in placed and not _level_faulted(verdicts[tb][1])]
+        if safe:
+            technique, bars = safe[0]
     explore = False
     # an experiment stays close to the rules: one of the next two options, and only
     # when the keys agree (a chop or loop into a clashing key is a test of nothing)
@@ -2606,8 +2637,8 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
         nxt = sequence[i + 1] if i + 1 < len(sequence) else None
         phase = phase_at(event, clock)
         play_from, mix_out = mix_points(t, phase)
-        if entry is not None:
-            play_from = entry
+        if entry is not None:       # a late entry (on the drop) picks its mix-out again from there (setflow)
+            play_from, mix_out = setflow.points_from(t, phase, entry, mix_out, _mix_points, least_play(t, phase))
         elif i == 0 and taste.starts_hot(event):
             play_from = _hot_first_start(t, play_from, mix_out)
         transition, entry = None, None
@@ -2618,6 +2649,7 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
                                            recent=tuple(x["transition"]["technique"] for x in tracks[-NOVELTY_WINDOW:]),
                                            recent_bars=tuple(x["transition"]["bars"] for x in tracks[-NOVELTY_WINDOW:]),
                                            front=i < FRONT_MIXES and taste.starts_hot(event),
+                                           no_clash=event.get("_slot_notes") is not None,     # a hot club set (_hot_set)
                                            lengths=tuple(x["transition"]["bars"] for x in tracks if x.get("transition")),
                                            hour=tuple(x["transition"]["technique"] for x in tracks
                                                       if x.get("transition") and float(x["set_time"]) > clock - 3600.0))
@@ -2727,6 +2759,250 @@ def _rebuild_dropped(event, sequence, tracks, d, learner, seed, start_seconds):
                              bool((tracks[j - 1].get("transition") or {}).get("explore")))
 
 
+def _rebuild_repicked(event, sequence, tracks, k, track, learner, seed, start_seconds):
+    """The set with sequence[k] replaced by `track`: rebuilt from track k - 1 (setflow re-pick)."""
+    seq2 = list(sequence)
+    seq2[k] = track
+    j = k - 1
+    if j <= 0:
+        return seq2, _build_from(event, seq2, learner, random.Random(seed), [], 0, start_seconds, None, False)
+    prefix = [dict(x) for x in tracks[:j]]
+    return seq2, _build_from(event, seq2, learner, random.Random(seed), prefix, j, float(tracks[j]["set_time"]),
+                             float(tracks[j]["play_from"]),
+                             bool((tracks[j - 1].get("transition") or {}).get("explore")))
+
+
+REPICK_TRIES = 6      # spares tried per record of a level hole mend_levels left (setflow re-pick) ...
+REPICK_SPAN = 4.0     # ... from the unused records within this many % of its tempo
+
+
+def _repick_holes(event, sequence, tracks, spares, learner, seed, start_seconds):
+    """A level hole mend_levels could not mend (no order of these records is clean): the incoming record is
+    re-picked from the unused ones of its crate at the closest tempos, when the set gets fewer holes, ends
+    as late and no tempo step grows. Returns (sequence, tracks)."""
+    for f in list(_faulted_at(tracks)):
+        done = False
+        for k in (f + 1, f):                 # the incoming first, then the outgoing
+            if done or k >= len(sequence) or k < 1 or k >= len(tracks):
+                continue
+            here = work_bpm(sequence[k])
+            phase = setflow.phase_of(event, float(tracks[k]["set_time"]))
+            taken = {_song(t) for t in sequence}
+            near = sorted((t for t in spares if _song(t) not in taken and _in_crate(t, phase)
+                           and tempo_gap(here, work_bpm(t)) <= REPICK_SPAN),
+                          key=lambda t: tempo_gap(here, work_bpm(t)))[:REPICK_TRIES]
+            base = len(_faulted_at(tracks))
+            for t in near:
+                seq2, built = _rebuild_repicked(event, sequence, tracks, k, t, learner, seed, start_seconds)
+                if built and len(_faulted_at(built)) < base and _steps_ok(sequence, seq2) \
+                        and _set_end(built) >= min(_set_end(tracks), float(event["minutes"]) * 60 - 60):
+                    sequence, tracks, done = seq2, built, True
+                    break
+    return sequence, tracks
+
+
+def _steps_kept(old, new):
+    """A set-flow drop never makes the biggest tempo step bigger than setflow.BLOCK_STEP (or than it was)."""
+    big = lambda seq: max((tempo_gap(work_bpm(a), work_bpm(b)) for a, b in zip(seq, seq[1:])), default=0.0)
+    return big(new) <= max(setflow.BLOCK_STEP, big(old)) + 1e-6
+
+
+LENGTH_SLACK = 180    # a shaped set ends within this many seconds of the asked length (a record out of a breath)
+TRIM_TRIES = 8
+
+
+def _trim_long(event, sequence, tracks, learner, seed, start_seconds):
+    """A shaped set that runs over by more than LENGTH_SLACK leaves a record out, a breath's first (then the
+    lift's, the tops'), when it keeps the arc rules, gets no level hole more and still ends in time."""
+    if not any(p.get("moment") for p in event.get("phases") or []):
+        return sequence, tracks
+    want = float(event["minutes"]) * 60
+    faults = lambda q, b: setflow.fault_count(setflow.arc_faults(event, q, b, work_bpm))
+    order = {"breath": 0, "lift": 1, "top": 2}
+    for _ in range(3):
+        if _set_end(tracks) <= want + LENGTH_SLACK:
+            break
+        now, holes = faults(sequence, tracks), len(_faulted_at(tracks))
+        places = [(order[m], i) for m, ix in setflow._segments(event, tracks) if m in order for i in ix
+                  if 1 <= i < len(sequence) - 2]
+        better = None
+        for _, d in sorted(places)[:TRIM_TRIES]:
+            seq2, built = _rebuild_dropped(event, sequence, tracks, d, learner, seed, start_seconds)
+            if built and want - LENGTH_SLACK <= _set_end(built) and faults(seq2, built) <= now \
+                    and len(_faulted_at(built)) <= holes and _steps_kept(sequence, seq2):
+                better = (seq2, built)
+                break
+        if not better:
+            break
+        sequence, tracks = better
+    return sequence, tracks
+
+
+ARC_GATE_ROUNDS = 6   # repairs the arc gate tries on the finished plan
+ARC_GATE_GIVE = 30    # s a repair may end the set earlier
+HALF_TIME_GIVE = 120  # s past SHORT_OK a thin set may end short to keep half-time records out of the peak
+
+
+def _arc_gate(event, sequence, tracks, learner, seed, start_seconds, pool, played, by_id, clash, keep_first=False):
+    """The arc rules (setflow.arc_faults) checked on the finished plan, after every rebuild: a half-time
+    record leaves a top or the final (the set may end SHORT_OK short), else setflow.arc_repair swaps or
+    re-picks records; a change stays only when the rebuilt set breaks fewer rules, gets no level hole more
+    and ends as late. Repeats until the plan passes or nothing helps. Returns (sequence, tracks)."""
+    if not any(p.get("moment") for p in event.get("phases") or []):
+        return sequence, tracks
+    played = list(played or [])
+    faults = lambda q, b: setflow.fault_count(setflow.arc_faults(event, q, b, work_bpm))
+    want = float(event["minutes"]) * 60
+
+    def weak(q, b):                  # the set ends on a drain (setflow.weak_ending)
+        return setflow.weak_ending(event, b, lambda i: setflow.rank(q[i]), lambda i: work_bpm(q[i]),
+                                   lambda i: setflow._half_time(q[i], work_bpm(q[i])))
+
+    def ridden(q, built):            # the last record rides out, as in the finished plan
+        if built:
+            built[-1] = dict(built[-1])
+            setflow.ride_out(event, built[-1], q[-1])
+        return built
+    for _ in range(ARC_GATE_ROUNDS):
+        now = faults(sequence, tracks)
+        if not now:
+            break
+        holes = len(_faulted_at(tracks))
+        drained = weak(sequence, tracks)
+        better = None
+        for d in setflow.half_time_in_peak(event, sequence, tracks, work_bpm):
+            if 1 <= d < len(sequence):
+                seq2, built = _rebuild_dropped(event, sequence, tracks, d, learner, seed, start_seconds)
+                built = ridden(seq2, built)
+                if built and _set_end(built) >= want - setflow.SHORT_OK - HALF_TIME_GIVE and len(_faulted_at(built)) <= holes \
+                        and faults(seq2, built) < now and _steps_kept(sequence, seq2) and (drained or not weak(seq2, built)):
+                    better = (seq2, built)
+                    break
+        if not better:
+            taken = {_song(t) for t in sequence} | {_song(by_id[i]) for i in played if i in by_id}
+            spares = [t for t in pool if t["track_id"] not in played and _song(t) not in taken
+                      and t["playlist"] not in (event.get("avoid") or [])]
+            order = setflow.arc_repair(event, sequence, tracks, work_bpm, clash, keep_first=keep_first, spares=spares,
+                                       fits=lambda t, i: _in_crate(t, setflow.phase_of(event, float(tracks[i]["set_time"]))))
+            if order:
+                built = ridden(order, build_plan(event, order, learner, random.Random(seed), start_seconds))
+                if built and faults(order, built) < now and len(_faulted_at(built)) <= holes \
+                        and _set_end(built) >= min(_set_end(tracks), want - 60) - ARC_GATE_GIVE \
+                        and (drained or not weak(order, built)):
+                    better = (order, built)
+        if not better:
+            break
+        sequence, tracks = better
+    return sequence, tracks
+
+
+HOT_LENGTH_TRIES = 2  # rebuilds that bring a hot set's length to the asked minutes
+
+
+def _hot_crate(event, pool, played):
+    """The records a hot club set may play: its peak's playlists, unique songs (the hotter file),
+    none already played; inside the peak's tempo band unless the crate is small (then all, but
+    its slowest outliers)."""
+    peak = max(event["phases"], key=lambda p: float(p.get("energy") or 0.0))
+    names = set(peak.get("genres") or [])
+    avoid = set(event.get("avoid") or [])
+    gone = {_song(t) for t in pool if t["track_id"] in set(played)}
+    best = {}
+    for t in pool:
+        if t["playlist"] in names and t["playlist"] not in avoid and t["track_id"] not in set(played) \
+                and _song(t) not in gone:
+            k = _song(t)
+            if k not in best or setflow.rank(t) > setflow.rank(best[k]):
+                best[k] = t
+    crate = list(best.values())
+    lo, hi = peak.get("bpm") or (0, 1e9)
+    inside = [t for t in crate if lo * 0.97 <= work_bpm(t) <= hi * 1.03]
+    if len(inside) >= 40:
+        return inside
+    crate.sort(key=work_bpm)
+    return crate[int(len(crate) * setflow.OUTLIER_SHARE):] if len(crate) >= 10 else crate
+
+
+def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said):
+    """setflow.build_peak for a hot club request: the order by construction, then the
+    transitions on that fixed order (build_plan), rebuilt once when the set's length is off by
+    more than LENGTH_SLACK. Sets event["phases"] to the slots. Returns (sequence, tracks, slots)."""
+    setflow.mark_songs(pool)
+    setflow.mark_heat(pool, work_bpm)
+    crate = _hot_crate(event, pool, played)
+    keys = lambda a, b: harmonic_score(a.get("camelot"), b.get("camelot"))
+    warm = not re.search(_GO_HARD, (said or "").lower())
+    want = float(event["minutes"]) * 60
+    minutes = float(event["minutes"])
+    base = [dict(p) for p in event["phases"]]
+    best = None
+    for _ in range(HOT_LENGTH_TRIES):
+        ev = dict(event, phases=[dict(p) for p in base], minutes=minutes)
+        order, slots, phases, notes = setflow.build_peak(ev, crate, work_bpm, keys, play_target, warm, start,
+                                                       lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot")),
+                                                       random.Random(seed))
+        event["phases"], event["_shaped"], event["_slot_notes"] = phases, True, notes
+        seq = order[:head] if head else order
+        tracks = build_plan(event, seq, learner, random.Random(seed), elapsed)
+        end = _set_end(tracks) if tracks else 0.0
+        if best is None or abs(end - want) < abs(best[3] - want):
+            best = (seq, tracks, slots, end, phases, notes)
+        if head or not tracks or abs(end - want) <= LENGTH_SLACK or notes:
+            break
+        minutes = minutes * want / max(60.0, end)
+    seq, tracks, slots, _, phases, notes = best
+    event["phases"], event["_slot_notes"] = phases, notes
+    if tracks and not head:
+        seq, tracks = _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed)
+    for entry, slot in zip(tracks, slots):
+        entry["slot"] = slot
+    return seq, tracks, slots
+
+
+HOT_HOLE_TRIES = 10    # rebuilds a hot club set may spend on its level holes
+HOT_HOLE_PICKS = 3     # ... the records nearest in heat it tries in a faulted record's place
+
+
+def _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed):
+    """A level hole in a hot club set (no technique joins two records cleanly) is mended by playing
+    another record of the crate in the place of its incoming (else its outgoing): one at the same
+    tempo (within setflow.SLOT_WINDOW), nearest in heat, and only when the set still keeps every slot
+    rule (setflow.slot_faults) and adds no far key clash. Never the opener nor the last record.
+    Returns (sequence, tracks)."""
+    clash = lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot"))
+    tries = 0
+    while tries < HOT_HOLE_TRIES:
+        faults = _faulted_at(tracks)
+        if not faults:
+            break
+        used = {_song(t) for t in seq}
+        better = None
+        for f in faults:
+            for k in (f + 1, f):
+                if k <= 0 or k >= len(seq) - 1 or better or tries >= HOT_HOLE_TRIES:
+                    continue
+                old = seq[k]
+                cands = [t for t in crate if _song(t) not in used
+                         and abs(setflow._signed(work_bpm(old), work_bpm(t))) <= setflow.SLOT_WINDOW]
+                cands.sort(key=lambda t: abs(setflow.rank(t) - setflow.rank(old)))
+                for t in cands[:HOT_HOLE_PICKS]:
+                    seq2 = seq[:k] + [t] + seq[k + 1:]
+                    if clash(seq2[k - 1], t) or clash(t, seq2[k + 1]) or not all(
+                            p == c for p, c in setflow.slot_faults(seq2, slots, work_bpm).values()):
+                        continue
+                    tries += 1
+                    built = build_plan(event, seq2, learner, random.Random(seed), elapsed)
+                    if len(_faulted_at(built)) < len(faults) and abs(_set_end(built) - _set_end(tracks)) <= LENGTH_SLACK:
+                        better = (seq2, built)
+                        break
+                    if tries >= HOT_HOLE_TRIES:
+                        break
+        if not better:
+            break
+        seq, tracks = better
+    return seq, tracks
+
+
 def _set_end(tracks):
     last = tracks[-1]
     return float(last["set_time"]) + float(last["mix_out"]) - float(last["play_from"])
@@ -2787,6 +3063,13 @@ SHORT_SET_SECONDS = 180    # a set this much shorter than asked says why
 HEAD_TRACKS = 5      # most tracks a head plan (plan(head=...)) holds
 
 
+def _in_crate(track, phase):
+    """setflow.stretch_plays: the track is of the phase's own playlists and in its tempo band."""
+    lo, hi = phase.get("bpm") or (0, 1e9)
+    bpm = work_bpm(track)
+    return track["playlist"] in phase["genres"] and any(lo * 0.97 <= bpm * k <= hi * 1.03 for k in (0.5, 1.0, 2.0))
+
+
 def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, previous=None,
          learner=None, llm=None, ask=ask_llm, seed=None, head=None):
     """The whole planner: request in, contract response out. `head`: only the
@@ -2800,6 +3083,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     rng = random.Random(seed)
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))
     mark_hard_phases(event, " ".join(str(x or "") for x in (text, nudge)))
+    setflow.set_pace(event)                      # hard techno's own pace, before the moments are cut
 
     by_id = {t["track_id"]: t for t in pool}
     played = list(played or [])
@@ -2809,36 +3093,107 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     prefs = _call(learner, "event_preferences", text, default=None) if learner else None
     prefs = prefs if isinstance(prefs, dict) else None
     head = max(2, min(int(head), HEAD_TRACKS)) if head else None
-    sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played,
-                            prefs=prefs, max_tracks=head)
-    tracks = build_plan(event, sequence, learner, rng, elapsed)
+    # a hot club request (go loco / peak: techno, hard techno, hardcore) is built by construction
+    hot = setflow.hot_club(event) and not before
+    if hot:
+        sequence, tracks, slots = _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head,
+                                           " ".join(str(x or "") for x in (text, nudge)))
+    else:
+        setflow.shape_peaks(event, play_target)
+        setflow.stretch_plays(event, pool, playable_seconds, _in_crate, work_bpm)
+        setflow.aim_tempos(event, pool, _in_crate, work_bpm)
+        sequence = order_tracks(event, pool, learner, rng, start=start, start_seconds=elapsed, exclude=played,
+                                prefs=prefs, max_tracks=head)
+        tracks = build_plan(event, sequence, learner, rng, elapsed)
     # mixes that start on an earlier phrase make the set a little shorter than the
     # search planned: top it up from the last track (a few rounds at most)
-    for _ in range(0 if head else 3):
+    for _ in range(0 if head or hot else 3):
         if not tracks:
             break
         last = tracks[-1]
         end = last["set_time"] + last["mix_out"] - last["play_from"]
         if end >= event["minutes"] * 60 - 1:
             break
+        if end < event["minutes"] * 60 - setflow.SHORT_OK:
+            event["borrow"] = True          # a thin crate ran out far too early: borrow from the closest styles
         more = order_tracks(event, pool, learner, rng, start=sequence[-1], start_seconds=last["set_time"],
                             exclude=played + [t["track_id"] for t in sequence], prefs=prefs)
+        if event.get("borrow"):
+            more = more[:1] + setflow.fitting(sequence, more[1:], work_bpm)      # borrowed records keep the tempo
         if len(more) <= 1:
             break
         sequence = sequence + more[1:]
         tracks = build_plan(event, sequence, learner, random.Random(seed), elapsed)
-    if tracks and not head:
+    if tracks and hot and not head:
+        setflow.ride_out(event, tracks[-1], sequence[-1])
+        for entry, t in zip(tracks, sequence):
+            entry["bpm_work"] = round(float(work_bpm(t)), 2)
+        for note in event.get("_slot_notes") or []:
+            event.setdefault("notes", []).append(note)
+            tracks[-1]["reasons"].append(note)
+    if tracks and not head and not hot:
+        # set flow (setflow): slower leftovers into the climb, each tempo block calm to hot, then the arc rules
+        # on the built set (tops beat the lift, breaths cooler, the final rising, no half-time in the peak)
+        keys = lambda a, b: harmonic_score(a.get("camelot"), b.get("camelot"))
+        clash = lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot"))
+        tucked = setflow.tuck_tail(event, sequence, work_bpm, keep_first=bool(start)) or sequence
+        order = setflow.ripen(event, tucked, work_bpm, keys, keep_first=bool(start), seconds=playable_seconds,
+                              start=elapsed) or (tucked if tucked is not sequence else None)
+        for _ in range(3):
+            if order:
+                built = build_plan(event, order, learner, random.Random(seed), elapsed)
+                if _set_end(built) >= min(_set_end(tracks), event["minutes"] * 60 - 60) \
+                        and len(_faulted_at(built)) <= len(_faulted_at(tracks)):     # never a level hole more
+                    sequence, tracks = order, built
+            taken = {_song(t) for t in sequence} | {_song(by_id[i]) for i in played if i in by_id}
+            spares = [t for t in pool if t["track_id"] not in played and _song(t) not in taken
+                      and t["playlist"] not in (event.get("avoid") or [])]
+            order = setflow.arc_repair(event, sequence, tracks, work_bpm, clash, keep_first=bool(start), spares=spares,
+                                       fits=lambda t, i: _in_crate(t, setflow.phase_of(event, float(tracks[i]["set_time"]))))
+            if not order:
+                break
+        for d in setflow.half_time_in_peak(event, sequence, tracks, work_bpm):
+            if d < 1 or d >= len(sequence):
+                continue
+            seq2, built = _rebuild_dropped(event, sequence, tracks, d, learner, seed, elapsed)
+            if built and _set_end(built) >= event["minutes"] * 60 - setflow.SHORT_OK \
+                    and len(_faulted_at(built)) <= len(_faulted_at(tracks)):
+                sequence, tracks = seq2, built
         sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
         n_before = len(sequence)
         sequence, tracks = mend_levels(event, sequence, tracks, learner, seed, elapsed)
+        if _faulted_at(tracks):
+            taken = {_song(t) for t in sequence} | {_song(by_id[i]) for i in played if i in by_id}
+            spares = [t for t in pool if t["track_id"] not in played and _song(t) not in taken
+                      and t["playlist"] not in (event.get("avoid") or [])]
+            sequence, tracks = _repick_holes(event, sequence, tracks, spares, learner, seed, elapsed)
         slack = LEVEL_DROP_SLACK if len(sequence) < n_before else 0.0     # a skipped record, not a thin pool
         if _runs(event, tracks):
             sequence, tracks = vary_runs(event, sequence, tracks, learner, seed, elapsed)
+        # a shaped set ends on its anthem, not on a drain (setflow)
+        def drop_last(q, b):
+            q2, built = _rebuild_dropped(event, q, b, len(q) - 1, learner, seed, elapsed)
+            return (q2, built) if built and len(_faulted_at(built)) <= len(_faulted_at(b)) else (q2, None)
+        sequence, tracks = setflow.end_on_top(event, sequence, tracks, drop_last, _set_end)
+        # the arc rules are a gate on the plan as it will play (after vary, mend and the ending)
+        sequence, tracks = _arc_gate(event, sequence, tracks, learner, seed, elapsed, pool, played, by_id, clash,
+                                     keep_first=bool(start))
+        sequence, tracks = _trim_long(event, sequence, tracks, learner, seed, elapsed)
+        sequence, tracks = setflow.end_on_top(event, sequence, tracks, drop_last, _set_end)   # still on the anthem
+        setflow.ride_out(event, tracks[-1], sequence[-1])
+        for entry, t in zip(tracks, sequence):       # the tempo the set is planned at (a half-time read folded)
+            entry["bpm_work"] = round(float(work_bpm(t)), 2)
         last = tracks[-1]
         end = last["set_time"] + last["mix_out"] - last["play_from"]
         if end < event["minutes"] * 60 - SHORT_SET_SECONDS - slack:
             note = (f"the asked styles ran out: the set is {round(end / 60)} of {event['minutes']} minutes "
                     "(a shorter set rather than music nobody asked for)")
+            event.setdefault("notes", []).append(note)
+            last["reasons"].append(note)
+        elif end < event["minutes"] * 60 - 60 and any(p.get("thin") for p in event.get("phases") or []):
+            names = sorted({g for p in event["phases"] if p.get("thin") for g in p.get("genres") or []})
+            note = (f"a small crate ({', '.join(names[:3])}): the set ends {round(event['minutes'] - end / 60)} "
+                    "minutes early rather than drain the tempo, repeat a record or play half-time records in the peak")
             event.setdefault("notes", []).append(note)
             last["reasons"].append(note)
     # performance tricks (tricks.py), one step: in-track ones from a budget per hour per
