@@ -2099,7 +2099,7 @@ def learner_bonus(score):
     return LEARNER_WEIGHT * s if abs(s) >= LEARNER_CLEAR else 0.0
 
 
-LEVEL_NOTES = ("level step", "bass step", "hole of", "silence in", "two full basslines")
+LEVEL_NOTES = critic.LEVEL_NOTES
 
 
 def _level_faulted(notes):
@@ -2951,7 +2951,16 @@ def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said
             break
         minutes = minutes * want / max(60.0, end)
     seq, tracks, slots, _, phases, notes, heat = best
-    event["phases"], event["_slot_notes"] = phases, notes
+    depth = setflow.breath_depth(dict(event, phases=base))
+    event["phases"], event["_slot_notes"], event["_slot_rules"] = phases, notes, {"breath_depth": depth}
+    while tracks and not head and not warm and not start and slots[:2] == ["lift", "lift"]:
+        # go loco: the first top starts by setflow.GO_LOCO_FIRST_TOP; plays ran long, so the lift loses its second
+        # record (both open hot: GO_LOCO_FIRST; the hotter one goes, so every top still beats the lift)
+        top_at = next((float(e["set_time"]) for e, m in zip(tracks, slots) if m == "top"), 0.0)
+        if top_at <= setflow.GO_LOCO_FIRST_TOP:
+            break
+        seq, slots = seq[:1] + seq[2:], slots[:1] + slots[2:]
+        tracks = build_plan(event, seq, learner, random.Random(seed), elapsed)
     if tracks and not head:
         seq, tracks = _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed, heat)
     for entry, slot, rec in zip(tracks, slots, seq):
@@ -2960,8 +2969,9 @@ def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said
     return seq, tracks, slots
 
 
-HOT_HOLE_TRIES = 10    # rebuilds a hot club set may spend on its level holes
-HOT_HOLE_PICKS = 3     # ... the records nearest in heat it tries in a faulted record's place
+HOT_HOLE_TRIES = 18    # rebuilds a hot club set may spend on its level holes
+HOT_HOLE_SPAN = 3.0    # ... % its replacement may differ in tempo (the slot rules still check the climb)
+HOT_HOLE_PICKS = 10    # ... the records nearest in heat it tries in a faulted record's place
 
 
 def _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed, heat=None):
@@ -2985,12 +2995,14 @@ def _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed, heat=No
                     continue
                 old = seq[k]
                 cands = [t for t in crate if not (setflow._tunes(t) & used)
-                         and abs(setflow._signed(work_bpm(old), work_bpm(t))) <= setflow.SLOT_WINDOW]
+                         and abs(setflow._signed(work_bpm(old), work_bpm(t))) <= HOT_HOLE_SPAN
+                         and not clash(seq[k - 1], t) and not clash(t, seq[k + 1])]
                 cands.sort(key=lambda t: abs(heat_of(t) - heat_of(old)))
                 for t in cands[:HOT_HOLE_PICKS]:
                     seq2 = seq[:k] + [t] + seq[k + 1:]
-                    if clash(seq2[k - 1], t) or clash(t, seq2[k + 1]) or not all(
-                            p == c for p, c in setflow.slot_faults(seq2, slots, work_bpm, heat_of).values()):
+                    if not all(
+                            p == c for p, c in setflow.slot_faults(seq2, slots, work_bpm, heat_of,
+                                                                    (event.get("_slot_rules") or {}).get("breath_depth", setflow.BREATH_DEPTH)).values()):
                         continue
                     tries += 1
                     built = build_plan(event, seq2, learner, random.Random(seed), elapsed)
