@@ -838,11 +838,18 @@ HARD_MATCH_GAP = LONG_GAP
 HARD_CUT_SHARE = 0.3
 
 
+HARD_SPINBACK_SHARE = 0.04   # share of hard transitions led by a spinback (M setstats 1: ~2 an hour at 40-48 mixes)
+
+
 def _pro_hard_techno(style):
     # long bass swaps: a third of the hardcore mixes and 40% of the industrial ones run
     # 9-33 bars, most of them over a breakdown of one of the two tracks
-    moves = style.moves + (_m("bass_swap", 16, min_conf=LOW_CONF), _m("bass_swap", 32, unless=("peak",)))
-    accents = style.accents + ((_m("cut", 1, unless=("calm",)), HARD_CUT_SHARE),)
+    # HOOK(B2): the long swap also at the peak (Thunderdome: 17+ bars in a third of the mixes, M setstats 4;
+    # planner.LENGTH_SHARES pulls it in only where the measured share asks for it), and the hardcore spinback
+    # ~2/h (M setstats 1: spinback-like 2.2/h, ends on a phrase start at a kick stop)
+    moves = style.moves + (_m("bass_swap", 16, min_conf=LOW_CONF), _m("bass_swap", 32, min_conf=LOW_CONF))
+    accents = style.accents + ((_m("cut", 1, unless=("calm",)), HARD_CUT_SHARE),
+                               (_m("spinback", 1, unless=("calm",)), HARD_SPINBACK_SHARE))
     return replace(style, moves=moves, accents=accents, lengths=(8, 32))
 
 

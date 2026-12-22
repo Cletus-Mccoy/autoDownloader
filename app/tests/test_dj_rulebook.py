@@ -475,7 +475,8 @@ def test_hard_techno_follows_the_pro_sets():
     same = Situation(gap=1.0, direct=1.0)
     techs = _techs("hard_techno", gap=1.0, direct=1.0)
     assert techs[:2] == ["chop", "bass_swap"] and ("bass_swap", 32) in rulebook.moves("hard_techno", same)
-    assert ("bass_swap", 32) not in rulebook.moves("hard_techno", Situation(tags=frozenset({"peak"})))
+    # HOOK(B2): the long swap is allowed at the peak too (Thunderdome 17+ bars in a third of the mixes, M setstats 4)
+    assert ("bass_swap", 32) in rulebook.moves("hard_techno", Situation(tags=frozenset({"peak"})))
     assert ("bass_swap", 32) not in rulebook.moves("hard_techno", Situation(gap=4.5, direct=4.5))  # 32 bars: within 3%
     assert ("cut", 1, rulebook.HARD_CUT_SHARE) in rulebook.accents("hard_techno", same)
     assert rulebook.accents("hard_techno", Situation(tags=frozenset({"calm"}))) == []

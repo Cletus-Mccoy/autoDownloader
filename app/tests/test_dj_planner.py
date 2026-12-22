@@ -520,7 +520,7 @@ def _real_pool(seed=19, shape=None):
             usable = [p for p in phrases if p <= last_beat - 8 * bar]
             mix_out = usable[-1] if rng.random() < .5 else usable[max(0, len(usable) - 1 - rng.choice((1, 2, 3)))]
             pool.append({
-                "track_id": tid, "title": f"{name[:6]} {i}", "artist": f"{name[:4]} artist {i}", "playlist": name,
+                "track_id": tid, "title": f"{name} {i}", "artist": f"{name[:4]} artist {i}", "playlist": name,
                 "bpm": round(bpm, 2), "camelot": rng.choice(ALL_KEYS), "energy": loud + rng.uniform(-3, 3),
                 "danceability": rng.uniform(0.8, 1.8), "replay_gain": -6, "duration": duration, "mix_in": 0.5,
                 "mix_out": mix_out, "intro_end": 0.5 + rng.choice((0, 8, 16, 16, 32)) * bar, "outro_start": mix_out,
@@ -1300,7 +1300,9 @@ def test_house_evenings_are_beat_matched_from_start_to_end():
             assert max(steps) <= 6, (text, seed, max(steps))                            # was up to 7.7
 
 
-def test_a_track_with_untrusted_downbeats_waits_for_the_others():
+def test_a_track_with_untrusted_downbeats_waits_for_the_others(monkeypatch):
+    # the slow arc this pool was sized for (a 30 min set now starts near the peak: B2 front density)
+    monkeypatch.setattr(planner, "SHORT_SET_MINUTES", 0)
     pool = _real_pool()
     disco = [t for t in pool if t["playlist"] == "Disco funky jazzy groove house"]
     unsure = {t["track_id"] for t in disco[::2]}
@@ -1504,3 +1506,118 @@ def test_current_only_pool_leaves_out_older_analyses(tmp_path, monkeypatch):
     assert {t["track_id"] for t in planner.load_pool(lib, store_path)} == everyone
     monkeypatch.setenv("DJ_POOL_CURRENT_ONLY", "on")
     assert {t["track_id"] for t in planner.load_pool(lib, store_path)} == everyone - set(old)
+
+
+# ── the front of a set (B2, Rainer 2026-12-21: "techno set 1h go loco" opened with three plain bass swaps) ──
+def test_peak_requests_start_hot():
+    names = list(REAL)
+    shape = lambda text, **kw: planner.keyword_event(text, names, **kw)
+    for text in ("techno set 1h go loco", "banging techno 2h", "hard techno rave 1h", "hip hop party 1h",
+                 "techno 1h", "go crazy with dnb 90 min"):
+        ev = shape(text)
+        assert ev["shape"] == ("short" if text == "techno 1h" else "peak-start"), text
+        assert ev["phases"][0]["energy"] >= 0.6 and ev["phases"][0]["minutes"] <= 0.1 * ev["minutes"] + 0.01, text
+        assert max(p["energy"] for p in ev["phases"]) >= (0.8 if text == "techno 1h" else 0.85), text
+    assert shape("techno rave 3h")["shape"] == "hot-arc"
+    for text, want in (("techno warehouse 2h", "arc"), ("techno", "arc"), ("deep house dinner 90 min", "flat-low"),
+                       ("2 hours house party, start chill, peak at midnight", "arc"), ("chill 1h", "flat-low"),
+                       ("90 min techno, build up hard", "rising-hard"), ("warm up 30 min for a DNB set", "warm-up")):
+        assert shape(text)["shape"] == want, text
+
+
+def test_techno_varies_its_everyday_move():
+    """The everyday move (a techno bass swap) is not the third mix in a row at the same length outside
+    calm phases; a calm set keeps its habit (no cost there)."""
+    pool = _real_pool()
+    runs = []
+    for seed in range(6):
+        _, tracks = _evening(pool, "techno set 1h go loco", seed=seed)
+        best = run = 0
+        prev = None
+        for t in tracks[:-1]:
+            key = (t["transition"]["technique"], t["transition"]["bars"])
+            run = run + 1 if key == prev else 1
+            prev, best = key, max(best, run)
+        runs.append(best)
+    assert max(runs) <= 2, runs
+
+
+def test_vary_runs_breaks_runs_without_new_level_faults():
+    """A run of three same moves in a lively phase is found, and the swap repair never adds a level fault
+    or loses more than VARY_SLACK of the set's critic score; the windowed rebuild equals a full rebuild
+    where it rejoins the old set."""
+    fake = [{"set_time": 60.0 * k, "transition": {"technique": "cut", "bars": 1}} for k in range(5)] + [{"set_time": 300.0}]
+    event = {"phases": [{"name": "peak", "minutes": 60, "energy": 0.9}]}
+    assert planner._runs(event, fake) == [2, 3, 4]
+    calm = {"phases": [{"name": "easy", "minutes": 60, "energy": 0.3}]}
+    assert planner._runs(calm, fake) == []
+    pool = _real_pool()
+    names = sorted({t["playlist"] for t in pool})
+    for seed in range(3):
+        ev = planner.keyword_event("hard techno 1h go loco", names, bpms=planner.library_bpms(pool))
+        rng = random.Random(seed)
+        seq = planner.order_tracks(ev, pool, None, rng)
+        tracks = planner.build_plan(ev, seq, None, random.Random(seed))
+        seq2, after = planner.vary_runs(ev, seq, tracks, None, seed)
+        assert sorted(t["track_id"] for t in seq2) == sorted(t["track_id"] for t in seq)
+        b, a = planner._plan_verdict(tracks), planner._plan_verdict(after)
+        assert a[0] <= b[0] and a[1] >= b[1] - planner.VARY_SLACK * planner.VARY_TRIES
+        assert len(planner._runs(ev, after)) <= len(planner._runs(ev, tracks))
+        assert [t["track_id"] for t in after] == [t["track_id"] for t in seq2]
+
+
+def test_mend_levels_never_adds_faults_or_runs():
+    """The level repair swaps tracks (or leaves one out, the set still on time) only when the set gets fewer
+    level faults and no more same-move runs (B2: hip hop party holes late in a short set)."""
+    pool = _real_pool()
+    names = sorted({t["playlist"] for t in pool})
+    for text in ("hip hop party 1h", "hard techno 1h go loco"):
+        for seed in range(2):
+            ev = planner.keyword_event(text, names, bpms=planner.library_bpms(pool))
+            seq = planner.order_tracks(ev, pool, None, random.Random(seed))
+            tracks = planner.build_plan(ev, seq, None, random.Random(seed))
+            seq2, after = planner.mend_levels(ev, seq, tracks, None, seed)
+            ids, ids2 = [t["track_id"] for t in seq], [t["track_id"] for t in seq2]
+            assert set(ids2) <= set(ids) and len(ids2) == len(set(ids2)) and len(ids2) >= len(ids) - planner.LEVEL_TRIES
+            if len(ids2) < len(ids):         # a record left out: the set still ends on time
+                assert planner._set_end(after) >= ev["minutes"] * 60 - planner.SHORT_SET_SECONDS - planner.LEVEL_DROP_SLACK
+            assert [t["track_id"] for t in after] == [t["track_id"] for t in seq2]
+            assert planner._plan_verdict(after)[0] <= planner._plan_verdict(tracks)[0]
+            assert len(planner._runs(ev, after)) <= len(planner._runs(ev, tracks)) + (len(ids) - len(ids2))
+            assert planner._faulted_at(after) == [i for i, t in enumerate(after[:-1]) if planner._level_faulted(
+                ((t.get("transition") or {}).get("critic") or {}).get("notes") or [])]
+
+
+def test_one_song_kept_as_two_files_plays_once():
+    """B2 (critic dump 12-21: Buckshot Roulette twice in an hour): a record the library holds twice (another
+    file id, same artist and title) is played once per set."""
+    pool = _real_pool()
+    twins = []
+    for k, t in enumerate(pool[:: max(1, len(pool) // 40)]):
+        twin = dict(t, track_id=100000 + k, title=" " + str(t["title"]).upper() + " ")
+        twins.append(twin)
+    pool2 = pool + twins
+    names = sorted({t["playlist"] for t in pool2})
+    for text in ("techno set 2h go loco", "hip hop party 1h"):
+        ev = planner.keyword_event(text, names, bpms=planner.library_bpms(pool2))
+        seq = planner.order_tracks(ev, pool2, None, random.Random(3))
+        songs = [planner._song(t) for t in seq]
+        assert len(songs) == len(set(songs)), text
+    assert planner._song({"track_id": 1, "title": ""}) != planner._song({"track_id": 2, "title": ""})
+
+
+def test_a_peak_request_mixes_early_and_by_the_measured_lengths():
+    """B2 (critic 12-21: first mix at 3.7 min, every overlap 16 bars): a peak request's opening record
+    starts late enough that the first mix comes at about FIRST_MIX_SECONDS; techno at the peak never plays
+    one length (4+ bars) three times in a row and cuts about as often as the measured share."""
+    pool = _real_pool()
+    for seed in range(3):
+        ev, tracks = _evening(pool, "techno set 1h go loco", seed=seed)
+        first = tracks[0]
+        assert float(first["mix_out"]) - float(first["play_from"]) <= planner.FIRST_MIX_SECONDS + 60, seed
+        bars = [t["transition"]["bars"] for t in tracks[:-1]]
+        assert not any(b >= 4 and bars[k - 1] == bars[k - 2] == b for k, b in enumerate(bars) if k >= 2), bars
+    calm = _evening(pool, "deep house dinner 90 minutes", seed=0)[1]
+    assert float(calm[0]["mix_out"]) - float(calm[0]["play_from"]) > planner.FIRST_MIX_SECONDS + 60
+    assert planner._length_bucket(1) == 1 and planner._length_bucket(24) == 32
+    assert planner._length_ref("hard_techno", {"bpm": 175}, {"bpm": 172}) is planner.LENGTH_SHARES["hardcore"]

@@ -501,3 +501,111 @@ def test_fx_on_silent_deck():
             ctx, _ = _placed(style, kind, seed)
             for it in fx.items(ctx):
                 assert not fx.rule_silent_deck(it), (style, seed, it.name(), it.gain)
+
+
+def test_fx_opening_is_never_plain_on_a_dancefloor():
+    """OPENING_PLAIN_MAX (Rainer 12-21, "go loco" opened with plain bass swaps): a dancefloor set has something
+    heard on top by mix OPENING_PLAIN_MAX + 1; a calm opening (a warehouse warm-up at 0.35) and a dinner set
+    keep their restraint.
+    The opening effect obeys every critic rule (judge finds nothing)."""
+    k = fx.taste.OPENING_PLAIN_MAX + 1
+    for style, kind in (("techno", "peak"), ("hard_techno", "hard"), ("hardcore", "hard"),
+                        ("house", "peak"), ("hiphop", "peak")):
+        for seed in range(8):
+            ctx, out = _placed(style, kind, seed)
+            assert any(fx.heard_at(ctx, i) for i in range(k)), (style, kind, seed)
+            assert not fx.judge(ctx), (style, kind, seed)
+            assert not any(n.startswith("PLAIN_OPENING") for n in out["notes"])
+    for seed in range(8):
+        ctx, out = _placed("deep_house", "dinner", seed)
+        assert not list(_all_effects(ctx))
+        assert not fx.opening_note(ctx)
+    bare = _bare("techno")
+    assert fx.opening_note(bare) and fx.opening_note(bare)[0].startswith("PLAIN_OPENING")
+    assert not fx.opening_note(_bare("techno", "dinner")) and not fx.opening_note(_bare("techno", "arc"))
+
+
+def test_taste_front_helpers():
+    hot = {"phases": [{"energy": 0.68}, {"energy": 0.9}]}
+    arc = {"phases": [{"energy": 0.35}, {"energy": 0.82}]}
+    dinner = {"phases": [{"energy": 0.25}, {"energy": 0.32}]}
+    assert taste.starts_hot(hot) and not taste.starts_hot(arc) and not taste.starts_hot(dinner)
+    assert taste.dancefloor(hot) and taste.dancefloor(arc) and not taste.dancefloor(dinner)
+
+
+def _runs_of(ctx, max_run):
+    keys = [fx.variant_key(t.get("transition") or {}) for t in ctx.tracks[:-1]]
+    return sum(1 for i in range(max_run, len(keys)) if all(keys[i - k] == keys[i] for k in range(1, max_run + 1)))
+
+
+def test_fx_vary_cuts_breaks_runs_of_one_cut_variant():
+    """SAME_VARIANT_MAX (coordinator 12-21, Thunderdome is mostly cuts but no two sound alike): a hardcore set
+    of nothing but plain cuts gets transition effects on some third cuts (an echo-out cut, a freeze, a stop),
+    fewer runs of one variant, every critic rule kept; dinner stays bare."""
+    a = ("cut", 1, None, None, (), ())
+    assert fx.variant_key({"technique": "cut", "bars": 1}) == a
+    assert fx.variant_key({"technique": "cut", "bars": 1, "tricks": [{"name": "loop_roll"}]}) != a
+    assert fx.variant_key({"technique": "cut", "bars": 1, "fx": {"chop": "stutter"}}) != a
+    fewer = 0
+    for seed in range(6):
+        seq, tracks, vocals = _set("hardcore", 60, seed)
+        for t in tracks[:-1]:
+            t["transition"].update({"technique": "cut", "bars": 1})
+        event = _event("hard", 60)
+        bare = perform.Context(event, seq, [dict(t, transition=dict(t["transition"]) if t["transition"] else None)
+                                            for t in tracks], seed, {}, vocals, planner.phase_at)
+        before = _runs_of(bare, fx.SAME_VARIANT_MAX)
+        perform.place(event, seq, tracks, seed, {}, vocals, planner.phase_at)
+        ctx = perform.Context(event, seq, tracks, seed, {}, vocals, planner.phase_at)
+        assert not fx.judge(ctx), seed
+        after = _runs_of(ctx, fx.SAME_VARIANT_MAX)
+        assert after <= before
+        fewer += after < before
+    assert fewer >= 4
+
+
+def test_fx_throws_sit_on_the_musical_moment():
+    """THROW_ANCHORS (coordinator 12-22, critic: throws at fixed times): every in-track throw lands on the
+    last beat of the bar before the outgoing's stop, fill or 16-bar line; in hard techno the stop shortly
+    before a drop leads (M setstats 1: 3 of 4); transition throws and freezes end on the cut or swap."""
+    anchored, pre_drop, cut_ok = 0, 0, 0
+    for style, kind in (("hard_techno", "hard"), ("techno", "peak"), ("hardcore", "hard")):
+        for seed in range(6):
+            ctx, _ = _placed(style, kind, seed)
+            assert not fx.judge(ctx), (style, seed)
+            for where, i, e in _all_effects(ctx):
+                if where == "track" and e["recipe"] in fx.THROWS:
+                    seq = ctx.sequence[i]
+                    assert e.get("anchor") in fx.THROW_ANCHOR_WEIGHT, e
+                    beat = fx._beat_s(seq)
+                    k = planner.rulebook.bar_index(seq, e["at"] - 3 * beat)       # the bar it ends
+                    t_last = planner.rulebook.bar_time(seq, k) + 3 * beat        # the bar's last beat
+                    assert abs(e["at"] - t_last) < 0.6 * beat, (e, t_last)
+                    anchored += 1
+                    pre_drop += e["anchor"] == "stop_before_drop" and style == "hard_techno"
+                if where == "transition" and e["recipe"] in ("echo_out", "echo_freeze", "tape_stop_exit"):
+                    assert e.get("anchor") == "cut" and e["at_beat"] + e["beats"] == 0, e
+                    cut_ok += 1
+    assert anchored and cut_ok
+    weights = fx.THROW_ANCHOR_WEIGHT
+    assert weights["stop_before_drop"] > weights["stop"] >= weights["fill"] > weights["phrase"]
+
+
+def test_set_notes_layers_by_role():
+    """performed() names a layer by its role: three different layers in a row are no FX_VARIETY, three of one
+    role are; FX_OVERUSE still counts the whole layer family, techno allows it up to 0.8 (setstats: layering
+    13.6/h against echo <=1/h at Awakenings)."""
+    def ctx_with(roles):
+        ctx = _bare("techno")
+        for k, role in enumerate(roles):
+            t0 = 60.0 + 40.0 * k
+            ctx.ledger.add(t0, t0 + 8, "C", "layer", "layer", track=k % 3, ref={"role": role})
+        return ctx
+    mixed = ctx_with(["tool", "perc", "carpet"])
+    names = [x[2] for x in fx.performed(mixed)]
+    assert {"layer:tool", "layer:perc", "layer:carpet"} <= set(names)
+    assert not any(n.startswith("FX_VARIETY") for n in fx.set_notes(mixed))
+    same = ctx_with(["tool", "tool", "tool"])
+    assert any(n.startswith("FX_VARIETY: layer:tool") for n in fx.set_notes(same))
+    assert {x[1] for x in fx.performed(same) if x[2].startswith("layer:")} == {"layer"}
+    assert taste.OVERUSE_SHARE_BY_STYLE["techno"][0] == 0.8

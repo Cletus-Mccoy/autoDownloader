@@ -423,10 +423,11 @@ def test_layers_first_use():
     ctx, _, _ = _plan(seq, tracks, _event(tracks, PEAK), _hooks_for(seq, every=3), _vocals_none(seq), 1)
     total = tracks[-1]["set_time"] + tracks[-1]["mix_out"]
     for t0, t1, layer, *_ in _all(ctx):
+        # HOOK(B2): a hot start (taste.starts_hot) has its own, earlier first use
         if layers._family(layer) != "accent":
-            assert t0 / total >= layers.FIRST_USE
+            assert t0 / total >= layers.first_use(ctx.event)
         if layer["role"] in layers.SHOWPIECE_ROLES or layers._family(layer) == "four":
-            assert t0 / total >= layers.FIRST_SHOWPIECE
+            assert t0 / total >= layers.first_use(ctx.event, True)
 
 
 def test_layers_inside_host():
