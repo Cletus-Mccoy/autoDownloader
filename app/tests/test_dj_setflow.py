@@ -384,9 +384,12 @@ def test_a_hot_club_set_keeps_every_slot_rule(tmp_path, text):
             assert "go loco" not in text                  # a go loco hour is always built by construction
             continue
         records = [by_id[t["track_id"]] for t in tracks]
-        got = setflow.slot_faults(records, [t["slot"] for t in tracks], planner.work_bpm)
+        hm = {t["track_id"]: t["slot_heat"] for t in tracks}
+        got = setflow.slot_faults(records, [t["slot"] for t in tracks], planner.work_bpm, lambda r: hm[r["track_id"]])
         assert all(p == c for p, c in got.values()), (text, seed, got)
-        assert len({t["track_id"] for t in tracks}) == len(tracks)
+        assert len({setflow.core_title(r) for r in records}) == len(tracks)       # no song twice, no two versions
+        if "go loco" in text:
+            assert tracks[0]["slot_heat"] >= setflow.GO_LOCO_FIRST and tracks[0]["slot"] == "lift"   # opens hot
 
 
 def test_the_slot_rules_fail_a_set_that_breaks_them():
@@ -419,6 +422,31 @@ def test_a_thin_hot_crate_makes_a_shorter_set_not_a_broken_one(tmp_path):
     res = planner.plan("1 h techno go loco", lib, store, llm=False, seed=1)
     tracks = res["tracks"]
     assert tracks and all("slot" in t for t in tracks)
-    got = setflow.slot_faults([by_id[t["track_id"]] for t in tracks], [t["slot"] for t in tracks], planner.work_bpm)
+    hm = {t["track_id"]: t["slot_heat"] for t in tracks}
+    got = setflow.slot_faults([by_id[t["track_id"]] for t in tracks], [t["slot"] for t in tracks], planner.work_bpm,
+                              lambda r: hm[r["track_id"]])
     assert all(p == c for p, c in got.values()), got
     assert any("small crate" in n for n in res["event"].get("_slot_notes") or [])
+
+
+def test_two_versions_of_one_song_are_one_song():
+    pool = [{"track_id": 1, "title": "The Enemy Between My Ears", "artist": "Sons Of Charlie"},
+            {"track_id": 2, "title": "THE ENEMY BETWEEN MY EARS - HYPERTECHNO", "artist": "HYPERAVE, BASSTON"},
+            {"track_id": 3, "title": "Sons Of Charlie - Techno", "artist": "Sons Of Charlie"},
+            {"track_id": 4, "title": "Rotterdam", "artist": "Per Pleks"},
+            {"track_id": 5, "title": "Rotterdam", "artist": "Somebody Else"}]
+    setflow.mark_songs(pool)
+    assert pool[0]["_song"] == pool[1]["_song"]
+    assert setflow.core_title(pool[2]) == "techno"            # a title that is only a genre word stays the title
+    assert pool[3]["_song"] != pool[4]["_song"]               # a short common title by two acts: two songs
+
+
+def test_the_template_varies_its_tops():
+    import random
+    seen = set()
+    for seed in range(8):
+        t = setflow.slot_template(26, False, random.Random(seed))
+        sizes = [k for m, k in t if m == "top"]
+        assert not any(sizes[i] == sizes[i + 1] == sizes[i + 2] for i in range(len(sizes) - 2)), sizes
+        seen.add(tuple(sizes))
+    assert len(seen) > 1
