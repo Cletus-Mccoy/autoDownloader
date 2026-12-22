@@ -1553,7 +1553,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     avoid = set(event.get("avoid") or [])
     banned = set(exclude)
     setflow.mark_songs(pool)
-    setflow.mark_heat(pool)
+    setflow.mark_heat(pool, work_bpm)
     gone = {_song(t) for t in pool if t["track_id"] in banned}      # a played song never comes back as another file
     candidates = [t for t in pool if t["playlist"] not in avoid and t["track_id"] not in banned and _song(t) not in gone]
     target = event["minutes"] * 60
@@ -2759,7 +2759,8 @@ def _rebuild_repicked(event, sequence, tracks, k, track, learner, seed, start_se
                              bool((tracks[j - 1].get("transition") or {}).get("explore")))
 
 
-REPICK_TRIES = 4      # spares tried per level hole mend_levels left (setflow re-pick)
+REPICK_TRIES = 6      # spares tried per record of a level hole mend_levels left (setflow re-pick) ...
+REPICK_SPAN = 4.0     # ... from the unused records within this many % of its tempo
 
 
 def _repick_holes(event, sequence, tracks, spares, learner, seed, start_seconds):
@@ -2767,22 +2768,118 @@ def _repick_holes(event, sequence, tracks, spares, learner, seed, start_seconds)
     re-picked from the unused ones of its crate at the closest tempos, when the set gets fewer holes, ends
     as late and no tempo step grows. Returns (sequence, tracks)."""
     for f in list(_faulted_at(tracks)):
-        k = f + 1
-        if k >= len(sequence) or k < 1 or k >= len(tracks):
-            continue
-        here = work_bpm(sequence[k])
-        phase = setflow.phase_of(event, float(tracks[k]["set_time"]))
-        taken = {_song(t) for t in sequence}
-        near = sorted((t for t in spares if _song(t) not in taken and _in_crate(t, phase)
-                       and tempo_gap(here, work_bpm(t)) <= setflow.ARC_SPAN),
-                      key=lambda t: tempo_gap(here, work_bpm(t)))[:REPICK_TRIES]
-        base = len(_faulted_at(tracks))
-        for t in near:
-            seq2, built = _rebuild_repicked(event, sequence, tracks, k, t, learner, seed, start_seconds)
-            if built and len(_faulted_at(built)) < base and _steps_ok(sequence, seq2) \
-                    and _set_end(built) >= min(_set_end(tracks), float(event["minutes"]) * 60 - 60):
-                sequence, tracks = seq2, built
+        done = False
+        for k in (f + 1, f):                 # the incoming first, then the outgoing
+            if done or k >= len(sequence) or k < 1 or k >= len(tracks):
+                continue
+            here = work_bpm(sequence[k])
+            phase = setflow.phase_of(event, float(tracks[k]["set_time"]))
+            taken = {_song(t) for t in sequence}
+            near = sorted((t for t in spares if _song(t) not in taken and _in_crate(t, phase)
+                           and tempo_gap(here, work_bpm(t)) <= REPICK_SPAN),
+                          key=lambda t: tempo_gap(here, work_bpm(t)))[:REPICK_TRIES]
+            base = len(_faulted_at(tracks))
+            for t in near:
+                seq2, built = _rebuild_repicked(event, sequence, tracks, k, t, learner, seed, start_seconds)
+                if built and len(_faulted_at(built)) < base and _steps_ok(sequence, seq2) \
+                        and _set_end(built) >= min(_set_end(tracks), float(event["minutes"]) * 60 - 60):
+                    sequence, tracks, done = seq2, built, True
+                    break
+    return sequence, tracks
+
+
+def _steps_kept(old, new):
+    """A set-flow drop never makes the biggest tempo step bigger than setflow.BLOCK_STEP (or than it was)."""
+    big = lambda seq: max((tempo_gap(work_bpm(a), work_bpm(b)) for a, b in zip(seq, seq[1:])), default=0.0)
+    return big(new) <= max(setflow.BLOCK_STEP, big(old)) + 1e-6
+
+
+LENGTH_SLACK = 180    # a shaped set ends within this many seconds of the asked length (a record out of a breath)
+TRIM_TRIES = 8
+
+
+def _trim_long(event, sequence, tracks, learner, seed, start_seconds):
+    """A shaped set that runs over by more than LENGTH_SLACK leaves a record out, a breath's first (then the
+    lift's, the tops'), when it keeps the arc rules, gets no level hole more and still ends in time."""
+    if not any(p.get("moment") for p in event.get("phases") or []):
+        return sequence, tracks
+    want = float(event["minutes"]) * 60
+    faults = lambda q, b: setflow.fault_count(setflow.arc_faults(event, q, b, work_bpm))
+    order = {"breath": 0, "lift": 1, "top": 2}
+    for _ in range(3):
+        if _set_end(tracks) <= want + LENGTH_SLACK:
+            break
+        now, holes = faults(sequence, tracks), len(_faulted_at(tracks))
+        places = [(order[m], i) for m, ix in setflow._segments(event, tracks) if m in order for i in ix
+                  if 1 <= i < len(sequence) - 2]
+        better = None
+        for _, d in sorted(places)[:TRIM_TRIES]:
+            seq2, built = _rebuild_dropped(event, sequence, tracks, d, learner, seed, start_seconds)
+            if built and want - LENGTH_SLACK <= _set_end(built) and faults(seq2, built) <= now \
+                    and len(_faulted_at(built)) <= holes and _steps_kept(sequence, seq2):
+                better = (seq2, built)
                 break
+        if not better:
+            break
+        sequence, tracks = better
+    return sequence, tracks
+
+
+ARC_GATE_ROUNDS = 6   # repairs the arc gate tries on the finished plan
+ARC_GATE_GIVE = 30    # s a repair may end the set earlier
+HALF_TIME_GIVE = 120  # s past SHORT_OK a thin set may end short to keep half-time records out of the peak
+
+
+def _arc_gate(event, sequence, tracks, learner, seed, start_seconds, pool, played, by_id, clash, keep_first=False):
+    """The arc rules (setflow.arc_faults) checked on the finished plan, after every rebuild: a half-time
+    record leaves a top or the final (the set may end SHORT_OK short), else setflow.arc_repair swaps or
+    re-picks records; a change stays only when the rebuilt set breaks fewer rules, gets no level hole more
+    and ends as late. Repeats until the plan passes or nothing helps. Returns (sequence, tracks)."""
+    if not any(p.get("moment") for p in event.get("phases") or []):
+        return sequence, tracks
+    played = list(played or [])
+    faults = lambda q, b: setflow.fault_count(setflow.arc_faults(event, q, b, work_bpm))
+    want = float(event["minutes"]) * 60
+
+    def weak(q, b):                  # the set ends on a drain (setflow.weak_ending)
+        return setflow.weak_ending(event, b, lambda i: setflow.rank(q[i]), lambda i: work_bpm(q[i]),
+                                   lambda i: setflow._half_time(q[i], work_bpm(q[i])))
+
+    def ridden(q, built):            # the last record rides out, as in the finished plan
+        if built:
+            built[-1] = dict(built[-1])
+            setflow.ride_out(event, built[-1], q[-1])
+        return built
+    for _ in range(ARC_GATE_ROUNDS):
+        now = faults(sequence, tracks)
+        if not now:
+            break
+        holes = len(_faulted_at(tracks))
+        drained = weak(sequence, tracks)
+        better = None
+        for d in setflow.half_time_in_peak(event, sequence, tracks, work_bpm):
+            if 1 <= d < len(sequence):
+                seq2, built = _rebuild_dropped(event, sequence, tracks, d, learner, seed, start_seconds)
+                built = ridden(seq2, built)
+                if built and _set_end(built) >= want - setflow.SHORT_OK - HALF_TIME_GIVE and len(_faulted_at(built)) <= holes \
+                        and faults(seq2, built) < now and _steps_kept(sequence, seq2) and (drained or not weak(seq2, built)):
+                    better = (seq2, built)
+                    break
+        if not better:
+            taken = {_song(t) for t in sequence} | {_song(by_id[i]) for i in played if i in by_id}
+            spares = [t for t in pool if t["track_id"] not in played and _song(t) not in taken
+                      and t["playlist"] not in (event.get("avoid") or [])]
+            order = setflow.arc_repair(event, sequence, tracks, work_bpm, clash, keep_first=keep_first, spares=spares,
+                                       fits=lambda t, i: _in_crate(t, setflow.phase_of(event, float(tracks[i]["set_time"]))))
+            if order:
+                built = ridden(order, build_plan(event, order, learner, random.Random(seed), start_seconds))
+                if built and faults(order, built) < now and len(_faulted_at(built)) <= holes \
+                        and _set_end(built) >= min(_set_end(tracks), want - 60) - ARC_GATE_GIVE \
+                        and (drained or not weak(order, built)):
+                    better = (order, built)
+        if not better:
+            break
+        sequence, tracks = better
     return sequence, tracks
 
 
@@ -2867,6 +2964,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))
     mark_hard_phases(event, " ".join(str(x or "") for x in (text, nudge)))
     setflow.shape_peaks(event)
+    setflow.set_pace(event)
     setflow.stretch_plays(event, pool, playable_seconds, _in_crate, work_bpm)
     setflow.aim_tempos(event, pool, _in_crate, work_bpm)
 
@@ -2944,6 +3042,12 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
             q2, built = _rebuild_dropped(event, q, b, len(q) - 1, learner, seed, elapsed)
             return (q2, built) if built and len(_faulted_at(built)) <= len(_faulted_at(b)) else (q2, None)
         sequence, tracks = setflow.end_on_top(event, sequence, tracks, drop_last, _set_end)
+        # the arc rules are a gate on the plan as it will play (after vary, mend and the ending)
+        sequence, tracks = _arc_gate(event, sequence, tracks, learner, seed, elapsed, pool, played, by_id, clash,
+                                     keep_first=bool(start))
+        sequence, tracks = _trim_long(event, sequence, tracks, learner, seed, elapsed)
+        sequence, tracks = setflow.end_on_top(event, sequence, tracks, drop_last, _set_end)   # still on the anthem
+        setflow.ride_out(event, tracks[-1], sequence[-1])
         for entry, t in zip(tracks, sequence):       # the tempo the set is planned at (a half-time read folded)
             entry["bpm_work"] = round(float(work_bpm(t)), 2)
         last = tracks[-1]

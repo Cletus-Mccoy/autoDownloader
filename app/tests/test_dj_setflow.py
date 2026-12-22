@@ -307,3 +307,50 @@ def test_a_far_key_clash_is_never_blended(tmp_path):
         for a, b in zip(tr, tr[1:]):
             if rulebook.far_key_clash(a.get("camelot"), b.get("camelot")):
                 assert a["transition"]["technique"] in rulebook.NO_GRID, (text, a["transition"]["technique"])
+
+
+# ── round 3b: the gate on the finished plan, hot breaths, tempo steps, pace ──
+def test_hardcore_heat_climbs_with_the_tempo():
+    pool = [{"track_id": i, "playlist": "Old harcore", "bpm": 160 + 4 * i, "energy01": 0.6 - 0.03 * i} for i in range(10)]
+    setflow.mark_heat(pool, lambda t: t["bpm"])
+    assert pool[-1]["heat"] >= 0.5                      # the coldest record by energy alone (0.0), but the fastest
+    assert sum(t["heat"] for t in pool[-3:]) > sum(t["heat"] for t in pool[:3]) - 0.5
+    techno = [{"track_id": i, "playlist": "Techno", "bpm": 140 + i, "energy01": 0.9 - 0.05 * i} for i in range(10)]
+    setflow.mark_heat(techno, lambda t: t["bpm"])
+    assert techno[0]["heat"] == 1.0                     # other styles: energy only
+
+
+def test_a_hot_set_breathes_one_record_and_steps_into_every_top():
+    ev, pool = _shaped("1 h techno go loco", _real_pool())
+    breaths = [p for p in ev["phases"] if p.get("moment") == "breath"]
+    assert breaths and all(p["minutes"] <= setflow.BREATH_ONE + 1e-6 for p in breaths)
+    aims = [p["bpm_aim"] for p in ev["phases"] if p.get("moment") in ("lift", "top", "final")]
+    assert all(b >= a for a, b in zip(aims, aims[1:])) and aims[-1] > aims[0]
+
+
+def test_hard_techno_plays_at_its_own_pace():
+    ev = {"phases": [{"name": "peak", "hard": True, "genres": ["Hard techno", "Shranz"], "play_scale": 1.0},
+                     {"name": "peak", "hard": True, "genres": ["Old harcore"]}]}
+    setflow.set_pace(ev)
+    setflow.set_pace(ev)                                # once only
+    assert ev["phases"][0]["play_scale"] == setflow.PACE["hard_techno"]
+    assert ev["phases"][1].get("play_scale", 1.0) == 1.0
+
+
+def test_the_finished_plan_passes_the_arc_gate(tmp_path):
+    """The arc gate runs last: the plan plan() returns is a fixed point of it (no repair the
+    gate would still accept), and its arc faults are what the gate measured."""
+    from tests.test_dj_planner import _make_library
+    from dj import rulebook
+    lib, store = _make_library(tmp_path, per_playlist=40)
+    pool = planner.load_pool(lib, store)
+    setflow.mark_songs(pool)
+    setflow.mark_heat(pool, planner.work_bpm)
+    by_id = {t["track_id"]: t for t in pool}
+    res = planner.plan("1 h techno go loco", lib, store, llm=False, seed=2)
+    ev, tracks = res["event"], res["tracks"]
+    seq = [by_id[t["track_id"]] for t in tracks]
+    clash = lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot"))
+    before = setflow.fault_count(setflow.arc_faults(ev, seq, tracks, planner.work_bpm))
+    seq2, tracks2 = planner._arc_gate(ev, seq, tracks, None, 2, 0.0, pool, [], by_id, clash)
+    assert setflow.fault_count(setflow.arc_faults(ev, seq2, tracks2, planner.work_bpm)) == before
