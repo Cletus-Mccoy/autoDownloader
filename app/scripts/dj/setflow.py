@@ -35,6 +35,7 @@ Four things live here, each called from one small hook in planner.py:
 """
 import bisect
 import collections
+import math
 import re
 
 from . import occasions, taste
@@ -116,7 +117,7 @@ RANK_MIN_CRATE = 8          # a playlist this small ranks against the whole pool
 
 TEMPO_HEAT_STYLES = ("hardcore",)   # crates whose fast records read cold (distortion): heat leans on the tempo
 TEMPO_HEAT_BAND = 10.0      # BPM: energy is ranked inside bands this wide ...
-TEMPO_HEAT_SHARE = 0.5      # ... and the record's tempo place in its crate makes up this share of its heat
+TEMPO_HEAT_SHARE = 0.7      # ... and the record's tempo place in its crate makes up this share of its heat
 
 
 def mark_heat(pool, bpm=None):
@@ -141,15 +142,54 @@ def mark_heat(pool, bpm=None):
         if bpm and n >= RANK_MIN_CRATE and occasions.playlist_style(ts[0].get("playlist") or "") in TEMPO_HEAT_STYLES:
             fast = sorted(ts, key=bpm)
             place = {id(t): k / (n - 1) for k, t in enumerate(fast)}
+            punch = _punch(ts)
             bands = collections.defaultdict(list)
             for t in ts:
                 bands[int(bpm(t) // TEMPO_HEAT_BAND)].append(t)
             for band in bands.values():
-                band.sort(key=lambda t: float(t.get("energy01") or 0.0))
+                band.sort(key=lambda t: punch[id(t)])
                 for k, t in enumerate(band):
                     inside = k / (len(band) - 1) if len(band) > 1 else 0.5
                     t["heat"] = round(TEMPO_HEAT_SHARE * place[id(t)] + (1 - TEMPO_HEAT_SHARE) * inside, 4)
     return pool
+
+
+def _quiet_db(values):
+    return sorted(values)[len(values) // 2] if values else None
+
+
+def _punch(tracks):
+    """{id(track): 0..1} how hard a record hits, from its own analysis rather than the
+    energy number (which reads distorted hardcore cold): kick level and bass level (the
+    loud half of the beats, beat_k_db / beat_low_db), hit density (the share of beats whose
+    kick is within 10 dB of its loud end) and drop strength (the biggest step up in
+    bar_energy, 8 bars after against 8 before). Each is ranked in the crate, the four ranks
+    averaged; a record without bands keeps its energy rank."""
+    feats = {}
+    for t in tracks:
+        bands = t.get("_bands")
+        got = bands(t.get("track_id")) if callable(bands) else None
+        kick, low = got if got else (None, None)
+        bar = [float(x) for x in t.get("bar_energy") or []]
+        drop = max((sum(bar[k:k + 8]) / 8 - sum(bar[k - 8:k]) / 8 for k in range(8, len(bar) - 7)), default=None)
+        if kick and low:
+            loud_k = sorted(float(x) for x in kick)[len(kick) // 2:]
+            loud_l = sorted(float(x) for x in low)[len(low) // 2:]
+            top = sorted(float(x) for x in kick)[int(len(kick) * 0.9)]
+            dens = sum(1 for x in kick if float(x) >= top - 10.0) / len(kick)
+            feats[id(t)] = [sum(loud_k) / len(loud_k), sum(loud_l) / len(loud_l), dens, drop if drop is not None else 0.0]
+    out = {}
+    if len(feats) >= 3:
+        cols = list(zip(*feats.values()))
+        ranks = []
+        for col in cols:
+            order = sorted(col)
+            ranks.append({v: k / (len(order) - 1) for k, v in enumerate(order)})
+        for key, f in feats.items():
+            out[key] = sum(r[v] for r, v in zip(ranks, f)) / len(f)
+    for t in tracks:
+        out.setdefault(id(t), float(t.get("heat") if t.get("heat") is not None else t.get("energy01") or 0.0))
+    return out
 
 
 def rank(track):
@@ -166,7 +206,9 @@ FINAL_SHARE, FINAL_MIN, FINAL_MAX = 0.25, 8.0, 15.0   # the final lift
 TOP_EVERY = 10.0            # one top moment (with its breath) per this many middle minutes (critic: short tops of
 TOP_BREATH = 1.2            # 2-3 records, not a 25-minute plateau); a top lasts this many times its breath
 BREATH_PLAY = 1.3           # a breath plays its records this much longer (a long, calmer play before the next top)
-BREATH_ONE, BREATH_ONE_HARD = 3.0, 2.0   # minutes: a hot set ("go loco", a peak hour) breathes one record, not 8 minutes
+BREATH_SHARE = 0.75         # a hot set ("go loco", a peak hour) breathes one record: the breath lasts this share of its play
+TOP_RECORDS = 3             # ... a top is at most this many records (a top, not a block)
+FINAL_RECORDS = 3           # ... and its final this many, ending on the hottest
 PACE = {"hard_techno": 1.6}  # a hard phase of this style plays this much longer (hard techno measures ~23 changes an hour)
 BREATH_PLAY_HARD = 1.1      # ... in a hard phase only a little: hardcore keeps its pace (about 40 changes an hour)
 ENERGY = {"lift": -0.04, "top": 0.1, "breath": -0.22, "final": 0.12}
@@ -174,13 +216,17 @@ AIM = {"lift": 0.35, "first_top": 0.55, "last_top": 0.8, "final": 0.9}   # where
 CLOSE_FLOOR = 0.7           # a cool-down after a dance peak keeps this much energy and the peak's tempo
 
 
-def _moments(minutes, breath=None):
+def _moments(minutes, breath=None, top_max=None, final=None):
     """[(moment, minutes)] for a peak of `minutes`: lift, top, breath, top, ..., final.
-    `breath`: the minutes of one breath (a hot set breathes one record), else a share."""
+    `breath`: the minutes of one breath (a hot set breathes one record), else a share;
+    `top_max`: the longest a top may be (TOP_RECORDS records: more tops then); `final`:
+    the final's minutes (a hot set's short final), else a share."""
     lift = max(LIFT_MIN, LIFT_SHARE * minutes)
-    final = min(FINAL_MAX, max(FINAL_MIN, FINAL_SHARE * minutes))
+    final = min(minutes / 3, final) if final else min(FINAL_MAX, max(FINAL_MIN, FINAL_SHARE * minutes))
     middle = minutes - lift - final
     tops = max(2, int(round(middle / TOP_EVERY)))
+    if breath and top_max:
+        tops = max(tops, int(math.ceil((middle + breath) / (top_max + breath))))
     unit = middle / (tops * TOP_BREATH + (tops - 1))
     top = unit * TOP_BREATH
     if breath and breath < unit:
@@ -195,7 +241,7 @@ def _moments(minutes, breath=None):
     return out
 
 
-def shape_peaks(event):
+def shape_peaks(event, play=None):
     """Split each long peak phase into moments (see the module text). Each moment is the
     peak phase with its own minutes, energy, `moment` and `bpm_aim`; a dance cool-down
     after it holds the tempo and some energy. Returns the event (changed in place)."""
@@ -216,8 +262,14 @@ def shape_peaks(event):
         lo, hi = (p.get("bpm") or (0, 0))[:2] if p.get("bpm") else (0, 0)
         width = float(hi) - float(lo)
         hot = taste.starts_hot(event) and style_of(p) in taste.KICK_HEAVY     # a hot club set (not a hip hop party)
-        one = (BREATH_ONE_HARD if p.get("hard") else BREATH_ONE) * pace_scale(p) if hot else None
-        moments = _moments(float(p["minutes"]), one)
+        one = top_max = final = None
+        if hot:
+            # one record a breath (it starts the breath and outlasts it), at most TOP_RECORDS a top,
+            # a short final of FINAL_RECORDS ending on the hottest; `play`: planner.play_target
+            rec = (play(dict(p, energy=1.0)) if play else (90.0 if p.get("hard") else 180.0)) / 60.0
+            calm = (play(dict(p, energy=max(0.05, energy + ENERGY["breath"]))) if play else rec * 60) / 60.0
+            one, top_max, final = BREATH_SHARE * calm, TOP_RECORDS * rec, FINAL_RECORDS * rec
+        moments = _moments(float(p["minutes"]), one, top_max, final)
         tops = sum(1 for m, _ in moments if m == "top")
         seen, aim = 0, None
         for m, minutes in moments:
@@ -258,7 +310,8 @@ def moments(event):
 
 
 # ── tempo discipline ──────────────────────────────────────────────────────
-SAG_FREE = {"breath": 2.0, "close": 3.0, "final": 1.0}   # % under the tempo reached that costs nothing, per moment
+SAG_FREE = {"breath": 2.0, "close": 1.0, "final": 1.0, "build": 1.0, "lift": 1.0}   # % under the tempo reached that costs nothing
+# (the build and the lift never fall back under the tempo reached, the close holds it within 1 %)
 SAG_FREE_DEFAULT = 1.5
 SAG_COST = 1.0              # per % past that
 SAG_MAX = 2.5
@@ -386,7 +439,7 @@ def stretch_plays(event, pool, seconds, wanted, bpm=None):
             scale = min(STRETCH_MAX_HARD, max(1.0, need * margin / have))
             # what the crate cannot fill comes off the climb, not the final: the final starts
             # that much earlier and gets the minutes (the set may end up to SHORT_OK short)
-            short = min(SHORT_OK, need - have * scale / margin)
+            short = SHORT_OK + 120 if need * margin > have * scale else 0.0    # a thin hard crate ends up to 7 min early
             final = next((p for p in ps if p.get("moment") == "final"), None)
             before = [p for p in ps if p.get("moment") and p is not final]
             if final and before and short > 30:
@@ -726,15 +779,28 @@ def arc_faults(event, sequence, tracks, bpm, segs=None):
     dict rule -> [passed, checked]."""
     segs = segs or _segments(event, tracks)
     mean = lambda ix: sum(rank(sequence[i]) for i in ix) / len(ix)
-    res = {"top_beats_lift": [0, 0], "breath_cooler": [0, 0], "final_rises": [0, 0], "no_half_time": [0, 0]}
+    res = {"top_beats_lift": [0, 0], "breath_cooler": [0, 0], "final_rises": [0, 0], "no_half_time": [0, 0],
+           "tops_build": [0, 0], "climb_holds": [0, 0], "final_hot": [0, 0]}
     lift = next((ix for m, ix in segs if m == "lift"), None)
     prev_top = None
+    tops = []
     for m, ix in segs:
+        if m in ("build", "lift") and ix and ix[0] > 0:
+            # the build and the lift never fall back under the tempo already reached
+            reached = max(bpm(sequence[i]) for i in range(ix[0]))
+            res["climb_holds"][1] += 1
+            res["climb_holds"][0] += min(bpm(sequence[i]) for i in ix) >= reached * (1 - CLIMB_SAG / 100)
         if m == "top":
             if lift:
                 res["top_beats_lift"][1] += 1
                 res["top_beats_lift"][0] += mean(ix) > mean(lift)
+            if len(ix) >= 2:
+                # a top builds into its strongest record: no falling off after the first
+                hot = max(ix, key=lambda i: rank(sequence[i]))
+                res["tops_build"][1] += 1
+                res["tops_build"][0] += hot != ix[0] and rank(sequence[ix[-1]]) >= rank(sequence[ix[0]])
             prev_top = ix
+            tops += ix
         elif m == "breath" and prev_top:
             res["breath_cooler"][1] += 1
             res["breath_cooler"][0] += mean(ix) < mean(prev_top)
@@ -749,6 +815,12 @@ def arc_faults(event, sequence, tracks, bpm, segs=None):
         half = len(ix) // 2
         rises = hot in ix[-2:] and mean(ix[half:]) >= mean(ix[:half])
         res["final_rises"] = [int(rises), 1]
+    if final and tops:
+        # the final is the hottest stretch: at least the tops' heat, and no tempo drop in it
+        ix = final[-1]
+        reached = max(bpm(sequence[i]) for i in range(ix[0])) if ix[0] else bpm(sequence[ix[0]])
+        holds = all(bpm(sequence[i]) >= reached * (1 - CLIMB_SAG / 100) for i in ix)
+        res["final_hot"] = [int(mean(ix) >= mean(tops) and holds), 1]
     last = next((p for p in reversed(event.get("phases") or []) if p.get("moment") == "final"), None)
     if final and last and style_of(last) in TEMPO_HEAT_STYLES:
         # a hardcore set keeps one anthem for the end: its hottest record plays in the final (or after it)
@@ -756,6 +828,9 @@ def arc_faults(event, sequence, tracks, bpm, segs=None):
         hottest = max(placed, key=lambda i: rank(sequence[i]))
         res["anthem_late"] = [int(hottest >= final[0][0]), 1]
     return res
+
+
+CLIMB_SAG = 1.0             # % under the tempo reached a build, lift or final record may sit
 
 
 def fault_count(res):
@@ -809,7 +884,7 @@ def arc_repair(event, sequence, tracks, bpm, clash, keep_first=False, spares=(),
         for m, ix in segs:
             w = {"top": 1.0, "final": 1.0, "breath": -1.0, "lift": -1.0}.get(m, 0.0)
             soft += w * sum(rank(q[i]) for i in ix) / len(ix)
-            if m == "final":
+            if m in ("final", "top"):         # calm to hot inside
                 soft += 0.5 * sum(k * rank(q[i]) for k, i in enumerate(ix)) / max(1, len(ix) ** 2)
         clashes = sum(clash(a, b) for a, b in zip(q, q[1:]))
         return (_fault_count(res), clashes, -soft)
@@ -822,7 +897,7 @@ def arc_repair(event, sequence, tracks, bpm, clash, keep_first=False, spares=(),
         found = None
         for i in range(lo, len(seq)):
             for j in range(i + 1, min(len(seq), i + ARC_REACH + 1)):
-                if where.get(i) == where.get(j) and where.get(i) != "final":
+                if where.get(i) == where.get(j) and where.get(i) not in ("final", "top"):
                     continue
                 if abs(_signed(bpm(seq[i]), bpm(seq[j]))) > ARC_SPAN:
                     continue

@@ -2963,8 +2963,8 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     rng = random.Random(seed)
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))
     mark_hard_phases(event, " ".join(str(x or "") for x in (text, nudge)))
-    setflow.shape_peaks(event)
-    setflow.set_pace(event)
+    setflow.set_pace(event)                      # hard techno's own pace, before the moments are cut
+    setflow.shape_peaks(event, play_target)
     setflow.stretch_plays(event, pool, playable_seconds, _in_crate, work_bpm)
     setflow.aim_tempos(event, pool, _in_crate, work_bpm)
 
@@ -3055,6 +3055,12 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         if end < event["minutes"] * 60 - SHORT_SET_SECONDS - slack:
             note = (f"the asked styles ran out: the set is {round(end / 60)} of {event['minutes']} minutes "
                     "(a shorter set rather than music nobody asked for)")
+            event.setdefault("notes", []).append(note)
+            last["reasons"].append(note)
+        elif end < event["minutes"] * 60 - 60 and any(p.get("thin") for p in event.get("phases") or []):
+            names = sorted({g for p in event["phases"] if p.get("thin") for g in p.get("genres") or []})
+            note = (f"a small crate ({', '.join(names[:3])}): the set ends {round(event['minutes'] - end / 60)} "
+                    "minutes early rather than drain the tempo, repeat a record or play half-time records in the peak")
             event.setdefault("notes", []).append(note)
             last["reasons"].append(note)
     # performance tricks (tricks.py), one step: in-track ones from a budget per hour per

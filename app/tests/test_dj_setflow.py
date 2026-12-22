@@ -62,7 +62,7 @@ def test_an_hour_peak_gets_a_lift_tops_a_breath_and_a_final_lift():
     setflow.shape_peaks(ev)
     moments = [m for m, _ in setflow.moments(ev)]
     assert moments[0] == "lift" and moments[-1] == "final"
-    assert 2 <= moments.count("top") <= 3 and "breath" in moments
+    assert 2 <= moments.count("top") <= 4 and "breath" in moments      # a hot hour: tops of 3 records at most
     assert sum(p["minutes"] for p in ev["phases"]) == pytest.approx(minutes, abs=0.05)
     top = [p["energy"] for p in ev["phases"] if p.get("moment") == "top"]
     breath = [p["energy"] for p in ev["phases"] if p.get("moment") == "breath"]
@@ -87,7 +87,8 @@ def test_calm_and_short_peaks_keep_one_level():
 def _shaped(text, pool):
     ev, pool = _hour(text, pool)
     planner.mark_hard_phases(ev, text)
-    setflow.shape_peaks(ev)
+    setflow.set_pace(ev)
+    setflow.shape_peaks(ev, planner.play_target)
     setflow.stretch_plays(ev, pool, planner.playable_seconds, planner._in_crate)
     setflow.aim_tempos(ev, pool, planner._in_crate, planner.work_bpm)
     return ev, pool
@@ -323,7 +324,7 @@ def test_hardcore_heat_climbs_with_the_tempo():
 def test_a_hot_set_breathes_one_record_and_steps_into_every_top():
     ev, pool = _shaped("1 h techno go loco", _real_pool())
     breaths = [p for p in ev["phases"] if p.get("moment") == "breath"]
-    assert breaths and all(p["minutes"] <= setflow.BREATH_ONE + 1e-6 for p in breaths)
+    assert breaths and all(p["minutes"] * 60 <= planner.play_target(p) for p in breaths)   # one record
     aims = [p["bpm_aim"] for p in ev["phases"] if p.get("moment") in ("lift", "top", "final")]
     assert all(b >= a for a, b in zip(aims, aims[1:])) and aims[-1] > aims[0]
 
