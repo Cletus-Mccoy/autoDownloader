@@ -10,13 +10,15 @@ LOG_DIR = "/app/data/logs"
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs("/app/data", exist_ok=True)
 
-def log_run(status, log_file, trigger="cron"):
+def log_run(status, log_file, trigger="cron", failed_steps=None):
     run = {
         "timestamp": datetime.datetime.utcnow().isoformat(),
         "status": status,
         "trigger": trigger,
         "log": log_file
     }
+    if failed_steps:
+        run["failed_steps"] = list(failed_steps)
 
     if os.path.exists(RUNS_FILE):
         try:
@@ -96,6 +98,12 @@ def local_import_argv():
     return argv + ["--execute"] if LOCAL_IMPORT_NIGHTLY == "execute" else argv
 
 
+def group_playlists_argv():
+    """The nightly group membership command (writes data/vibe/group_playlists.json,
+    and the .m3u export when GROUP_PLAYLISTS_M3U_DIR is set)."""
+    return [sys.executable, "/app/scripts/vibe_groups.py", "nightly"]
+
+
 # sys.executable, never a bare "python3": cron runs this with PATH=/usr/bin:/bin,
 # where python3 is Debian's 3.13 with no packages. The 2026-09-17 03:00 run
 # died in all three steps with ModuleNotFoundError that way.
@@ -160,7 +168,16 @@ def run_downloader():
         ok = _step("Downloading playlists",
                    [sys.executable, "/app/scripts/download.py"], f)
 
-    log_run("success" if ok else "failed", log_file)
+        failed = []
+        if SORTER_ENABLED:
+            # After the downloads, so tonight's new files get their path. Only
+            # membership of the kept groups; it never splits again. A failure
+            # keeps yesterday's group_playlists.json and does not fail the
+            # download run: it shows in the log and in the run's failed_steps.
+            if not _step("Updating group playlists", group_playlists_argv(), f):
+                failed.append("group playlists")
+
+    log_run("success" if ok else "failed", log_file, failed_steps=failed)
     try:
         from musiclib import default_library
         default_library().scan()

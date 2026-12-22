@@ -197,7 +197,10 @@ function markPlaying() {
         r.classList.toggle('row-playing', !!(id && r.dataset.row === id));
     });
 }
-const playBtn = (t, extra = '') => t.has_preview === false
+const playBtn = (t, extra = '') => t.source === 'local'
+    ? `<span class="w-7 h-7 rounded-lg bg-gray-800 text-gray-500 text-[11px] flex items-center justify-center flex-none ${extra}"
+          title="Own file from the local library" aria-label="Own file">&#9835;&#xFE0E;</span>`
+    : t.has_preview === false
     ? `<a href="https://music.youtube.com/watch?v=${esc(t.videoId)}" target="_blank" rel="noopener"
           class="w-7 h-7 rounded-lg bg-gray-800 text-gray-500 text-[11px] flex items-center justify-center flex-none ${extra}"
           title="No cached snippet — open on YouTube Music" aria-label="Open on YouTube Music">&#8599;&#xFE0E;</a>`
