@@ -385,11 +385,14 @@ def test_a_hot_club_set_keeps_every_slot_rule(tmp_path, text):
             continue
         records = [by_id[t["track_id"]] for t in tracks]
         hm = {t["track_id"]: t["slot_heat"] for t in tracks}
-        got = setflow.slot_faults(records, [t["slot"] for t in tracks], planner.work_bpm, lambda r: hm[r["track_id"]])
+        got = setflow.slot_faults(records, [t["slot"] for t in tracks], planner.work_bpm, lambda r: hm[r["track_id"]],
+                                  res["event"]["_slot_rules"]["breath_depth"])
         assert all(p == c for p, c in got.values()), (text, seed, got)
         assert len({setflow.core_title(r) for r in records}) == len(tracks)       # no song twice, no two versions
         if "go loco" in text:
             assert tracks[0]["slot_heat"] >= setflow.GO_LOCO_FIRST and tracks[0]["slot"] == "lift"   # opens hot
+            first_top = next(t for t in tracks if t["slot"] == "top")
+            assert float(first_top["set_time"]) <= setflow.GO_LOCO_FIRST_TOP, first_top["set_time"]       # top by minute 5
 
 
 def test_the_slot_rules_fail_a_set_that_breaks_them():
@@ -450,3 +453,21 @@ def test_the_template_varies_its_tops():
         assert not any(sizes[i] == sizes[i + 1] == sizes[i + 2] for i in range(len(sizes) - 2)), sizes
         seen.add(tuple(sizes))
     assert len(seen) > 1
+
+
+def test_a_breath_is_not_a_hole_and_a_stall_is_measured():
+    rec = lambda heat, bpm: {"heat": heat, "bpm": bpm, "energy01": 0.7}
+    slots = ["lift", "lift", "top", "top", "breath", "top", "top", "final", "final"]
+    deep = [rec(0.1, 140), rec(0.2, 140), rec(0.8, 142), rec(0.9, 142), rec(0.3, 142), rec(0.8, 144), rec(0.9, 144),
+            rec(0.9, 146), rec(0.95, 146)]
+    got = setflow.slot_faults(deep, slots, lambda t: t["bpm"])
+    assert got["breath_depth"] == [0, 1]                    # 0.85 -> 0.3: a hole, not a breath
+    assert setflow.tempo_stall([0, 300, 600, 900], [145, 145.4, 145, 148], end=1200) == 900
+    assert setflow.tempo_stall([0, 300, 600], [140, 142, 144], end=900) == 300
+    assert setflow._stall_count([148, 150, 150, 150.5, 152, 152]) == 3      # records in a row on one tempo
+
+
+def test_a_level_fault_is_read_from_the_critic_notes():
+    from dj import critic
+    assert critic.level_noted(["level step +4.9 dB in one beat"]) and critic.level_noted(["hole of 2 beat(s)"])
+    assert not critic.level_noted(["mix ends where the outgoing's section ends"]) and not critic.level_noted(None)

@@ -164,6 +164,14 @@ def swap_bar(bars, swap_at=0.5):
     return min(B - 1, max(1, int(round(B * (swap_at if swap_at else 0.5))))) if B > 1 else 1
 
 
+LEVEL_NOTES = ("level step", "bass step", "hole of", "silence in", "two full basslines")   # level_faults' texts
+
+
+def level_noted(notes):
+    """True when critic notes hold a level fault (the texts level_faults writes)."""
+    return any(str(n).startswith(LEVEL_NOTES) for n in notes or [])
+
+
 def level_faults(out, inc, technique, bars, start, entry, swap_at=0.5, looped=False, loop_bars=None):
     """[(kind, text)]: the level checks lagscope would fail on this mix, from the
     tracks' measured per-beat loudness and low band (levels.checks)."""
