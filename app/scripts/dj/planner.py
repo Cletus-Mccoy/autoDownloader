@@ -2938,7 +2938,7 @@ def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said
     best = None
     for _ in range(HOT_LENGTH_TRIES):
         ev = dict(event, phases=[dict(p) for p in base], minutes=minutes)
-        order, slots, phases, notes = setflow.build_peak(ev, crate, work_bpm, keys, play_target, warm, start,
+        order, slots, phases, notes, heat = setflow.build_peak(ev, crate, work_bpm, keys, play_target, warm, start,
                                                        lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot")),
                                                        random.Random(seed))
         event["phases"], event["_shaped"], event["_slot_notes"] = phases, True, notes
@@ -2946,16 +2946,17 @@ def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said
         tracks = build_plan(event, seq, learner, random.Random(seed), elapsed)
         end = _set_end(tracks) if tracks else 0.0
         if best is None or abs(end - want) < abs(best[3] - want):
-            best = (seq, tracks, slots, end, phases, notes)
+            best = (seq, tracks, slots, end, phases, notes, heat)
         if head or not tracks or abs(end - want) <= LENGTH_SLACK or notes:
             break
         minutes = minutes * want / max(60.0, end)
-    seq, tracks, slots, _, phases, notes = best
+    seq, tracks, slots, _, phases, notes, heat = best
     event["phases"], event["_slot_notes"] = phases, notes
     if tracks and not head:
-        seq, tracks = _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed)
-    for entry, slot in zip(tracks, slots):
+        seq, tracks = _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed, heat)
+    for entry, slot, rec in zip(tracks, slots, seq):
         entry["slot"] = slot
+        entry["slot_heat"] = round(heat(rec), 4)       # the crate heat the slot rules were built on
     return seq, tracks, slots
 
 
@@ -2963,7 +2964,7 @@ HOT_HOLE_TRIES = 10    # rebuilds a hot club set may spend on its level holes
 HOT_HOLE_PICKS = 3     # ... the records nearest in heat it tries in a faulted record's place
 
 
-def _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed):
+def _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed, heat=None):
     """A level hole in a hot club set (no technique joins two records cleanly) is mended by playing
     another record of the crate in the place of its incoming (else its outgoing): one at the same
     tempo (within setflow.SLOT_WINDOW), nearest in heat, and only when the set still keeps every slot
@@ -2975,20 +2976,21 @@ def _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed):
         faults = _faulted_at(tracks)
         if not faults:
             break
-        used = {_song(t) for t in seq}
+        used = set().union(*(setflow._tunes(t) for t in seq))
+        heat_of = heat or setflow.rank
         better = None
         for f in faults:
             for k in (f + 1, f):
                 if k <= 0 or k >= len(seq) - 1 or better or tries >= HOT_HOLE_TRIES:
                     continue
                 old = seq[k]
-                cands = [t for t in crate if _song(t) not in used
+                cands = [t for t in crate if not (setflow._tunes(t) & used)
                          and abs(setflow._signed(work_bpm(old), work_bpm(t))) <= setflow.SLOT_WINDOW]
-                cands.sort(key=lambda t: abs(setflow.rank(t) - setflow.rank(old)))
+                cands.sort(key=lambda t: abs(heat_of(t) - heat_of(old)))
                 for t in cands[:HOT_HOLE_PICKS]:
                     seq2 = seq[:k] + [t] + seq[k + 1:]
                     if clash(seq2[k - 1], t) or clash(t, seq2[k + 1]) or not all(
-                            p == c for p, c in setflow.slot_faults(seq2, slots, work_bpm).values()):
+                            p == c for p, c in setflow.slot_faults(seq2, slots, work_bpm, heat_of).values()):
                         continue
                     tries += 1
                     built = build_plan(event, seq2, learner, random.Random(seed), elapsed)
