@@ -7,9 +7,12 @@
     python app/scripts/vibe_groups.py confirm "Hiphop" --proposed      # keep every proposed name
     python app/scripts/vibe_groups.py forget "Hiphop"
     python app/scripts/vibe_groups.py playlists --out /app/downloads/_groups
+    python app/scripts/vibe_groups.py nightly            # members of every kept group -> group_playlists.json
+    python app/scripts/vibe_groups.py nightly --m3u-dir /music/_groups   # also one .m3u per group
 
-Never writes to YouTube or moves a file. Only `playlists` writes outside
-data/vibe, and there only its own .m3u files.
+Never writes to YouTube or moves a file. Only `playlists` and `nightly
+--m3u-dir` (or GROUP_PLAYLISTS_M3U_DIR) write outside data/vibe, and there
+only their own .m3u files.
 """
 
 import argparse
@@ -38,6 +41,16 @@ def _inputs(backend):
     with np.load(path) as data:
         raw = {k: data[k] for k in data.files}
     return lib, groups.track_vectors(raw)
+
+
+def _local_inputs():
+    """(local_tracks, local vectors) when the local library and folder map are set, else ({}, {})."""
+    from vibe import local_import, local_train
+    folder_map = local_import.load_folder_map(local_import.FOLDER_MAP)
+    if not (local_import.LIBRARY_DIR and folder_map):
+        return {}, {}
+    local_vectors = groups.track_vectors(local_train.load_cache()[0])
+    return groups.local_tracks(local_import.LIBRARY_DIR, folder_map, local_vectors), local_vectors
 
 
 def _print(proposals, confirmed):
@@ -78,6 +91,15 @@ def main():
     p.add_argument("--backend")
     p.add_argument("--exclude", nargs="*", default=[])
     p.add_argument("--downloads", help="downloads base dir (default: the downloader's)")
+    n = sub.add_parser("nightly")
+    n.add_argument("--backend")
+    n.add_argument("--exclude", nargs="*", default=[])
+    n.add_argument("--downloads", help="downloads base dir (default: the downloader's)")
+    n.add_argument("--m3u-dir", default=groups.GROUP_PLAYLISTS_M3U_DIR,
+                   help="also write one .m3u per group here (default GROUP_PLAYLISTS_M3U_DIR, empty = off)")
+    n.add_argument("--m3u-youtube-dir", default=groups.GROUP_PLAYLISTS_M3U_YOUTUBE_DIR,
+                   help="the downloads as the player sees them, for the .m3u paths "
+                        "(default GROUP_PLAYLISTS_M3U_YOUTUBE_DIR, empty = the downloads dir)")
     args = ap.parse_args()
 
     proposals = groups.load(groups.GROUPS_FILE, {})
@@ -86,8 +108,10 @@ def main():
     if args.cmd == "discover":
         backend = _backend(args.backend)
         lib, vectors = _inputs(backend)
+        local, local_vectors = _local_inputs()
         skip = () if args.redo else tuple(confirmed)
-        found = groups.discover(lib, vectors, exclude=args.exclude, skip=skip)
+        found = groups.discover(lib, vectors, exclude=args.exclude, skip=skip,
+                                local=local, local_vectors=local_vectors)
         proposals = {"backend": backend, "at": datetime.datetime.now().isoformat(timespec="seconds"),
                      "playlists": found}
         groups.save(groups.GROUPS_FILE, proposals)
@@ -145,6 +169,37 @@ def main():
         written = groups.write_playlists(found, pieces.downloaded_files(args.downloads), args.out)
         for name, n in written.items():
             print(f"{name}: {n} tracks")
+
+    elif args.cmd == "nightly":
+        nightly(confirmed, args)
+
+
+def nightly(confirmed, args):
+    """Write group_playlists.json (and the .m3u export) from the confirmed groups.
+
+    The document is built in full before anything is written, and written in
+    one piece, so a failure anywhere leaves the previous file as it was.
+    """
+    import download
+    from vibe import local_import, pieces
+    downloads = args.downloads or download.BASE_DIR
+    roots = {"youtube": downloads, "local": local_import.LIBRARY_DIR or None}
+    if confirmed:
+        lib, vectors = _inputs(_backend(args.backend))
+        local, local_vectors = _local_inputs()
+        doc = groups.group_playlists(lib, vectors, confirmed, pieces.downloaded_files(downloads),
+                                     roots, local=local, local_vectors=local_vectors,
+                                     exclude=args.exclude)
+    else:
+        doc = groups.group_playlists({}, {}, {}, {}, roots)
+    groups.save(groups.GROUP_PLAYLISTS_FILE, doc)
+    for g in doc["groups"]:
+        local_n = sum(t["source"] == "local" for t in g["tracks"])
+        print(f"{g['playlist']} / {g['name']}: {len(g['tracks'])} tracks ({local_n} local)")
+    print(f"{len(doc['groups'])} groups -> {groups.GROUP_PLAYLISTS_FILE}")
+    if args.m3u_dir:
+        written = groups.export_m3u(doc, args.m3u_dir, getattr(args, "m3u_youtube_dir", None))
+        print(f".m3u export: {len(written)} files in {args.m3u_dir}")
 
 
 if __name__ == "__main__":
