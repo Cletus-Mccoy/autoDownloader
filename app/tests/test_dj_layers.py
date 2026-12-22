@@ -183,7 +183,9 @@ def test_layers_techno_three_deck(seed):
     assert 4 <= bars[len(bars) // 2] <= 8                     # median 6 measured (a lower bound)
     for t0, t1, layer, i, where, _ in items:
         if layers._family(layer) == "accent":
-            assert layer["eq"]["low"] > layers.KILL and not layers.owns_low(layer)   # the tint, under the host's kick
+            assert not layers.owns_low(layer)
+            if layer["role"] == "tool":
+                assert layer["eq"]["low"] > layers.KILL     # the tint, under the host's kick
 
 
 def test_layers_techno_arc_build_has_accents_peak_has_moments():
@@ -449,7 +451,8 @@ def test_layers_inside_host():
                         assert layer["at"] >= e["play_from"] + tricks.EDGE_BARS * bar - 0.01
                         assert layer["until"] <= e["mix_out"] - tricks.TAIL_BARS * bar + 0.01
                     k0 = rulebook.bar_index(s, layer["at"])
-                    assert (k0 - layers._anchor(s)) % 8 == 0 or layer.get("belongs") == "transition"
+                    step = layers.ACCENT_STEP if layers._family(layer) == "accent" else 8
+                    assert (k0 - layers._anchor(s)) % step == 0 or layer.get("belongs") == "transition"
                 else:
                     n = 4 * e["transition"]["bars"]
                     assert layer["until_beat"] > layer["at_beat"] >= 0
@@ -582,3 +585,63 @@ def test_moves_double_drop_gets_the_3_deck_build():
 def capsys_off():
     import contextlib
     return contextlib.nullcontext()
+
+
+# ── the measured time profile (setstats 2/4): front-loaded tools, cleaner at the peak ──
+def _profile_set(seed, n=24):
+    seq = _techno(n)
+    tracks = _build(seq)
+    event = _event(tracks, [("warm-up", 0.2, 0.68), ("peak", 0.8, 0.85)])     # a hot start ("go loco")
+    return seq, tracks, *_plan(seq, tracks, event, _hooks_for(seq, every=4), _vocals_none(seq), seed)
+
+
+def test_layers_techno_profile_front_loaded_and_cleaner_at_the_peak():
+    front, peak = [], []
+    for seed in (1, 2, 3, 4, 5, 6):
+        seq, tracks, ctx, _, notes = _profile_set(seed)
+        assert notes == [], notes
+        items = _all(ctx)
+        end = tracks[-1]["set_time"] + tracks[-1]["mix_out"]
+        front.append(sum(1 for x in items if x[0] < layers.FRONT_SECONDS) * 3600 / layers.FRONT_SECONDS)
+        later = [x for x in items if x[0] >= layers.FRONT_SECONDS + 300]        # after the front's last records
+        for a, b in zip(later, later[1:]):              # the peak stays clean: one layer at a time, spaced
+            assert b[0] >= a[1] and b[0] - a[0] >= layers.PEAK_GAP_S - 0.01, (a[2]["id"], b[2]["id"])
+        assert not any(x[2]["role"] in layers.VOCAL_ROLES for x in later)
+        peak.append(len(later) * 3600 / (end - layers.FRONT_SECONDS - 300))
+    f, p = sum(front) / len(front), sum(peak) / len(peak)
+    want_front, _, want_peak = layers.PROFILE["techno"]
+    assert f >= 0.6 * want_front, (f, front)           # DJ Rush: 24/h in the first 15 minutes
+    assert p <= 1.35 * want_peak, (p, peak)            # ... 9/h at the peak
+    assert f >= 1.6 * p, (f, p)
+
+
+def test_layers_accent_entries_vary_and_breakdowns_end_on_the_drop():
+    entries = set()
+    for seed in (1, 2, 3, 4, 5, 6):
+        seq, tracks, ctx, _, notes = _profile_set(seed)
+        for t0, t1, layer, i, where, _ in _all(ctx):
+            if layers._family(layer) != "accent":
+                continue
+            entries.add(layer["entry"])
+            if layer["entry"] == "breakdown":          # percussion through the breakdown, out on the drop
+                s = seq[i]
+                assert rulebook.bar_index(s, layer["until"]) in critic.sections(s)["rises"]
+                assert layer["role"] == "perc" and layer["eq"]["low"] == layers.KILL
+    assert {"groove", "outgoing", "breakdown", "incoming"} <= entries, entries
+    for seed in (1, 2, 3):                              # never three layers of one role in a row
+        roles = [x[2]["role"] for x in _all(_profile_set(seed)[2])]
+        assert not any(roles[k] == roles[k + 1] == roles[k + 2] for k in range(len(roles) - 2)), roles
+
+
+def test_layers_hard_techno_record_in_a_techno_set_keeps_the_techno_profile():
+    seq = _techno(24)
+    for k in (3, 4, 9):
+        seq[k] = dict(seq[k], playlist="Hard Techno Industrial", bpm=seq[k]["bpm"])
+    tracks = _build(seq)
+    ctx = _ctx(seq, tracks, _event(tracks, PEAK))
+    assert layers.set_style(ctx) == "techno"
+    assert layers.sub_style(seq[3], ctx.phase(3), ctx.event) == "hard_techno"
+    assert layers.rate_style(ctx, 3) == "techno"
+    hard = [_track(i + 1, "Hard Techno Industrial", 150.0) for i in range(10)]
+    hctx = _ctx(hard, _build(hard), _event(_build(hard), PEAK))
+    assert layers.rate_style(hctx, 3) == "hard_techno"

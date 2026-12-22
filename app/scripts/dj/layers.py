@@ -76,7 +76,7 @@ NO_LAYER_STYLES = ("reggae", "downtempo", "ambient", "jazz", "classical", "songs
 
 # The moments a style reaches for, with weights (research 2.4 table, 2.5 templates, 5.4 signatures; E).
 MOMENTS = {
-    "techno": (("carpet", 3), ("toolbed", 3), ("perc", 2), ("double_drop", 1), ("acapella", 0.5)),
+    "techno": (("carpet", 3), ("toolbed", 3), ("perc", 2), ("double_drop", 1), ("acapella", 0.5), ("tease", 0.5)),
     "hard_techno": (("toolbed", 3), ("acapella", 2), ("carpet", 1), ("double_drop", 1)),
     "hardcore": (("rapid", 3), ("tease", 3), ("double_drop", 2)),
     "tech_house": (("tease", 3), ("perc", 2), ("acapella", 1)),
@@ -98,6 +98,26 @@ PHASE_SCALE = {"warm-up": 0.4, "build": 0.8, "peak": 1.0, "wind-down": 0.6, "coo
 ACCENT_SCALE = {"warm-up": 1.0, "build": 1.0, "peak": 0.75}     # (M setstats 4); other phases 0.8
 FRONT_ACCENT = 2.0              # HOOK(B2): techno accents in the set's first FRONT_SECONDS (M setstats 4: 24/h vs 12/h)
 FRONT_SECONDS = 15 * 60.0
+# The measured time profile of all layer events an hour (accents and moments together), per style:
+# (front, after, peak). "front" = the first FRONT_SECONDS of the set where layering may happen (its
+# first non-calm stretch), "after" = later non-peak stretches, "peak" = phases at PEAK_ENERGY or more.
+# Techno: DJ Rush stacks tools and percussion at the start and plays cleaner at the peak (M setstats 2/4:
+# 24/h in the first 15 min, 12/h after; 21 / 10 / 9 an hour at low / mid / peak energy). The accents fill
+# what the moments leave: B2's front x2 and peak x0.75 are this table's ratios. Other styles: no time
+# profile measured (Thunderdome / Brutalismus: no extra low patterns), they keep the phase scaling.
+PROFILE = {"techno": (24.0, 12.0, 9.0)}
+PROFILE_SPREAD = (0.85, 1.15)   # one set's own factor on the profile (E)
+ACCENTS_PER_TRACK = 3           # at most this many accents in one record (E: 24/h over ~3 min records)
+ACCENT_STEP = 4                 # an accent starts on a 4-bar line of the phrase grid (E: a tool is a short punctuation)
+PERC_ACCENT = 0.3               # techno: share of accents that are a short percussion loop instead of the low pattern (E)
+PERC_ACCENT_BARS = (4, 8, 8)    # as short as DJ Rush's patterns (M setstats 2: p25-50-75 4.5-6-10 bars)
+# where an accent enters (E research 2.2 / 2.5): its record's groove, its last phrase before the mix
+# (on the outgoing), the bars before a drop (percussion through the breakdown, out on the drop) or the
+# first phrase after the mix (on the incoming)
+ENTRIES = (("groove", 3), ("outgoing", 2), ("breakdown", 1.5), ("incoming", 1.5))
+PEAK_ACCENT_BARS = 8            # at the peak an accent stays short (M setstats 2: median 6 bars; critic 12-22)
+PEAK_GAP_S = 120.0              # ... sounds alone, and the next layer waits this long (E, critic 12-22: no clusters)
+BREAKDOWN_BARS = (4, 8)         # a percussion loop through the last bars of a breakdown, out on the drop (E)
 DD_CREDIT = 0.5                 # a planned double drop takes the third deck at this much moment credit (E)
 CREDIT_CAP = 1.6                # carried credit never builds a burst (E)
 
@@ -111,8 +131,10 @@ TEASE_BARS = 8                          # tech house: a <= 1-bar vocal loop teas
 DD_AFTER_BARS = (8, 16)                 # a double drop partner 8-16 bars after the drop (E research 6.3)
 RAPID_BARS = (2, 4, 8)                  # hardcore: short loops over a cut, never minutes (S RBMA O'Sullivan)
 TOOLBED_MIN_BARS = 16                   # a tool across a transition (E research 2.5 hopscotch)
-LENGTH = {"tool": (2, 32), "perc": (8, 32), "carpet": (8, 32), "acapella": (4, 16), "mashup": (4, 16),
-          "bed": (4, 16), "double_drop": (8, 24), "rapid": (1, 8)}        # (E research 6.3)
+LENGTH = {"tool": (2, 32), "perc": (3, 32), "carpet": (8, 32), "acapella": (4, 16), "mashup": (4, 16),
+          "bed": (4, 16), "double_drop": (8, 24), "rapid": (1, 8)}        # (E research 6.3; perc from 4 bars
+#                                                                            as a DJ Rush accent, M setstats 2; a real
+#                                                                            grid's 4 bars measure ~3.7 average bars)
 
 # ── levels and EQ (research 2.2, 2.3, 6.3) ───────────────────────────────
 KILL = -26.0                            # levels.KILL_DB / dj_core.js
@@ -155,7 +177,7 @@ def first_use(event, showpiece=False):
 SPACING_TRACKS = {"house": 3, "trance": 3, "deep_house": 3, "disco": 3, "funk_soul": 3, "afro": 3}  # (E research 6.3)
 PEAK_SPACING_TRACKS = 2                 # peak techno/hard/hardcore/dnb: up to every 2nd transition (E research 6.3)
 ACAPELLA_GAP_S = 600.0                  # acapellas >= 10 minutes apart (E research 6.3)
-ACCENT_GAP_S = 90.0                     # two tool accents (E; DJ Rush's 14/h is one per ~4 min)
+ACCENT_GAP_S = 60.0                     # two tool accents (E; DJ Rush stacks 24/h at the front: one per ~2.5 min, some closer)
 DECK_GAP_S = 30.0                       # one layer per deck at a time, 30 s apart (contract 4.4)
 SHOWPIECE_GAP_S = 8 * 60.0              # taste.SHOWPIECE_MIN_GAP_MIN at peak (E) ...
 SHOWPIECE_GAP_CALM_S = 15 * 60.0        # ... 15 in warm-up and house (E)
@@ -266,6 +288,26 @@ def sub_style(track, phase=None, event=None):
             return "deep_house"
         if any(f" {w} " in words for w in tricks.EDM_WORDS):
             return "tech_house"
+    return style
+
+
+def set_style(ctx):
+    """The style most of the set's records play in (sub_style per record)."""
+    n = min(len(ctx.tracks), len(ctx.sequence))
+    counts = {}
+    for i in range(n):
+        st = sub_style(ctx.sequence[i], ctx.phase(i), ctx.event)
+        counts[st] = counts.get(st, 0) + 1
+    return max(counts, key=counts.get) if counts else None
+
+
+def rate_style(ctx, i, style=None):
+    """The style whose rates, time profile and ceilings a record's layers follow: its own, except a
+    hard techno record inside a techno set, which stays in the set's techno profile (one DJ, one habit;
+    E: setstats measures the habit per set, not per record)."""
+    style = style or sub_style(ctx.sequence[i], ctx.phase(i), ctx.event)
+    if style == "hard_techno" and set_style(ctx) == "techno":
+        return "techno"
     return style
 
 
@@ -380,6 +422,11 @@ class _Walk:
         self.last_showpiece_track = -99
         self.ids = 0
         self.counts = {}
+        # the front starts with the first record outside a calm phase (contract 4.3: nothing in calm phases)
+        self.front_from = next((_f(ctx.tracks[i].get("set_time")) for i in range(self.n)
+                                if _f(ctx.phase(i).get("energy"), 0.5) >= rulebook.CALM_ENERGY), first)
+        self.accent_not_before = -1e9
+        self.roles = []           # every placed layer's role, in time: no role three times in a row
 
     def rate(self, style, family):
         """This set's own rate for a family: drawn once inside the style's range."""
@@ -388,6 +435,24 @@ class _Walk:
             lo, hi, _ = RATES.get(style, {}).get(family, (0, 0, ""))
             self.target[key] = lo + (hi - lo) * self.rng.uniform(0.4, 0.8)
         return self.target[key]
+
+    def profile_rate(self, style, phase, set_t, seconds=0.0):
+        """All layer events an hour here, by the style's measured profile (PROFILE). Accents draw on it and
+        every moment placed takes one from it too, so the accents fill what the moments leave. The front
+        runs FRONT_SECONDS from the first non-calm record."""
+        front, after, peak_rate = PROFILE[style]
+        if "factor" not in self.__dict__:
+            self.factor = self.rng.uniform(*PROFILE_SPREAD)
+        energy = _f((phase or {}).get("energy"), 0.5)
+        rest = peak_rate if energy >= rulebook.PEAK_ENERGY else after
+        # a record that runs past the front's end gets the front's rate only for its part inside it
+        inside = min(max(0.0, self.front_from + FRONT_SECONDS - set_t), max(seconds, 1e-6)) / max(seconds, 1e-6)
+        return (front * inside + rest * (1.0 - inside)) * self.factor
+
+    def clean(self, style, phase, set_t):
+        """The profile's cleaner stretch: after the front, at the peak (setstats 4: 9/h at the peak)."""
+        return style in PROFILE and set_t - self.front_from >= FRONT_SECONDS and \
+            _f((phase or {}).get("energy"), 0.5) >= rulebook.PEAK_ENERGY
 
     def seq(self, i):
         return self.ctx.sequence[i]
@@ -422,6 +487,7 @@ class _Walk:
             self.ctx.ledger.add(t0, t1, f"t{i}", "layer_vocal", "layer", track=i, ref=layer)
         for k in ("layers", family, layer["role"]):
             self.counts[k] = self.counts.get(k, 0) + 1
+        self.roles.append(layer["role"])
         self.entry(i).setdefault("reasons", []).append(f"deck {layer['deck']}: {layer['why']}")
         return layer
 
@@ -512,19 +578,30 @@ def _spacing_ok(walk, i, style, t0, showpiece=False, peak=False):
 
 
 # ── in-track layers (host = track i's deck; at/until in its file seconds) ──
-def _track_slot(walk, i, bars, vocal=False, style=None):
-    """A phrase one in track i's groove where a layer of `bars` fits: (k, t0, t1) file seconds, or None."""
+def _track_slot(walk, i, bars, vocal=False, style=None, entry="groove", not_before=None, step=8):
+    """A phrase one in track i's groove where a layer of `bars` fits: (k, t0, t1) file seconds, or None.
+    entry "outgoing" takes the latest phrase before the mix, "incoming" the first after it, else any."""
     s, e = walk.seq(i), walk.entry(i)
     play_from, mix_out = _f(e.get("play_from")), _f(e.get("mix_out"))
-    k_lo = rulebook.bar_index(s, play_from) + tricks.EDGE_BARS
+    k_lo = rulebook.bar_index(s, play_from) + _edge_bars(walk, i)
     k_hi = rulebook.bar_index(s, mix_out) - tricks.TAIL_BARS - bars
-    opts = list(_phrase_ones(s, k_lo, k_hi))
+    opts = list(_phrase_ones(s, k_lo, k_hi, step))
     walk.rng.shuffle(opts)
+    if entry == "outgoing":
+        opts.sort(reverse=True)
+        opts = opts[:2]
+    elif entry == "incoming":
+        opts.sort()
+        opts = opts[:2]
     for k in opts:
         if not _groove(s, k, k + bars) or _near_drop(s, k, k + (bars if vocal else min(bars, DROP_CLEAR_BARS + 1))):
             continue
         t0, t1 = rulebook.bar_time(s, k), rulebook.bar_time(s, k + bars)
         if t0 < play_from or t1 > mix_out or not grid_ok(s, t0, t1) or _jump_inside(e, t0, t1):
+            continue
+        if not _in_host_life(s, e, t0, t1):
+            continue
+        if not_before is not None and walk.ctx.set_time(i, t0) < not_before:
             continue
         if vocal and _sings(s, t0, t1, walk.ctx.hooks, walk.ctx.vocals, style):
             continue
@@ -534,24 +611,117 @@ def _track_slot(walk, i, bars, vocal=False, style=None):
     return None
 
 
-def _accent(walk, i, style):
-    """DJ Rush: a second kick or low pattern from another record for a few bars."""
-    bars = walk.rng.choice(TOOL_BARS if style == "techno" else HARD_TOOL_BARS)
-    slot = _track_slot(walk, i, bars)
-    src = _source_loop(walk, i, "groove") if slot else None
-    if not src:
-        return None
-    s, frm, loop = src
+def _in_host_life(s, e, t0, t1):
+    """The critic's LAYER_HOST test (average bar length): after the edge bars, before the tail bars."""
+    return t0 >= _f(e.get("play_from")) + tricks.EDGE_BARS * _bar(s) - 0.05 and \
+        t1 <= _f(e.get("mix_out")) - tricks.TAIL_BARS * _bar(s) + 0.05
+
+
+def _edge_bars(walk, i):
+    """Bars after track i comes in before an in-track layer: the edge bars, or the whole transition from
+    the record before when that runs longer (setstats 2: 22 of 23 extra patterns outside transitions)."""
+    prev = (walk.entry(i - 1).get("transition") or {}) if i > 0 else {}
+    return max(tricks.EDGE_BARS, int(math.ceil(_f(prev.get("bars")))))
+
+
+def _breakdown_slot(walk, i, bars, not_before=None):
+    """The last `bars` before one of track i's drops, over its breakdown (most bars under LOUD): (k, t0, t1)."""
+    s, e = walk.seq(i), walk.entry(i)
+    play_from, mix_out = _f(e.get("play_from")), _f(e.get("mix_out"))
+    k_lo = rulebook.bar_index(s, play_from) + _edge_bars(walk, i)
+    k_hi = rulebook.bar_index(s, mix_out) - tricks.TAIL_BARS
+    en = s.get("bar_energy") or []
+    rises = [r for r in critic.sections(s)["rises"] if k_lo + bars <= r <= k_hi and r <= len(en)]
+    walk.rng.shuffle(rises)
+    for r in rises:
+        k0 = r - bars
+        if sum(1 for k in range(k0, r) if en[k] < critic.LOUD) * 2 < bars or _near_drop(s, k0, r):
+            continue
+        t0, t1 = rulebook.bar_time(s, k0), rulebook.bar_time(s, r)
+        if t0 < play_from or t1 > mix_out or not grid_ok(s, t0, t1) or _jump_inside(e, t0, t1):
+            continue
+        if not _in_host_life(s, e, t0, t1):
+            continue
+        if not_before is not None and walk.ctx.set_time(i, t0) < not_before:
+            continue
+        if not walk.ledger_free(walk.ctx.set_time(i, t0), walk.ctx.set_time(i, t1), "C"):
+            continue
+        return k0, t0, t1
+    return None
+
+
+def _length_ok(s, layer, t0, t1):
+    """The critic's LAYER_LENGTH test on set seconds and the average bar (a real grid's bars vary)."""
+    lo, hi = LENGTH.get(layer.get("role"), (1, 32))
+    bars = (t1 - t0) / _bar(s)
+    return lo - 0.25 <= bars <= hi + 0.25
+
+
+def _clean_ok(walk, t0, t1):
+    """The cleaner peak (setstats 4): a layer sounds alone, and no other layer starts within PEAK_GAP_S."""
+    return not any(s_.kind == "layer" and (s_.t0 < t1 and s_.t1 > t0 or abs(s_.t0 - t0) < PEAK_GAP_S)
+                   for s_ in walk.ctx.ledger.spans)
+
+
+def _role_run_ok(walk, role, t0):
+    """No role three times in a row among the set's layers in time order (taste.VARIETY_RUN)."""
+    seq = sorted([(s_.t0, (s_.ref or {}).get("role")) for s_ in walk.ctx.ledger.spans if s_.kind == "layer"]
+                 + [(t0, role)])
+    k = next(n for n, x in enumerate(seq) if x == (t0, role))
+    roles = [r for _, r in seq[max(0, k - 2):k + 3]]
+    return not any(roles[j] == roles[j + 1] == roles[j + 2] == role for j in range(len(roles) - 2))
+
+
+def _want_perc(walk):
+    """A percussion accent instead of the low pattern: PERC_ACCENT of the time, and always after two low
+    patterns in a row, never after two percussion ones (a performing DJ varies the move, taste.VARIETY_RUN)."""
+    last = walk.roles[-2:]
+    if last == ["tool", "tool"]:
+        return True
+    if last == ["perc", "perc"]:
+        return False
+    return walk.rng.random() < PERC_ACCENT
+
+
+def _accent(walk, i, style, entry="groove", clean=False):
+    """DJ Rush: a second kick or low pattern from another record for a few bars; in techno sometimes a
+    short percussion loop instead, or percussion through the bars before a drop, out on the drop."""
+    name_of = lambda s: s.get("title") or "a set record"
+    if entry == "breakdown":
+        bars = walk.rng.choice(BREAKDOWN_BARS)
+        slot = _breakdown_slot(walk, i, bars, walk.accent_not_before)
+        src = _source_loop(walk, i, "perc") if slot else None
+        if not src:
+            return None
+        s, frm, loop = src
+        layer = _layer("perc", s, frm, bars, loop, f"a {loop}-bar percussion loop of {name_of(s)} keeps the "
+                       f"pulse through the last {bars} bars of the breakdown, out on the drop")
+    elif style == "techno" and _want_perc(walk):
+        bars = walk.rng.choice(PERC_ACCENT_BARS)
+        slot = _track_slot(walk, i, bars, entry=entry, not_before=walk.accent_not_before, step=ACCENT_STEP)
+        src = _source_loop(walk, i, "perc") if slot else None
+        if not src:
+            return None
+        s, frm, loop = src
+        layer = _layer("perc", s, frm, bars, loop, f"a {loop}-bar percussion loop of {name_of(s)} rides {bars} bars "
+                       f"of the groove ({entry})")
+    else:
+        bars = walk.rng.choice([b for b in (TOOL_BARS if style == "techno" else HARD_TOOL_BARS)
+                                if not clean or b <= PEAK_ACCENT_BARS])
+        slot = _track_slot(walk, i, bars, entry=entry, not_before=walk.accent_not_before, step=ACCENT_STEP)
+        src = _source_loop(walk, i, "groove") if slot else None
+        if not src:
+            return None
+        s, frm, loop = src
+        if style == "techno":     # the second low pattern rides 13 dB under the host's kick: the host owns the low
+            layer = _layer("tool", s, frm, bars, loop, f"a {loop}-bar low pattern of {name_of(s)} rides {bars} bars on "
+                           f"the groove ({entry}, DJ Rush)", gain=TINT["gain"],
+                           eq={"low": TINT["low"], "mid": -3.0, "high": 0.0}, hp=TINT["hp"], step_in=True)
+        else:                     # hard techno: one distorted kick only (research 6.5): low off
+            layer = _layer("tool", s, frm, bars, loop, f"a {loop}-bar percussive tool from {name_of(s)} for {bars} "
+                           f"bars, low off ({entry})", step_in=True)
     _, t0, t1 = slot
-    name = s.get("title") or "a set record"
-    if style == "techno":     # the second low pattern rides 13 dB under the host's kick: the host owns the low
-        layer = _layer("tool", s, frm, bars, loop, f"a {loop}-bar low pattern of {name} rides {bars} bars on the "
-                       f"groove (DJ Rush)", gain=TINT["gain"], eq={"low": TINT["low"], "mid": -3.0, "high": 0.0},
-                       hp=TINT["hp"], step_in=True)
-    else:                     # hard techno: one distorted kick only (research 6.5): low off
-        layer = _layer("tool", s, frm, bars, loop, f"a {loop}-bar percussive tool from {name} for {bars} bars, "
-                       f"low off", step_in=True)
-    layer.update(at=round(t0, 3), until=round(t1, 3))
+    layer.update(at=round(t0, 3), until=round(t1, 3), entry=entry)
     return layer, walk.ctx.set_time(i, t0), walk.ctx.set_time(i, t1)
 
 
@@ -917,9 +1087,15 @@ def plan_layers(ctx):
         e, s = walk.entry(i), walk.seq(i)
         phase = walk.phase(i)
         style = walk.style(i)
-        if style in NO_LAYER_STYLES or style not in RATES or not s.get("bar_energy") or not grid_ok(s):
-            continue
+        rstyle = rate_style(walk.ctx, i, style)      # whose rates, profile and ceilings apply
         hours = max(0.0, _f(e.get("mix_out")) - _f(e.get("play_from"))) / 3600.0
+        if style in NO_LAYER_STYLES or style not in RATES:
+            continue
+        if not s.get("bar_energy") or not grid_ok(s):
+            if rstyle in PROFILE and phase_scale(phase, accent=True):   # a record without a trusted grid: the DJ
+                walk.credit["accent"] = min(CREDIT_CAP, walk.credit["accent"]      # layers on the next one instead
+                                            + walk.profile_rate(rstyle, phase, _f(e.get("set_time")), hours * 3600.0) * hours)
+            continue
         # HOOK(B2, front density): a hot start begins with taste.HOT_PRELOAD_MIN of credit
         pre = taste.HOT_PRELOAD_MIN / 60.0 if not walk.counts.get("_pre") and taste.starts_hot(walk.ctx.event) else 0.0
         walk.counts["_pre"] = 1
@@ -927,26 +1103,43 @@ def plan_layers(ctx):
         peak = energy >= rulebook.PEAK_ENERGY
         # ── accents: DJ Rush's short tool layers ──
         acc_scale = phase_scale(phase, accent=True)
-        rate = walk.rate(style, "accent")
+        rate = walk.rate(rstyle, "accent")
+        if rstyle in PROFILE and acc_scale:
+            rate = walk.profile_rate(rstyle, phase, _f(e.get("set_time")), hours * 3600.0)
+            acc_scale = 1.0
         if rate and acc_scale:
-            # HOOK(B2): DJ Rush layers twice as much in the first 15 minutes (M setstats 4: 24/h, then 12/h)
-            front = FRONT_ACCENT if style == "techno" and _f(e.get("set_time")) - walk.start < FRONT_SECONDS else 1.0
-            walk.credit["accent"] = min(CREDIT_CAP, walk.credit["accent"] + rate * acc_scale * (hours * front + pre))
-            early = style != "techno" and walk.pos(_f(e.get("set_time"))) < first_use(walk.ctx.event)   # only DJ Rush's are early (M)
-            if walk.credit["accent"] >= 1.0 and not early:
-                got = _accent(walk, i, style)
-                if got and got[1] - walk.last_accent >= ACCENT_GAP_S and _under_ceiling(walk, style, "accent", got[1]) \
+            if rstyle not in PROFILE:
+                # HOOK(B2): DJ Rush layers twice as much in the first 15 minutes (M setstats 4: 24/h, then 12/h)
+                front = FRONT_ACCENT if style == "techno" and _f(e.get("set_time")) - walk.start < FRONT_SECONDS else 1.0
+            else:
+                front = 1.0       # the profile carries the front
+            cap = CREDIT_CAP + ACCENTS_PER_TRACK - 1
+            if rstyle in PROFILE and _f(e.get("set_time")) - walk.front_from >= FRONT_SECONDS:
+                cap = CREDIT_CAP      # the front's unspent layers are not carried into the cleaner stretch
+            walk.credit["accent"] = min(cap, walk.credit["accent"] + rate * acc_scale * (hours * front + pre))
+            early = rstyle != "techno" and walk.pos(_f(e.get("set_time"))) < first_use(walk.ctx.event)   # only DJ Rush's are early (M)
+            clean = walk.clean(rstyle, phase, _f(e.get("set_time")))
+            placed, tries = 0, 0
+            while walk.credit["accent"] >= 1.0 and not early and placed < ACCENTS_PER_TRACK and tries < 6:
+                tries += 1
+                walk.accent_not_before = walk.last_accent + ACCENT_GAP_S
+                entry = tricks._pick(walk.rng, list(ENTRIES)) if rstyle == "techno" else "groove"
+                got = _accent(walk, i, style, entry, clean)
+                if got and got[1] - walk.last_accent >= ACCENT_GAP_S and _under_ceiling(walk, rstyle, "accent", got[1]) \
+                        and _length_ok(s, got[0], got[1], got[2]) and _role_run_ok(walk, got[0]["role"], got[1]) \
+                        and (not clean or _clean_ok(walk, got[1], got[2])) \
                         and _level_for_decks(walk, got[0], got[1], got[2], False) is not None:
                     walk.add(got[0], got[1], got[2], i, "track", "accent")
                     walk.credit["accent"] -= 1.0
                     walk.last_accent = got[1]
+                    placed += 1
         # ── 3-deck (and 4-deck) moments ──
         scale = phase_scale(phase)
-        mrate = walk.rate(style, "moment")
+        mrate = walk.rate(rstyle, "moment")
         if not mrate or not scale:
             continue
         walk.credit["moment"] = min(CREDIT_CAP, walk.credit["moment"] + mrate * scale * (hours + pre))
-        walk.credit["four"] = min(CREDIT_CAP, walk.credit["four"] + walk.rate(style, "four") * scale * hours)
+        walk.credit["four"] = min(CREDIT_CAP, walk.credit["four"] + walk.rate(rstyle, "four") * scale * hours)
         planned_dd = (e.get("transition") or {}).get("shape") == "double_drop"
         # a double drop moves.py planned is an opening a DJ takes at half the credit: it fits the music there
         if walk.credit["moment"] < (DD_CREDIT if planned_dd else 1.0) or walk.pos(_f(e.get("set_time"))) < first_use(walk.ctx.event):
@@ -970,11 +1163,18 @@ def plan_layers(ctx):
             if not got:
                 continue
             layer, t0, t1 = got
+            if not _role_run_ok(walk, layer["role"], t0):
+                continue                  # a third layer of one role in a row reads as a loop (taste.VARIETY_RUN)
+            if walk.clean(rstyle, phase, _f(e.get("set_time"))) and (layer["role"] in VOCAL_ROLES
+                                                                     or not _clean_ok(walk, t0, t1)):
+                continue                  # the peak stays clean: one layer at a time, no outside vocal (critic 12-22)
+            if where == "track" and not _length_ok(s, layer, t0, t1):
+                continue
             showpiece = layer["role"] in SHOWPIECE_ROLES
-            if not _spacing_ok(walk, i, style, t0, showpiece, peak) or not _under_ceiling(walk, style, "moment", t0):
+            if not _spacing_ok(walk, i, style, t0, showpiece, peak) or not _under_ceiling(walk, rstyle, "moment", t0):
                 continue
             if layer["role"] in VOCAL_ROLES and (t0 - walk.last_acapella < ACAPELLA_GAP_S or _vocal_busy(walk, t0, t1)
-                                                 or _vocals_in_hour(walk.ctx.ledger, t0) >= VOCAL_PER_HOUR.get(style, 0)):
+                                                 or _vocals_in_hour(walk.ctx.ledger, t0) >= VOCAL_PER_HOUR.get(rstyle, 0)):
                 continue
             heard_with_mix = where == "transition" or layer.get("belongs") == "transition"
             if _decks_heard(walk, t0, t1, heard_with_mix, layer) >= 4:
@@ -992,6 +1192,8 @@ def plan_layers(ctx):
                 showpiece = True
             walk.add(layer, t0, t1, i, where, family, showpiece)
             walk.credit["moment"] = max(0.0, walk.credit["moment"] - 1.0)
+            if rstyle in PROFILE:          # the profile counts every layer: a moment leaves one accent fewer
+                walk.credit["accent"] = max(-1.0, walk.credit["accent"] - 1.0)
             walk.last_moment_track = i
             if layer["role"] in VOCAL_ROLES:
                 walk.last_acapella = t0
@@ -1103,7 +1305,8 @@ def check(ctx):
             drop(item, "LAYER_STYLE", 1.0, f"{style} is never multi-deck")
         elif _f(phase.get("energy"), 0.5) < rulebook.CALM_ENERGY:      # contract 4.3: nothing in calm phases
             drop(item, "LAYER_CALM", 0.8, "a calm phase")
-        elif (t0 - first) / total < first_use(ctx.event) - 1e-6 and not (_family(layer) == "accent" and style == "techno"):
+        elif (t0 - first) / total < first_use(ctx.event) - 1e-6 and not (_family(layer) == "accent"
+                                                                         and rate_style(ctx, i, style) == "techno"):
             drop(item, "LAYER_FIRST_USE", 0.3, f"at {100 * (t0 - first) / total:.0f}% of the set")
         elif not grid_ok(s):
             drop(item, "LAYER_GRID", 0.6, "the host grid is not trusted")
@@ -1207,7 +1410,7 @@ def check(ctx):
         t0, _, layer, i, _, _ = item
         if id(layer) in removed:
             continue
-        style = sub_style(ctx.sequence[i], ctx.phase(i), ctx.event)
+        style = rate_style(ctx, i)
         fam = "accent" if _family(layer) == "accent" else "moment"
         allowed = _ceiling(style, fam, total)
         same = [o for o in live if id(o[2]) not in removed and t0 - 3600 < o[0] <= t0
