@@ -444,6 +444,8 @@ def _quick_cut(ctx, i, rng):
     tech = tr.get("technique")
     if tech not in ("chop", "cut") or (tr.get("fx") or {}).get("chop"):
         return None
+    if tech == "cut" and rulebook.far_key_clash(out.get("camelot"), inc.get("camelot")):
+        return None             # a cut into a far key clash stays a cut, never a chop (rulebook.far_key_clash)
     start, entry_t, bars = float(entry["mix_out"]), float(nxt["play_from"]), int(tr.get("bars") or 1)
     if tech == "cut":
         if not (_downs(out) and _downs(inc) and _grid_ok(out) and _grid_ok(inc) and out.get("bpm")):

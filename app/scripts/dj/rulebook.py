@@ -70,6 +70,22 @@ def key_relation(a, b):
     return "clash"
 
 
+FAR_KEY_STEPS = 2       # Camelot numbers further apart than this (and not relative major/minor) clash audibly
+
+
+def far_key_clash(a, b):
+    """True for a far key clash: the two Camelot numbers more than FAR_KEY_STEPS apart
+    on the wheel (relative major/minor shares the number, so it never clashes). Unknown
+    keys: False. The one key guard for the set order (setflow) and the transition choice
+    (planner.choose_transition): a far clash is never mixed with a long overlap
+    (bass swap, blend, chop, loop), only cut or thrown (NO_GRID)."""
+    ka, kb = _camelot(a), _camelot(b)
+    if not ka or not kb:
+        return False
+    step = (kb[0] - ka[0]) % 12
+    return min(step, 12 - step) > FAR_KEY_STEPS
+
+
 def key_class(a, b):
     """'ok' (same, relative, adjacent: any blend), 'near' (boost, diagonal, or not
     known: short and medium blends), 'clash' (no long melodic overlap)."""

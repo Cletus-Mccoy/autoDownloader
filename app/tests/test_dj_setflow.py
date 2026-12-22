@@ -122,9 +122,23 @@ def test_flow_cost_sag_floor_rush_and_jump():
 def test_a_thin_crate_plays_longer_and_through_its_tempos_in_order():
     shape = {"Gabber": (26, 150, 200, -6, 0.9), "Techno": (60, 134, 146, -8, 0.9)}
     ev, pool = _shaped("1 h gabber go loco", _real_pool(5, shape))
-    assert all(p.get("play_scale", 1) > 1 for p in ev["phases"])
+    assert all(p.get("thin") for p in ev["phases"])
+    hard = [p.get("play_scale", 1) for p in ev["phases"] if p.get("moment") != "breath"]
+    assert max(hard) <= setflow.STRETCH_MAX_HARD      # a hard crate keeps its pace as far as it can
     aims = [p["bpm_aim"] for p in ev["phases"]]
     assert aims == sorted(aims) and aims[-1] - aims[0] > 20
+    shape = {"Deep House": (12, 118, 124, -9, 0.4), "Techno": (60, 134, 146, -8, 0.9)}
+    ev, pool = _shaped("1 h deep house", _real_pool(5, shape))
+    assert all(p.get("play_scale", 1) > 1 for p in ev["phases"] if not p.get("hard"))
+
+
+def test_borrowed_records_keep_the_tempo():
+    bpm = lambda t: t["bpm"]
+    seq = [{"bpm": b} for b in (190, 195, 200)]
+    more = [{"bpm": b} for b in (197, 202, 191, 200)]
+    assert [t["bpm"] for t in setflow.fitting(seq, more, bpm)] == [197, 202]
+    assert setflow.fitting(seq, [{"bpm": 133}], bpm) == []          # a drain, not a 266 a third up
+    assert setflow.fitting(seq, [{"bpm": 230}], bpm) == []
 
 
 # ── every record plays long enough ───────────────────────────────────────
@@ -201,11 +215,95 @@ def test_a_half_time_record_costs_in_a_top_and_ends_no_set():
     assert setflow.flow_cost(seq, half, dict(top, moment="breath"), bpm) < setflow.flow_cost(seq, half, top, bpm)
 
 
-def test_a_big_record_that_landed_in_a_breath_trades_with_a_calm_top_record():
-    ev = {"phases": [{"name": "peak", "moment": "top", "minutes": 4}, {"name": "peak", "moment": "breath", "minutes": 4},
-                     {"name": "peak", "moment": "top", "minutes": 4}]}
-    mk = lambda e, at: {"bpm_work": 145, "energy01": e, "camelot": "8A", "set_time": at}
-    seq = [mk(0.8, 0), mk(0.6, 120), mk(0.9, 250), mk(0.7, 400), mk(0.85, 500)]
-    out = setflow.fit_moments(ev, seq, seq, lambda t: t["bpm_work"], lambda a, b: 0.0)
-    assert out[2]["energy01"] == 0.6 and out[1]["energy01"] == 0.9
-    assert setflow.fit_moments({"phases": [{"name": "peak"}]}, seq, seq, lambda t: t["bpm_work"], lambda a, b: 0.0) is None
+# ── round 3: ranked energy, arc rules, key guard ─────────────────────────
+def test_energy_is_ranked_inside_each_playlist():
+    pool = [{"track_id": i, "playlist": "Old harcore", "energy01": 0.3 + i * 0.01} for i in range(10)]
+    pool += [{"track_id": 100 + i, "playlist": "Techno", "energy01": 0.7 + i * 0.02} for i in range(10)]
+    setflow.mark_heat(pool)
+    assert pool[9]["heat"] == 1.0 and pool[0]["heat"] == 0.0          # the hottest hardcore record ranks top
+    assert pool[19]["heat"] == 1.0 and setflow.rank(pool[5]) == pytest.approx(5 / 9, abs=1e-3)
+
+
+def test_far_key_clash():
+    from dj import rulebook
+    assert rulebook.far_key_clash("9A", "5A") and rulebook.far_key_clash("11A", "4A")
+    assert not rulebook.far_key_clash("8A", "8B") and not rulebook.far_key_clash("8A", "10A")
+    assert not rulebook.far_key_clash("12A", "2B") and not rulebook.far_key_clash(None, "4A")
+
+
+def _built(ranks, moments, bpm=145.0):
+    phases = []
+    for m in moments:                       # one phase per run of the same moment, 2 minutes a record
+        if phases and phases[-1]["moment"] == m:
+            phases[-1]["minutes"] += 2
+        else:
+            phases.append({"name": "peak", "moment": m, "minutes": 2})
+    seq = [{"heat": r, "bpm_work": bpm, "bpm": bpm, "camelot": "8A"} for r in ranks]
+    tracks = [{"set_time": 120.0 * i + 1} for i in range(len(seq))]
+    return {"phases": phases}, seq, tracks
+
+
+def test_arc_rules_and_their_repair():
+    bpm = lambda t: t["bpm_work"]
+    ev, seq, tracks = _built([0.9, 0.3, 0.8, 0.5, 0.95, 0.2], ["lift", "top", "breath", "top", "final", "final"])
+    res = setflow.arc_faults(ev, seq, tracks, bpm)
+    assert res["top_beats_lift"] == [0, 2] and res["breath_cooler"] == [0, 1] and res["final_rises"] == [0, 1]
+    fixed = setflow.arc_repair(ev, seq, tracks, bpm, lambda a, b: False)
+    res = setflow.arc_faults(ev, fixed, tracks, bpm)
+    assert all(p == c for p, c in res.values()), res
+    assert sorted(t["heat"] for t in fixed) == sorted(t["heat"] for t in seq)
+
+
+def test_arc_repair_adds_far_key_clashes_only_for_the_arc_and_no_big_tempo_step():
+    bpm = lambda t: t["bpm_work"]
+    ev, seq, tracks = _built([0.9, 0.3, 0.8], ["lift", "top", "breath"])
+    seq[0]["bpm_work"] = 160.0                      # the hot lift record is out of the top's tempo block
+    out = setflow.arc_repair(ev, seq, tracks, bpm, lambda a, b: False) or seq
+    assert out[0] is seq[0]                         # it stays in the lift: no 10 % tempo jump for the arc
+    ev, seq, tracks = _built([0.5, 0.3, 0.8], ["lift", "top", "breath"])
+    keys = ["8A", "8A", "2A"]
+    for t, k in zip(seq, keys):
+        t["camelot"] = k
+    from dj import rulebook
+    clash = lambda a, b: rulebook.far_key_clash(a["camelot"], b["camelot"])
+    out = setflow.arc_repair(ev, seq, tracks, bpm, clash) or seq
+    count = lambda q: sum(clash(a, b) for a, b in zip(q, q[1:]))
+    assert count(out) <= count(seq) + setflow.ARC_CLASH_SLACK      # a clash more only to clear arc faults
+    assert setflow._fault_count(setflow.arc_faults(ev, out, tracks, bpm)) < setflow._fault_count(setflow.arc_faults(ev, seq, tracks, bpm))
+    ev, seq, tracks = _built([0.3, 0.5, 0.2], ["lift", "top", "breath"])    # nothing to clear: no clash added
+    for t, k in zip(seq, ["8A", "8A", "2A"]):
+        t["camelot"] = k
+    out = setflow.arc_repair(ev, seq, tracks, bpm, clash) or seq
+    assert count(out) <= count(seq)
+
+
+def test_arc_repair_re_picks_a_record_when_no_swap_can_help():
+    bpm = lambda t: t["bpm_work"]
+    ev, seq, tracks = _built([0.9, 0.3, 0.4], ["lift", "top", "top"])
+    seq[0]["bpm_work"] = 150.0                      # the hot lift record sits a block below the top
+    for i, t in enumerate(seq):
+        t["_song"] = i
+    calm = {"heat": 0.1, "bpm_work": 150.0, "bpm": 150.0, "camelot": "8A", "_song": "calm"}
+    half = {"heat": 0.99, "bpm_work": 145.0, "bpm": 72.5, "camelot": "8A", "_song": "half"}
+    assert setflow.arc_repair(ev, seq, tracks, bpm, lambda a, b: False) is None
+    out = setflow.arc_repair(ev, seq, tracks, bpm, lambda a, b: False, spares=[half, calm], fits=lambda t, i: True)
+    assert out[0] is calm and half not in out       # a calmer lift record; never a half-time one in the top
+    assert setflow.arc_repair(ev, seq, tracks, bpm, lambda a, b: False, spares=[calm], fits=lambda t, i: False) is None
+
+
+def test_half_time_records_in_the_peak_are_found():
+    ev, seq, tracks = _built([0.5, 0.6, 0.7], ["breath", "top", "final"], bpm=190.0)
+    seq[0]["bpm"] = seq[2]["bpm"] = 95.0
+    assert setflow.half_time_in_peak(ev, seq, tracks, lambda t: t["bpm_work"]) == [2]
+
+
+def test_a_far_key_clash_is_never_blended(tmp_path):
+    from tests.test_dj_planner import _make_library
+    from dj import rulebook
+    lib, store = _make_library(tmp_path, per_playlist=40)
+    for text in ("1 h techno go loco", "house night 90 minutes"):
+        res = planner.plan(text, lib, store, llm=False, seed=3)
+        tr = res["tracks"]
+        for a, b in zip(tr, tr[1:]):
+            if rulebook.far_key_clash(a.get("camelot"), b.get("camelot")):
+                assert a["transition"]["technique"] in rulebook.NO_GRID, (text, a["transition"]["technique"])

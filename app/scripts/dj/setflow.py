@@ -33,6 +33,7 @@ Four things live here, each called from one small hook in planner.py:
   again from where the record really comes in. A thin crate stretches the
   plays (stretch_plays) instead of running out and filling with other styles.
 """
+import bisect
 import re
 
 # ── one song plays once ──────────────────────────────────────────────────
@@ -106,6 +107,35 @@ def mark_songs(pool):
     return pool
 
 
+# ── energy ranked inside each style's own crate ──────────────────────────
+RANK_MIN_CRATE = 8          # a playlist this small ranks against the whole pool
+
+
+def mark_heat(pool):
+    """Tag every track with "heat": its energy as a percentile (0..1) inside its own
+    playlist, so a distorted hardcore crate whose analysed energies all read 0.30-0.60
+    still has its top and its calm records. Tops, breaths and the final are chosen on
+    this; the raw energy stays for the critic and the phase targets. Idempotent."""
+    if not pool or all("heat" in t for t in pool):
+        return pool
+    by = {}
+    for t in pool:
+        by.setdefault(t.get("playlist"), []).append(t)
+    small = [t for ts in by.values() if len(ts) < RANK_MIN_CRATE for t in ts]
+    for ts in [ts for ts in by.values() if len(ts) >= RANK_MIN_CRATE] + ([small] if small else []):
+        ordered = sorted(ts, key=lambda t: float(t.get("energy01") or 0.0))
+        n = len(ordered)
+        for k, t in enumerate(ordered):
+            t["heat"] = round(k / (n - 1), 4) if n > 1 else 0.5
+    return pool
+
+
+def rank(track):
+    """The ranked energy (mark_heat), else the raw energy."""
+    h = track.get("heat")
+    return float(h) if h is not None else float(track.get("energy01") or 0.0)
+
+
 # ── the peak has a shape ──────────────────────────────────────────────────
 SHAPE_MIN_MINUTES = 24      # a peak this long (or longer) gets moments; shorter ones stay one level
 SHAPE_MIN_ENERGY = 0.75     # only a real peak (rulebook.PEAK_ENERGY)
@@ -114,6 +144,7 @@ FINAL_SHARE, FINAL_MIN, FINAL_MAX = 0.25, 8.0, 15.0   # the final lift
 TOP_EVERY = 10.0            # one top moment (with its breath) per this many middle minutes (critic: short tops of
 TOP_BREATH = 1.2            # 2-3 records, not a 25-minute plateau); a top lasts this many times its breath
 BREATH_PLAY = 1.3           # a breath plays its records this much longer (a long, calmer play before the next top)
+BREATH_PLAY_HARD = 1.1      # ... in a hard phase only a little: hardcore keeps its pace (about 40 changes an hour)
 ENERGY = {"lift": -0.04, "top": 0.1, "breath": -0.22, "final": 0.12}
 AIM = {"lift": 0.35, "first_top": 0.55, "last_top": 0.8, "final": 0.9}   # where in the band the tempo aims
 CLOSE_FLOOR = 0.7           # a cool-down after a dance peak keeps this much energy and the peak's tempo
@@ -162,7 +193,7 @@ def shape_peaks(event):
             q = dict(p, minutes=round(minutes, 2), moment=m,
                      energy=round(min(1.0, max(0.05, energy + ENERGY[m])), 2))
             if m == "breath":
-                q["play_scale"] = round(float(p.get("play_scale") or 1.0) * BREATH_PLAY, 2)
+                q["play_scale"] = round(float(p.get("play_scale") or 1.0) * (BREATH_PLAY_HARD if p.get("hard") else BREATH_PLAY), 2)
             if width > 0:
                 if m == "lift":
                     aim = lo + AIM["lift"] * width
@@ -207,10 +238,12 @@ SHAPED = ("lift", "top", "breath", "final", "close")
 
 
 def _signed(a, b):
-    """b's tempo against a in %, at the octave closest to a."""
+    """b's tempo against a in %, folded only when b is near a's double or half (a 133 after
+    a 200 is a 33 % drop, not a 266 a third up)."""
     if not a or not b:
         return 0.0
-    b = min((b * k for k in (0.5, 1.0, 2.0)), key=lambda x: abs(x - a))
+    r = b / a
+    b = b / 2 if r > 1.6 else b * 2 if r < 0.625 else b
     return (b - a) / a * 100
 
 
@@ -236,7 +269,7 @@ def flow_cost(seq, track, phase, bpm):
             cost += min(AHEAD_MAX, AHEAD_COST * (ahead - AHEAD_FREE))
         elif moment in ("top", "final") and -ahead > BEHIND_FREE:
             cost += min(AHEAD_MAX, AHEAD_COST * (-ahead - BEHIND_FREE))    # the climb keeps going
-    heat = float(track.get("energy01") or 0.0)
+    heat = rank(track)
     if phase.get("energy_floor") is not None and heat < phase["energy_floor"]:
         cost += HEAT_COST * (phase["energy_floor"] - heat)
     if phase.get("energy_ceiling") is not None and heat > phase["energy_ceiling"]:
@@ -257,7 +290,7 @@ def flow_cost(seq, track, phase, bpm):
     return cost
 
 
-HALF_TIME_COST = 1.5
+HALF_TIME_COST = 8.0
 
 
 def _half_time(track, work):
@@ -286,36 +319,72 @@ def points_from(track, phase, entry, mix_out, points, least):
     return entry, max(mix_out, again)
 
 
-STRETCH_MAX = 1.35          # a thin crate plays its records at most this much longer
+STRETCH_MAX = 1.15          # a thin crate plays its records at most this much longer
+STRETCH_MAX_HARD = 1.3     # ... a hard crate up to this, aiming at SHORT_OK under the asked length
+HARD_MARGIN = 1.1           # ... a hard crate only this much (it would rather end a little short than slow down)
 STRETCH_MARGIN = 1.4        # ... until the crate holds this much more than the set needs (plays end on phrases and outros, short of the aim)
 
 
-def stretch_plays(event, pool, seconds, wanted):
+def stretch_plays(event, pool, seconds, wanted, bpm=None):
     """Playlists that hold too little music (in the set's tempo band) for the minutes the set
     gives them play each record longer (phase["play_scale"], up to STRETCH_MAX) instead of
     running out and filling with other styles. `seconds(track, phase)`:
-    planner.playable_seconds; `wanted(track, phase)`: True when the track belongs to it."""
+    planner.playable_seconds; `wanted(track, phase)`: True when the track belongs to it;
+    `bpm`: planner.work_bpm. In a shaped set the half-time records do not count: they stay
+    out of the tops and the final, where a thin crate's fast records go."""
     groups = {}
     for p in event.get("phases") or []:
         if p.get("genres"):
             groups.setdefault(tuple(p["genres"]), []).append(p)
     for ps in groups.values():
+        hard = any(p.get("hard") for p in ps)
         need = sum(float(p.get("minutes") or 0) for p in ps) * 60
         lo = min((p.get("bpm") or (0, 0))[0] for p in ps)
         hi = max((p.get("bpm") or (0, 0))[1] for p in ps)
         probe = dict(max(ps, key=lambda p: float(p.get("energy") or 0)), bpm=[lo, hi])
-        have = sum(seconds(t, probe) for t in pool if wanted(t, probe))
+        shaped = any(p.get("moment") for p in ps)
+        have = sum(seconds(t, probe) for t in pool if wanted(t, probe)
+                   and not (shaped and bpm and _half_time(t, bpm(t))))
+        margin = HARD_MARGIN if hard else STRETCH_MARGIN
         if have <= 0 or have >= need * STRETCH_MARGIN:
             continue
-        scale = round(min(STRETCH_MAX, need * STRETCH_MARGIN / have), 2)
+        # a hard crate keeps its pace (short plays are the style, about 40 changes an hour) as far
+        # as it can: only just enough longer plays to fill the hour, and it may end a few
+        # minutes short (SHORT_OK) or borrow from its hard neighbours (planner.plan)
+        if hard:
+            scale = min(STRETCH_MAX_HARD, max(1.0, (need - SHORT_OK) * margin / have))
+        else:
+            scale = min(STRETCH_MAX, max(1.0, need * margin / have))
+        scale = round(scale, 2)
         for p in ps:
             p["play_scale"] = round(scale * float(p.get("play_scale") or 1.0), 2)
             p["thin"] = True
     return event
 
 
+BORROW_SAG = 4.0            # % under the tempo reached a borrowed record may sit
+
+
+def fitting(sequence, more, bpm):
+    """The records borrowed to top a thin set up that keep its tempo: the leading part of
+    `more` that sags at most BORROW_SAG % under the tempo reached and steps up at most
+    BLOCK_STEP %. A record that would drain the end (or jump) stops it there: the set then
+    ends a little short instead."""
+    if not sequence:
+        return list(more)
+    out, last = [], sequence[-1]
+    reached = max(bpm(t) for t in sequence[-END_LOOKBACK:])
+    for t in more:
+        if -_signed(reached, bpm(t)) > BORROW_SAG or _signed(bpm(last), bpm(t)) > BLOCK_STEP:
+            break
+        out.append(t)
+        reached, last = max(reached, bpm(t)), t
+    return out
+
+
 # ── where the tempo aims, from the crate itself ───────────────────────────
 HEAT = {"top": ("floor", 0.88), "final": ("floor", 0.85), "breath": ("ceiling", 0.5)}
+HEAT_THIN = {"top": ("floor", 0.6), "final": ("floor", 0.6), "breath": ("ceiling", 0.45)}
 # a top moment plays records from the crate's hottest eighth, a breath none from its upper half
 HEAT_COST = 10.0            # per unit of energy a record misses that by
 RESERVE_SHARE = 0.8         # this share of the final's place in the crate (by tempo) is kept for it
@@ -359,7 +428,7 @@ def aim_tempos(event, pool, wanted, bpm):
         if thin and len(tempos) >= 10:
             tempos = tempos[int(len(tempos) * OUTLIER_SHARE):]
         crates[key] = tempos
-        heat[key] = [float(t.get("energy01") or 0.0) for t in own]
+        heat[key] = [rank(t) for t in own]
     clock, tops, seen, aim = 0.0, sum(1 for p in phases if p.get("moment") == "top"), 0, None
     for p in phases:
         minutes = float(p.get("minutes") or 0)
@@ -381,8 +450,8 @@ def aim_tempos(event, pool, wanted, bpm):
             if band and aim < band[0] * 1.03:        # the crate's slow end opens a thin set: inside its band
                 p["bpm"] = [int(aim * 0.97), band[1]]
         energies = heat.get(tuple(p.get("genres") or ()))
-        if energies and moment in HEAT and not p.get("thin"):     # a thin crate plays what it has
-            side, q = HEAT[moment]
+        if energies and moment in HEAT:
+            side, q = (HEAT_THIN if p.get("thin") else HEAT)[moment]     # a thin crate plays what it has
             p["energy_" + side] = round(_quantile(energies, q), 3)
         clock += minutes
     # the fastest records wait for the final lift (like the peak's hottest wait for the peak)
@@ -404,6 +473,7 @@ END_DROP = 0.3              # ... or this much under the energy just reached
 END_LOOKBACK = 6
 END_SLACK = 60              # ... and is left out when the set without it (its new last riding out) still ends this close (s)
 END_TRIES = 3
+END_TRIES_THIN = 6          # a thin crate may leave out more of a draining tail (down to SHORT_OK short)
 
 
 def weak_ending(event, tracks, energy, bpm, half=None):
@@ -437,9 +507,10 @@ def end_on_top(event, sequence, tracks, drop, set_end):
     (its new last record riding out, ride_out), it is left out. `drop(sequence, tracks)`:
     the set rebuilt without its last record (planner._rebuild_dropped); `set_end(tracks)`:
     where a built set ends. Returns (sequence, tracks)."""
-    want = float(event.get("minutes") or 0) * 60 - END_SLACK
-    for _ in range(END_TRIES):
-        heat = lambda i: float(sequence[i].get("energy01") or 0.0)
+    thin = bool(((event.get("phases") or [{}])[-1]).get("thin"))
+    want = float(event.get("minutes") or 0) * 60 - (SHORT_OK if thin else END_SLACK)
+    for _ in range(END_TRIES_THIN if thin else END_TRIES):
+        heat = lambda i: rank(sequence[i])
         tempo = lambda i: float(sequence[i].get("bpm_work") or sequence[i].get("bpm") or 0.0)
         half = lambda i: _half_time(sequence[i], tempo(i))
         if not weak_ending(event, tracks, heat, tempo, half):
@@ -497,7 +568,7 @@ BLOCK_STEP = 3.5           # ... and no tempo step gets bigger than this (or tha
 BLOCK_KEY_SLACK = 0.4       # a block is re-ordered when its key moves lose at most this much
 
 
-def _phase_of(event, seconds):
+def phase_of(event, seconds):
     clock = 0.0
     for p in event.get("phases") or []:
         clock += float(p.get("minutes") or 0) * 60
@@ -518,10 +589,10 @@ def ripen(event, sequence, bpm, keys, keep_first=False, seconds=None, start=0.0)
     seq, i, moved = list(sequence), 1 if keep_first else 0, False
     where, clock = [], float(start)
     for t in seq:               # each record's moment, from the set clock (`seconds(track, phase)`)
-        phase = _phase_of(event, clock)
+        phase = phase_of(event, clock)
         where.append(phase.get("moment") or phase.get("name"))
         clock += seconds(t, phase) if seconds else 240.0
-    heat = lambda t: float(t.get("energy01") or 0.0) - (1.0 if _half_time(t, bpm(t)) else 0.0)
+    heat = lambda t: rank(t) - (1.0 if _half_time(t, bpm(t)) else 0.0)
     while i < len(seq):
         j = i + 1
         while j < len(seq) and where[j] == where[i] and \
@@ -546,46 +617,159 @@ def ripen(event, sequence, bpm, keys, keep_first=False, seconds=None, start=0.0)
     return seq if moved else None
 
 
-FIT_REACH = 2               # a breath record trades places with a top record at most this far away
-FIT_SPAN = 3.0              # ... of a tempo within this many % ...
-FIT_GAIN = 0.05             # ... when that moves at least this much energy
+
+# ── the arc rules, checked on the built set ─────────────────────────────
+ARC_REACH = 4               # a repair swaps records at most this many places apart ...
+ARC_SPAN = 3.0              # ... of tempos within this many % ...
+ARC_SWAPS = 24              # ... at most this many swaps per round
+ARC_CLASH_SLACK = 2         # a far key clash more only to clear an arc fault, at most this many (it is mixed as a cut)
 
 
-def fit_moments(event, sequence, tracks, bpm, keys, keep_first=False):
-    """After the build, where the records really play: a hot record that landed in a breath
-    trades places with a calmer one that landed in a nearby top (the search plans on
-    estimated play lengths; with tops of two or three records a minute off puts the
-    biggest record in the breath). Same tempo block only, key moves not worse than
-    BLOCK_KEY_SLACK. Returns the new order, or None."""
-    if not any(p.get("moment") == "breath" for p in event.get("phases") or []):
+def _segments(event, tracks):
+    """[(moment, [indices])] of the built set, in order, one entry per phase played."""
+    out, last = [], None
+    for i, t in enumerate(tracks):
+        p = phase_of(event, float(t.get("set_time") or 0.0))
+        if p is not last:
+            out.append((p.get("moment") or p.get("name"), []))
+            last = p
+        out[-1][1].append(i)
+    return out
+
+
+def arc_faults(event, sequence, tracks, bpm, segs=None):
+    """The hard arc rules on a built set (ranked energy): every top beats the lift, every
+    breath is cooler than the top before it, the final rises calm to hot with its hottest
+    record last or next to last, no half-time record in a top or the final. Returns a
+    dict rule -> [passed, checked]."""
+    segs = segs or _segments(event, tracks)
+    mean = lambda ix: sum(rank(sequence[i]) for i in ix) / len(ix)
+    res = {"top_beats_lift": [0, 0], "breath_cooler": [0, 0], "final_rises": [0, 0], "no_half_time": [0, 0]}
+    lift = next((ix for m, ix in segs if m == "lift"), None)
+    prev_top = None
+    for m, ix in segs:
+        if m == "top":
+            if lift:
+                res["top_beats_lift"][1] += 1
+                res["top_beats_lift"][0] += mean(ix) > mean(lift)
+            prev_top = ix
+        elif m == "breath" and prev_top:
+            res["breath_cooler"][1] += 1
+            res["breath_cooler"][0] += mean(ix) < mean(prev_top)
+        if m in ("top", "final"):
+            for i in ix:
+                res["no_half_time"][1] += 1
+                res["no_half_time"][0] += not _half_time(sequence[i], bpm(sequence[i]))
+    final = [ix for m, ix in segs if m == "final"]
+    if final and len(final[-1]) >= 2:
+        ix = final[-1]
+        hot = max(ix, key=lambda i: rank(sequence[i]))
+        half = len(ix) // 2
+        rises = hot in ix[-2:] and mean(ix[half:]) >= mean(ix[:half])
+        res["final_rises"] = [int(rises), 1]
+    return res
+
+
+def _fault_count(res):
+    return sum(c - p for p, c in res.values())
+
+
+def arc_repair(event, sequence, tracks, bpm, clash, keep_first=False, spares=(), fits=None):
+    """Swaps that make the built set keep the arc rules (arc_faults), on the places the
+    records really play: a hot record out of a breath into a top, a calm one the other
+    way, the final's hottest record to its end. A swap stays inside one tempo block
+    (ARC_SPAN), never makes a tempo step bigger than BLOCK_STEP (or than it was) and
+    adds a far key clash (`clash(a, b)`: rulebook.far_key_clash on the two records) only
+    to clear an arc fault, at most ARC_CLASH_SLACK of them (choose_transition mixes a far
+    clash as a cut on the one). When no swap helps, a record may be re-picked: `spares` are unused records
+    of the request, `fits(t, i)` says whether one belongs at place i (its crate and
+    tempo band); a spare takes the place when it keeps the same rules.
+    Returns the new order, or None when nothing helps."""
+    if not any(p.get("moment") for p in event.get("phases") or []):
         return None
+    segs = _segments(event, tracks)
+    where = {}
+    for m, ix in segs:
+        for i in ix:
+            where[i] = m
     seq = list(sequence)
-    where = [_phase_of(event, float(t.get("set_time") or 0.0)) for t in tracks]
-    heat = lambda t: float(t.get("energy01") or 0.0)
-    moved = False
     lo = 1 if keep_first else 0
-    for i in range(lo, len(seq)):
-        if where[i].get("moment") != "breath":
-            continue
-        best = None
-        for j in range(max(lo, i - FIT_REACH), min(len(seq), i + FIT_REACH + 1)):
-            if where[j].get("moment") not in ("top", "final") or heat(seq[j]) + FIT_GAIN > heat(seq[i]):
-                continue
-            if abs(_signed(bpm(seq[i]), bpm(seq[j]))) > FIT_SPAN:
-                continue
-            trial = list(seq)
-            trial[i], trial[j] = trial[j], trial[i]
-            a, b = max(0, min(i, j) - 1), min(len(seq), max(i, j) + 2)
-            old = sum(keys(x, y) for x, y in zip(seq[a:b], seq[a + 1:b]))
-            new = sum(keys(x, y) for x, y in zip(trial[a:b], trial[a + 1:b]))
-            steps = max(abs(_signed(bpm(x), bpm(y))) for x, y in zip(trial[a:b], trial[a + 1:b]))
-            if new < old - BLOCK_KEY_SLACK or steps > BLOCK_STEP:
-                continue
-            gain = heat(seq[i]) - heat(seq[j])
-            if best is None or gain > best[0]:
-                best = (gain, j)
-        if best:
-            j = best[1]
-            seq[i], seq[j] = seq[j], seq[i]
-            moved = True
-    return seq if moved else None
+
+    def score(q):
+        res = arc_faults(event, q, tracks, bpm, segs)
+        soft = 0.0
+        for m, ix in segs:
+            w = {"top": 1.0, "final": 1.0, "breath": -1.0, "lift": -1.0}.get(m, 0.0)
+            soft += w * sum(rank(q[i]) for i in ix) / len(ix)
+            if m == "final":
+                soft += 0.5 * sum(k * rank(q[i]) for k, i in enumerate(ix)) / max(1, len(ix) ** 2)
+        clashes = sum(clash(a, b) for a, b in zip(q, q[1:]))
+        return (_fault_count(res), clashes, -soft)
+
+    best = score(seq)
+    clash0 = best[1]
+    spares = sorted(spares, key=bpm)
+    tempos = [bpm(t) for t in spares]
+    for _ in range(ARC_SWAPS):
+        found = None
+        for i in range(lo, len(seq)):
+            for j in range(i + 1, min(len(seq), i + ARC_REACH + 1)):
+                if where.get(i) == where.get(j) and where.get(i) != "final":
+                    continue
+                if abs(_signed(bpm(seq[i]), bpm(seq[j]))) > ARC_SPAN:
+                    continue
+                q = list(seq)
+                q[i], q[j] = q[j], q[i]
+                a, b = max(0, i - 1), min(len(q), j + 2)
+                old = max(abs(_signed(bpm(x), bpm(y))) for x, y in zip(seq[a:b], seq[a + 1:b]))
+                new = max(abs(_signed(bpm(x), bpm(y))) for x, y in zip(q[a:b], q[a + 1:b]))
+                if new > max(old, BLOCK_STEP):
+                    continue
+                sc = score(q)
+                if sc >= best or (sc[1] > best[1] and sc[0] >= best[0]) or sc[1] > clash0 + ARC_CLASH_SLACK:
+                    continue
+                if found is None or sc < found[0]:
+                    found = (sc, q)
+        if not found and spares and fits:
+            used = {t.get("_song") for t in seq}
+            for i in range(lo, len(seq)):
+                m = where.get(i)
+                if m not in ("lift", "top", "breath", "final"):
+                    continue
+                a, b = max(0, i - 1), min(len(seq), i + 2)
+                old = max((abs(_signed(bpm(x), bpm(y))) for x, y in zip(seq[a:b], seq[a + 1:b])), default=0.0)
+                here = bpm(seq[i])
+                lo_k = bisect.bisect_left(tempos, here * (1 - ARC_SPAN / 100))
+                hi_k = bisect.bisect_right(tempos, here * (1 + ARC_SPAN / 100))
+                for t in spares[lo_k:hi_k]:
+                    if t.get("_song") in used:
+                        continue
+                    if m in ("top", "final") and _half_time(t, bpm(t)):
+                        continue
+                    q = list(seq)
+                    q[i] = t
+                    new = max((abs(_signed(bpm(x), bpm(y))) for x, y in zip(q[a:b], q[a + 1:b])), default=0.0)
+                    if new > max(old, BLOCK_STEP) or not fits(t, i):
+                        continue
+                    sc = score(q)
+                    if sc[0] >= best[0] or sc[1] > clash0 + ARC_CLASH_SLACK:
+                        continue
+                    if found is None or sc < found[0]:
+                        found = (sc, q)
+        if not found:
+            break
+        best, seq = found
+    return seq if [id(t) for t in seq] != [id(t) for t in sequence] else None
+
+
+def half_time_in_peak(event, sequence, tracks, bpm):
+    """Indices of half-time records the built set plays in a top or the final (a DJ leaves
+    them out of the peak: they sound like a tempo drop), last first."""
+    out = []
+    for m, ix in _segments(event, tracks):
+        if m in ("top", "final"):
+            out += [i for i in ix if _half_time(sequence[i], bpm(sequence[i]))]
+    return sorted(out, reverse=True)
+
+
+SHORT_OK = 300              # a small crate may end this much (s) short rather than play half-time records in the peak
