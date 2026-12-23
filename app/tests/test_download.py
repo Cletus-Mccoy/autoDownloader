@@ -209,3 +209,20 @@ def test_player_client_args_default_lets_ytdlp_choose(monkeypatch):
 def test_player_client_args_site_override(monkeypatch):
     monkeypatch.setenv("YTDLP_PLAYER_CLIENT", " web,web_music ")
     assert dl.player_client_args() == ["--extractor-args", "youtube:player_client=web,web_music"]
+
+
+def test_audio_quality_passed_to_ytdlp(tmp_path, monkeypatch):
+    """yt-dlp's own default --audio-quality is 5, which it turns into "-q:a 5"
+    (VBR ~130 kbps) ahead of our postprocessor args; libmp3lame then ignores
+    "-b:a". The quality must reach yt-dlp itself as a bitrate."""
+    captured = {}
+    monkeypatch.setattr(dl, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(dl, "AUDIO_QUALITY", "320")
+    monkeypatch.setattr(dl, "get_cookie_header", lambda: None)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: captured.update(cmd=cmd) or subprocess.CompletedProcess(cmd, 0))
+
+    dl.download_playlist({"title": "T", "url": "https://example.com", "count": 1})
+
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--audio-quality") + 1] == "320K"
+    assert "-b:a 320k" in cmd[cmd.index("--postprocessor-args") + 1]
