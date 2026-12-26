@@ -971,6 +971,20 @@ def test_nightly_dj_analysis_off_by_default_and_capped_when_on(monkeypatch):
     assert _scheduler(monkeypatch, "on").dj_analyze_argv()[-1] == "100"
 
 
+def test_nightly_measuring_only_for_clean_sets_with_the_analysis_on(monkeypatch):
+    monkeypatch.delenv("DJ_SET_STYLE", raising=False)
+    assert _scheduler(monkeypatch, "on").dj_measure_argv() is None
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    assert _scheduler(monkeypatch).dj_measure_argv() is None
+    assert _scheduler(monkeypatch, "on").dj_measure_argv()[1:] == ["/app/scripts/dj_measure.py", "--limit", "1000"]
+
+
+def test_measuring_without_an_analysis_says_so(tmp_path, capsys):
+    import dj_measure
+    assert dj_measure.main(["--data-dir", str(tmp_path)]) == 1
+    assert "dj_analyze.py first" in capsys.readouterr().out
+
+
 # ── API ──────────────────────────────────────────────────────────────────
 def test_dj_api_reads_the_store(client, monkeypatch, tmp_path):
     import app as flask_module

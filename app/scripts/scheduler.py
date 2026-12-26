@@ -82,6 +82,16 @@ def dj_learn_argv():
     return [sys.executable, "/app/scripts/dj_learn.py"]
 
 
+DJ_MEASURE_LIMIT = 1000        # tracks per file and night: about 45 minutes for the first ones, then only new tracks
+
+
+def dj_measure_argv():
+    """The nightly command for the files clean DJ sets read, or None: with the analysis on and DJ_SET_STYLE=clean."""
+    if dj_analyze_argv() is None or os.getenv("DJ_SET_STYLE", "").strip().lower() != "clean":
+        return None
+    return [sys.executable, "/app/scripts/dj_measure.py", "--limit", str(DJ_MEASURE_LIMIT)]
+
+
 def local_train_argv():
     """The nightly local-folder training command, or None when no folders are configured.
     Folder and batch size come from LOCAL_TRAIN_DIR/LOCAL_TRAIN_FOLDERS/LOCAL_TRAIN_MAX_NEW."""
@@ -194,6 +204,10 @@ def run_downloader():
         with open(log_file, "a") as f:
             # a hung track or download must not keep the scheduler busy until the next night
             _step("Analysing tracks for the DJ", argv, f, timeout=int(DJ_ANALYZE_NIGHTLY_LIMIT) * 120 + 900)
+    argv = dj_measure_argv()
+    if argv:
+        with open(log_file, "a") as f:
+            _step("Measuring tracks for clean DJ sets", argv, f, timeout=2 * 3600)
     argv = dj_learn_argv()
     if argv:
         with open(log_file, "a") as f:
