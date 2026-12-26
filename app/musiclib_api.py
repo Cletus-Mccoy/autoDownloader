@@ -2,7 +2,9 @@
 
 import mimetypes
 import os
-
+import subprocess
+from collections import OrderedDict
+from threading import Lock
 from flask import Blueprint, Response, abort, current_app, jsonify, request, send_file
 
 from scripts.musiclib import download_name, extract_art
@@ -170,6 +172,40 @@ def download(track_id):
                      download_name=download_name(row))
 
 
+# Embedded covers are often full size (up to ~1 MB). A list of tiles asks for
+# ?s=<px>: a small JPEG made once by ffmpeg and kept in memory, so a page of
+# covers does not fill a slow link the music streams also need.
+_THUMBS = OrderedDict()
+_THUMBS_LOCK = Lock()
+_THUMBS_MAX = 4000
+
+
+def _thumb(path, data, size):
+    try:
+        key = (path, os.path.getmtime(path), size)
+    except OSError:
+        return None
+    with _THUMBS_LOCK:
+        if key in _THUMBS:
+            _THUMBS.move_to_end(key)
+            return _THUMBS[key]    # b"" = no smaller version
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
+             "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+             "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "pipe:1"],
+            input=data, capture_output=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not out or len(out) >= len(data):
+        out = b""                  # the cover is small already: send it as it is
+    with _THUMBS_LOCK:
+        _THUMBS[key] = out
+        while len(_THUMBS) > _THUMBS_MAX:
+            _THUMBS.popitem(last=False)
+    return out
+
+
 @bp.route("/api/art/<int:track_id>")
 def art(track_id):
     lib = _lib()
@@ -181,6 +217,11 @@ def art(track_id):
     if not found:
         abort(404)
     data, mime = found
+    size = _int("s", 0)
+    if size:
+        thumb = _thumb(path, data, max(32, min(size, 640)))
+        if thumb:
+            data, mime = thumb, "image/jpeg"
     resp = Response(data, mimetype=mime)
     resp.headers["Cache-Control"] = "public, max-age=86400"
     return resp

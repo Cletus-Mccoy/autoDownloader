@@ -42,6 +42,25 @@ def test_scan_adds_updates_removes(lib):
     assert library.list_tracks()["tracks"][0]["id"] == ids["Around the World"]  # ids stable
 
 
+def test_a_file_moved_to_another_folder_keeps_its_track_id(lib):
+    """The playlist reorganisation moved 87 songs: a rescan gave them new ids and lost their DJ analysis."""
+    library, root = lib
+    library.scan()
+    ids = {t["title"]: t["id"] for t in library.list_tracks()["tracks"]}
+    (root / "Vocal house").mkdir()
+    os.rename(root / "PL" / "Daft Punk - Around the World.wav",
+              root / "Vocal house" / "Daft Punk - Around the World.wav")
+    assert library.scan() == {"added": 0, "updated": 1, "removed": 0, "total": 2}
+    after = {t["title"]: t["id"] for t in library.list_tracks()["tracks"]}
+    assert after == ids and library.list_tracks(q="vocal house")["total"] == 1
+    # the same name and size in two new places is not guessed: both are new, the old row goes
+    _wav(root / "A" / "Boards of Canada - Roygbiv.wav", seconds=2)
+    _wav(root / "B" / "Boards of Canada - Roygbiv.wav", seconds=2)
+    os.remove(root / "PL" / "Boards of Canada - Roygbiv.wav")
+    r = library.scan()
+    assert (r["added"], r["removed"], r["total"]) == (2, 1, 3)
+
+
 def test_search_and_sort(lib):
     library, _ = lib
     library.scan()
@@ -146,6 +165,28 @@ def test_player_has_download_buttons(client):
 def test_art_missing_404(lib_client):
     tid = lib_client.get("/api/library/tracks").get_json()["tracks"][0]["id"]
     assert lib_client.get(f"/api/art/{tid}").status_code == 404
+
+
+@pytest.mark.skipif(not __import__("shutil").which("ffmpeg"), reason="needs ffmpeg")
+def test_art_thumbnail_is_small_and_kept(lib_client, data_dir, monkeypatch):
+    import subprocess
+    import musiclib_api
+    big = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=1200x1200",
+                          "-frames:v", "1", "-q:v", "1", "-f", "image2", "-c:v", "mjpeg", "pipe:1"],
+                         capture_output=True, check=True).stdout
+    monkeypatch.setattr(musiclib_api, "extract_art", lambda path: (big, "image/jpeg"))
+    import app as flask_module
+    with flask_module.get_library()._conn() as c:
+        c.execute("UPDATE tracks SET has_art=1")
+    tid = lib_client.get("/api/library/tracks").get_json()["tracks"][0]["id"]
+    assert len(lib_client.get(f"/api/art/{tid}").data) == len(big)          # no size asked: as it is
+    calls = []
+    real = subprocess.run
+    monkeypatch.setattr(musiclib_api.subprocess, "run", lambda *a, **k: calls.append(1) or real(*a, **k))
+    r = lib_client.get(f"/api/art/{tid}?s=96")
+    assert r.status_code == 200 and r.mimetype == "image/jpeg"
+    assert r.data[:2] == b"\xff\xd8" and len(r.data) < len(big) / 5
+    assert lib_client.get(f"/api/art/{tid}?s=96").data == r.data and len(calls) == 1   # made once
 
 
 def test_rescan_and_status(lib_client):
@@ -350,6 +391,33 @@ def test_most_of_a_library_is_only_removed_by_a_forced_scan(tmp_path):
     assert (r["removed"], r["kept"], r["total"]) == (0, 100, 120) and "unread" not in r
     r = library.scan(force=True)
     assert (r["removed"], r["total"]) == (100, 20) and "kept" not in r
+
+
+def test_moved_songs_keep_their_id_and_do_not_count_as_missing(tmp_path):
+    library, root, ids = _big(tmp_path, songs=120)
+    for old, name in (("PL0", "New0"), ("PL1", "New1"), ("PL2", "New2")):
+        os.rename(root / old, root / name)                    # every song moved: no mass removal, nothing is missing
+    r = library.scan()
+    assert (r["added"], r["updated"], r["removed"], r["total"]) == (0, 120, 0, 120) and "kept" not in r
+    now = {t["relpath"]: t["id"] for t in library.list_tracks(limit=500)["tracks"]}
+    assert now == {rel.replace("PL", "New"): i for rel, i in ids.items()}
+
+
+def test_a_copy_of_a_song_under_an_unread_folder_is_a_new_song(tmp_path, monkeypatch):
+    library, root, ids = _big(tmp_path, songs=9)
+    _wav(root / "Extra" / "Artist - Song 02.wav")             # the same name and size as PL2's song
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.basename(os.fspath(path)) == "PL2":
+            raise OSError(112, "Host is down", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    r = library.scan()
+    assert (r["added"], r["removed"], r["kept"], r["total"]) == (1, 0, 3, 10)
+    now = {t["relpath"]: t["id"] for t in library.list_tracks(limit=500)["tracks"]}
+    assert {rel: i for rel, i in now.items() if rel in ids} == ids and "Extra/Artist - Song 02.wav" in now
 
 
 def test_rescan_can_be_forced(lib_client):
