@@ -43,6 +43,7 @@ Steps, each its own command in vibe_groups.py:
 """
 
 import datetime
+import glob
 import json
 import os
 import re
@@ -335,29 +336,42 @@ def _tag_label(path):
     return artist, title
 
 
-def local_tracks(library_dir, folder_map, local_vectors):
+def local_tracks(library_dir, folder_map, local_vectors, downloads_dir=None):
     """{playlist: [row]} of local files that have a vector, by the folder map read in reverse.
 
     A row is a track dict like the library's, with the file key as videoId
     and two extras: "_source" ("local") and "_path" (absolute). A folder that
     several playlists map to offers its files to the groups of each.
+
+    One song counts once. The downloads can sit inside the library with the
+    folder map pointing at them; such a file is a YouTube track already, so it
+    is left out here. It is recognised by its file key (name, size, time), not
+    by its path: the library and the downloads may be two mounts of one share.
     """
     from .local_train import file_key, scan
     if not library_dir or not folder_map or not local_vectors:
         return {}
+    downloaded = set()
+    # <downloads>/<playlist>/<file>, no deeper: a library kept below the downloads is not a download.
+    for path in glob.glob(os.path.join(glob.escape(downloads_dir), "*", "*")) if downloads_dir else ():
+        try:
+            downloaded.add(file_key(path))
+        except OSError:
+            continue
     by_folder = {}
     for playlist, folder in folder_map.items():
         by_folder.setdefault(folder, []).append(playlist)
     out = {}
     for folder, paths in scan(library_dir, sorted(by_folder)).items():
-        rows = []
+        rows, seen = [], set(downloaded)
         for path in paths:
             try:
                 key = file_key(path)
             except OSError:
                 continue
-            if key not in local_vectors:
+            if key not in local_vectors or key in seen:
                 continue
+            seen.add(key)
             artist, title = _tag_label(path)
             rows.append({"videoId": key, "artist": artist, "title": title,
                          "_source": "local", "_path": path})

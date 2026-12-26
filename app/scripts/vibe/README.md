@@ -186,7 +186,10 @@ When the local library and folder map are set (`LOCAL_IMPORT_LIBRARY_DIR`,
 clustered with its YouTube tracks (those that have a vector from the
 local-folder model): one library, one set of groups, and local files pass the
 same cutoff and margin rule. On one library this took the playlists with
-stable groups from 1 to 8.
+stable groups from 1 to 8. Local files take part only when their vectors come
+from the same embedding backend as the YouTube ones; otherwise they are left
+out and the log says so. When the downloads sit inside the local library, a
+downloaded file counts once, as its YouTube track.
 
 The owner works with them on the **Sorter page, Groups tab**:
 
@@ -208,11 +211,12 @@ there touches YouTube, files or the sorter model.
 **Nightly, after the downloads**, `vibe_groups.py nightly` computes the members
 of every kept group and writes `data/vibe/group_playlists.json` in one piece
 (on failure the previous file stays; the run log and the run's `failed_steps`
-in `/api/runs` show it). It never splits again: new tracks join a kept group by
-its centre and cutoff. Local files take part when `LOCAL_IMPORT_LIBRARY_DIR`
-and `LOCAL_IMPORT_FOLDER_MAP` are set and the local-folder model has their
-vectors: a file joins the groups of the playlist its folder maps to, with the
-local model's file key as id. Shape (version 1):
+in `/api/runs` show it; a step that hangs is stopped after two hours). It never
+splits again: new tracks join a kept group by its centre and cutoff. Local files
+take part when `LOCAL_IMPORT_LIBRARY_DIR` and `LOCAL_IMPORT_FOLDER_MAP` are set
+and the local-folder model has their vectors: a file joins the groups of the
+playlist its folder maps to, with the local model's file key as id. Shape
+(version 1):
 
 ```json
 {"version": 1, "computed_at": "2026-12-19T03:41:07Z",

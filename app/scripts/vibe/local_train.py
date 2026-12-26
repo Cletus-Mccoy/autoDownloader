@@ -37,6 +37,7 @@ from . import config
 LOCAL_TRAIN_DIR = os.getenv("LOCAL_TRAIN_DIR", os.getenv("LOCAL_IMPORT_LIBRARY_DIR", ""))
 LOCAL_TRAIN_FOLDERS = os.getenv("LOCAL_TRAIN_FOLDERS", "")
 LOCAL_TRAIN_MAX_NEW = int(os.getenv("LOCAL_TRAIN_MAX_NEW", "150"))
+BACKEND = "effnet"       # what the nightly local training embeds with
 
 
 def local_dir():
@@ -87,6 +88,16 @@ def save_cache(vectors, index):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(index, f, indent=1, ensure_ascii=False)
     os.replace(tmp, os.path.join(local_dir(), "index.json"))
+
+
+def cache_backend():
+    """The embedding backend of the vectors in load_cache(), as the last training recorded it."""
+    path = model_paths()[1]
+    if not os.path.exists(path):       # vectors, but not enough of them for a model yet
+        return BACKEND
+    with open(path, encoding="utf-8") as f:
+        meta = json.load(f)
+    return meta.get("vectors_backend") or meta.get("backend") or BACKEND
 
 
 def round_robin(todo_by_folder, limit):
@@ -143,7 +154,7 @@ def labelled(found, vectors):
 
 
 def train_local(base, folders, max_new=LOCAL_TRAIN_MAX_NEW, min_tracks=None, target_precision=0.90,
-                nested=False, min_folds=4, tolerance=0.05, embed_fn=None, backend="effnet", log=print):
+                nested=False, min_folds=4, tolerance=0.05, embed_fn=None, backend=BACKEND, log=print):
     """One run: embed a batch, then train on everything embedded. Returns the meta dict, or None
     when fewer than two classes have enough tracks yet (nothing is written then)."""
     import joblib
