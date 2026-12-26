@@ -96,6 +96,25 @@ def test_a_broken_stream_is_an_error_event_not_a_skip():
     assert "error" in learning.EVENT_TYPES
 
 
+def test_the_view_reports_sound_drops_and_page_gaps():
+    """A listen tells what happened: the view's sound watch posts starve (the audio clock fell
+    behind) and gap (the page was held up) events, rate-limited, through the same event path."""
+    from dj import learning
+    js = _asset("dj_view.js")
+    assert "setInterval(watchSound, WATCH_MS)" in js
+    assert "sendEvent(type, {" in js and "['starve', 'gap']" in js
+    assert "WATCH_EVERY_MS" in js and "WATCH_MAX" in js
+    assert {"starve", "gap"} <= set(learning.EVENT_TYPES)
+
+
+def test_a_track_goes_to_the_worklet_in_pieces():
+    """One message with a whole decoded track held Firefox's audio thread 0.4-0.7 s (silence on
+    every deck at each track load): the stretch deck sends it in short pieces."""
+    js = open(os.path.join(os.path.dirname(_JS_DIR), "..", "templates", "dj", "dj_stretch.js"), encoding="utf-8").read()
+    assert "type: 'chunk'" in js and "LOAD_IN_FLIGHT" in js
+    assert "type: 'load', channels" not in js
+
+
 @pytest.mark.parametrize("name", ["view.html", "crontab", "player.html", "..%2Fplayer.html", "nope.js"])
 def test_only_the_dj_scripts_are_served(client, name):
     assert client.get(f"/dj/assets/{name}").status_code == 404
@@ -183,6 +202,35 @@ def test_dj_engine_mixes_in_a_browser(chrome):
     busy machine)."""
     result = _run_page(chrome, "dj_engine_test.html", 480)
     print(result.replace(" | ", "\n"))      # the page's log, shown with pytest -rP
+    assert result.startswith("PASS"), result
+
+
+def test_dj_set_opens_at_the_record_start_in_a_browser(chrome):
+    """The listener 12-23 ("starting your dj set half way a song"): the real engine opens a set on the planner's
+    play_from 0 (not snapped before the file start), and starts a record after one that ran out from the
+    record's start (not from its planned entry in the body); the full plan that replaces the quick head keeps the opener playing on (no seek) and never
+    queues a record that already played. About fifteen seconds."""
+    result = _run_page(chrome, "dj_open_test.html", 120)
+    print(result.replace(" | ", "\n"))
+    assert result.startswith("PASS"), result
+
+
+def test_dj_track_loader_in_a_browser(chrome):
+    """v8 STREAM: every whole-track fetch and decode goes through one queue (one decode at a time, most
+    urgent first, a more urgent download never waits, cancelled jobs stop and are never decoded, a layer's
+    decode waits while a mix runs), and a head plan waits for the full plan before it loads a next track.
+    About 25 s."""
+    result = _run_page(chrome, "dj_loader_test.html", 120)
+    print(result.replace(" | ", "\n"))
+    assert result.startswith("PASS"), result
+
+
+def test_dj_mp3_stream_in_a_browser(chrome):
+    """v8 STREAM2: a stretch deck decodes an MP3 with WebCodecs piece by piece straight into its worklet,
+    sample for sample what decodeAudioData gives (stereo, mono, 44.1 kHz), and falls back to decodeAudioData
+    for a file that does not qualify or a deck that needs the whole file. About 10 seconds."""
+    result = _run_page(chrome, "dj_stream_test.html", 120)
+    print(result.replace(" | ", "\n"))
     assert result.startswith("PASS"), result
 
 

@@ -124,8 +124,15 @@ class Waveforms {
             const data = await (await fetch(url)).arrayBuffer();
             buf = await new OfflineAudioContext(1, 1, 22050).decodeAudioData(data);
         }
-        const n = buf.length, x = new Float32Array(n);
-        for (let c = 0; c < buf.numberOfChannels; c++) { const ch = buf.getChannelData(c); for (let i = 0; i < n; i++) x[i] += ch[i] / buf.numberOfChannels; }
+        const n = buf.length, x = new Float32Array(n), B = 1 << 16, tmp = new Float32Array(B);
+        // a block at a time (copyFromChannel): getChannelData on a deck's whole decoded track makes Firefox build it as JS arrays (~140 MB, 0.2 s)
+        for (let c = 0; c < buf.numberOfChannels; c++) {
+            for (let a = 0; a < n; a += B) {
+                const m = Math.min(B, n - a), blk = m === B ? tmp : tmp.subarray(0, m);
+                if (buf.copyFromChannel) buf.copyFromChannel(blk, c, a); else blk.set(buf.getChannelData(c).subarray(a, a + m));
+                for (let i = 0; i < m; i++) x[a + i] += blk[i] / buf.numberOfChannels;
+            }
+        }
         return this._work(x, buf.sampleRate);
     }
 }
@@ -204,7 +211,7 @@ function readState(engine) {
         const bar = tw.barAt ? tw.barAt(posOut) : NaN;
         const spec = tw.transition || cur.entry.transition || {};
         tr = {
-            technique: tw.technique, name: (C.TECHNIQUE_NAMES && C.TECHNIQUE_NAMES[tw.technique]) || tw.technique,
+            technique: tw.technique, name: ((C.TECHNIQUE_NAMES && C.TECHNIQUE_NAMES[tw.technique]) || tw.technique) + (tw.tail && C.TAIL_NAMES ? ' · ' + (C.TAIL_NAMES[tw.tail] || tw.tail) : ''),
             bars: tw.bars, active: !!engine.inTransition, barsIn: bar, barsLeft: tw.bars - bar,
             startOut: tw.startOut, endOut: tw.endOut, startIn: tw.startIn, out: cur, inn: nxt,
             shape: spec.shape || null, dropBeat: fin(spec.drop_beat),

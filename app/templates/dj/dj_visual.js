@@ -263,7 +263,7 @@ class Visual {
     update(s) {
         const was = this.state;
         this.state = s;
-        // The window opens only from the Visuals button (Rainer, 2026-12-21): never by itself when a set
+        // The window opens only from the Visuals button (the listener, 2026-12-21): never by itself when a set
         // starts or the page loads. Its look (tab), place and size are remembered, the open state is not.
         void was;
         this.lcd(s);

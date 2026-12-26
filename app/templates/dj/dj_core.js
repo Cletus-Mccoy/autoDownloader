@@ -15,6 +15,7 @@
 
 const BEATS_PER_BAR = 4;
 /** Loop techniques and what they are without their loop (skip, or no recorder). */
+const ECHO_OUT_SEND = 0.6, ECHO_OUT_DRY = 0.5;     // echo_out: send at the drop, dry under the tail (levels.py ECHO_OUT_DRY)
 const LOOP_BASE = { loop_blend: 'blend', loop_bass: 'bass_swap' };
 /** FX techniques: the outgoing track leaves through an effect (spun back,
  * braked to a stop, thrown into an echo or a reverb) or the incoming one is
@@ -31,11 +32,13 @@ const TECHNIQUES = ['blend', 'bass_swap', 'filter', 'echo_out', 'cut', 'loop_ble
 /** A window the engine runs on the clock in seconds (segueTick), not on a shared grid. */
 const isSegueLike = technique => technique === 'segue' || BREAKDOWN_TECHNIQUES.indexOf(technique) >= 0;
 const SEGUE_GAP = 1.5;         // seconds of silence between two songs (bars 0)
+const DROP_FADE = 0.006;       // a drop-in's outgoing ramps out over this (s), ending on mix_out: its own drop comes back there
 const isFx = technique => FX_TECHNIQUES.indexOf(technique) >= 0;
 const KILL_DB = -26;           // a "killed" EQ band: low enough to vanish under the other deck
 const HP_OFF = 10;             // highpass this low lets everything through
 const LP_OFF = 22000;          // lowpass this high lets everything through
 const MAX_RATE_DEV = 0.12;     // never stretch a track more than 12%: it starts to sound wrong
+const LEAVE_RATE_DEV = 0.06;   // ... and a track that leaves alone is not hurried or held back by more than 6%
 const DEFAULT_REPLAY_GAIN = -7;
 // Deck trim target for a track's loud part (analysis `energy`: dBFS of its loud
 // bars). Replay gain measures the whole track, intros and breakdowns included, so
@@ -300,6 +303,9 @@ function normalizeGrid(analysis, track) {
         // hip hop, soft house kicks) keeps the heard correction.
         onAttack: (a.version || 0) >= ATTACK_GRID_VERSION && Array.isArray(a.beats) && a.beats.length >= 2
             && (a.grid_confidence || 0) > 0 && !(typeof a.grid_error_ms === 'number' && a.grid_error_ms > 3),
+        // v4 and later: each beat block sits on its kicks by the template (lagscope, within ~0.1 ms) even when
+        // grid_error_ms is high; the engine's own kick detector reads those -3..+35 ms off, so it adds nothing
+        kickMeasured: (a.version || 0) >= ATTACK_GRID_VERSION && Array.isArray(a.beats) && a.beats.length >= 2,
     };
 }
 
@@ -308,6 +314,20 @@ function normalizeGrid(analysis, track) {
  * snapping puts it back on the grid (and absorbs float noise). */
 function snapToDownbeat(downbeats, pos) {
     return posAtPhase(downbeats, Math.round(beatPhase(downbeats, pos)));
+}
+
+/** Where a record that starts without a mix (a record that follows one that ran
+ * out or would not play) begins: at its own start, the way a DJ drops the
+ * needle at the record's start. The planner's play_from when it is a short lead
+ * at the file start (OPEN_LEAD seconds or less, played as it is: never snapped to
+ * a downbeat, which before the first downbeat lands before the file start), else
+ * second 0: a mix-in, a late entry or a drop in the body is where a record is
+ * mixed INTO, never where a record starts unmixed (the listener 12-23: "starting your dj set half
+ * way a song"). */
+const OPEN_LEAD = 2.0;
+function openingPoint(entry) {
+    const p = Number(entry && entry.play_from);
+    return Number.isFinite(p) && p > 0 && p <= OPEN_LEAD ? p : 0;
 }
 
 /** The position `bars` downbeats after (or before, when negative) `pos`. */
@@ -331,6 +351,10 @@ function skipPoint(grid, minPos, phraseBars = 4) {
 
 // ── tempo ─────────────────────────────────────────────────────────────────
 const clampRate = r => clamp(r, 1 - MAX_RATE_DEV, 1 + MAX_RATE_DEV);
+/** The rate a track leaves at when nothing of the next one is heard with it (an FX exit, a cut): its tempo meets
+ * the next one's (or its half or double, so an echo still falls on the beat) only where that is a nudge. Clamped
+ * instead, a hip hop song at 84 on its way to rock at 174 ran up to 1.12 over its last bars (2026-12-26). */
+const leaveRate = r => { const k = [1, 2, 0.5].find(m => Math.abs(r / m - 1) <= LEAVE_RATE_DEV); return k ? r / k : 1; };
 
 /** The transition the engine actually runs. The planner's when it fits both
  * tracks; after a dropped track it may not, then pick a tempo both reach
@@ -442,14 +466,18 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
     const tr = repairTransition(o.transition || outTrack.transition, outGrid.bpm, inGrid.bpm);
     if (isSegueLike(tr.technique)) return segueWindow(outTrack, outGrid, inTrack, tr, o);
     const bars = Math.max(1, Math.round(tr.bars));
-    const rateOut = clampRate(tr.tempo / outGrid.bpm);
+    const alone = isFx(tr.technique) || tr.technique === 'cut';     // no two beats are heard together
+    const rateOut = (alone ? leaveRate : clampRate)(tr.tempo / outGrid.bpm);
     const rateIn = clampRate(tr.tempo / inGrid.bpm);
     const startOut = snapToDownbeat(outGrid.downbeats, o.startOut != null ? o.startOut : outTrack.mix_out);
     const endOut = barsFrom(outGrid.downbeats, startOut, bars);
     // An FX drops the incoming track in on the last downbeat: there it must be
-    // at its play_from, so it runs (muted) from `bars` bars before that.
+    // at its play_from, so it runs (muted) from `bars` bars before that, counted in seconds of its own
+    // clock (the window's wall time at rateIn covers exactly bars * barSeconds of it), not on the downbeat
+    // list: a grid with a five-beat bar before the entry (hip hop 1608, 24.5 -> 27.6 s) started it a
+    // downbeat back by the list and dropped it one beat early, onto a quiet pickup (-8 dB hole, 2026-12-25)
     const startIn = o.startIn != null ? snapToDownbeat(inGrid.downbeats, o.startIn)
-        : isFx(tr.technique) ? barsFrom(inGrid.downbeats, snapToDownbeat(inGrid.downbeats, inTrack.play_from || 0), -bars)
+        : isFx(tr.technique) ? Math.max(0, snapToDownbeat(inGrid.downbeats, inTrack.play_from || 0) - bars * inGrid.barSeconds)
         : snapToDownbeat(inGrid.downbeats, inTrack.play_from || 0);
     const outPh0 = Math.round(beatPhase(outGrid.beats, startOut));
     const outPh1 = Math.round(beatPhase(outGrid.beats, endOut));
@@ -469,14 +497,30 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
     let loop = null;
     const loopBars = Math.round(tr.loop_bars || 0);
     if (LOOP_BASE[tr.technique] && (loopBars === 4 || loopBars === 8 || loopBars === 2)) {
-        const regionStart = barsFrom(outGrid.downbeats, startOut, -(loopBars + 1));
-        const regionEnd = barsFrom(outGrid.downbeats, startOut, -1);
-        loop = { bars: loopBars, regionStart, regionEnd, startAt: barsFrom(outGrid.downbeats, regionStart, 1) };
+        // Counted in beats (4 a bar) back from the mix downbeat, not on the downbeat list: a grid with a half
+        // bar in it (go loco 1321 at 202.175 -> 203.02, v8 tier 2) slid the region two beats on, onto the fill in
+        // the bar before the mix, and every pass played it as a one-beat bass dip (levels.py counts in beats).
+        const ph = beatPhase(outGrid.beats, startOut), back = k => posAtPhase(outGrid.beats, ph - 4 * k);
+        const regionStart = back(loopBars + 1), regionEnd = back(1);
+        loop = { bars: loopBars, regionStart, regionEnd, startAt: back(loopBars) };
     }
     // The glide changes the rate once per beat, on the tick after each beat: ending
     // it a beat before the loop's bars puts its last step before them, not on their first beat.
     const glideEnd = loop ? posAtPhase(outGrid.beats, beatPhase(outGrid.beats, loop.regionStart) - 1) : startOut;
-    const mapIn = outPos => posAtPhase(inGrid.beats, inPh0 + (beatPhase(outGrid.beats, outPos) - outPh0));
+    // Once the loop plays (the engine sets loop.state 'on'; it starts on the mix downbeat) the outgoing
+    // that is heard is the loop: its bars over and over at the deck's rate, not the deck running on
+    // muted into its next section. The lock follows the loop's beats then: a breakdown the grid
+    // bridges at another tempo (921: 404 ms beats after 400 ms ones) once held the incoming at 0.99
+    // and the loop ran 4 ms a beat ahead of it.
+    const loopAt = outPos => {
+        const L = loop.regionEnd - loop.regionStart, u = (loop.startAt - loop.regionStart) + (outPos - startOut);
+        const w = Math.floor(u / L), v = loop.regionStart + (u - w * L);
+        return { v, ph: outPh0 + beatPhase(outGrid.beats, v) - beatPhase(outGrid.beats, loop.startAt)
+                        + w * (beatPhase(outGrid.beats, loop.regionEnd) - beatPhase(outGrid.beats, loop.regionStart)) };
+    };
+    const looping = outPos => !!loop && loop.state === 'on' && outPos >= startOut;
+    const outPhase = outPos => looping(outPos) ? loopAt(outPos).ph : beatPhase(outGrid.beats, outPos);
+    const mapIn = outPos => posAtPhase(inGrid.beats, inPh0 + (outPhase(outPos) - outPh0));
     return {
         technique: tr.technique, bars, tempo: tr.tempo, rateOut, rateIn, transition: tr,
         startOut, endOut, startIn, glideStart: barsFrom(outGrid.downbeats, glideEnd, -4), glideEnd, loop,
@@ -489,7 +533,7 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
         /** The incoming deck's base rate at `outPos`: outgoing rate times the
          * ratio of their local tempos, each fitted over ~8 beats (follows grids
          * that wander, ignores single-beat jitter, holes and grid ends). */
-        baseIn: outPos => rateOut * beatLength(inGrid.beats, mapIn(outPos)) / beatLength(outGrid.beats, outPos),
+        baseIn: outPos => rateOut * beatLength(inGrid.beats, mapIn(outPos)) / beatLength(outGrid.beats, looping(outPos) ? loopAt(outPos).v : outPos),
         barAt: outPos => beatPhase(outGrid.downbeats, outPos) - bar0,
         /** Outgoing track position `beats` beats into the transition (FX timing). */
         posAtBeat: beats => posAtPhase(outGrid.beats, outPh0 + beats),
@@ -505,24 +549,66 @@ function transitionWindow(outTrack, outGrid, inTrack, inGrid, opts) {
  * their own speed (rate 1), no knob curves, no lock. */
 function segueWindow(outTrack, outGrid, inTrack, tr, o) {
     const f = tr.fx || {}, bars = tr.bars;
-    // drop_in: the incoming starts on its drop at full level, the outgoing's tail fades over one beat;
+    // drop_in: the incoming starts on its drop at full level and the outgoing is gone by then (a few ms
+    // ramp ending on mix_out: there its own breakdown drops back in, a beat of it doubled the drop);
     // breakdown_swap: equal-power crossfade over `bars` bars of the outgoing, full range
     const dropIn = tr.technique === 'drop_in', swap = tr.technique === 'breakdown_swap';
-    const overlap = dropIn ? outGrid.barSeconds / BEATS_PER_BAR
+    const overlap = dropIn ? DROP_FADE
         : swap ? clamp(bars * outGrid.barSeconds, 0.5, 60)
         : bars > 0 ? clamp(Number.isFinite(+f.overlap_seconds) && f.overlap_seconds !== null ? +f.overlap_seconds : bars * outGrid.barSeconds, 0.5, 60) : 0;
     const gap = clamp(Number.isFinite(+f.gap_seconds) && f.gap_seconds !== null ? +f.gap_seconds : SEGUE_GAP, 0, 10);
+    // a segue tail (planner / rulebook.segue_tail): the ending leaves through an echo or a reverb that rings on under the next song
+    const tail = bars > 0 || dropIn || swap ? null : (f.tail === 'echo' || f.tail === 'reverb' ? f.tail : null);
+    const tailSeconds = clamp(Number.isFinite(+f.tail_seconds) && f.tail_seconds !== null ? +f.tail_seconds : 3, 1, 8);
+    const tailDelayBeats = clamp(Number.isFinite(+f.tail_delay_beats) && f.tail_delay_beats !== null ? +f.tail_delay_beats : 0.75, 0.25, 2);
     const startOut = clamp(o.startOut != null ? o.startOut : (outTrack.mix_out != null ? outTrack.mix_out : outGrid.duration), 0, outGrid.duration);
     const startIn = Math.max(0, o.startIn != null ? o.startIn : (inTrack.play_from || 0));
     const curves = techniqueCurves('segue', 1, tr.tempo);
     return {
-        technique: tr.technique, bars, tempo: tr.tempo, rateOut: 1, rateIn: 1, transition: tr, overlap, gap, inFull: dropIn,
-        startOut, endOut: bars > 0 ? Math.min(outGrid.duration, startOut + overlap) : outGrid.duration, startIn, endIn: startIn + overlap,
+        technique: tr.technique, bars, tempo: tr.tempo, rateOut: 1, rateIn: 1, transition: tr, overlap, gap, inFull: dropIn, tail, tailSeconds, tailDelayBeats, tailGrit: !!f.tail_grit,
+        // a drop-in's mix still ends a beat after the drop: a start that reached the deck late is put right meanwhile
+        settle: dropIn ? outGrid.barSeconds / BEATS_PER_BAR : overlap,
+        startOut, endOut: dropIn ? startOut : bars > 0 ? Math.min(outGrid.duration, startOut + overlap) : outGrid.duration, startIn, endIn: startIn + overlap,
         glideStart: barsFrom(outGrid.downbeats, startOut, -4), glideEnd: startOut, loop: null,
         points: [], curves, firstAudibleBar: 0, durationWall: Math.max(overlap, 0.001),
         targetIn: () => startIn, baseIn: () => 1, barAt: pos => (pos - startOut) / outGrid.barSeconds,
         posAtBeat: beats => startOut + beats * outGrid.barSeconds / BEATS_PER_BAR,
     };
+}
+
+// A breakdown swap: the outgoing's lows (its fader and low shelf together) fall
+// this many dB, evenly per beat, over the swap; the incoming's lows rise as what
+// is left of one. Both basslines are never full together and neither steps.
+const SWAP_LOW_FALL_DB = 40;
+/** A breakdown swap's low shelf gains (dB) over `n` points, on top of the
+ * equal-power faders of segueCurves: {out, in} Float32Arrays. */
+function swapLowCurves(n) {
+    const out = new Float32Array(n), inn = new Float32Array(n);
+    const shelf = (want, fader) => (fader > 1e-6 ? clamp(20 * Math.log10(Math.max(want, 1e-9) / fader), KILL_DB, 0) : (want > 0 ? 0 : KILL_DB));
+    for (let k = 0; k < n; k++) {
+        const x = k / (n - 1), lowOut = k === n - 1 ? 0 : Math.pow(10, -SWAP_LOW_FALL_DB * x / 20);   // at the end: all the incoming's
+        out[k] = shelf(lowOut, Math.cos(x * Math.PI / 2));
+        inn[k] = shelf(1 - lowOut, Math.sin(x * Math.PI / 2));
+    }
+    return { out, in: inn };
+}
+
+/** A value curve on an AudioParam. Browsers with cancelAndHoldAtTime get setValueCurveAtTime. Firefox has
+ * none: it clamps cancelScheduledValues to now and refuses every new event inside a running curve ("Can't
+ * add events during a curve event"), so a Stop or an effect released mid-curve could not be scheduled at
+ * all (engine.stop threw, lagscope 2026-12-24). There the curve is laid as linear ramps, at most
+ * CURVE_RAMPS_PER_S a second, which cancelScheduledValues can cut. */
+const CURVE_RAMPS_PER_S = 100;
+function setCurve(ap, curve, t, seconds) {
+    if (ap.cancelAndHoldAtTime) { ap.setValueCurveAtTime(curve, t, seconds); return; }
+    const n = curve.length;
+    ap.setValueAtTime(curve[0], t);
+    if (n < 2 || !(seconds > 0)) return;
+    const steps = Math.max(1, Math.min(n - 1, Math.ceil(seconds * CURVE_RAMPS_PER_S)));
+    for (let k = 1; k <= steps; k++) {
+        const x = k / steps * (n - 1), i = Math.min(n - 2, Math.floor(x));
+        ap.linearRampToValueAtTime(curve[i] + (curve[i + 1] - curve[i]) * (x - i), t + seconds * k / steps);
+    }
 }
 
 /** Equal-power crossfade gains over `n` points: [outgoing, incoming]. */
@@ -543,6 +629,14 @@ function segueCurves(n) {
 const DEFAULTS = { fader: 1, low: 0, mid: 0, high: 0, hp: HP_OFF, lp: LP_OFF, echo: 0 };
 const PARAMS = Object.keys(DEFAULTS);
 
+const SPIN_BREATH_S = 0.04;     // a spinback's silence before the drop (a tight release; under lagscope's 80 ms gap)
+const SCRATCH_DUCK_DB = -9;     // the outgoing's low shelf at the drop of a scratch-in, ridden down over the scratch
+// The scratch voice plays with its lows killed, as a DJ scratches with the scratch channel's low EQ down: the
+// sample is the incoming's downbeat (its kick and bass), and scratched at full range it boomed on top of the
+// outgoing (v8 tier 2, hip hop 1582 -> 1646: +8.6 dB bass on the first chirp, +4.7 on the last). A low shelf
+// at the decks' EQ corner and kill depth; the scratch's mids and highs (the part a listener hears) are untouched.
+const SCRATCH_LOW_HZ = 200;
+const SCRATCH_LOW_DB = KILL_DB;
 const FX_EDGE = 0.003;          // seconds an FX technique's fader steps take (no click)
 const FX_EDGE_LEAD = 0.004;    // ... done this long before the beat, so its attack is all the new deck's
 
@@ -556,9 +650,12 @@ function fxSpec(technique, B, tempo, fx) {
     switch (technique) {
     case 'spinback': {
         const beats = num(f.spin_beats, 1, 0.5, 2);
+        // the whoosh fills the time to the drop except a breath of silence (SPIN_BREATH_S). v8 exits: it was 15% of
+        // the spin (95 ms at 95 BPM), as long as the dropouts the listener heard as faults (65-565 ms starves); measured
+        // as a silence gap in the master on a hip hop backspin (1669 -> 1601)
+        const breath = 1 - SPIN_BREATH_S / Math.max(1e-3, beats * beat);
         return { kind: 'spinback', startBeat: drop - beats, dropBeat: drop, beats, peak: num(f.peak, 3.5, 2, 6),
-                 // the whoosh fills most of the time to the drop, then a breath of silence
-                 length: num(f.length, 0.85, 0.5, 1) };
+                 length: num(f.length, clamp(breath, 0.85, 1), 0.5, 1) };
     }
     case 'brake': {
         const beats = num(f.brake_beats, 2, 0.5, 4);
@@ -582,7 +679,7 @@ function fxSpec(technique, B, tempo, fx) {
     case 'reverb_wash': {
         const beats = Math.min(drop, num(f.wash_beats, BEATS_PER_BAR, 2, 8));
         return { kind: 'reverb_wash', startBeat: drop - beats, dropBeat: drop, beats,
-                 decay: num(f.decay, 3.5, 1.5, 6), wet: num(f.wet, 0.7, 0.2, 1.2), beat };
+                 decay: num(f.decay_seconds != null ? f.decay_seconds : f.decay, 3.5, 1.5, 6), wet: num(f.wet, 0.7, 0.2, 1.2), beat };
     }
     default: return null;
     }
@@ -633,19 +730,25 @@ function techniqueCurves(technique, bars, tempo, fx) {
         break;
     case 'scratch_in': {
         // The incoming downbeat is scratched over the outgoing track's last
-        // beats; the outgoing bass steps out for them so the scratch and then
-        // the drop stand out.
+        // beats; the outgoing bass rides down under them (SCRATCH_DUCK_DB) so
+        // the scratch and then the drop stand out. v8 exits: it was killed
+        // (-26 dB) in one step: with a sparse pattern (a transformer's 45 ms
+        // taps) over it the low end fell 19 dB and the music dropped out for
+        // the bar before the drop (hip hop 1627 -> 2451).
         const beats = fxSpec(technique, B, tempo, fx).beats;
-        out.low = [[B - beats / BEATS_PER_BAR, KILL_DB, 'step']];
+        out.low = [[B - beats / BEATS_PER_BAR, 0, 'hold'], [B, SCRATCH_DUCK_DB, 'lin']];
         out.fader = [[B, 0, 'step']];
         inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
         break;
     }
     case 'reverb_wash': {
-        // The dry outgoing track fades (equal power) while its reverb builds,
-        // the incoming one drops on the downbeat under the reverb tail.
-        const beats = fxSpec(technique, B, tempo, fx).beats;
-        out.fader = [[B - beats / BEATS_PER_BAR, 1, 'hold'], [B, 0, 'eqp']];
+        // The outgoing's reverb builds over the wash under its dry sound, which
+        // stays up to the drop and goes in the FX edge ramp just before it: a
+        // fade over the wash left the beat before the drop ~12 dB down (the
+        // reverb is highpassed, it does not fill the kick), and a shorter fade
+        // still becomes a straight line over the last beat (knobs move per beat).
+        // The incoming drops on the downbeat under the reverb tail.
+        out.fader = [[B, 0, 'step']];
         inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
         break;
     }
@@ -666,18 +769,7 @@ function techniqueCurves(technique, bars, tempo, fx) {
         // swap is the only change heard and the outgoing never plays alone thin.
         const sa = fx && Number(fx.swap_at) > 0 && Number(fx.swap_at) < 1 ? Number(fx.swap_at) : 0.5;
         const sw = B > 1 ? Math.min(B - 1, Math.max(1, Math.round(B * sa))) : 1;
-        inn.fader = [[0, 0, 'step'], [Math.min(sw, q), 1, 'eqp']];
-        inn.low = [[0, KILL_DB, 'step'], [sw, 0, 'step']];
-        out.low = [[sw, KILL_DB, 'step']];
-        // After the swap the outgoing track leaves so you do not hear it go: its
-        // highs and mids sink on the EQ over the whole second half, a lowpass
-        // rolls it off over the last bars, and its fader falls equal-power from
-        // the swap to the end, never a step in loudness (only cut, chop and the
-        // echo and FX techniques may be heard on purpose).
-        out.high = [[sw, 0, 'hold'], [B, KILL_DB, 'lin']];
-        out.mid = [[sw, 0, 'hold'], [B, -18, 'lin']];
-        out.lp = [[Math.max(sw, B - Math.max(2, q)), LP_OFF, 'hold'], [B, 700, 'exp']];
-        out.fader = [[sw, 1, 'hold'], [B, 0, 'eqp']];
+        eqBlend(out, inn, B, sw, q, lowTrim(fx));    // v10: the one EQ blend family, the swap where the planner put it
         break;
     }
     case 'filter':
@@ -695,9 +787,12 @@ function techniqueCurves(technique, bars, tempo, fx) {
         // The outgoing deck feeds a delay over its last bar(s), then dry and
         // send cut on the last downbeat: the echoes ring out on tempo (both
         // decks run at the transition tempo) while the new track drops in.
+        // The repeats land on the beat, in step with the dry: send 0.9 into return 0.8 and feedback 0.55
+        // swelled the master +6 dB over the tail and fell 2.6 dB a beat on the drop (go loco 1293 -> 1306,
+        // v8 tier 2). The dry now fades to half as the send rises to 0.6: about +1.4 dB at the top.
         const tail = Math.min(2, B);
-        out.echo = [[B - tail, 0, 'hold'], [B, 0.9, 'lin'], [B, 0, 'step']];
-        out.fader = [[B, 0, 'step']];
+        out.echo = [[B - tail, 0, 'hold'], [B, ECHO_OUT_SEND, 'lin'], [B, 0, 'step']];
+        out.fader = [[B - tail, 1, 'hold'], [B, ECHO_OUT_DRY, 'lin'], [B, 0, 'step']];
         inn.fader = [[0, 0, 'step'], [B, 1, 'step']];
         break;
     }
@@ -705,9 +800,11 @@ function techniqueCurves(technique, bars, tempo, fx) {
         // The outgoing deck's loop, narrowed to its bass over the first bar,
         // carries the low end under the incoming track's mids and highs; on the
         // middle downbeat the basses swap and the loop is gone.
-        out.lp = [[0, LP_OFF, 'step'], [1, 180, 'exp']];
+        // v9 (curves audit): the lowpass closes over the first quarter while the incoming comes
+        // up equal-power (closing it in one bar under a -12 dB incoming cut the whole top end away)
+        out.lp = [[0, LP_OFF, 'step'], [q, 180, 'exp']];
         out.fader = [[mid, 0, 'step']];
-        inn.fader = [[0, 0, 'step'], [q, 1, 'lin']];
+        inn.fader = [[0, 0, 'step'], [q, 1, 'eqp']];
         inn.low = [[0, KILL_DB, 'step'], [mid, 0, 'step']];
         break;
     case 'chop': {
@@ -728,25 +825,127 @@ function techniqueCurves(technique, bars, tempo, fx) {
         out.fader = outF; inn.fader = inF;
         break;
     }
-    case 'segue':           // no knob curves: the engine fades in seconds (segueCurves), not on bars
+    case 'segue':           // no knob curves: the engine fades in seconds (segueCurves, swapLowCurves), not on bars
     case 'drop_in':
     case 'breakdown_swap':
         break;
     case 'loop_blend':      // the blend, over a loop of the outgoing groove (the engine adds the loop)
     case 'blend':
     default:
-        // A long equal-power crossfade, the bass handed over gradually.
-        inn.fader = [[0, 0, 'step'], [Math.max(1, Math.round(B * 3 / 4)), 1, 'eqp']];
-        out.fader = [[Math.min(B - 1, q), 1, 'hold'], [B, 0, 'eqp']];
-        inn.low = [[0, KILL_DB, 'step'], [B, 0, 'lin']];
-        out.low = [[0, 0, 'hold'], [B, KILL_DB, 'lin']];
+        // v9 (curves audit): an EQ blend. The incoming fades in over the first half with its lows
+        // killed and its tops held back; the lows are handed over within two bars round the middle
+        // (never two basslines for bars, never a thin hat-heavy middle); the tops are traded as in
+        // the bass swap and the outgoing's fader closes once it is thin.
+        if (B < 4) {
+            inn.fader = [[0, 0, 'step'], [Math.max(1, Math.round(B * 3 / 4)), 1, 'eqp']];
+            out.fader = [[Math.min(B - 1, q), 1, 'hold'], [B, 0, 'eqp']];
+            inn.low = lowHandover(B, true);
+            out.low = lowHandover(B, false);
+            break;
+        }
+        eqBlend(out, inn, B, mid, q, lowTrim(fx));   // v10: the one EQ blend family, the swap on the middle phrase
         break;
     }
     const fill = c => { for (const p of PARAMS) if (!c[p]) c[p] = []; return c; };
     const curves = { out: fill(out), in: fill(inn), echoDelay: 60 / (tempo || 120), echoFeedback: 0.55 };
     const spec = fxSpec(technique, B, tempo, fx);
     if (spec) { curves.fx = spec; curves.edge = FX_EDGE; curves.edgeLead = FX_EDGE_LEAD; }
+    if (EQ_BLEND_TECHS.has(technique)) { curves.edge = Math.max(curves.edge || 0, EQ_EDGE); curves.edgeLead = Math.max(curves.edgeLead || 0, EQ_EDGE_LEAD); }
     return curves;
+}
+
+/** A blend's low bands handed over with gains that add to one (the incoming at f of the mix, the
+ * outgoing at 1 - f; -6 dB each halfway, so beat-matched kicks add up to the level of one). Crossing
+ * them linearly in dB left both at -13 dB halfway: 10 dB less bass for bars (v5 run, 1387 -> 1321).
+ * Points every half bar (a quarter of a short mix), linear in dB between, no lower than KILL_DB. */
+function lowHandover(B, up, at) {
+    if (at != null) {       // v9: within the two bars round bar `at`, killed before (incoming) or after (outgoing)
+        const pts = up ? [[0, KILL_DB, 'step']] : [];
+        for (let k = 0; k <= 4; k++) {
+            const g = up ? k / 4 : 1 - k / 4;
+            pts.push([at - 1 + k * 0.5, g > 0 ? Math.max(KILL_DB, 20 * Math.log10(g)) : KILL_DB, k ? 'lin' : 'hold']);
+        }
+        return pts;
+    }
+    const pts = [], step = Math.min(0.5, B / 4), n = Math.round(B / step);
+    for (let k = 0; k <= n; k++) {
+        const b = k * step, g = up ? b / B : 1 - b / B;
+        pts.push([b, g > 0 ? Math.max(KILL_DB, 20 * Math.log10(g)) : KILL_DB, k ? 'lin' : (up ? 'step' : 'hold')]);
+    }
+    return pts;
+}
+
+/** v9: one kick and one bassline, for real. The low shelf alone leaves a killed deck's kick body in
+ * (-13 dB at 200 Hz, -9 dB at 400 Hz: a shelf, not an isolator), so two kicks thump on each other for
+ * the whole mix (the listener 2026-12-24: "make the bass and beat sound as clean as possible during the mix").
+ * The deck without the bass also runs through its highpass at ISOLATE_HZ: the incoming until the lows
+ * change hands (it opens over the last beat before `a`), the outgoing from then on (it closes over the
+ * first beat after `b`, then thins on to ISOLATE_OUT_HZ a quarter later). */
+const ISOLATE_HZ = 220, ISOLATE_MID_HZ = 400, ISOLATE_OUT_HZ = 1200;
+function isolateLows(out, inn, B, a, b, q) {
+    const open = Math.max(0, a - SWAP_BEAT), shut = Math.min(B, b + SWAP_BEAT), e = Math.min(B, b + q);
+    inn.hp = open > 0 ? [[open, ISOLATE_HZ, 'hold'], [a, HP_OFF, 'exp']] : [[0, ISOLATE_HZ, 'step'], [a, HP_OFF, 'exp']];
+    // v10 (sound-dsp research): the outgoing leaves as thinning hats and air (a highpass rising to ISOLATE_OUT_HZ
+    // at the end), not as a 400-700 Hz lump under a lowpass
+    out.hp = [[b, HP_OFF, 'hold'], [shut, ISOLATE_HZ, 'exp']];
+    if (e > shut + 1e-9) out.hp.push([e, ISOLATE_MID_HZ, 'exp']);
+    if (B > e + 1e-9) out.hp.push([B, ISOLATE_OUT_HZ, 'exp']);
+}
+
+/** v10 (blend-execution and sound-dsp research, 2026-12-24): the one EQ blend family behind bass_swap,
+ * blend and loop_blend; the technique only tells the planner where the swap bar `sw` may sit.
+ * The incoming is heard from bar 1 (FADER_IN_FIRST) and sits at FADER_IN_HOLD for the phrase before the
+ * swap with its highs TOP_IN_HIGH_DB and mids TOP_IN_MID_DB held back (opened to -3/0 dB on the swap, the
+ * highs to 0 an eighth later); the lows AND the 220 Hz isolation change hands in ONE beat ending on the
+ * swap downbeat (every DJ source: "both hands move together"; v9's two-bar crossfade left two kicks and
+ * two basslines for five beats, the 3 ms steps a thump); the outgoing's tops sink at 0.5-1.5 dB a bar
+ * (an 8-bar swap that was heard as abrupt moved them 6-10 dB a bar) and it leaves on its fader
+ * after the EQ has swapped, its tail thinned by a rising highpass (no 700 Hz lowpass: a filter-sweep
+ * signature no DJ source uses). Up to 8 bars: a fader blend with the lows and highs switched in that one
+ * beat and no EQ exit (the quick swap of hard techno). */
+const TOP_IN_HIGH_DB = -9, TOP_IN_MID_DB = -4, TOP_OUT_HIGH_DB = -20, TOP_OUT_MID_DB = -12;
+const FADER_IN_FIRST = 0.2, FADER_IN_HOLD = 0.8;
+const SWAP_BEAT = 0.25;        // bars: the one beat round the swap in which the isolation filters and the quick swap's highs move
+const EQ_EDGE = 0.025, EQ_EDGE_LEAD = 0.005;   // s: the low swap's step as a ramp, done this long before the one (sound-dsp research)
+const LOW_TRIM_MAX = 4;        // dB: the most fx.low_trim_db takes off the incoming's lows on the swap (planner: levels.low_trim)
+
+/** fx.low_trim_db, clamped: dB the incoming's low shelf stays under full from the swap (a hotter bass coming in). */
+function lowTrim(fx) {
+    const t = fx && Number(fx.low_trim_db);
+    return t > 0 ? Math.min(LOW_TRIM_MAX, t) : 0;
+}
+const EQ_BLEND_TECHS = new Set(['bass_swap', 'blend', 'loop_blend', 'loop_bass']);   // the loop forms swap their lows the same way
+function eqBlend(out, inn, B, sw, q, trim) {
+    const e8 = Math.max(1, B / 8), hold = Math.max(1, sw / 2);
+    const rising = pts => pts.filter((p, i) => !i || p[0] > pts[i - 1][0] + 1e-9);     // bars strictly rising
+    // the knobs are sampled once a beat and the low shelf's gain ramps in dB, so a ramp over the swap beat would
+    // sag the bass 7 dB halfway (two basses at -13 dB): the lows step on the downbeat instead, and the step is a
+    // EQ_EDGE ramp that ends EQ_EDGE_LEAD before it (techniqueCurves), so the downbeat kick is all the new deck's.
+    // A hotter incoming bass (fx.low_trim_db, levels.low_trim) comes in `trim` dB under full and opens over the
+    // last eighth, once the outgoing is thin: the low end keeps its level across the swap, as a DJ's gain hand would
+    const t = trim > 0 ? -trim : 0;
+    inn.low = t ? rising([[0, KILL_DB, 'step'], [sw, t, 'step'], [Math.max(sw, B - e8), t, 'hold'], [B, 0, 'lin']])
+                : [[0, KILL_DB, 'step'], [sw, 0, 'step']];
+    out.low = [[sw, KILL_DB, 'step']];
+    isolateLows(out, inn, B, sw, sw, q);
+    if (B <= 8) {
+        inn.fader = [[0, 0, 'step'], [1, 0.3, 'lin'], [sw, 1, 'eqp']];
+        inn.high = [[Math.max(0, sw - SWAP_BEAT), -6, 'hold'], [sw, 0, 'lin']];
+        out.high = [[Math.max(0, sw - SWAP_BEAT), 0, 'hold'], [sw, -9, 'lin']];
+        out.fader = [[sw, 1, 'hold'], [B, 0, 'eqp']];
+        return;
+    }
+    // the tops trade over the eighth before the swap, equal power (in -9 -> -3 against out 0 -> -6, in -4 -> 0
+    // against out 0 -> -4) with the incoming's fader at 1 by then: on the swap downbeat only the lows step, and
+    // the master does not jump (the level model heard +2 dB steps when the tops opened on the swap itself)
+    const top = Math.max(hold + 0.5, sw - e8);
+    inn.fader = rising([[0, 0, 'step'], [1, FADER_IN_FIRST, 'lin'], [hold, FADER_IN_HOLD, 'eqp'], [top, 1, 'lin']]);
+    inn.high = rising([[top, TOP_IN_HIGH_DB, 'hold'], [sw, -3, 'lin'], [Math.min(B, sw + e8), 0, 'lin']]);
+    inn.mid = rising([[top, TOP_IN_MID_DB, 'hold'], [sw, 0, 'lin']]);
+    out.high = rising([[top, 0, 'hold'], [sw, -6, 'lin'], [Math.min(B, sw + e8), -9, 'lin'],
+                       [Math.min(B, Math.max(sw + e8 + 0.5, B - e8)), TOP_OUT_HIGH_DB, 'lin']]);
+    out.mid = rising([[top, 0, 'hold'], [sw, -4, 'lin'], [Math.min(B, sw + q), -6, 'lin'], [B, TOP_OUT_MID_DB, 'lin']]);
+    out.fader = [[Math.min(sw + e8, B - 1), 1, 'hold'], [B, 0, 'eqp']];
 }
 
 function interp(v0, v1, f, kind) {
@@ -873,7 +1072,10 @@ function fxProgram(kind, seconds, opts) {
         } else {
             let r;
             if (t <= turn) r = 1 - (1 + peak) * (1 - Math.cos(Math.PI * t / turn)) / 2;
-            else r = -peak * Math.pow(1 - (t - turn) / (seconds - turn), 1.6);
+            // v8 exits: floored at 0: the last point's t can round a hair past `seconds`, and a negative base to the
+            // power 1.6 is NaN (the lowpass curve then threw 'non-finite' and the worklet played NaN: seen once the
+            // spinback's default length moved from 0.85)
+            else r = -peak * Math.pow(Math.max(0, 1 - (t - turn) / (seconds - turn)), 1.6);
             const a = Math.abs(r);
             rate[k] = r;
             gain[k] = t <= turn ? 1 : Math.min(1, Math.sqrt(a));
@@ -973,7 +1175,10 @@ function reverbImpulse(sr, decay, seed) {
 // ── loudness and display ─────────────────────────────────────────────────
 /** Deck trim from replay gain, so a loud master and a quiet one meet at the
  * same level. Clamped: a bad analysis must not blast or bury a track. */
-const trimGain = rg => dbToGain(clamp(typeof rg === 'number' ? rg : DEFAULT_REPLAY_GAIN, -15, 6));
+// The floor was -15 dB (v8 techswap, 2026-12-24): a master louder than -5 dB played over LOUD_TARGET_DB, up to
+// 3.1 dB in the library, and its mixes stepped down on the swap; levels.py TRIM_LO is the same.
+const TRIM_FLOOR_DB = -20;
+const trimGain = rg => dbToGain(clamp(typeof rg === 'number' ? rg : DEFAULT_REPLAY_GAIN, TRIM_FLOOR_DB, 6));
 
 /** SVG polyline points for the energy curve of a set (x = set time, y = energy 0..1). */
 function energyPoints(tracks, width, height) {
@@ -990,8 +1195,9 @@ const setLength = tracks => Math.max(1, ...tracks.map(t => (t.set_time || 0) + M
 const TECHNIQUE_NAMES = { drop_in: 'drop-in', breakdown_swap: 'breakdown swap', blend: 'blend', bass_swap: 'bass swap', filter: 'filter sweep', echo_out: 'echo out', cut: 'cut',
                          loop_blend: 'blend over a loop', loop_bass: 'bass loop', chop: 'chop',
                          segue: 'segue', spinback: 'spinback', brake: 'brake stop', echo_throw: 'echo throw', scratch_in: 'scratch in', reverb_wash: 'reverb wash' };
+const TAIL_NAMES = { echo: 'echo out', reverb: 'reverb out' };   // a segue tail (segueWindow tail)
 const describeTransition = tr => !tr ? '' : tr.technique === 'segue'
-    ? `${TECHNIQUE_NAMES.segue}${tr.bars > 0 ? ` · ${tr.bars} bar${tr.bars === 1 ? '' : 's'} crossfade` : ' · gap'}`     // full songs: no beat grid, no shared tempo
+    ? `${TECHNIQUE_NAMES.segue}${tr.bars > 0 ? ` · ${tr.bars} bar${tr.bars === 1 ? '' : 's'} crossfade` : tr.fx && TAIL_NAMES[tr.fx.tail] ? ` · ${TAIL_NAMES[tr.fx.tail]}` : ' · gap'}`     // full songs: no beat grid, no shared tempo
     : tr ? `${tr.bars} bar${tr.bars === 1 ? '' : 's'} · ${TECHNIQUE_NAMES[tr.technique] || tr.technique}${tr.tempo ? ' · ' + Math.round(tr.tempo) + ' bpm' : ''}` : '';
 
 /** One event for POST /api/dj/events (only the fields the contract names). */
@@ -1005,15 +1211,15 @@ function eventPayload(planId, type, fields, nowMs) {
 }
 
 root.DJCore = {
-    BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, MAX_RATE_DEV, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
-    beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint,
+    BEATS_PER_BAR, KILL_DB, HP_OFF, LP_OFF, SWAP_BEAT, ISOLATE_HZ, ISOLATE_OUT_HZ, MAX_RATE_DEV, DEFAULTS, PARAMS, clamp, dbToGain, floorIndex,
+    beatPhase, posAtPhase, beatLength, normalizeGrid, snapToDownbeat, barsFrom, skipPoint, OPEN_LEAD, openingPoint,
     clampRate, repairTransition, skipTransition, outgoingRate, driftRate, driftBarsFor, nudgeRate,
     LOCK_STEP, LOCK_SLEW, LOCK_DEAD_EXACT, lockRate, localBeatLength, dropExtraBeats, fillBeatGaps, smoothBeats,
     PosTracker, transitionWindow, techniqueCurves, valueAt, valueBefore, interp, hasStepAt,
     firstAudible, automationEvents, initialValues, trimGain, LOUD_TARGET_DB, energyPoints, setLength,
     describeTransition, eventPayload, LOOP_BASE,
     CHOP_PATTERNS, chopPattern,   // HOOK(B5)
-    FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, isFx, fxSpec, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
-    scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, SEGUE_GAP, BREAKDOWN_TECHNIQUES, isSegueLike,
+    FX_TECHNIQUES, TECHNIQUES, TECHNIQUE_NAMES, TAIL_NAMES, isFx, fxSpec, SCRATCH_DUCK_DB, SCRATCH_LOW_HZ, SCRATCH_LOW_DB, FX_EDGE, FX_EDGE_LEAD, FX_STEP, fxRead, fxReadAhead, fxProgram,
+    scratchPattern, scratchAt, renderScratch, reverbImpulse, segueWindow, segueCurves, setCurve, swapLowCurves, SWAP_LOW_FALL_DB, SEGUE_GAP, DROP_FADE, BREAKDOWN_TECHNIQUES, isSegueLike,
 };
 })(typeof window !== 'undefined' ? window : globalThis);

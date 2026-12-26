@@ -2,7 +2,7 @@
 limits, energy key lifts (<= 2 an hour, at lifts, short mixes only), tempo ramps between styles,
 acapella candidates and layers, and the check."""
 
-from scripts.dj import keys, perform, rulebook
+from scripts.dj import keys, perform, planner, rulebook
 
 
 def _seq_track(i, bpm, n_bars=128, breakdown=None):
@@ -61,7 +61,7 @@ def test_shift_fixes_clash():
     assert rulebook.key_class("8A", "1A") == "clash"
     assert keys.shift_for("8A", "1A") == 1
     assert rulebook.key_relation("8A", keys.camelot_after("1A", 1)) == "same"
-    # 3A, a semitone above, is "near" (the boost move): one down makes it the same key
+    # 3A, a semitone above, is a clash too (v10; the "boost" is a performed move): one down makes it the same key
     assert keys.shift_for("8A", "3A") == -1
     # 2A (a tritone): one semitone up reaches 9A, adjacent
     assert keys.shift_for("8A", "2A") == 1
@@ -72,11 +72,16 @@ def test_shift_fixes_clash():
     assert tracks[0]["transition"]["key_fix"] == {"st": 1, "from": "clash", "to": "same"}
     assert "key_shift" not in tracks[2]          # 10A after a heard 8A: a +2, not a clash, and out of reach
     assert counts["shift"] == 1
-    # a "near" pair is fixed only under the longest blends (32 bars), not under 16
+    # v10: 3A, a semitone above 8A, is a clash on the wheel too (+7; the "energy boost" is a performed move, not a
+    # blend): fixed under a 16-bar blend as well, one down makes it the same key
     seq, tracks, pa = _set(["8A", "3A"], ["techno"] * 2, ["blend"], bars=32)
     keys.plan_keys(_ctx(seq, tracks, pa))
     assert tracks[1]["key_shift"] == -1
     seq, tracks, pa = _set(["8A", "3A"], ["techno"] * 2, ["blend"], bars=16)
+    keys.plan_keys(_ctx(seq, tracks, pa))
+    assert tracks[1]["key_shift"] == -1
+    # a "near" pair (10A, two steps up: a whole tone) has no semitone shift that reaches 8A: left alone
+    seq, tracks, pa = _set(["8A", "10A"], ["techno"] * 2, ["blend"], bars=32)
     keys.plan_keys(_ctx(seq, tracks, pa))
     assert "key_shift" not in tracks[1]
 
@@ -247,3 +252,79 @@ def test_shift_keeps_the_stretcher_gentle():
     seq, tracks, pa = _set(["8A", "1A"], ["techno"] * 2, ["blend"], bars=32, bpms=[130.0, 126.2])
     keys.plan_keys(_ctx(seq, tracks, pa))
     assert tracks[1]["key_shift"] == 1 and keys._effective_pct(tracks[0]["transition"], tracks[1], 1) < 3
+
+
+def _plain_rec(i, camelot, bpm=174.0, energy=0.5, playlist="DNB"):
+    return {"track_id": i, "title": f"Tune number {i} rolling", "artist": f"Act {i}", "camelot": camelot, "bpm": bpm,
+            "playlist": playlist, "energy01": energy}
+
+
+def test_a_plain_clean_set_trades_a_key_clash_away(monkeypatch):
+    """v10 plain sets (drum and bass, trance ...): a clashing link's record is traded for an unused record of the
+    set's own playlists near its tempo and energy; the first and the last record stay; a trade may not widen a
+    tempo gap to a neighbour past what it was or past LONG_GAP; show sets are left alone."""
+    from scripts.dj import planner
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    seq = [_plain_rec(1, "8A", 170.0), _plain_rec(2, "3B"), _plain_rec(3, "8A"), _plain_rec(4, "9A")]   # 8A-3B-8A: two clashes
+    far = _plain_rec(5, "8A", 178.0)        # 2.3 % from the traded record, but 4.7 % from its 170 neighbour: no
+    near = _plain_rec(6, "8A", 172.0)
+    other = _plain_rec(7, "8A", 174.0, playlist="Techno")   # not the set's playlist
+    pool = seq + [far, near, other]
+    event = {"phases": [{"genres": ["DNB"]}]}
+    out = planner._plain_keys(event, list(seq), pool, played=[], keep_first=True)
+    assert [t["track_id"] for t in out] == [1, 6, 3, 4], [t["camelot"] for t in out]
+    assert not any(planner.key_clash_raw(a, b) for a, b in zip(out, out[1:]))
+    monkeypatch.setenv("DJ_SET_STYLE", "show")
+    assert planner._plain_keys(event, list(seq), pool, played=[], keep_first=True) == seq
+
+
+def test_a_plain_clean_set_swaps_two_records_when_no_trade_fits(monkeypatch):
+    """No unused record in the crate: two records of the set change places instead, when that leaves fewer
+    clashing links and no new one (7A-10A-9A-8A-11A -> 7A-8A-9A-10A-11A); the first and last record stay."""
+    from scripts.dj import planner
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    seq = [_plain_rec(i, k) for i, k in enumerate(("7A", "10A", "9A", "8A", "11A"), start=1)]
+    event = {"phases": [{"genres": ["DNB"]}]}
+    out = planner._plain_keys(event, list(seq), list(seq), played=[], keep_first=True)
+    assert [t["camelot"] for t in out] == ["7A", "8A", "9A", "10A", "11A"]
+    assert out[0]["track_id"] == 1 and out[-1]["track_id"] == 5
+
+
+def test_drum_and_bass_swaps_wait_for_the_full_drop_and_keep_a_tighter_grid(monkeypatch):
+    """v10 tier 1 (drum and bass): the swap bar of an EQ blend lands on the record's FULL drop (drums and bass), not on
+    a bass swell before it; and a breakbeat record's grid may be at most CLEAN_GRID_MS_STYLE['dnb'] ms off."""
+    from scripts.dj import planner
+    bar = 240.0 / 174.0
+    track = {"track_id": 9, "title": "Roller", "artist": "X", "playlist": "DNB", "bpm": 174.0, "bar_seconds": bar,
+             "phrases": [15.0 + 8 * k * bar for k in range(12)], "mix_in": 15.0}
+    monkeypatch.setattr(planner, "groove_time", lambda t: 54.7)
+    monkeypatch.setattr(planner, "low_drop", lambda t: 58.8)
+    monkeypatch.setattr(planner, "layer_drop", lambda t: 85.7)
+    entry = planner.groove_entry_for(track, 15.0, 32, bar, swap=16)
+    assert 85.7 - 16 * bar - 1e-6 <= entry <= 85.7 - 16 * bar + 8 * bar + 1e-6     # the drop on the swap bar, on a phrase
+    house = dict(track, playlist="Road trip house")
+    assert planner.groove_entry_for(house, 15.0, 32, bar, swap=16) < entry            # house keeps the low-layer target
+    assert planner.clean_grid_limit(track) == 3.0 and planner.clean_grid_limit(house) == planner.CLEAN_GRID_MS
+
+
+def test_mend_groups_keep_a_swap_together_and_a_trade_alone():
+    r = lambda i: {"track_id": i}
+    old = [r(1), r(2), r(3), r(4), r(5), r(6)]
+    # 2 traded for 9; 3 and 5 swapped; 6 traded for 8
+    new = [r(1), r(9), r(5), r(4), r(3), r(8)]
+    assert planner._mend_groups(old, new) == [[1], [2, 4], [5]]
+    # a trade whose old record moved on: 2 -> 7 at position 1, 2 now at position 3, 4 gone: one group
+    new = [r(1), r(7), r(3), r(2), r(5), r(6)]
+    assert planner._mend_groups(old, new) == [[1, 3]]
+    # a cycle of three moved records
+    new = [r(1), r(3), r(4), r(2), r(5), r(6)]
+    assert planner._mend_groups(old, new) == [[1, 2, 3]]
+    assert planner._mend_groups(old, list(old)) == []
+    # every group applied alone keeps each record once
+    new = [r(1), r(7), r(5), r(2), r(3), r(8)]
+    for group in planner._mend_groups(old, new):
+        trial = list(old)
+        for p in group:
+            trial[p] = new[p]
+        assert len({t["track_id"] for t in trial}) == len(trial)
+    assert planner._clash_count([{"camelot": "8A"}, {"camelot": "3B"}, {"camelot": "8A"}, {"camelot": "9A"}]) == 2

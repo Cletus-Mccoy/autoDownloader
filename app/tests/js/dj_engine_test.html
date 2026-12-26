@@ -912,7 +912,19 @@ function kickOffsets() {
     }
 }
 
+/** A loop roll into a bass swap keeps its lows (the incoming has none before the swap). */
+function rollIntoSwap() {
+    const C = window.DJCore, E = window.DJEngine;
+    const roll = { name: 'loop_roll', at_beat: 12, beats: 4, drop_beat: 16, deck: 'out', hp_to: 2000 };
+    const tw = tech => ({ curves: C.techniqueCurves(tech, 8, 140, {}) });
+    ok(E.rollKeepsLows(roll, tw('bass_swap')).hp_to === 0 && roll.hp_to === 2000, 'roll into a bass swap: no highpass, plan entry untouched');
+    ok(E.rollKeepsLows({ ...roll, drop_beat: 20 }, tw('bass_swap')).hp_to === 2000, 'roll after the swap: highpass kept');
+    ok(E.rollKeepsLows(roll, tw('cut')).hp_to === 2000, 'roll into a cut: highpass kept');
+    ok(E.rollKeepsLows({ ...roll, deck: 'in' }, tw('bass_swap')).hp_to === 2000, 'roll of the incoming: untouched');
+}
+
 async function main() {
+    rollIntoSwap();
     kickOffsets();
     await plannedTricks();
     await stretchMemory();

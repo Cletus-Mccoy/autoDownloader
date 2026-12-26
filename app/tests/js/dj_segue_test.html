@@ -234,7 +234,7 @@ async function main() {
         await done(res);
     }
     // ── drop_in (rulebook 8b): the outgoing plays its breakdown to mix_out, the incoming starts on its
-    // ── drop there at full level, the outgoing's tail fades over one beat; both at their own tempo
+    // ── drop there at full level, the outgoing is gone by then (its own drop comes back there); both at their own tempo
     {
         const songs = { 1: song({ seconds: 24, freq: 220, bpm: 120 }), 2: song({ seconds: 24, freq: 330, bpm: 140 }) };
         const plan = { plan_id: 'di', tracks: [
@@ -248,13 +248,13 @@ async function main() {
         for (let x = R.t[0] + 0.1; x < R.t[R.t.length - 1] - 0.1 && (tB == null || tA0 == null); x += 0.005) {
             const gB = R.rms(4, x, x + 0.02) / Math.max(1e-9, R.rms(3, x, x + 0.02)), gA = R.rms(5, x, x + 0.02) / Math.max(1e-9, R.rms(1, x, x + 0.02));
             if (tB == null && gB >= 0.9) tB = x;
-            if (tA0 == null && tMix && x > tMix && gA <= 0.05) tA0 = x + 0.02;
+            if (tA0 == null && tMix && x > tMix - 0.1 && gA <= 0.05) tA0 = x + 0.02;
         }
         if (tMix && tB && tA0) {
             const pB = posOf(R, 2, tB + 0.3) - 0.3;
-            log(`drop in: B at full level ${ms(tB - tMix)} ms after A reached mix_out; A gone ${ms(tA0 - tMix)} ms after it (one beat 500 ms); B from ${pB.toFixed(3)} s`);
+            log(`drop in: B at full level ${ms(tB - tMix)} ms after A reached mix_out; A gone ${ms(tA0 - tMix)} ms after it; B from ${pB.toFixed(3)} s`);
             ok(Math.abs(tB - tMix) < 0.04, `drop in: the incoming lands at full level on the mix point (${ms(tB - tMix)} ms)`);
-            ok(tA0 - tMix > 0.35 && tA0 - tMix < 0.6, `drop in: the outgoing fades over one beat (${ms(tA0 - tMix)} ms)`);
+            ok(Math.abs(tA0 - tMix) < 0.03, `drop in: the outgoing is gone at the mix point, no beat of it over the drop (${ms(tA0 - tMix)} ms)`);
             ok(Math.abs(pB - 3.0) < 0.06, `drop in: the incoming from its drop (play_from, ${pB.toFixed(3)})`);
         } else ok(false, `drop in: found the mix point and the fades (${tMix}, ${tB}, ${tA0})`);
         await done(res);
@@ -299,7 +299,8 @@ async function main() {
     }
     // ── breakdown_swap: an equal-power crossfade over 2 bars of the outgoing from mix_out
     {
-        const songs = { 1: song({ seconds: 24, freq: 220, bpm: 120 }), 2: song({ seconds: 24, freq: 330, bpm: 150 }) };
+        // tones above the low shelf: the swap hands the lows over faster than the faders on purpose (swapLowCurves)
+        const songs = { 1: song({ seconds: 24, freq: 2200, bpm: 120 }), 2: song({ seconds: 24, freq: 3300, bpm: 150 }) };
         const plan = { plan_id: 'bs', tracks: [
             { track_id: 1, bpm: 120, play_from: 6, mix_out: 12, transition: { technique: 'breakdown_swap', bars: 2, tempo: 150 } },
             { track_id: 2, bpm: 150, play_from: 2.0, mix_out: 20, transition: null }] };

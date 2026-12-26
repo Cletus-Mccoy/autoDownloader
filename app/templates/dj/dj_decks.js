@@ -38,6 +38,8 @@ if (!C || !E || !E.use) return;
 const BPB = C.BEATS_PER_BAR || 4;
 const PREROLL = 4.0;          // s a layer starts muted before its first beat (contract 2.1)
 const PRELOAD_AHEAD = 30;     // s ahead a layer's audio is loaded (contract 5)
+const PREFETCH_AHEAD = 100;   // s ahead a layer's source no deck holds is fetched and decoded (v8 STREAM: on a slow link the
+                              // download alone took most of PRELOAD_AHEAD, and its decode then landed in the mix)
 const LOOKAHEAD = 0.5;        // s: knob points go on the clock this far ahead (as FX_LOOKAHEAD)
 const LOOP_AHEAD = 0.5;       // s: a loop's jump goes on the clock this far ahead (more than el.lead)
 const STEP_RAMP = 0.003;      // s a knob step takes (as the engine's)
@@ -174,6 +176,33 @@ function decode(ctx, url) {
         .then(data => new Promise((ok, bad) => { try { const p = ctx.decodeAudioData(data, ok, bad); if (p && p.catch) p.catch(bad); } catch (e) { bad(e); } }));
 }
 
+/** v8 STREAM2: a layer's slice [a, b) (file samples) of an MP3, decoded with WebCodecs and kept only for the slice
+ * (E.mp3Stream): the decode stops once the slice is in, and no decoded copy of the whole track is made (an
+ * AudioBuffer of it stays until Firefox's next GC: the tab grew ~195 MB per track). { sliced, chans } or, when
+ * the file does not qualify, decodeAudioData's AudioBuffer; null when stopped. */
+async function sliceMp3(ctx, data, a, b, stop) {
+    let sink = null;
+    const r = E.mp3Stream ? await E.mp3Stream(data, ctx.sampleRate, (n, ch) => (sink = sliceSink(n, a, b)), stop).catch(() => null) : null;
+    if (sink && sink.complete) return { sliced: true, chans: sink.chans };
+    if (sink && (r || stop())) return null;        // stopped (or short): nothing to give
+    return new Promise((ok, bad) => { try { const p = ctx.decodeAudioData(data, ok, bad); if (p && p.catch) p.catch(bad); } catch (err) { bad(err); } });
+}
+function sliceSink(n, a, b) {
+    b = Math.min(b, n);
+    const chans = [new Float32Array(Math.max(0, b - a)), new Float32Array(Math.max(0, b - a))];
+    let at = 0;
+    const sink = { chans, complete: b <= a, step: 1 << 15 };
+    sink.put = async chs => {
+        const m = chs[0].length, lo = Math.max(a, at), hi = Math.min(b, at + m);
+        if (hi > lo) for (let c = 0; c < 2; c++) chans[c].set(chs[Math.min(c, chs.length - 1)].subarray(lo - at, hi - at), lo - a);
+        at += m;
+        if (at >= b) { sink.complete = true; return false; }     // the slice is in: the decode stops here
+        return true;
+    };
+    sink.end = async () => ({ type: 'loaded' });
+    return sink;
+}
+
 /** Samples [a, b) of a deck's track, read from its worklet a second at a time (short copies on the audio thread). */
 async function readRange(el, a, b) {
     const sr = el.sr, token = el.loadToken, n = b - a;
@@ -218,6 +247,33 @@ function releaseDeck(d, t) {
 
 /** File second a deck plays at context time `t`, from its stretch deck's own timeline when it has one
  * (exact, scheduled jumps included), else the deck's clock. */
+/** Analysis version from which a grid's beats sit on the hits' attacks (= dj_core's ATTACK_GRID_VERSION). */
+const ATTACK_V = 4;
+
+/** Where a track's kick sounds against its grid near file second `pos` (s, + = after the beat), for a layer
+ * and for its host: `k` = { measured, kicks, whole }.
+ * A grid analysed from v4 on has every beat on its hit's attack, as kicktime's template measures it (the
+ * analysis and the heard checks use the same measure), fallback grids included: on v7 every 8-beat block of
+ * 10 techno tracks sat within 0.1 ms of its kicks, grid errors 1 to 71 ms. So 0, whatever the engine's own
+ * detector says: its half rise of a boxed envelope reads those grids -2.8 to +35 ms off, and adding that put a
+ * loop 2-8 ms off its host (1914 on 1745: -2.2 ms; 1745 on 1914: +3 to +8 ms). Older grids: the detector's
+ * 8-beat blocks, interpolated between their centres (a grid that wanders against its kicks), else its value
+ * over the whole track. */
+function kickAtPos(k, pos) {
+    if (!k || k.measured) return 0;
+    const b = k.kicks || [];
+    if (b.length) {
+        const mid = x => (x.a + x.b) / 2;
+        if (pos <= mid(b[0])) return b[0].off;
+        for (let i = 1; i < b.length; i++) {
+            const m0 = mid(b[i - 1]), m1 = mid(b[i]);
+            if (pos <= m1) return b[i - 1].off + (b[i].off - b[i - 1].off) * (pos - m0) / Math.max(1e-6, m1 - m0);
+        }
+        return b[b.length - 1].off;
+    }
+    return k.whole || 0;
+}
+
 function posOf(d, t) {
     const el = d.el;
     if (el.sd && d.started && !el.paused) { const v = el.sd.sourceTimeAt(t); if (Number.isFinite(v)) return v; }
@@ -235,6 +291,32 @@ class Layers {
         this.tickMs = [];             // plugin tick cost (R3), the last 4000
         this.peakBytes = 0;
         this.anchors = new Map();     // "out>in" track ids -> the incoming deck's beat phase at the mix's beat 0 (after a handover)
+        this.measured = new Map();    // track id -> true when its grid is analysed on the attacks (v4+), a promise while it is fetched
+    }
+
+    /** Is this track's grid analysed on the kicks' attacks (v4 and later)? Fetched once per track. */
+    async gridMeasured(id) {
+        if (id == null) return false;
+        if (this.measured.has(id)) return this.measured.get(id);
+        const e = this.engine;
+        const p = Promise.resolve().then(() => e.hooks.loadGrid({ track_id: id })).then(a => !!(a && ((a.version || a.analysis_version || 0) >= ATTACK_V)
+            && Array.isArray(a.beats) && a.beats.length >= 2), () => false);
+        this.measured.set(id, p);
+        const v = await p;
+        this.measured.set(id, v);
+        return v;
+    }
+    /** The host's kick against its grid at file second posH (see kickAtPos). */
+    hostKick(host, posH) {
+        if (!host || (host.grid && host.grid.onAttack)) return 0;
+        const id = host.entry && host.entry.track_id, m = this.measured.get(id);
+        return kickAtPos({ measured: m === true, kicks: host.kicks, whole: host.kickOffset }, posH);
+    }
+    /** Slice seconds to add to the layer's grid position `posL` so its kick sounds with the host's at host position posH:
+     * the layer's kick offset minus the host's, the host's turned into layer seconds by the rates. */
+    corrAt(R, posL, posH) {
+        const ratio = R.deck && R.host && R.host.rate > 0 ? (R.deck.rate || 1) / R.host.rate : 1;
+        return C.clamp(kickAtPos(R.kick, posL) - this.hostKick(R.host, posH) * ratio, -0.03, 0.03);
     }
 
     /** Decks C and D, made once (only stretch decks can hold a slice and lock exactly). */
@@ -271,6 +353,13 @@ class Layers {
 
     setPlan(plan, keepRunning) {
         const specs = specsOf(plan);
+        // a layer the new plan keeps (same id, same source) keeps its prefetched audio; a dropped one's download and decode stop
+        const same = (x, y) => JSON.stringify([x.L.kind, x.L.source, x.L.loop, x.ti, x.scope]) === JSON.stringify([y.L.kind, y.L.source, y.L.loop, y.ti, y.scope]);
+        for (const [key, old] of this.specs || []) {
+            const nu = specs.get(key);
+            if (nu && !old.run && old.audio !== undefined && same(old, nu)) { nu.audio = old.audio; nu.job = old.job; continue; }
+            if (old.job && !(keepRunning && nu && old.run)) { old.job.cancel(); old.job = null; }
+        }
         if (specs.size && !this.ensureDecks()) { this.specs = new Map(); return; }
         const t = this.engine.ctx.currentTime;
         for (const [key, R] of [...this.runs]) {
@@ -345,41 +434,75 @@ class Layers {
         return R;
     }
 
-    async load(R) {
-        const e = this.engine, ctx = e.ctx, sr = ctx.sampleRate, L = R.L, src = L.source || {}, d = R.deck;
-        let grid, chans = null, a = 0;
-        const len = R.loopBeats || (R.ph1 - R.ph0);
+    /** The layer's audio: { grid, chans, a (first file sample), via }, or null when it is to be read from a deck
+     * later (`early`: a prefetch, which leaves a track that a deck holds or is about to hold to readFrames).
+     * A source no deck holds is fetched and decoded through the engine's track loader (one decode at a time,
+     * after the decks' own tracks, never starting during a mix unless the layer is due within 20 s). */
+    async audioFor(spec, res, deadline, early) {
+        const e = this.engine, ctx = e.ctx, sr = ctx.sampleRate, L = spec.L, src = L.source || {}, d = this.deck(this.deckOf(L));
+        const loader = E.TrackLoader ? E.TrackLoader.for(ctx) : null;
+        const get = (url, init, slice) => {
+            if (!loader) return decode(ctx, url);
+            const job = spec.job = loader.load(url, { prio: L.kind === 'hook' ? 0.5 : 2, deadline, label: `layer ${spec.key}`, init,   // a hook stem is small
+                                                      decode: slice ? (data, j) => sliceMp3(ctx, data, slice[0], slice[1], () => j.cancelled) : undefined });
+            return job.promise.finally(() => { if (spec.job === job) spec.job = null; });
+        };
         if (L.kind === 'hook') {
             const file = src.file || `hooks/${src.track_id}.opus`;
             const url = e.hooks.hookUrl ? e.hooks.hookUrl(file) : `/dj/hooks/${file}`;
-            const buf = await decode(ctx, url);
-            grid = hookGrid(src.bpm, buf.duration);
-            chans = [];
+            const buf = await get(url);
+            const chans = [];
             for (let c = 0; c < 2; c++) chans.push(buf.getChannelData(Math.min(c, buf.numberOfChannels - 1)).slice());
-            R.via = 'hook';
-        } else {
-            const entry = { track_id: src.track_id, bpm: src.bpm, play_from: src.from };
-            grid = await e.gridFor(entry);
-            const from = num(+src.from, 0), phF = C.beatPhase(grid.beats, from);
-            const end = C.posAtPhase(grid.beats, Math.round(phF) + len + BPB) + 0.25;
-            a = Math.max(0, Math.floor((from - PRE_FILE) * sr));
-            let b = Math.ceil(end * sr);
-            const holder = e.decks.slice(0, 2).find(x => x.entry && x.entry.track_id === src.track_id && x.el.sd && Number.isFinite(x.el.dur));
-            if (holder) {
-                b = Math.min(b, Math.floor(holder.el.dur * sr));
-                chans = await readRange(holder.el, a, b);
-                R.via = 'readFrames';
-            }
-            if (!chans) {
-                const url = d.streamUrl ? d.streamUrl(entry) : `/api/stream/${src.track_id}`;
-                let buf = await decode(ctx, url);
-                b = Math.min(b, buf.length);
-                chans = [];
-                for (let c = 0; c < 2; c++) chans.push(buf.getChannelData(Math.min(c, buf.numberOfChannels - 1)).slice(a, b));
-                buf = null;                                   // the whole track goes: only the slice is kept
-                R.via = 'decode';
-            }
+            return { grid: hookGrid(src.bpm, buf.duration), chans, a: 0, via: 'hook' };
         }
+        const loopBeats = L.loop && num(+L.loop.bars, 0) > 0 ? Math.round(+L.loop.bars * BPB) : 0;
+        const len = loopBeats || (res.ph1 - res.ph0);
+        const entry = { track_id: src.track_id, bpm: src.bpm, play_from: src.from };
+        const held = x => x && x.entry && x.entry.track_id === src.track_id;
+        if (early && (e.decks.slice(0, 2).some(held) || held({ entry: e.queue && e.queue[e.idx + 1] }))) return null;
+        const grid = await e.gridFor(entry);
+        const from = num(+src.from, 0), phF = C.beatPhase(grid.beats, from);
+        const end = C.posAtPhase(grid.beats, Math.round(phF) + len + BPB) + 0.25;
+        const a = Math.max(0, Math.floor((from - PRE_FILE) * sr));
+        let b = Math.ceil(end * sr);
+        const holder = e.decks.slice(0, 2).find(x => held(x) && x.el.sd && Number.isFinite(x.el.dur));
+        if (holder) {
+            if (early) return null;
+            b = Math.min(b, Math.floor(holder.el.dur * sr));
+            const chans = await readRange(holder.el, a, b);
+            if (chans) return { grid, chans, a, via: 'readFrames' };
+        }
+        const url = d && d.streamUrl ? d.streamUrl(entry) : e.hooks.streamUrl ? e.hooks.streamUrl(entry) : `/api/stream/${src.track_id}`;
+        let buf = await get(url, undefined, [a, b]);
+        if (buf && buf.sliced) return { grid, chans: buf.chans, a, via: 'stream' };   // v8 STREAM2: no decoded track at all
+        b = Math.min(b, buf.length);
+        const chans = [];
+        // the slice only, copied out of the decoded buffer (getChannelData would make Firefox build the whole track as JS arrays)
+        for (let c = 0; c < 2; c++) chans.push(E.copyOut ? E.copyOut(buf, Math.min(c, buf.numberOfChannels - 1), a, b) : buf.getChannelData(Math.min(c, buf.numberOfChannels - 1)).slice(a, b));
+        buf = null;                                       // the whole track goes: only the slice is kept
+        return { grid, chans, a, via: 'decode' };
+    }
+    deckOf(L) { return L.deck === 'C' || L.deck === 'D' ? L.deck : (DECK_OF_ROLE[L.role] || 'C'); }
+
+    /** Fetch and decode a layer's source well before it plays (PREFETCH_AHEAD), so neither the download on a
+     * slow link nor the decode lands in the mix it is for. Best effort: load() takes over when it fails. */
+    prefetch(spec, res, deadline) {
+        if (spec.audio !== undefined) return;
+        spec.audio = this.audioFor(spec, res, deadline, true).catch(() => null);
+        this.counts.prefetched = (this.counts.prefetched || 0) + 1;
+    }
+
+    async load(R) {
+        const e = this.engine, ctx = e.ctx, sr = ctx.sampleRate, L = R.L, src = L.source || {}, d = R.deck;
+        let got = R.spec.audio ? await R.spec.audio : null;
+        if (R.state !== 'loading') return false;
+        if (!got) {
+            const until = this.untilPhase(R.host, R.ph0, ctx.currentTime);
+            got = await this.audioFor(R.spec, R, ctx.currentTime + (Number.isFinite(until) ? until : PRELOAD_AHEAD), false);
+        }
+        R.spec.audio = null;                              // the slice moves to the deck: no second copy kept here
+        const { grid, chans, a } = got;
+        R.via = got.via;
         if (R.state !== 'loading') return false;
         const off = a / sr, n = chans[0].length;
         const g = shiftGrid(grid, off, n / sr);
@@ -387,14 +510,26 @@ class Layers {
         let phL0 = C.beatPhase(g.beats, num(+src.from, 0) - off);
         if (Math.abs(phL0 - Math.round(phL0)) < 0.1) phL0 = Math.round(phL0);
         R.grid = g; R.phL0 = phL0; R.off = off; R.sliceSeconds = n / sr;
-        // grids not both on the kicks' attacks: the tracks' own kick offsets against them (as startIncoming)
-        R.corr = 0;
-        if (!(g.onAttack && R.host.grid && R.host.grid.onAttack) && E.kickOffset) {
+        // the layer's kick against its grid (kickAtPos): nothing on a grid analysed on the attacks; else the engine's
+        // detector over the beats it plays (a loop: its own bars; a longer layer: 8-beat blocks along the slice)
+        const ids = [src.track_id, R.host.entry && R.host.entry.track_id, R.spec && R.spec.inTrack, R.spec && R.spec.outTrack];
+        const meas = await Promise.all(ids.map(id => (id != null && L.kind !== 'hook' ? this.gridMeasured(id) : false)));
+        if (R.state !== 'loading') return false;
+        R.kick = { measured: g.onAttack || meas[0], kicks: [], whole: 0 };
+        if (!R.kick.measured && E.kickOffsetOf) {
             try {
                 const ab = ctx.createBuffer(1, n, sr); ab.copyToChannel(chans[0], 0);
-                R.corr = C.clamp((E.kickOffset(ab, g) || 0) - (R.host.kickOffset || 0), -0.03, 0.03);
-            } catch (err) { R.corr = 0; }
+                if (R.loopBeats) {
+                    const lb = []; for (let k = 0; k <= R.loopBeats; k++) lb.push(C.posAtPhase(g.beats, phL0 + k));
+                    const v = E.kickOffsetOf(ab, lb, Math.min(6, R.loopBeats));
+                    R.kick.whole = v == null ? (E.kickOffset(ab, g) || 0) : v;
+                } else {
+                    R.kick.kicks = E.kickBlocks ? E.kickBlocks(ab, g) : [];
+                    R.kick.whole = E.kickOffset(ab, g) || 0;
+                }
+            } catch (err) { R.kick = { measured: true, kicks: [], whole: 0 }; }
         }
+        R.corr = this.corrAt(R, C.posAtPhase(g.beats, phL0), R.host.grid ? C.posAtPhase(R.host.grid.beats, R.ph0) : 0);   // at the first beat (stats, the start)
         d.stop(); d.clear();
         d.entry = { track_id: src.track_id != null ? src.track_id : null, title: src.title || L.title || null, artist: src.artist || null,
                     layer: R.key, kind: L.kind || null, role: L.role || null };
@@ -415,7 +550,9 @@ class Layers {
     target(R, ph) {
         let b = ph - R.ph0;
         if (R.loopBeats && b >= 0) b %= R.loopBeats;
-        return C.posAtPhase(R.grid.beats, R.phL0 + b) + R.corr;
+        const posL = C.posAtPhase(R.grid.beats, R.phL0 + b);
+        R.corr = this.corrAt(R, posL, C.posAtPhase(R.host.grid.beats, ph));
+        return posL + R.corr;
     }
     /** Context time of the layer's beat b (0 = its first), on the host's clock. */
     tAt(R, b) { return this.engine.deckTimeAt(R.host, C.posAtPhase(R.host.grid.beats, R.ph0 + b)); }
@@ -530,7 +667,7 @@ class Layers {
         if (R.ph0 + b >= R.ph1 - 1e-6) return;
         const T = this.tAt(R, b), el = R.deck.el, lead = (el.lead || 0.06) + 0.005;
         if (T - t > LOOP_AHEAD) return;
-        if (T - t >= lead) el.seekAt(T, C.posAtPhase(R.grid.beats, R.phL0) + R.corr);
+        if (T - t >= lead) { const pL = C.posAtPhase(R.grid.beats, R.phL0); el.seekAt(T, pL + this.corrAt(R, pL, C.posAtPhase(R.host.grid.beats, R.ph0 + b))); }
         else { const w = t + lead; el.seekAt(w, this.target(R, this.hostPh(R, w))); }   // late (a stalled tick): in phase, a little after the line
         R.loopK++; this.counts.loops++;
     }
@@ -578,6 +715,7 @@ class Layers {
                     spec.run = { state: 'done', key: spec.key, why: 'missed' }; this.counts.missed++; continue;
                 }
                 if (until <= PRELOAD_AHEAD) this.begin(spec, res);
+                else if (until <= PREFETCH_AHEAD) this.prefetch(spec, res, t + until);
             }
         }
         for (const [key, R] of this.runs) {
@@ -631,6 +769,7 @@ class Layers {
 
     stopAll() {
         for (const R of this.runs.values()) this.finish(R, 'stopped');
+        for (const spec of this.specs.values()) if (spec.job) { spec.job.cancel(); spec.job = null; }
         this.runs.clear(); this.specs = new Map();
     }
 
@@ -645,14 +784,23 @@ class Layers {
     }
 
     /** The layer's clock for its effects (B1): beatClock(layer, b) = context time of its beat b (0 = its first
-     * beat); beatClock(layer) = { beatTime(b), beatSec(b), deck }. null while the layer has no host. */
+     * beat); beatClock(layer) = { beatTime(b), beatSec(b), rate(), deck }. beatSec is the layer's own grid beat
+     * over its deck's current rate (as dj_fx's track clocks, 752e25a: not a difference of two heard times);
+     * rate() is the layer deck's playback rate now. null while the layer has no host. */
     beatClock(layer, b) {
         const R = this.find(layer);
         if (!R || !R.host || !R.host.grid || R.state === 'done' || R.ph0 == null) return null;
+        const own = x => {
+            if (!R.grid || !(R.deck && R.deck.rate > 0)) return NaN;
+            let k = x; if (R.loopBeats && k >= 0) k %= R.loopBeats;
+            const p0 = C.posAtPhase(R.grid.beats, R.phL0 + k), p1 = C.posAtPhase(R.grid.beats, R.phL0 + k + 1);
+            return (p1 - p0) / R.deck.rate;
+        };
         const clock = {
             deck: R.deck,
+            rate: () => (R.deck && R.deck.rate > 0 ? R.deck.rate : NaN),
             beatTime: x => this.tAt(R, x),
-            beatSec: x => this.beatWallAt(R.host, R.ph0 + x),
+            beatSec: x => { const v = own(x); return Number.isFinite(v) && v > 0 ? v : this.beatWallAt(R.host, R.ph0 + x); },
         };
         return b == null ? clock : clock.beatTime(b);
     }
@@ -699,5 +847,5 @@ E.use({
     state(engine, s) { const L = layersOf(engine); if (L && L.runs.size) s.layers = L.readState(engine.ctx.currentTime); },
 });
 
-root.DJDecks = { Layers, specsOf, hookGrid, layerCurves, shiftGrid, posOf, ROLE, DECK_OF_ROLE, PREROLL, PRELOAD_AHEAD };
+root.DJDecks = { Layers, specsOf, hookGrid, layerCurves, shiftGrid, posOf, ROLE, DECK_OF_ROLE, PREROLL, PRELOAD_AHEAD, PREFETCH_AHEAD, sliceMp3 };
 })(typeof window !== 'undefined' ? window : globalThis);

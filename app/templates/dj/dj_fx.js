@@ -14,8 +14,9 @@
  * at least MIN_RAMP (5 ms: no clicks); a step down ends on its beat, a step
  * up starts on it, a crossfade is complete on its beat. Delay times are the
  * beat value at the deck's tempo, re-aimed when the tempo moves; in a
- * feedback cycle a render quantum shorter (Chrome runs a delay cycle one
- * quantum late). Tails fade over their last beat and are silent on
+ * feedback cycle shorter by what the browser adds to a cycle (Chrome runs a
+ * delay cycle one render quantum late, Firefox does not: cycleLate measures
+ * it once per sample rate). Tails fade over their last beat and are silent on
  * beatTime(beats + tail_beats), which the planner puts on a phrase line
  * (tail_beats 'phrase': the engine finds the line itself, phraseTail).
  *
@@ -49,6 +50,12 @@ const ROLL_AUDIO_AHEAD = 8;      // s before a roll or masher its audio is asked
 const MAX_CHANNELS_WITH_FX = 2;  // research 1.1: one Beat FX + colour FX on at most two channels
 const MAX_GRAPHS = 2;            // a unit holds one move and at most one ringing tail
 const BPB = 4;
+// A filter ride that opens away from its neutral end (a high-pass rising from `from`, a low-pass falling from it) enters
+// from that end over its first beats (at most FILTER_ENTRY_BEATS, a quarter of the move): switched in at `from`, a
+// 100 Hz high-pass on a techno track cut its kick ~6 dB in one step (v8 tier 2, go loco 1394 -> 1306 filter_out,
+// -3.9 dB loudness / -6.4 dB bass on the beat the ride started; hp_sweep track effects start the same way).
+const FILTER_NEUTRAL = { hp: 20, lp: 20000 };
+const FILTER_ENTRY_BEATS = 4;
 
 const TYPES = ['echo', 'ping_pong', 'delay', 'spiral', 'filter', 'flanger', 'phaser', 'gate', 'roll', 'masher', 'crush', 'noise',
                'reverb', 'tape_stop', 'pitch', 'pump'];
@@ -279,19 +286,28 @@ function reverbIR(sr, room, decay) {
 /** A clock from a function beat -> context time (NaN when it can no longer
  * say, e.g. after its deck stopped): it then carries on from the last time it
  * could, at that tempo (a tail outlives its deck). */
-function makeClock(fn) {
+function makeClock(fn, secFn) {
+    // secFn(b): the length of beat b in seconds as the deck plays it now (the grid's beat over the deck's
+    // current rate). Without it a beat is the difference of two heard times; a stretch deck's time map may
+    // sit up to 512 samples off between transients, so that difference can be ~10 ms off: delay times and
+    // LFO rates take secFn when the caller has one
     let a = null;
+    const sec = b => { const v = secFn ? secFn(b) : NaN; return Number.isFinite(v) && v > 0 ? v : NaN; };
     const clock = {
         beatTime(b) {
             const v = fn(b);
             if (Number.isFinite(v)) {
-                const v1 = fn(b + 1);
-                if (Number.isFinite(v1) && v1 > v) a = { b, t: v, sec: v1 - v };
+                let s1 = sec(b);
+                if (!Number.isFinite(s1)) { const v1 = fn(b + 1); s1 = Number.isFinite(v1) && v1 > v ? v1 - v : NaN; }
+                if (Number.isFinite(s1)) a = { b, t: v, sec: s1 };
                 return v;
             }
             return a ? a.t + (b - a.b) * a.sec : NaN;
         },
-        beatSec(b) { return clock.beatTime(b + 1) - clock.beatTime(b); },
+        beatSec(b) {
+            const v = sec(b);
+            return Number.isFinite(v) ? v : clock.beatTime(b + 1) - clock.beatTime(b);
+        },
     };
     return clock;
 }
@@ -345,15 +361,19 @@ class Lane {
     }
     /** The value this lane put on its param for time `t` (from the segments it scheduled). */
     valueAt(t) {
+        // before every segment that starts after t: the value the earliest of them starts from (the param holds it
+        // until then); the lane's state is already the value after them (a re-aim before a lane's first point
+        // took 1 for the send's value while the param still held 0, and the send never opened)
         const segs = this.segs || [];
+        let held = null;
         for (let k = segs.length - 1; k >= 0; k--) {
             const g = segs[k];
-            if (g.a > t) continue;
+            if (g.a > t) { held = g.v0; continue; }
             if (t >= g.b || g.b <= g.a) return g.v1;
             const f = (t - g.a) / (g.b - g.a);
             return g.exp && g.v0 > 0 && g.v1 > 0 ? g.v0 * Math.pow(g.v1 / g.v0, f) : g.v0 + (g.v1 - g.v0) * f;
         }
-        return this.s.v;
+        return held != null ? held : this.s.v;
     }
     seg(a, b, v0, v1, exp) {
         const segs = this.segs || (this.segs = []);
@@ -433,6 +453,7 @@ class FxUnit {
         this.rack = o.rack || null; this.trickDeck = o.trickDeck || null; this.deck = o.deck || null;
         this.input = ctx.createGain(); this.dry = ctx.createGain(); this.output = ctx.createGain();
         this.input.connect(this.dry).connect(this.output);
+        probeCycle(ctx);                                  // what this browser adds to a delay cycle (echo repeats)
         this.dryState = { v: 1, t: -Infinity };
         this.handles = []; this.dropped = 0; this.lastDrop = null; this.armed = 0;
     }
@@ -499,6 +520,12 @@ class FxUnit {
         const now = this.ctx.currentTime, horizon = Math.max(t || 0, now) + FX_LOOKAHEAD;
         for (const h of this.handles) {
             if (h.freed) continue;
+            // a transition effect's clock ends with its mix (NaN after): a tail that rings on past it keeps the
+            // beat it last had, so its points still go on and the graph is freed at its end (else: never freed, a
+            // NaN end never passes, and the wet stays up; read from the code, not seen in a recording)
+            if (!Number.isFinite(h.clock.beatTime(0)) && Number.isFinite(h.t0) && Number.isFinite(h.t1)) {
+                h.clock = gridClock(h.t0, (h.t1 - h.t0) / Math.max(1, h.beats)); h.clockKept = true;
+            }
             const c = h.clock;
             if (!h.stopped) { h.t0 = c.beatTime(0); h.t1 = c.beatTime(h.beats); h.tailEnd = c.beatTime(h.beats + h.tail); }
             if (now >= h.t0) h.started = true;
@@ -510,12 +537,14 @@ class FxUnit {
             }
             for (const l of h.lanes) l.run(c, horizon, now);
             for (const s of h.shots) if (!s.done) { const T = c.beatTime(s.b); if (T < horizon) { s.done = true; s.fn(Math.max(T, now)); } }
-            if (!h.stopped && (h.delays.length || h.lfos.length) && now < h.t1) {
+            // the delays follow the deck's tempo through the tail too: a deck still gliding
+            // (the drift after a mix) moved its beat under a ringing echo, repeat by repeat
+            if (!h.stopped && (h.delays.length || h.lfos.length) && now < h.tailEnd) {
                 const sec = c.beatSec(Math.max(0, (now - h.t0) / h.beatSec0));
-                if (Math.abs(sec / (h.aimSec || h.beatSec0) - 1) > RERATE) {
+                if (Number.isFinite(sec) && sec > 0 && Math.abs(sec / (h.aimSec || h.beatSec0) - 1) > RERATE) {
                     h.aimSec = sec;
-                    const q = 128 / this.ctx.sampleRate;
-                    for (const d of h.delays) if (!d.lane || !d.lane.pending()) d.param.setTargetAtTime(Math.max(d.min || 0, d.beats * sec - (d.cycle ? q : 0)), now, RERATE_TAU);
+                    const late = cycleLate(this.ctx);
+                    for (const d of h.delays) if (!d.lane || !d.lane.pending()) d.param.setTargetAtTime(Math.max(d.min || 0, d.beats * sec - (d.cycle ? late : 0)), now, RERATE_TAU);
                     for (const o of h.lfos) o.param.setTargetAtTime(1 / (o.beats * sec), now, RERATE_TAU);
                 }
             }
@@ -658,10 +687,45 @@ function modMix(u, h, modOut, w, g, rho) {
     h.wet = wet; h.wetScale = 2;
     h.auto = { wet: { lane: h.wetLane, f: v => clamp(v, 0, 1) / 2 } };
 }
-/** A delay time in seconds for `beats` at the move's tempo (a feedback cycle: a quantum shorter). */
+/** What a DelayNode feedback cycle adds to its delay time, in seconds: one render quantum in
+ * Chrome, nothing in Firefox (each echo repeat then came 2.7 ms early, adding up: +8 ms by the
+ * third). Measured once per sample rate on a tiny offline render (probeCycle); until that is
+ * back, one quantum. */
+const cycleLates = new Map();
+function cycleLate(ctx) {
+    const v = cycleLates.get(ctx.sampleRate);
+    return typeof v === 'number' ? v : 128 / ctx.sampleRate;
+}
+const cycleProbes = new Map();
+function probeCycle(ctx) {
+    const sr = ctx.sampleRate;
+    if (cycleProbes.has(sr)) return cycleProbes.get(sr);
+    if (typeof OfflineAudioContext === 'undefined') return Promise.resolve(cycleLate(ctx));
+    cycleLates.set(sr, null);
+    let done;
+    cycleProbes.set(sr, new Promise(res => { done = () => res(cycleLate(ctx)); }));
+    try {
+        const n = 2048, d = 256, o = new OfflineAudioContext(1, n, sr), imp = o.createBuffer(1, n, sr);
+        imp.getChannelData(0)[64] = 1;
+        const src = o.createBufferSource(), sum = o.createGain(), fb = o.createGain(), loop = o.createDelay(1);
+        src.buffer = imp; fb.gain.value = 0.5; loop.delayTime.value = d / sr;
+        src.connect(sum); sum.connect(o.destination); sum.connect(fb).connect(loop).connect(sum);
+        src.start();
+        o.startRendering().then(b => {
+            const x = b.getChannelData(0);
+            let k = -1;
+            for (let i = 65 + d - 8; i < n; i++) if (x[i] > 0.25) { k = i; break; }
+            const extra = k < 0 ? 128 : Math.round((k - 64 - d) / 128) * 128;      // whole quanta
+            cycleLates.set(sr, Math.max(0, extra) / sr);
+            done();
+        }, () => { cycleLates.delete(sr); done(); });
+    } catch (e) { cycleLates.delete(sr); done(); }
+    return cycleProbes.get(sr);
+}
+/** A delay time in seconds for `beats` at the move's tempo (a feedback cycle: shorter by cycleLate). */
 const delaySec = (u, h, beats, cycle) => {
     const q = 128 / u.ctx.sampleRate;
-    return Math.min(15.9, Math.max(cycle ? q : 0, beats * h.beatSec0 - (cycle ? q : 0)));
+    return Math.min(15.9, Math.max(cycle ? q : 0, beats * h.beatSec0 - (cycle ? cycleLate(u.ctx) : 0)));
 };
 
 const BUILD = {
@@ -699,8 +763,28 @@ const BUILD = {
         // IR has unit energy: its wet adds wet^2 of the input's power) and is whole again on the end beat
         const open = Math.min(1, h.beats / 2), ctx = u.ctx, { send, wet } = sendAndWet(u, h, p.wet, open);
         const dryTo = makeupDry(p.wet, 1), dl = dryLane(u, h);
-        laneCurve(dl, 0, 1, open, dryTo, 'lin');
-        laneCurve(dl, h.beats - open, dryTo, h.beats, 1, 'lin');
+        const wa = h.move && Array.isArray(h.move.auto)
+            ? h.move.auto.filter(a => a && a[1] === 'wet' && Number.isFinite(+a[0]) && Number.isFinite(+a[2])).sort((x, y) => x[0] - y[0]) : [];
+        if (wa.length) {
+            // the wet is automated (reverb_impact: 0 -> 1 over the wash): the dry gives way only as far as the wet
+            // has come (equal power at each point). v8 tier 2 go loco 1914 -> 1394: on its own schedule the dry was
+            // at 0.2 (-14 dB) after one beat with the wet at 0.5, and a short stop in the track under the wash
+            // measured as a 95 ms silence gap in the master (14.2 dB down)
+            let pb = 0, pw = clamp(p.wet, 0, 1);
+            dl.add(0, 1, 'hold');
+            for (const [b0, , v0, kind] of wa) {
+                const b = +b0, w = clamp(+v0, 0, 1);
+                if (kind === 'lin' || kind === 'exp' || kind === 'eqp') {
+                    for (const [bb, ww] of curvePoints(pb, pw, b, w, kind)) dl.add(bb, makeupDry(clamp(ww, 0, 1), 1), 'ramp');
+                } else dl.add(b, makeupDry(w, 1), 'step');
+                pb = b; pw = w;
+            }
+            if (pb < h.beats) laneCurve(dl, Math.max(pb, h.beats - open), makeupDry(pw, 1), h.beats, 1, 'lin');
+            else dl.add(h.beats, 1, 'end');            // whole again on the end beat (the cut: a mix's fader is shut there)
+        } else {
+            laneCurve(dl, 0, 1, open, dryTo, 'lin');
+            laneCurve(dl, h.beats - open, dryTo, h.beats, 1, 'lin');
+        }
         const key = `djfx:${p.room}:${p.decay.toFixed(2)}:${ctx.sampleRate}`;
         let ir = u.irCache[key];
         if (!ir) {
@@ -728,7 +812,12 @@ const BUILD = {
         const ctx = u.ctx, type = { lp: 'lowpass', hp: 'highpass', bp: 'bandpass' }[p.mode];
         // q is a plain Q (0.707: no bump; 12: a screaming peak); Web Audio reads a lowpass/highpass Q in dB
         const qOf = v => (p.mode === 'bp' ? v : 20 * Math.log10(v));
-        const f = biquad(u, h, type, p.from, qOf(p.q));
+        // a ride opening away from its neutral end enters from it (FILTER_NEUTRAL), never in one step
+        const opens = !(p.cycle > 0) && ((p.mode === 'hp' && p.to > p.from && p.from > FILTER_NEUTRAL.hp * 1.25)
+                                       || (p.mode === 'lp' && p.to < p.from && p.from < FILTER_NEUTRAL.lp * 0.8));
+        const entry = opens ? Math.min(FILTER_ENTRY_BEATS, h.beats / 4) : 0;
+        const f0 = entry > 0 ? FILTER_NEUTRAL[p.mode] : p.from;
+        const f = biquad(u, h, type, f0, qOf(p.q));
         crossfade(u, h, f, f, p.wet);
         h.live = { freq: f.frequency };
         h.knobs = { mode: p.mode, q: p.q };
@@ -745,8 +834,9 @@ const BUILD = {
             h.shots.push({ b: 0, fn: T => lfo.start(T) });
             h.knobs.cycle = p.cycle;
         } else {
-            const lane = pushLane(h, new Lane(f.frequency, p.from, true));
-            laneCurve(lane, 0, p.from, h.beats, p.to, 'exp', 'exp');
+            const lane = pushLane(h, new Lane(f.frequency, f0, true));
+            if (entry > 0) laneCurve(lane, 0, f0, entry, p.from, 'exp', 'exp');
+            laneCurve(lane, entry, p.from, h.beats, p.to, 'exp', 'exp');
             h.auto.freq = { lane, x: 'exp' };
         }
         h.auto.q = { lane: pushLane(h, new Lane(f.Q, qOf(p.q))), f: v => qOf(clamp(v, 0.5, 12)) };
@@ -872,8 +962,8 @@ const BUILD = {
         h.shots.push({ b: 0, fn: T => {
             node.port.postMessage({ start: Math.round(T * sr), stepFrames: prog.step * sr, rate: prog.rate });
             const g = Float32Array.from(prog.gain, (x, k) => x * p.wet * Math.min(1, k * prog.step / MIN_RAMP));
-            wet.gain.setValueAtTime(0, Math.max(ctx.currentTime, T - 0.001)); wet.gain.setValueCurveAtTime(g, T, seconds);
-            lp.frequency.setValueCurveAtTime(prog.lp, T, seconds);
+            wet.gain.setValueAtTime(0, Math.max(ctx.currentTime, T - 0.001)); C.setCurve(wet.gain, g, T, seconds);
+            C.setCurve(lp.frequency, prog.lp, T, seconds);
         } });
         h.wet = wet; h.tapeWet = wet; h.program = prog;
         h.knobs = { beats: h.beats };
@@ -895,7 +985,7 @@ const BUILD = {
 };
 
 /** Echo or spiral: send -> first delay -> HP -> LP -> wet, LP -> feedback ->
- * a cycle delay (a quantum shorter) -> HP. Spiral glides the time from `beat`
+ * a cycle delay (shorter by cycleLate) -> HP. Spiral glides the time from `beat`
  * to `beat_to` while the feedback rises (a pitch-bending build). */
 function echoLike(u, h, p, spiral) {
     const ctx = u.ctx, q = 128 / ctx.sampleRate, { send, wet } = sendAndWet(u, h, p.wet);
@@ -912,8 +1002,9 @@ function echoLike(u, h, p, spiral) {
         laneCurve(ll, 0, ll.v, h.beats, delaySec(u, h, p.beat_to, true), 'exp', 'exp');
         laneCurve(fbl, 0, p.feedback, h.beats, Math.max(p.feedback, p.feedback_to), 'lin');
     }
-    // a beat value change moves both delays together (the cycle one a quantum shorter)
-    const both = { get v() { return fl.v; }, add: (b, v, k, o) => { fl.add(b, v, k, o); ll.add(b, Math.max(q, v - q), k, o); return both; } };
+    // a beat value change moves both delays together (the cycle one shorter by cycleLate)
+    const late = cycleLate(ctx);
+    const both = { get v() { return fl.v; }, add: (b, v, k, o) => { fl.add(b, v, k, o); ll.add(b, Math.max(q, v - late), k, o); return both; } };
     h.auto.beat = { lane: both, f: v => delaySec(u, h, clamp(v, 1 / 16, 16), false) };
     h.auto.feedback = { lane: fbl, f: v => clamp(v, 0, spiral ? 0.9 : 0.85) };
     h.knobs = spiral ? { beat: p.beat, beat_to: p.beat_to, feedback: p.feedback } : { beat: p.beat, feedback: p.feedback, hp: p.hp };
@@ -1098,10 +1189,28 @@ function armTrackEffects(e, r, t, posA) {
         done.add(i);
         if (e.inTransition || (e.tw && fx.at > e.tw.startOut - 1)) { r.dropped++; r.drops.push('track effect inside a mix'); continue; }
         const ph0 = Math.round(C.beatPhase(beats, fx.at));          // on its beat (FX_OFF_GRID)
-        const clock = makeClock(b => (d.entry === entry && d.started && !d.el.paused ? e.deckTimeAt(d, C.posAtPhase(beats, ph0 + b)) : NaN));
+        const clock = makeClock(b => (d.entry === entry && d.started && !d.el.paused ? e.deckTimeAt(d, C.posAtPhase(beats, ph0 + b)) : NaN),
+                                b => (d.rate > 0 ? (C.posAtPhase(beats, ph0 + b + 1) - C.posAtPhase(beats, ph0 + b)) / d.rate : NaN));
         const move = fx.tail_beats === 'phrase' ? Object.assign({}, fx, { _phraseTail: trackPhraseTail(d, ph0, fx) }) : fx;
         r.arm(fx.deck === 'master' ? 'master' : d, move, clock);
     }
+}
+
+/** A high-pass ride on the outgoing that starts while the incoming's lows are
+ * still killed (a bass swap, a loop_bass) leaves no bass on either deck: it
+ * rides after the swap instead, up to the mix end (older plans; the planner
+ * places it there now). Returns the effect, moved, or null when no room is
+ * left or the outgoing is gone by then. */
+function rideAfterSwap(fx, tw) {
+    if (!fx || fx.deck !== 'out' || fx.type !== 'filter' || !fx.params || fx.params.mode !== 'hp') return fx;
+    const low = tw.curves && tw.curves.in && tw.curves.in.low, B = C.BEATS_PER_BAR;
+    if (!low || !low.length || C.valueAt(low, fx.at_beat / B, 0) > C.KILL_DB / 2) return fx;
+    let bar = fx.at_beat / B;
+    while (bar < 512 && C.valueAt(low, bar, 0) <= C.KILL_DB / 2) bar += 0.25;
+    const fader = tw.curves.out && tw.curves.out.fader;
+    if (fader && fader.length && C.valueAt(fader, bar, 1) <= 0) return null;
+    const at = bar * B, beats = Math.min(fx.beats || 0, (tw.bars || 0) * B - at);
+    return beats >= 4 ? Object.assign({}, fx, { at_beat: at, beats }) : null;
 }
 
 function armTransitionEffects(e, r, t) {
@@ -1109,14 +1218,15 @@ function armTransitionEffects(e, r, t) {
     if (!list || !list.length || !tw.posAtBeat || tw.rescue) return;
     const done = doneFor(tw), out = e.cur, inn = e.nxt, ctx = e.ctx;
     for (let i = 0; i < list.length; i++) {
-        const fx = list[i];
-        if (done.has(i) || !fx || !Number.isFinite(fx.at_beat)) continue;
+        if (done.has(i) || !list[i] || !Number.isFinite(list[i].at_beat)) continue;
+        const fx = rideAfterSwap(list[i], tw);
+        if (!fx) { done.add(i); continue; }
         const atBeat = fx.at_beat;
         const clock = makeClock(b => {
             if (e.tw !== tw || !out.started) return NaN;
             const now = ctx.currentTime;
             return now + (tw.posAtBeat(atBeat + b) - out.pos(now)) / out.rate + out.heardLag();   // as heard, like armFx
-        });
+        }, b => (e.tw === tw && out.rate > 0 ? (tw.posAtBeat(atBeat + b + 1) - tw.posAtBeat(atBeat + b)) / out.rate : NaN));
         const T0 = clock.beatTime(0);
         if (!Number.isFinite(T0)) continue;
         if (isRendered(fx) && T0 - t < ROLL_AUDIO_AHEAD && e.wantTrickAudio) {
@@ -1151,7 +1261,10 @@ function armLayerEffects(e, r, t) {
             const fx = list[i];
             if (done.has(i) || !fx) continue;
             const at = Number.isFinite(fx.at_beat) ? fx.at_beat : 0;
-            const clock = makeClock(b => { const v = L.beatClock(layer, at + b); return typeof v === 'number' ? v : (v && v.beatTime ? v.beatTime(0) : NaN); });
+            // HOOK(B3): a beat's length from the layer clock's beatSec (its grid beat over the layer deck's rate), as the track clocks
+            const lc = L.beatClock(layer);
+            const clock = makeClock(b => { const v = L.beatClock(layer, at + b); return typeof v === 'number' ? v : (v && v.beatTime ? v.beatTime(0) : NaN); },
+                                    lc && typeof lc.rate === 'function' ? (b => { const c = L.beatClock(layer); return c && c.rate() > 0 ? c.beatSec(at + b) : NaN; }) : null);
             const T0 = clock.beatTime(0);
             if (!Number.isFinite(T0) || T0 - t > aheadOf(fx)) continue;
             done.add(i);
@@ -1190,6 +1303,6 @@ if (root.DJEngine && typeof root.DJEngine.use === 'function') root.DJEngine.use(
 root.DJFx = {
     TYPES, UNIT_OF, TIME_TYPES, NEEDS_WORKLET, ROOMS, PARAMS, TAIL_DEFAULT,
     FX_LOOKAHEAD, FX_ARM_AHEAD, FX_ARM_AHEAD_REVERB, FX_MIN_LEAD, MIN_RAMP, STOP_FADE, FX_SEND_EARLY, FX_SEND_SHUT, MAX_CHANNELS_WITH_FX,
-    FxUnit, FxRack, Lane, plugin, makeClock, gridClock, loadWorklets, workletReady, reverbIR, resolveParams, curvePoints, phraseTail, makeupDry,
+    FxUnit, FxRack, Lane, plugin, cycleLate, probeCycle, rideAfterSwap, makeClock, gridClock, loadWorklets, workletReady, reverbIR, resolveParams, curvePoints, phraseTail, makeupDry,
 };
 })(typeof window !== 'undefined' ? window : globalThis);

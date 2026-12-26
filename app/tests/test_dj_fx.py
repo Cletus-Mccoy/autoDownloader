@@ -287,6 +287,45 @@ def test_fx_on_drop_dry():
                         assert it.beats + it.tail <= d + 1e-6
 
 
+def test_fx_swap_ride_after_the_swap():
+    """A high-pass ride on the outgoing in a bass swap runs after the swap: before it the incoming's
+    lows are still killed, so a ride there would leave no bass on either deck."""
+    ctx, _ = _placed("techno", "peak", 0)
+    run = fx._Run(ctx)
+    for bars in (8, 16, 32):
+        tr = {"technique": "bass_swap", "bars": bars, "tempo": 130.0}
+        d = tricks.drop_beat(tr)
+        for size in (8, 16):
+            eff = run.timed(0, tr, "filter_swap", size, "techno")
+            assert eff["deck"] == "out" and eff["at_beat"] == d and eff["anchor"] == "swap", (bars, size, eff)
+            assert 4 <= eff["beats"] <= min(4 * size, 4 * bars - d), (bars, size, eff)
+            assert "after the bass swap" in eff["why"]
+        gate = run.timed(0, tr, "gate_swap", 1, "techno")      # the other swap recipes still end on it
+        assert gate["at_beat"] + gate["beats"] == d
+
+
+def test_fx_noise_riser_sits_under_the_music():
+    """A noise riser peaks 4-8 dB under the loudness-matched decks (about 0.08 RMS): louder ones lifted
+    the master 2-5 dB and left a hole where they were cut on the one."""
+    import random
+    for recipe in ("noise_cut", "noise_swap", "noise_build"):
+        for seed in range(30):
+            eff = fx.build(recipe, "techno", random.Random(seed), 140.0, None)
+            assert 0.03 <= eff["params"]["level"] <= 0.05, (recipe, eff["params"])
+
+
+def test_fx_loop_bass_no_highpass_ride():
+    """A loop_bass gets no high-pass ride on the outgoing: its loop is the only bass until the swap,
+    and the ride once filtered it away (-15 dB of lows over the mix, then +15 dB at the swap)."""
+    ctx, _ = _placed("techno", "peak", 0)
+    run = fx._Run(ctx)
+    for bars in (8, 16, 32):
+        names = [n for n, _ in run.transition_moments({"technique": "loop_bass", "bars": bars, "tempo": 142.0})]
+        assert "filter_out" not in names and "filter_swap" not in names, (bars, names)
+        blend = [n for n, _ in run.transition_moments({"technique": "loop_blend", "bars": bars, "tempo": 142.0})]
+        assert "filter_out" in blend, (bars, blend)
+
+
 def test_fx_tail_over_vocal():
     """TAIL_OVER_VOCAL: over a vocal a heard tail is at most 2 beats (8 over an instrumental)."""
     long_echo = {"type": "echo", "beats": 1, "tail_beats": 8, "params": {"beat": 0.75, "feedback": 0.7, "wet": 0.4}}
@@ -479,14 +518,15 @@ def test_fx_on_silent_deck():
     never put an effect on a silent deck."""
     blend = {"technique": "blend", "bars": 16}
     assert fx.fader_at(blend, "out", -8) == 1.0 and fx.fader_at(blend, "in", -8) == 0.0
-    assert fx.fader_at(blend, "out", 60) < 10 ** (fx.AUDIBLE_DB / 20)        # the reported reverb's start
+    # v9: a blend's outgoing fader closes later (it is thinned on its EQ first): silent from beat 62 on
+    assert fx.fader_at(blend, "out", 62) < 10 ** (fx.AUDIBLE_DB / 20)
     assert fx.fader_at(blend, "in", 0) == 0.0 and fx.fader_at(blend, "in", 63) == pytest.approx(1.0, abs=0.05)
     assert fx.fader_at({"technique": "cut", "bars": 1}, "out", 0) == 0.0
     assert fx.fader_at(blend, "master", 60) == 1.0
-    reverb = {"type": "reverb", "deck": "out", "at_beat": 60, "beats": 4, "tail_beats": 4,
+    reverb = {"type": "reverb", "deck": "out", "at_beat": 62, "beats": 2, "tail_beats": 4,
               "params": {"decay": 2.0, "hp": 300, "wet": 0.5}}
     it = _item(reverb)
-    it.gain = fx.fader_at(blend, "out", 60)
+    it.gain = fx.fader_at(blend, "out", 62)
     assert ("FX_ON_SILENT_DECK" in [r for r, _ in fx.faults(it, [], ())])
     throw = {"type": "echo", "deck": "out", "at_beat": -2, "beats": 2, "tail_beats": 8,
              "params": {"beat": 0.75, "feedback": 0.6, "wet": 0.7}}
@@ -504,7 +544,7 @@ def test_fx_on_silent_deck():
 
 
 def test_fx_opening_is_never_plain_on_a_dancefloor():
-    """OPENING_PLAIN_MAX (Rainer 12-21, "go loco" opened with plain bass swaps): a dancefloor set has something
+    """OPENING_PLAIN_MAX (the listener 12-21, "go loco" opened with plain bass swaps): a dancefloor set has something
     heard on top by mix OPENING_PLAIN_MAX + 1; a calm opening (a warehouse warm-up at 0.35) and a dinner set
     keep their restraint.
     The opening effect obeys every critic rule (judge finds nothing)."""

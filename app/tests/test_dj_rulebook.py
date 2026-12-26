@@ -2,6 +2,7 @@
 the planner uses it (the learner only reorders what the rulebook allows)."""
 import random
 
+import json
 import pytest
 
 from dj import learning, planner, rulebook
@@ -67,7 +68,8 @@ def test_key_relations_on_the_camelot_wheel():
     rel = rulebook.key_relation
     assert rel("8A", "8A") == "same" and rel("8A", "8B") == "relative"
     assert rel("8A", "9A") == "adjacent" and rel("12B", "1B") == "adjacent" and rel("1A", "12A") == "adjacent"
-    assert rel("8A", "10A") == "boost" and rel("8A", "3A") == "boost"       # +2 and +7 (a semitone up)
+    assert rel("8A", "10A") == "boost" and rel("8A", "3A") == "clash"       # +2; +7 (a semitone up) is a clash again
+    # (v10: Mixed In Key calls the -5/+7 move "test carefully", far_key_clash always called it far)
     assert rel("8A", "9B") == "diagonal"
     assert rel("8A", "2B") == "clash" and rel("8A", "6A") == "clash"       # -2 is no energy boost
     assert rel(None, "8A") == "unknown" and rel("13A", "8A") == "unknown" and rel("x", "8A") == "unknown"
@@ -115,8 +117,9 @@ def test_a_key_clash_keeps_overlaps_short_or_filtered():
 
 def test_grid_confidence():
     assert _techs("house", conf=0.45) == []
-    assert _techs("techno", conf=0.45) == ["bass_swap", "chop"]                 # short 4/4 moves only
-    assert _techs("hard_techno", conf=0.35)[:2] == ["chop", "bass_swap"]
+    # v8 (changed on purpose): no chop in techno any more; hard techno leads with the tight bass swap
+    assert _techs("techno", conf=0.45) == ["bass_swap"]                          # short 4/4 moves only
+    assert _techs("hard_techno", conf=0.35)[0] == "bass_swap" and "chop" in _techs("hard_techno", conf=0.35)
     assert _techs("techno", conf=0.2) == []
     assert ("blend", 64) not in rulebook.moves("house", Situation(conf=0.6, tags=frozenset({"long_room"})))
 
@@ -146,7 +149,11 @@ def test_fallbacks_and_accents():
     assert rulebook.fallbacks("pop", down)[0] == ("brake", 1)
     calm = Situation(tags=frozenset({"calm"}))
     assert "scratch_in" not in rulebook.allowed("hiphop", calm) and "spinback" not in rulebook.allowed("disco", calm)
-    assert rulebook.fallbacks("hard_techno", Situation())[0] == ("cut", 1)
+    # v8 (changed on purpose, was ("cut", 1)): where no mix fits, hard techno leaves on an effect exit; the cut is last
+    assert rulebook.fallbacks("hard_techno", Situation())[0] == ("echo_throw", 2)
+    for style in rulebook.SWITCH_STYLES:
+        order = [t for t, _ in rulebook.fallbacks(style, Situation())]
+        assert order[-1] == "cut" and any(t in rulebook.EXITS for t in order[:-1]), style
     assert ("echo_out", 4) not in rulebook.fallbacks("house", Situation())     # echo throws replace the long echo
     assert rulebook.accents("house", up) == [] and rulebook.accents("techno", up) == []
 
@@ -245,7 +252,9 @@ def test_house_and_techno_get_no_accents():
 
 def test_a_hard_phase_chops_even_on_a_shaky_bar_estimate():
     out, inc = _t(1, conf=0.4, playlist="Techno"), _t(2, bpm=125, conf=0.4, playlist="Techno")
-    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True, rng=Rng(0.99))["technique"] == "chop"
+    # v8 (changed on purpose, was "chop"): the 8-bar bass swap leads, on the same shaky-bar trust (LOW_CONF)
+    assert planner.choose_transition(out, inc, explore_allowed=False, hard=True, rng=Rng(0.99))["technique"] in (
+        "bass_swap", "chop")
     house = planner.choose_transition(_t(1, conf=0.4), _t(2, bpm=125, conf=0.4), explore_allowed=False, rng=Rng(0.99))
     assert house["technique"] in planner.NO_GRID
 
@@ -285,7 +294,7 @@ def test_hip_hop_varies_its_way_out():
 
 # ── full songs: play to the end, then a segue ───────────────────────────
 def test_play_rules():
-    assert rulebook.play_rule("techno") == "club" and rulebook.play_rule("funk_soul") == "song"
+    assert rulebook.play_rule("techno") == "club" and rulebook.play_rule("reggae") == "song" and rulebook.play_rule("funk_soul") == "full"
     for style in ("classical", "jazz", "rock", "metal_punk", "country", "latin_live", "songs", "world", "ambient"):
         assert rulebook.play_rule(style) == "full" and style in rulebook.FLOATING
         beat_moves = [m for m in rulebook.RULEBOOK[style].moves if m.grid]
@@ -333,16 +342,54 @@ def test_a_full_song_plays_from_its_start_to_its_end():
     assert planner.playable_seconds(t) == pytest.approx(mix_out)
 
 
+def test_a_measured_ending_beats_the_grid_end(tmp_path, monkeypatch):
+    # endings.json (tools/dj_endings): the song's real fade and end from its audio; the grid's end is often early
+    t = _rock(1)
+    grid = rulebook.natural_ending(t)
+    t["duration"] = max(float(t.get("duration") or 0.0), grid[1] + 20.0)
+    t["ending"] = {"fade_start": grid[1] + 2.0, "down6": grid[1] + 4.0, "sound_end": grid[1] + 9.0, "kind": "fade"}
+    assert rulebook.natural_ending(t) == (grid[1] + 4.0, grid[1] + 9.0, "fade")       # the crossfade may start 6 dB down
+    assert rulebook.segue_point(t, "rock") == (grid[1] + 4.0, 5.0, 0.0)                # over the rest of the fall (<= 8 s)
+    t["ending"] = {"fade_start": grid[1] + 9.0, "sound_end": grid[1] + 9.0, "kind": "hard"}
+    assert rulebook.natural_ending(t) == (grid[1] + 9.0, grid[1] + 9.0, "hard")
+    assert planner.mix_points(t, {"energy": 0.5})[1] == pytest.approx(grid[1] + 9.0)
+    side = tmp_path / "endings.json"
+    side.write_text(json.dumps({"1": {"fade_start": 100.0, "sound_end": 104.0, "kind": "fade"}, "7": {"sound_end": 50.0}}))
+    fresh = [_rock(1), _rock(2)]
+    assert planner.attach_endings(fresh, str(tmp_path / "dj.db")) == 1          # next to the store
+    assert fresh[0]["ending"]["sound_end"] == 104.0 and "ending" not in fresh[1]
+    monkeypatch.setenv("DJ_ENDINGS_FILE", str(tmp_path / "missing.json"))
+    assert planner.attach_endings([_rock(1)], str(tmp_path / "dj.db")) == 0     # no file: nothing attached
+
+
 def test_rock_into_rock_is_a_segue_never_a_beatmatch():
     out, inc = _rock(1), _rock(2, bpm=120.5, camelot="9A")
     t = planner.choose_transition(out, inc, explore_allowed=False, rng=Rng(0.99))
-    assert t["technique"] == "segue" and t["fx"] == {"gap_seconds": 0.5, "overlap_seconds": 0.0} and t["bars"] == 0
+    assert t["technique"] == "segue" and t["fx"]["overlap_seconds"] == 0.0 and t["bars"] == 0
+    assert t["fx"]["gap_seconds"] == (rulebook.TAIL_GAP_S if t["fx"].get("tail") else 0.5)   # a tail bridges its gap
     assert t["play_from"] == 0.0 and t["tempo"] == 120.5
     faded = planner.choose_transition(_rock(1, ending="fade"), inc, explore_allowed=False, rng=Rng(0.99))
     assert faded["technique"] == "segue" and faded["fx"]["overlap_seconds"] == 3.0 and faded["fx"]["gap_seconds"] == 0
     for loved in ("bass_swap", "blend", "cut"):      # the learner cannot turn it into a beatmatch
         t = planner.choose_transition(out, inc, Loves(loved, 50.0), explore_allowed=False, rng=Rng(0.99))
         assert t["technique"] in planner.NO_GRID
+
+
+def test_a_rock_ending_leaves_through_a_tail_now_and_then():
+    # The listener 2026-12-25: "distort the last piece of sound of one track and blend it, effect wise, into the other"
+    fxs = [planner.choose_transition(_rock(a), _rock(a + 1, bpm=120.5, camelot="9A"), explore_allowed=False, rng=Rng(0.99))["fx"]
+           for a in range(1, 13)]
+    kinds = {f.get("tail") for f in fxs}
+    assert "echo" in kinds and "reverb" in kinds and None in kinds            # spread over the flavours, a plain gap too
+    for f in fxs:
+        if f.get("tail"):
+            assert f["gap_seconds"] == rulebook.TAIL_GAP_S and f["tail_seconds"] >= 1.0 and f["overlap_seconds"] == 0.0
+        else:
+            assert f["gap_seconds"] == 0.5
+    faded = planner.choose_transition(_rock(1, ending="fade"), _rock(2), explore_allowed=False, rng=Rng(0.99))
+    assert faded["fx"]["overlap_seconds"] > 0 and not faded["fx"].get("tail")        # a fade-out crossfades
+    piece = planner.choose_transition(_rock(1), _rock(2, playlist="Classical"), explore_allowed=False, rng=Rng(0.99))
+    assert not piece["fx"].get("tail")                                                 # a piece keeps its breath
 
 
 def test_mixed_sets_never_beatmatch_into_a_floating_tempo():
@@ -456,7 +503,7 @@ def test_bar_energy_lookup_follows_uneven_downbeats():
 
 
 def test_recorded_sets_are_not_tracks():
-    """Rainer's set folder (2026-12-20) and the usual set names; real tracks with "mix" stay."""
+    """The listener's set folder (2026-12-20) and the usual set names; real tracks with "mix" stay."""
     assert rulebook.is_dj_mix(duration=rulebook.MAX_POOL_TRACK_SECONDS + 1)
     assert rulebook.is_dj_mix("NA - Thunderdome_2017_25_years_mix_by_DJ_Promo", "Setjes in de mix", 3300)
     assert rulebook.is_dj_mix("NA - Birthday_Mixtape", None, 600)
@@ -470,22 +517,26 @@ def test_recorded_sets_are_not_tracks():
 
 
 def test_hard_techno_follows_the_pro_sets():
-    """Hardcore and industrial pros (app/docs/dj-pro-reference.md): cuts on the phrase now
-    and then, long bass swaps over breakdowns."""
+    """Hardcore and industrial pros (app/docs/dj-pro-reference.md): long bass swaps over
+    breakdowns. v8 (changed on purpose): no planned cut accent any more (the measured cut
+    share stays as data), the chop comes last, after the swaps and loops."""
     same = Situation(gap=1.0, direct=1.0)
     techs = _techs("hard_techno", gap=1.0, direct=1.0)
-    assert techs[:2] == ["chop", "bass_swap"] and ("bass_swap", 32) in rulebook.moves("hard_techno", same)
+    assert techs[0] == "bass_swap" and techs[-1] == "chop" and ("bass_swap", 32) in rulebook.moves("hard_techno", same)
     # HOOK(B2): the long swap is allowed at the peak too (Thunderdome 17+ bars in a third of the mixes, M setstats 4)
     assert ("bass_swap", 32) in rulebook.moves("hard_techno", Situation(tags=frozenset({"peak"})))
     assert ("bass_swap", 32) not in rulebook.moves("hard_techno", Situation(gap=4.5, direct=4.5))  # 32 bars: within 3%
-    assert ("cut", 1, rulebook.HARD_CUT_SHARE) in rulebook.accents("hard_techno", same)
+    assert rulebook.HARD_CUT_SHARE == 0 and all(t != "cut" for t, _, _ in rulebook.accents("hard_techno", same))
+    assert "cut" not in [t for t, _ in rulebook.moves("hard_techno", same)]
     assert rulebook.accents("hard_techno", Situation(tags=frozenset({"calm"}))) == []
     assert rulebook.BEAT_MATCH_TARGET_MS <= 5 and rulebook.PRO_KICK_SPREAD_MS < rulebook.BEAT_MATCH_TARGET_MS
     assert rulebook.pro_reference("hardcore")["cut"] > 0.4 and rulebook.pro_reference("house") is None
 
 
-def test_techno_cuts_on_the_phrase_at_the_peak_only():
+def test_techno_plans_no_cut_at_the_peak():
+    # v8 (changed on purpose, was a 0.25 cut accent at the peak): the peak keeps its blends, no chops in techno
     peak = Situation(tags=frozenset({"peak"}))
-    assert ("cut", 1, rulebook.TECHNO_PEAK_CUT_SHARE) in rulebook.accents("techno", peak)
+    assert rulebook.TECHNO_PEAK_CUT_SHARE == 0 and rulebook.accents("techno", peak) == []
     assert rulebook.accents("techno", Situation()) == []
+    assert "chop" not in [t for t, _ in rulebook.moves("techno", Situation(gap=1.0, direct=1.0))]
     assert rulebook.pro_reference("techno")["tempo_gap_over_3pct"] == 0.0

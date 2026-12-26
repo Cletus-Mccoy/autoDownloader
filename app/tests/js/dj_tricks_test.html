@@ -174,7 +174,7 @@ function testScratchRender() {
 /** On the context clock: the scratch's first sample on the sample nearest `when`. */
 async function testScratchClock() {
     const bpm = 90, src = rampSine(3), when = 0.3 + 0.4 / SR;
-    const out = await renderOn(2, async ctx => [T.scratch(ctx, ctx.destination, src, 1.0, when, bpm, 2, { pattern: 'forward', sampleLen: 0.3, vinyl: false })]);
+    const out = await renderOn(2, async ctx => [T.scratch(ctx, ctx.destination, src, 1.0, when, bpm, 2, { pattern: 'forward', sampleLen: 0.3, vinyl: false, lows: false })]);
     const h = out.handles[0], want = T.renderScratch(src, 1.0, h.pattern, SR, when, { vinyl: false });
     const k0 = Math.round(when * SR);
     let err = 0;
@@ -182,6 +182,11 @@ async function testScratchClock() {
     let before = 0;
     for (let k = 0; k < k0; k++) before = Math.max(before, Math.abs(out.L[k]));
     ok(err < 1e-6 && before === 0, `scratch on the context clock: sample-exact (err ${err.toExponential(1)}, before ${before})`);
+    // by default the scratch voice plays with its lows killed (a scratched kick would boom over the mix)
+    const dflt = await renderOn(2, async ctx => [T.scratch(ctx, ctx.destination, src, 1.0, when, bpm, 2, { pattern: 'forward', sampleLen: 0.3, vinyl: false })]);
+    const f = dflt.handles[0].filter;
+    ok(f && f.type === 'lowshelf' && Math.abs(f.gain.value + 26) < 1e-6 && Math.abs(f.frequency.value - 200) < 1e-3,
+       `scratch: lows killed by default (${f ? f.type + ' ' + f.frequency.value.toFixed(0) + ' Hz ' + f.gain.value + ' dB' : 'no filter'})`);
 }
 
 // ── 2. loop roll ──
@@ -232,6 +237,25 @@ async function testLoopRoll() {
     const pts = T.rollFilterPoints(p4, 4, {});
     ok(pts[0][1] === 20 && pts[pts.length - 1][0] === 16 && pts[pts.length - 1][1] === 2000 && pts.every((x, i) => !i || x[1] >= pts[i - 1][1]),
        `high-pass rises 20 Hz -> 2 kHz on the drop: ${JSON.stringify(pts)}`);
+}
+
+/** A roll stage that would catch a gap of the track (a dropped kick right
+ * before the drop) keeps rolling the piece before it; a stage on music still
+ * follows the track (slip). */
+function testRollGap() {
+    const bpm = 128, beat = 60 / bpm, sizes = [0.5, 0.25, 0.125, 0.0625];
+    const src = clicks(12, bpm, 0.5), L = src.channels[0], R = src.channels[1];
+    const kick = b => Math.round((0.5 + b * beat) * SR);
+    for (let k = kick(7); k < kick(8) - 10; k++) { L[k] = 0; R[k] = 0; }          // beat 7: no kick
+    for (let k = kick(5); k < kick(5) + 0.02 * SR; k++) { L[k] *= 0.6; R[k] *= 0.6; }   // beat 5: a softer kick
+    const srcAt = 0.5 + 4 * beat, when = 1.0;
+    const r = T.renderLoopRoll(src, srcAt, beat, when, beat, 1, SR, { sizes });
+    const peak = (b0, b1) => { let p = 0; for (let k = Math.round(b0 * beat * SR); k < Math.round(b1 * beat * SR); k++) p = Math.max(p, Math.abs(r.channels[0][k])); return p; };
+    const p0 = peak(0, 1), p1 = peak(1, 2), p3 = peak(3, 4);
+    ok(p3 > 0.5 * p0, `roll gap: the last stage keeps rolling instead of repeating the gap (peak ${p3.toFixed(3)} vs ${p0.toFixed(3)})`);
+    ok(p1 < 0.8 * p0 && p1 > 0.3 * p0, `roll gap: a stage on music still follows the track (softer kick ${p1.toFixed(3)} vs ${p0.toFixed(3)})`);
+    const got = onsets(r.channels[0], 0.05, Math.round(0.004 * SR)).length;
+    ok(got === 2 + 4 + 8 + 16, `roll gap: every repeat starts with a kick (${got}/30)`);
 }
 
 /** No clicks: a roll over a 220 Hz sine never steps more than the sine itself does
@@ -531,6 +555,7 @@ async function testPerformPlanned() {
         await testScratchClock();
         await testLoopRoll();
         await testRollClicks();
+        testRollGap();
         await testChops();
         await testAcapella();
         testFinder();

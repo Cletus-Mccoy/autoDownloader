@@ -2,6 +2,11 @@
      views show (only hidden), so the set keeps playing when you browse the library. -->
 <section id="dj-view" class="hidden flex-1 overflow-y-auto p-4" aria-label="Resident DJ">
   <div class="max-w-4xl mx-auto flex flex-col gap-4">
+    <div id="dj-reduced" role="alert" class="hidden bg-red-950 border border-red-600 text-red-100 rounded-xl p-4 text-sm">
+      <strong>Reduced mode: this is not the real DJ.</strong> This page is opened over plain http, so the browser
+      switches off what the DJ engine needs: no key lock, no loops, effect exits play as plain cuts, and every
+      track is decoded in one piece (short dropouts). Open the player via its https address (or http://localhost).
+    </div>
     <form id="dj-form" class="flex flex-col gap-2 bg-gray-900 border border-gray-800 rounded-xl p-4">
       <label for="dj-text" class="text-sm font-semibold text-gray-200">Describe the evening or event</label>
       <textarea id="dj-text" rows="2" maxlength="1000" required

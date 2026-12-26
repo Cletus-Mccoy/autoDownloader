@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ MP3 stream decode test</title>
+<!-- v8 STREAM2: a stretch deck decodes an MP3 with WebCodecs (AudioDecoder) piece by piece straight into its
+     worklet (dj_engine.js mp3Frames / mp3Stream, StretchPlayer.streamIn, StretchDeck.loadStream), so no decoded
+     copy of the whole track sits on the page. Checks: the frame walk (LAME delay and padding, files that do not
+     qualify), the stream is sample for sample decodeAudioData's (length and every sample), stereo and mono,
+     a stopped stream gives up, a real StretchPlayer streams (the worklet holds exactly decodeAudioData's samples,
+     read back), falls back to decodeAudioData for another sample rate, no LAME tag, or a deck that needs the whole
+     file, and the decks view's mono copy built from the pieces is monoHalf's. About 10 s.
+     ?dir=<path>&files=a.mp3,b.mp3: the same equality check on more files (library files, by hand). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+<script src="../../templates/dj/dj_decks.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const E = window.DJEngine;
+const q = new URLSearchParams(location.search);
+
+// file:// pages: fetch() refuses file URLs in Chromium, XHR does not. The engine's loader uses fetch.
+function xhr(url) {
+    return new Promise((res, rej) => {
+        const r = new XMLHttpRequest(); r.open('GET', url); r.responseType = 'arraybuffer';
+        r.onload = () => (r.status === 0 || r.status === 200) && r.response ? res(r.response) : rej(new Error(`load ${url}: ${r.status}`));
+        r.onerror = () => rej(new Error(`load ${url}`)); r.send();
+    });
+}
+const realFetch = window.fetch.bind(window);
+window.fetch = (url, init) => (String(url).startsWith('http') ? realFetch(url, init)
+    : xhr(url).then(data => ({ ok: true, status: 200, arrayBuffer: () => Promise.resolve(data) })));
+
+/** A writer like StretchDeck.loadStream's that keeps the pieces; stopAfter: put() says false after that many. */
+function sink(stopAfter = Infinity) {
+    const w = { n: 0, ch: 0, pieces: [], step: 24000, puts: 0, opened: 0 };
+    w.open = (n, ch) => { w.n = n; w.ch = ch; w.opened++; return w; };
+    w.put = async chs => { if (w.puts >= stopAfter) return false; w.puts++; w.pieces.push(chs); return true; };
+    w.end = async () => ({ type: 'loaded' });
+    w.channel = c => { const x = new Float32Array(w.pieces.reduce((s, p) => s + p[0].length, 0)); let o = 0; for (const p of w.pieces) { x.set(p[c], o); o += p[c].length; } return x; };
+    return w;
+}
+async function reference(data, sr) {
+    const ctx = new OfflineAudioContext(2, 1, sr);
+    return ctx.decodeAudioData(data.slice(0));
+}
+function maxDiff(a, b) { let m = 0; for (let i = 0; i < Math.min(a.length, b.length); i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; }
+
+async function same(name, data) {
+    const f = E.mp3Frames(new Uint8Array(data));
+    if (!f) { log(`${name}: does not qualify (decodeAudioData)`); return null; }
+    const ref = await reference(data, f.sr), w = sink();
+    const t0 = performance.now();
+    const r = await E.mp3Stream(data, f.sr, w.open, null);
+    const ms = Math.round(performance.now() - t0);
+    if (!r) { log(`${name}: no AudioDecoder for mp3 here`); return 'unsupported'; }
+    let mx = 0;
+    for (let c = 0; c < ref.numberOfChannels; c++) mx = Math.max(mx, maxDiff(w.channel(Math.min(c, w.ch - 1)), ref.getChannelData(c)));
+    const len = w.channel(0).length;
+    log(`${name}: ${f.count} frames, delay ${f.delay}, padding ${f.padding}, ${len} samples (decodeAudioData ${ref.length}), ${w.pieces.length} pieces, max diff ${mx.toExponential(1)}, ${ms} ms`);
+    ok(len === ref.length && r.n === ref.length, `${name}: length ${len} = decodeAudioData's ${ref.length}`);
+    ok(mx === 0, `${name}: every sample is decodeAudioData's (max diff ${mx})`);
+    ok(w.ch === Math.min(2, ref.numberOfChannels) || ref.numberOfChannels === 2, `${name}: channels`);
+    return { f, ref, w };
+}
+
+(async () => {
+    const dir = 'fixtures/';
+    const d48 = await xhr(dir + 'stream48.mp3'), d44 = await xhr(dir + 'stream44.mp3'), dnt = await xhr(dir + 'streamnotag.mp3'), dmo = await xhr(dir + 'streammono.mp3');
+
+    // the frame walk
+    const f48 = E.mp3Frames(new Uint8Array(d48));
+    ok(f48 && f48.sr === 48000 && f48.ch === 2 && f48.delay > 0 && f48.n > 0, 'stream48: frames, LAME delay, 48 kHz stereo');
+    ok(E.mp3Frames(new Uint8Array(dnt)) === null, 'no Xing/Info frame: does not qualify');
+    const f44 = E.mp3Frames(new Uint8Array(d44));
+    ok(f44 && f44.sr === 44100, 'stream44: 44.1 kHz');
+    const cut = d48.slice(0, d48.byteLength - 200000 > 0 ? d48.byteLength - 200000 : 0);
+    ok(E.mp3Frames(new Uint8Array(new ArrayBuffer(1000))) === null, 'no frames at all: null');
+    const junk = new Uint8Array(d48.byteLength + 70000); junk.set(new Uint8Array(d48)); junk.fill(7, d48.byteLength);
+    ok(E.mp3Frames(junk) === null, '70 KB of something else after the frames: does not qualify');
+    const tagged = new Uint8Array(d48.byteLength + 128); tagged.set(new Uint8Array(d48)); tagged.set([0x54, 0x41, 0x47], d48.byteLength);
+    const ft = E.mp3Frames(tagged);
+    ok(ft && ft.count === f48.count, 'an ID3v1 tag after the frames: same frames');
+    void cut;
+
+    // sample for sample decodeAudioData's
+    const s48 = await same('stream48', d48);
+    const supported = s48 !== 'unsupported';
+    if (supported) {
+        await same('streammono', dmo);
+        await same('stream44', d44);
+        // a stopped stream: put() false -> null, at most what was asked
+        const w = sink(2), r = await E.mp3Stream(d48, 48000, w.open, null);
+        ok(r === null && w.puts === 2, 'a writer that says stop: the stream gives up (null)');
+        let calls = 0; const w2 = sink(), r2 = await E.mp3Stream(d48, 48000, w2.open, () => ++calls > 1);
+        ok(r2 === null && w2.pieces.length < s48.w.pieces.length, 'stop() true: the stream gives up');
+        ok(await E.mp3Stream(d44, 48000, sink().open, null) === null, 'another sample rate than asked: null, nothing opened');
+        // a layer's slice (dj_decks.js sliceMp3): decodeAudioData's samples [a, b), the decode stops after b
+        const D = window.DJDecks, actx = new OfflineAudioContext(2, 1, 48000);
+        const sl = await D.sliceMp3(actx, d48, 30000, 70000, () => false);
+        ok(sl && sl.sliced && sl.chans[0].length === 40000 && maxDiff(sl.chans[0], s48.ref.getChannelData(0).subarray(30000, 70000)) === 0
+           && maxDiff(sl.chans[1], s48.ref.getChannelData(1).subarray(30000, 70000)) === 0, 'layer slice streamed: decodeAudioData\'s samples [a, b)');
+        const sl2 = await D.sliceMp3(actx, d48, 100000, 10 ** 9, () => false);
+        ok(sl2 && sl2.sliced && sl2.chans[0].length === s48.ref.length - 100000, 'layer slice to past the end: clipped to the track');
+        const sl3 = await D.sliceMp3(actx, d44, 0, 1000, () => false);
+        ok(sl3 && !sl3.sliced && sl3.length > 0 && sl3.sampleRate === 48000, 'layer slice of a file that does not qualify: decodeAudioData\'s buffer');
+        ok(await D.sliceMp3(actx, d48, 30000, 70000, () => true) === null, 'layer slice stopped: null');
+        // the decks view's mono copy from the pieces = monoHalf of the decoded buffer
+        const m = E.monoStream(s48.w.n, 48000);
+        for (const p of s48.w.pieces) m.add(p);
+        const mh = E.monoHalf(s48.ref);
+        ok(m.full && maxDiff(m.buf.getChannelData(0), mh.getChannelData(0)) < 1e-6 && m.buf.length === mh.length, 'monoStream = monoHalf');
+    }
+
+    // a real stretch deck (AudioWorklet: a secure context; file:// is one)
+    if (window.AudioWorkletNode && supported) {
+        const ctx = new AudioContext({ sampleRate: 48000 });
+        await ctx.resume().catch(() => {});
+        const play = async (url, needsBuffer) => {
+            const p = new E.StretchPlayer(ctx);
+            if (needsBuffer) { p.onDecoded = () => { p.gotBuffer = true; }; p.needsBuffer = () => true; }
+            p.src = url;
+            const ev = new Promise(res => { p.addEventListener('canplay', () => res('canplay')); p.addEventListener('error', () => res('error')); setTimeout(() => res('timeout'), 15000); });
+            p.load();
+            return { p, ev: await ev };
+        };
+        const a = await play(dir + 'stream48.mp3', false);
+        ok(a.ev === 'canplay' && a.p.stats.streamed === 1 && a.p.stats.decoded === 0, `stretch deck streams the MP3 (${a.ev}, ${JSON.stringify(a.p.stats)})`);
+        ok(Math.abs(a.p.duration - s48.ref.duration) < 1e-9, `duration ${a.p.duration} = decodeAudioData's ${s48.ref.duration}`);
+        const part = await a.p.want('test', 0, a.p.duration);
+        const n = s48.ref.length;
+        ok(part && part.from === 0 && part.channels[0].length === n, `the worklet holds all ${n} samples`);
+        if (part) ok(maxDiff(part.channels[0], s48.ref.getChannelData(0)) === 0 && maxDiff(part.channels[1], s48.ref.getChannelData(1)) === 0, 'the worklet holds decodeAudioData\'s samples exactly');
+        a.p.release();
+        const b = await play(dir + 'stream48.mp3', true);
+        ok(b.ev === 'canplay' && b.p.stats.decoded === 1 && b.p.gotBuffer, 'a deck that needs the whole file: decodeAudioData, onDecoded called');
+        b.p.release();
+        const c = await play(dir + 'stream44.mp3', false);
+        ok(c.ev === 'canplay' && c.p.stats.decoded === 1 && c.p.stats.streamed === 0, '44.1 kHz file in a 48 kHz context: decodeAudioData (resampled)');
+        c.p.release();
+        const d = await play(dir + 'streamnotag.mp3', false);
+        ok(d.ev === 'canplay' && d.p.stats.decoded === 1, 'no LAME tag: decodeAudioData');
+        d.p.release();
+        // released while it streams: nothing lands, the loader moves on
+        // pacing (STREAM_PACE): a next deck (prio 1) streams at most pace x real time; wanted now (prio 0) it hurries
+        E.StretchPlayer.pace = 2;
+        const timed = async (prio, hurryAfter) => {
+            const p = new E.StretchPlayer(ctx); p.prio = prio; p.src = dir + 'stream48.mp3';
+            const t0 = performance.now();
+            const ev = new Promise(res => { p.addEventListener('canplay', () => res('canplay')); p.addEventListener('error', () => res('error')); setTimeout(() => res('timeout'), 15000); });
+            p.load();
+            if (hurryAfter != null) setTimeout(() => { p.prio = 0; }, hurryAfter);
+            const r = await ev; const ms = performance.now() - t0; p.release();
+            return { r, ms, st: p.stats };
+        };
+        const slow = await timed(1), fast = await timed(0), hurried = await timed(1, 300);
+        E.StretchPlayer.pace = null;
+        log(`pace 2x on a 3 s track: prio 1 ${Math.round(slow.ms)} ms, prio 0 ${Math.round(fast.ms)} ms, hurried after 300 ms ${Math.round(hurried.ms)} ms`);
+        ok(slow.r === 'canplay' && slow.st.streamed === 1 && slow.ms >= 1300, `a next deck streams paced (${Math.round(slow.ms)} ms for 3 s at 2x)`);
+        ok(fast.r === 'canplay' && fast.ms < 1000, `a deck wanted now is not paced (${Math.round(fast.ms)} ms)`);
+        ok(hurried.r === 'canplay' && hurried.ms < 1200, `paced, then wanted now: it hurries (${Math.round(hurried.ms)} ms)`);
+        // (released from its first piece on: mid-stream, however fast the decoder)
+        const e = new E.StretchPlayer(ctx); e.src = dir + 'stream48.mp3'; let landed = false, pieces = 0;
+        e.onPiece = { open: () => {}, put: () => { if (++pieces === 1) e.release(); } };
+        e.addEventListener('canplay', () => { landed = true; }); e.load();
+        await new Promise(r => setTimeout(r, 1500));
+        ok(pieces === 1, `the stream stopped after the release (${pieces} piece)`);
+        const L = E.TrackLoader.for(ctx);
+        ok(!landed && L.jobs.length === 0, `released during its load: no canplay, the loader is empty (${L.jobs.length})`);
+        const st = L.stats.log.slice(-6).map(x => x.ms).join(',');
+        log(`loader decode ms: ${st}`);
+        await ctx.close();
+    } else log(supported ? 'no AudioWorklet: stretch deck part skipped' : 'no mp3 AudioDecoder: stream part skipped');
+
+    // more files by hand: ?dir=/lib/&files=a.mp3,b.mp3
+    if (q.get('files')) {
+        for (const name of q.get('files').split(',')) {
+            try { await same(name, await xhr((q.get('dir') || '') + name)); } catch (e) { fails.push(`${name}: ${e}`); }
+        }
+    }
+    document.getElementById('log').textContent = logs.join('\n');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join('; ')}` : `PASS ${checks} checks`) + ' | ' + logs.join(' | ');
+})().catch(e => { document.getElementById('result').textContent = `FAIL error: ${e} ${e && e.stack || ''}`; });
+</script>
+</body>
+</html>

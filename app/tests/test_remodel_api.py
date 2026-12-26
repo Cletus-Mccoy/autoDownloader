@@ -205,6 +205,8 @@ def test_scheduler_runs_remodel_plan(monkeypatch, tmp_path):
     import scheduler
     monkeypatch.setattr(scheduler, "LOG_DIR", str(tmp_path))
     monkeypatch.setattr(scheduler, "RUNS_FILE", str(tmp_path / "runs.json"))
+    for step in ("DJ_LEARN_NIGHTLY", "DJ_ANALYZE_NIGHTLY"):      # the DJ tests reload the scheduler with these on
+        monkeypatch.setattr(scheduler, step, "off")
     seen = []
     monkeypatch.setattr(subprocess, "run",
                         lambda argv, **k: seen.append(argv) or subprocess.CompletedProcess(argv, 0))

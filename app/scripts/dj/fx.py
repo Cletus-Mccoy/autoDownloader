@@ -45,8 +45,12 @@ FX_FAMILIES = ("echo", "space", "filter", "gate", "riser", "mod", "crush", "stop
 # transition techniques that already are an effect: they use up the family's budget and count for FX_REPEAT
 TECHNIQUE_FAMILY = {"echo_out": "echo", "echo_throw": "echo", "reverb_wash": "space", "spinback": "stop",
                     "brake": "stop"}
-NO_FX_TECHNIQUES = ("segue", "scratch_in", "drop_in", "breakdown_swap", "chop")    # leave these alone (E)
+NO_FX_TECHNIQUES = ("segue", "scratch_in", "breakdown_swap", "chop")    # leave these alone (E)
 CUT_TECHNIQUES = ("cut",)
+# v8 (rulebook.HARD_SWITCHES): a drop-in gets a lead-in too, on the outgoing's breakdown into the switch
+# (a reverb impact on the drop, a ramp delay or a noise riser over the build); it was left alone until v8
+LEAD_IN_TECHNIQUES = ("drop_in",)
+LEAD_IN_WEIGHT = 0.3             # lead_ins: a cut recipe the style's taste leaves out still has this weight (E)
 SWAP_TECHNIQUES = ("bass_swap",)
 BLEND_TECHNIQUES = ("blend", "loop_blend", "loop_bass", "filter")
 
@@ -743,7 +747,11 @@ def build(recipe, style, rng, bpm, size_bars=None):
                        f"{bars}-bar ramp delay into the drop")
     if recipe in ("noise_cut", "noise_swap", "noise_build"):
         bars = size_bars or rng.choice((4, 8, 8))
-        return _effect(recipe, 4 * bars, {"shape": "riser", "from": 200, "to": 8000, "level": _r(rng, 0.08, 0.14),
+        # level: the riser's RMS where it peaks, before the fader. The decks play loudness-matched at
+        # about -22 dBFS RMS (0.08): a riser there or above lifted the master 2-5 dB and left a hole
+        # when it was cut on the one (v5 run, two bass swaps -4 and -6 dB); 4-8 dB under the music
+        # it still builds, and its cut is not heard as a drop in level
+        return _effect(recipe, 4 * bars, {"shape": "riser", "from": 200, "to": 8000, "level": _r(rng, 0.03, 0.05),
                                           "wet": 1.0}, None, f"{bars}-bar noise riser, cut on the one")
     if recipe == "tape_stop_exit":
         return _effect(recipe, 2, {"beats": 2, "wet": 1.0}, None, "tape stop exit, the next track on the one")
@@ -845,6 +853,7 @@ class _Run:
         self.rates, self.credit = {}, {f: 0.0 for f in FX_FAMILIES}
         self.placed = []
         self.counts = {"placed": 0, "track": 0, "transition": 0, "floor": 0, "refused": 0}
+        self.leading = False         # lead_ins is running
         self.last_trans_family = None
         self.last_family = None
         self.recent = []
@@ -945,6 +954,8 @@ class _Run:
         for c in cands:
             r = RECIPES[c[0]]
             w = weights.get(c[0], 0.0)
+            if self.leading and r.where == "cut":
+                w = max(w, LEAD_IN_WEIGHT)              # lead_ins: any cut recipe the style does not ban
             if w <= 0 or any(banned(style, n) for n in (r.name, r.family, r.type)):
                 continue
             t, credit = t_of(c), self.credit.get(r.family, 0.0) - (1.0 if r.family in reserve else 0.0)
@@ -1084,6 +1095,10 @@ class _Run:
             out += [(name, None) for name in ("echo_out", "echo_freeze", "reverb_out", "reverb_impact", "tape_stop_exit")]
             out += [(name, sizes[0] if probe else self.rng.choice(sizes)) for name, sizes in
                     (("gate_cut", (1, 2)), ("spiral_cut", (2, 4)), ("noise_cut", (4, 8)))]
+        elif tech in LEAD_IN_TECHNIQUES:
+            out += [(name, None) for name in ("reverb_impact", "echo_freeze", "reverb_out")]
+            out += [(name, sizes[0] if probe else self.rng.choice(sizes)) for name, sizes in
+                    (("spiral_cut", (2, 4)), ("noise_cut", (4, 8)), ("gate_cut", (1, 2)))]
         elif tech in SWAP_TECHNIQUES:
             d = tricks.drop_beat(tr)
             if d:
@@ -1097,7 +1112,9 @@ class _Run:
             if bars >= 16:
                 out.append(("filter_in", 8))
         elif tech in BLEND_TECHNIQUES and bars >= 8:
-            if tech != "filter":                    # the filter technique rides the filters itself
+            # the filter technique rides the filters itself; in a loop_bass the outgoing loop is the
+            # only bass until the swap: a high-pass ride on it leaves no bass on either deck
+            if tech not in ("filter", "loop_bass"):
                 out.append(("filter_out", max(b for b in (8, 16) if b <= bars)))
             if bars >= 16:
                 out += [("filter_in", min(16, bars // 2)), ("phaser_blend", min(16, bars // 2))]
@@ -1111,6 +1128,15 @@ class _Run:
         length = 4 * int(tr.get("bars") or 0)
         if r.where == "cut":                                  # ends on the cut, the one
             eff.update(deck="out", at_beat=-eff["beats"], anchor="cut")
+        elif r.where == "swap" and r.type == "filter" and eff["params"].get("mode") == "hp":
+            # the incoming's lows are killed until the swap: a high-pass ride on the outgoing
+            # before it leaves no bass on either deck; it thins the outgoing after the swap instead
+            d = int(tricks.drop_beat(tr))
+            if length - d < 4:
+                return None
+            eff.update(deck="out", at_beat=d, beats=min(eff["beats"], length - d), anchor="swap",
+                       why=f"high-pass ride on the outgoing over {min(eff['beats'], length - d) // 4} bars "
+                           "after the bass swap, the next one has the lows")
         elif r.where == "swap":                               # ends on the bass swap
             eff.update(deck="out", at_beat=int(tricks.drop_beat(tr)) - eff["beats"], anchor="swap")
         elif name == "filter_out":                            # ends with the blend
@@ -1273,6 +1299,60 @@ class _Run:
             finally:
                 self.credit = saved
 
+    def lead_ins(self):
+        """v8 (rulebook.HARD_SWITCHES): every cut and drop-in gets an effect that leads into it (an echo out, a
+        freeze, a reverb impact on the incoming's drop, a ramp delay or riser over the last bars), never a dry
+        switch. Like the opening it borrows one credit, under the style's ceiling for the set; in a set whose
+        switches are rationed as the planner rations them (rulebook.HARD_SWITCH_HOUR_MAX an hour) the ceiling
+        yields for them (two lead-ins an hour at most). Blend styles (rulebook.SWITCH_STYLES) and, since v8 polish,
+        the vocal styles (critic.VOCAL_SWITCH_STYLES, under their ceilings); not in calm phases, where the planner
+        plays no hard switch; every critic rule still applies. A transition trick (a loop
+        roll, a scratch) already leads in. Counts lead_in (placed) and dry_switch (nothing fitted)."""
+        ctx = self.ctx
+        n = min(len(ctx.tracks), len(ctx.sequence)) - 1
+        t0 = float(ctx.tracks[0].get("set_time") or 0) if n > 0 else 0.0
+        last = ctx.tracks[n] if n > 0 else {}
+        hours = max(0.1, (float(last.get("set_time") or 0) + float(last.get("mix_out") or 0)
+                          - float(last.get("play_from") or 0) - t0) / 3600.0)
+        switches = sum(1 for t in ctx.tracks[:n] if (t.get("transition") or {}).get("technique") in rulebook.HARD_SWITCHES)
+        rationed = switches <= rulebook.HARD_SWITCH_HOUR_MAX * max(1.0, hours)
+        for i in range(n):
+            tr = ctx.tracks[i].get("transition") or {}
+            if tr.get("technique") not in rulebook.HARD_SWITCHES or tr.get("effects") or tr.get("tricks"):
+                continue
+            if float(ctx.phase(i).get("energy") or 0) < rulebook.CALM_ENERGY:
+                continue                    # a calm phase stays nearly dry (taste.CALM_DENSITY_SHARE; the planner
+                                            # plays no hard switch there, planner.choose_transition switch_ok)
+            hard = bool(ctx.phase(i).get("hard"))
+            pair = rulebook.pair_style(ctx.style(i), ctx.style(i + 1), hard)
+            if pair not in rulebook.SWITCH_STYLES and pair not in critic.VOCAL_SWITCH_STYLES:
+                continue
+            # v8 polish: the vocal styles too (critic.VOCAL_SWITCH_STYLES: hip hop, rnb, pop ...; a dry hip hop
+            # cut "cut the music away", the listener 2026-12-23): there the cut is the native move, its lead-in (an echo
+            # out of the last word, a stop, a filter) comes from the families the style's ceiling leaves room for
+            saved = dict(self.credit)
+            before = self.counts["placed"]
+            self.leading = True
+            style = _track_style(ctx, i)
+            scale = scale_for(ctx.event, ctx.phase(i))
+            try:
+                for fam in FX_FAMILIES:       # under the style's ceiling for this set (taste.DENSITY hi) ...
+                    if (rationed and pair in rulebook.SWITCH_STYLES) or self.counts.get(fam, 0) + 1 <= density(style, fam)[1] * max(1.0, scale) * hours:
+                        self.credit[fam] = max(self.credit[fam], 1.0)     # ... unless the switches are rationed
+                prev = (ctx.tracks[i - 1].get("transition") or {}) if i else {}
+                fams = [RECIPES[e["recipe"]].family for e in prev.get("effects") or [] if e.get("recipe") in RECIPES]
+                self.last_trans_family = fams[0] if fams else TECHNIQUE_FAMILY.get(prev.get("technique"))
+                self.transition(i)
+                if self.counts["placed"] > before:
+                    fam = self.placed[-1].family
+                    saved[fam] = saved.get(fam, 0.0) - 1.0
+                    self.counts["lead_in"] = self.counts.get("lead_in", 0) + 1
+                else:
+                    self.counts["dry_switch"] = self.counts.get("dry_switch", 0) + 1
+            finally:
+                self.credit = saved
+                self.leading = False
+
     def hour_count(self, name, t):
         """How often `name` is already placed within an hour either side of set time t (RECIPE_HOUR_MAX)."""
         return sum(1 for p in self.placed if p.recipe == name and abs(p.t0 - t) < 3600.0)
@@ -1325,6 +1405,7 @@ def place_effects(ctx):
         run.transition(i)
     run.opening()
     run.vary_cuts()
+    run.lead_ins()
     return {k: v for k, v in run.counts.items() if v} if run.counts["placed"] else {}
 
 

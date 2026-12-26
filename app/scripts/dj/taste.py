@@ -161,7 +161,7 @@ OVERUSE_SHARE_BY_STYLE = {
 OVERUSE_MIN_ITEMS = 6            # judge a genre's share only from this many performed items on (E)
 VARIETY_RUN = 3                  # at the peak: the same recipe this many times in a row reads as a loop (E)
 
-# ── the front of a set (Rainer 2026-12-21: "go loco" opened with three plain bass swaps) ─────────────
+# ── the front of a set (the listener 2026-12-21: "go loco" opened with three plain bass swaps) ─────────────
 # A set whose first phase is this hot starts at or near the peak (planner SHAPES "peak-start"): layers,
 # moves and effects may show from the first mixes instead of waiting for a share of the set (E, research 5.3:
 # a peak-time slot plays like one from the first record).

@@ -41,6 +41,7 @@ The output format is the contract the DJ view plays (see /api/dj/plan).
 
 import bisect
 import collections
+import copy
 import json
 import math
 import os
@@ -61,8 +62,10 @@ from . import setflow
 from . import sound
 from . import skills, vibes
 from . import taste
+from . import timbre
 from . import perform
 from . import tricks as dj_tricks
+from . import vocal
 from .analysis import ANALYSIS_VERSION, camelot_compatible
 
 DEFAULT_MINUTES = 60
@@ -71,6 +74,8 @@ BEAM_WIDTH = 6
 EXPAND = 10
 MAX_TRACK_SECONDS = 6 * 60         # a long track is mixed out at a phrase near this point
 MIN_MIX_SECONDS = 60             # shorter than this between mix-in and mix-out: left out of sets
+CLEAN_MIN_SECONDS = 150          # (clean sets) a record with less than this to mix cannot carry two blends and a play: left out
+                                 # (v10 tier 0: a "house party" of 1.6-2.0 minute club edits entered late, played 0.7-1.3 minutes)
 # A DJ seldom plays a track whole: he lets it play through its first main part,
 # then leaves on a phrase, best where the track drops back into a breakdown.
 PLAY_CALM_SECONDS = 5 * 60         # how long a track plays in a calm phase (energy 0)...
@@ -122,7 +127,7 @@ _SYNONYMS = {
     "classical": {"classical", "klassiek", "klassieke", "orchestral"}, "klassiek": {"classical", "klassiek", "klassieke"},
     "klassieke": {"classical", "klassiek", "klassieke"}, "orchestral": {"classical", "orchestral"},
     "reggaeton": {"reggaeton", "latin", "latino"}, "salsa": {"salsa", "latin", "latino"},
-    "country": {"country"}, "soul": {"soul"}, "reggae": {"reggae"}, "ambient": {"ambient"},
+    "country": {"country"}, "soul": {"soul", "soulful"}, "soulful": {"soul", "soulful"}, "reggae": {"reggae"}, "ambient": {"ambient"},
     "afro": {"afro", "afrobeat", "afrobeats"}, "hardstyle": {"hardstyle", "hardcore", "gabber"},
 }
 # Words that narrow a genre ("deep house", "hard techno"): a playlist whose name says
@@ -141,11 +146,14 @@ GENRE_OF = {
     "chillout": "downtempo", "latin": "latin", "latino": "latin", "industrial": "techno", "schranz": "techno",
     "shranz": "techno", "classical": "classical", "klassiek": "classical", "klassieke": "classical",
     "orchestral": "classical", "reggaeton": "latin", "salsa": "latin", "country": "country", "soul": "soul",
-    "reggae": "reggae", "ambient": "ambient", "afro": "afro", "hardstyle": "hardcore",
+    "soulful": "soul", "reggae": "reggae", "ambient": "ambient", "afro": "afro", "hardstyle": "hardcore",
 }
-# Genres close enough that a playlist of one belongs at a night of the other (disco house at a house party).
-RELATED = {"house": {"disco", "garage"}, "disco": {"house", "jazz"}, "jazz": {"disco", "lofi"},
-           "lofi": {"downtempo", "jazz"}, "downtempo": {"lofi"}, "garage": {"house"}}
+# Genres close enough that a playlist of one belongs at a night of the other (disco house at a house party;
+# a soul evening: the soul list holds one record, "Late downtempo soul" and "Disco with soulful voices" are
+# where the soul is, 2026-12-26).
+RELATED = {"house": {"disco", "garage"}, "disco": {"house", "jazz", "soul"}, "jazz": {"disco", "lofi"},
+           "lofi": {"downtempo", "jazz"}, "downtempo": {"lofi", "soul"}, "garage": {"house"},
+           "soul": {"downtempo", "disco"}}
 
 
 # Words that say nothing about a genre; "chill" is a mood (handled by _CALM), not a playlist.
@@ -497,7 +505,8 @@ def _occasion_styles(text, playlists, phases, avoid=(), scale_energy=True):
     next ones as `also`. Returns (inferred, notes); phases are changed in place.
     A text asking for "a bit of everything" keeps the phases open."""
     if occasions.says_mixed(text):
-        return None, ["a bit of everything asked: no genre limit"]
+        named = [p["name"] for p in phases if p.get("chapter")]
+        return None, ["different genres asked: " + ", ".join(named) if named else "a bit of everything asked: no genre limit"]
     found = occasions.infer(text)
     if not found:
         return None, []
@@ -542,14 +551,43 @@ def _missing_genres(text, playlists, avoid=()):
     return missing, main, also
 
 
-def keyword_event(text, playlists, minutes=None, bpms=None):
+CHAPTER_ENERGY = {"calm": (0.2, 0.4), "any": (0.45, 0.85), "hot": (0.6, 0.9)}     # a mixed set: its first and last chapter
+
+
+def _chapter_phases(text, playlists, total, bpms=None, rng=None, avoid=(), only=None):
+    """The phases of a set of different genres (occasions.chapters): one per genre, equally long, the energy rising
+    from the first to the last; None when the library has too few genres. A calm request (dinner, lounge) leaves the
+    hard genres out, a party leads with the danceable ones; an occasion's own energy range counts."""
+    words = _tokens(text)
+    found = occasions.infer(text)
+    hot = bool(words & _HOT) or bool(re.search(_GO_HARD, text.lower()))
+    calm = not hot and (bool(words & _CALM) or bool(re.search(_LOW, text.lower()))
+                        or bool(found and found["energy"][1] <= 0.5))
+    mood = "calm" if calm else "hot" if hot else "any"
+    counts = {name: len(values) for name, values in bpms.items()} if bpms else None
+    parts = occasions.chapters([p for p in playlists if p not in avoid], total, rng or random.Random(0), counts, mood, only)
+    if not parts:
+        return None
+    lo, hi = found["energy"] if found and not hot else CHAPTER_ENERGY[mood]
+    return [{"name": name, "chapter": name, "minutes": total / len(parts), "bpm": [60, 200], "genres": list(genres),
+             "also": [], "vocals": "any", "energy": round(lo + (hi - lo) * k / (len(parts) - 1), 2)}
+            for k, (name, genres) in enumerate(parts)]
+
+
+def _chaptered(event):
+    """The set plays different genres in chapters (_chapter_phases)."""
+    return any(p.get("chapter") for p in event.get("phases") or [])
+
+
+def keyword_event(text, playlists, minutes=None, bpms=None, rng=None):
     """The no-LLM reader: length, an energy shape from the words (SHAPES),
     playlists named in the text (sequential for 'X then Y'), placements ('peak
     with techno', 'start with disco', 'end on house', 'fading into techno', 'a
     pre-party to a hard techno event'), what to avoid, slower/faster. A text
     that names no genre is read by its occasion, mood, era, time and crowd
     (occasions.TABLE); a genre the library lacks is played by its closest
-    styles. With `bpms` ({playlist: [bpm]}, library_bpms) every phase gets a BPM band."""
+    styles. With `bpms` ({playlist: [bpm]}, library_bpms) every phase gets a BPM band.
+    A text asking for different genres gets one chapter per genre (`rng` draws them)."""
     text = str(text or "")
     words = _tokens(text)
     low = text.lower()
@@ -632,7 +670,15 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
         for p in _role_phases(role, phases):
             base = [g for g in p["genres"] if g not in genres]
             p["genres"], p["also"] = list(genres), list(dict.fromkeys(list(also) + base))
-    if not named_any:
+    # different genres asked: chapters, over the genres the text names when it names two or more ("a mix of hip hop,
+    # rock and disco"); "X then Y" and placements say the order themselves
+    mixed = None
+    if occasions.says_mixed(main_text) and not placed and len(named) < 2:
+        mixed = _chapter_phases(text, playlists, total, bpms, rng, avoid, only=set(everything[0]) if named_any else None)
+    if mixed:
+        phases = mixed
+        notes.append("different genres asked: " + ", ".join(p["name"] for p in phases))
+    elif not named_any:
         missing = None if placed else _missing_genres(text, playlists, avoid)
         if missing and missing[1]:
             for p in phases:
@@ -661,6 +707,8 @@ def keyword_event(text, playlists, minutes=None, bpms=None):
     for p, raw_phase in zip(event["phases"], phases):
         if styles and raw_phase.get("from_table"):
             p["styles"] = list(styles)
+        if raw_phase.get("chapter"):
+            p["chapter"] = raw_phase["chapter"]
     if found:
         event["occasion"] = {"styles": found["styles"][:4], "matched": [w for _, w in found["matched"]]}
     if bpms:
@@ -687,6 +735,8 @@ def event_prompt(text, playlists, minutes=None, previous=None, nudge=None):
         *occasions.guidance(),
         "- Phases follow the words: 'peak with techno' puts techno in the peak only; 'a pre-party to a hard",
         "  techno event' ends near hard techno; 'went to a house event' is context, not a wish.",
+        "- Different genres, a random mix, a bit of everything: one phase per genre, 10 to 15 minutes each, one main",
+        "  playlist a phase, calm genres first and the hardest last.",
         "",
         f"Description: {text}",
     ]
@@ -733,7 +783,7 @@ def llm_config():
     return url, model, _key_from_file("DJ_LLM_KEY_FILE")
 
 
-def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=None, ask=ask_llm, bpms=None):
+def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=None, ask=ask_llm, bpms=None, rng=None):
     """Event from the LLM when configured and sensible, from keywords otherwise.
     A re-plan without a nudge keeps the previous event as it is. `bpms`
     ({playlist: [bpm]}) narrows phases without a BPM range to what their playlists play."""
@@ -747,7 +797,12 @@ def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=No
             raw = json.loads(match.group(0)) if match else None
             event = normalize_event({**(raw or {}), "source": "llm"}, playlists, minutes)
             if not nudge and not any(p["genres"] for p in event["phases"]):
-                # the LLM named no playlist: the occasion table, as the keyword reader does
+                # the LLM named no playlist: chapters when different genres were asked, else the occasion table,
+                # as the keyword reader does
+                mixed = _chapter_phases(text, playlists, event["minutes"], bpms, rng, event.get("avoid") or ()) \
+                    if occasions.says_mixed(text) else None
+                if mixed:
+                    event["phases"] = mixed
                 found, notes = _occasion_styles(text, playlists, event["phases"], event.get("avoid") or (),
                                                 scale_energy=False)
                 event["notes"] = notes
@@ -761,7 +816,7 @@ def parse_event(text, playlists, minutes=None, previous=None, nudge=None, llm=No
             print(f"DJ planner: LLM answer unusable ({type(e).__name__}), using keywords", file=sys.stderr)
     if previous:
         return apply_nudge(previous, nudge, playlists, bpms)
-    return keyword_event(text, playlists, minutes, bpms)
+    return keyword_event(text, playlists, minutes, bpms, rng)
 
 
 _NEGATE = r"\b(?:no more|no|less|fewer|without|stop(?: the)?|skip(?: the)?|enough)\s+"
@@ -811,6 +866,13 @@ def apply_nudge(event, nudge, playlists, bpms=None):
                 for key in ("genres", "also"):
                     if name in p.get(key, []):
                         p[key].remove(name)
+    if _chaptered(event):
+        # "no more rock" in a set of different genres: that chapter plays the genre next to it, not just anything
+        full = [k for k, p in enumerate(event["phases"]) if p["genres"]]
+        for k, p in enumerate(event["phases"]):
+            if full and not p["genres"]:
+                near = event["phases"][min(full, key=lambda j: (abs(j - k), -j))]
+                p["genres"], p["name"], p["chapter"] = list(near["genres"]), near["name"], near["chapter"]
     for p in event["phases"]:
         if bpms and (list(p["genres"]), list(p.get("also") or [])) != before[id(p)]:
             p["bpm"] = [60, 200]        # new playlists: bpm_bands below reads their band
@@ -824,13 +886,46 @@ def apply_nudge(event, nudge, playlists, bpms=None):
 
 
 # ── the pool ─────────────────────────────────────────────────────────────
-def load_pool(library_db, store_path, current_only=None):
+def attach_endings(pool, store_path, path=None):
+    """The real ending of each full song, measured from its audio (dj.tools.endings_fill writes endings.json next to
+    the DJ store; DJ_ENDINGS_FILE names another file): track["ending"] = {"fade_start", "down6", "sound_end", "kind",
+    "sound_start"}, which rulebook.natural_ending and song_points read before the beat grid. Returns how many records
+    got one; 0 without the file."""
+    path = path or os.getenv("DJ_ENDINGS_FILE", "").strip() or os.path.join(os.path.dirname(store_path or ""), "endings.json")
+    if not path or not os.path.exists(path):
+        return 0
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    n = 0
+    for t in pool:
+        e = data.get(str(t.get("track_id")))
+        if isinstance(e, dict) and e.get("sound_end"):
+            t["ending"] = {"fade_start": e.get("fade_start"), "down6": e.get("down6"), "sound_end": e["sound_end"],
+                           "kind": e.get("kind"), "sound_start": e.get("sound_start")}
+            n += 1
+    return n
+
+
+def load_pool(library_db, store_path, current_only=None, vocals_measured=None):
     """Analysed tracks joined with the player's index: title, artist, folder playlist, mix points.
-    With current_only (default: DJ_POOL_CURRENT_ONLY=on) only tracks analysed by the current
+    With current_only (default off; DJ_POOL_CURRENT_ONLY=on turns it on) only tracks analysed by the current
     ANALYSIS_VERSION: no set mixes on an older grid while the nightly step catches up. Off by
     default, because right after a version bump that pool is nearly empty."""
     if current_only is None:
         current_only = os.getenv("DJ_POOL_CURRENT_ONLY", "off").strip().lower() in ("on", "true", "1", "yes")
+    # DJ_POOL_VOCALS_MEASURED=on: a vocal style's track (critic.VOCAL_GENRES: hip hop, rnb ...) only once its
+    # whole-track vocal curve is measured, so no mix lands a rap on a rap the planner could not see coming.
+    # Off by default: until the nightly step has measured a style, that style's pool would be nearly empty.
+    if vocals_measured is None:
+        vocals_measured = os.getenv("DJ_POOL_VOCALS_MEASURED", "off").strip().lower() in ("on", "true", "1", "yes")
+    # clean sets (DJ_SET_STYLE=clean) blend every pair, so a club track is in the pool only when its beat grid is
+    # locked onto the sound (analysis.lock_grid) within CLEAN_GRID_MS. Measured 2026-12-24 on rendered mixes: a
+    # track without a lock flammed a bass swap by 53 ms (2568 -> 2553), grids with 6-8 ms error by 7-11 ms;
+    # 357 of 2422 tracks have no lock. The show sets keep them (their exits need no grid).
+    tight_grids = clean_set()
     lib = sqlite3.connect(f"file:{library_db}?mode=ro", uri=True)
     lib.row_factory = sqlite3.Row
     try:
@@ -851,6 +946,9 @@ def load_pool(library_db, store_path, current_only=None):
             "json_extract(data, '$.bar_seconds') AS bar_seconds, json_extract(data, '$.phrases') AS phrases, "
             "json_extract(data, '$.bar_energy') AS bar_energy_json, "
             "json_extract(data, '$.downbeat_confidence') AS downbeat_confidence, "
+            "json_extract(data, '$.key_strength') AS key_strength, "
+            "json_extract(data, '$.grid_ambiguous_ms') AS grid_ambiguous_ms, "
+            "json_extract(data, '$.grid_lock') AS grid_lock, json_extract(data, '$.grid_error_ms') AS grid_error_ms, "
             "json_extract(data, '$.beats[#-1]') AS last_beat, json_extract(data, '$.beats') AS beats_json, "
             "json_extract(data, '$.downbeats[#-1]') AS last_downbeat, json_extract(data, '$.downbeats') AS downbeats_json, "
             "json_extract(data, '$.stream_damaged.blocks') AS stream_damaged "
@@ -859,25 +957,49 @@ def load_pool(library_db, store_path, current_only=None):
     finally:
         dj.close()
     pool, bands = [], _BandSource(store_path)
+    curves = vocal.load_curves(store_path)
     for r in rows:
         m = meta.get(r["track_id"])
         if not m or not r["bpm"] or not r["bar_seconds"]:
             continue
-        if (r["mix_out"] or 0) - (r["mix_in"] or 0) < MIN_MIX_SECONDS:
-            continue        # skits and intros: nothing to mix
+        if (r["mix_out"] or 0) - (r["mix_in"] or 0) < (CLEAN_MIN_SECONDS if clean_set() else MIN_MIX_SECONDS):
+            continue        # skits and intros: nothing to mix (a clean set: nothing to blend into twice and still play)
         if r["stream_damaged"]:
             continue        # holes in the MP3 (dj/streamcheck.py): music missing, Firefox plays it late after them
         playlist = m["playlist"] or (m["relpath"].split("/")[0] if "/" in m["relpath"] else "")
         if rulebook.is_dj_mix(m["title"], playlist, r["duration"], m["relpath"]):
             continue        # a recorded DJ set or mixtape: never one "track" in a set
         track = {**dict(r), "title": m["title"], "artist": m["artist"], "playlist": playlist}
+        if track.get("grid_ambiguous_ms"):
+            # the grid's beats flip between two hits (analysis.lock_grid): no beat-matched mix on it
+            track["downbeat_confidence"] = 0.0
         track.pop("stream_damaged", None)
         track["phrases"] = json.loads(r["phrases"]) if r["phrases"] else []
         track["bar_energy"] = json.loads(track.pop("bar_energy_json")) if r["bar_energy_json"] else []
         track["_bands"] = bands
+        track["vocal_curve"] = curves.get(r["track_id"], [])     # v8 vocals: who sings when (dj/vocal.py)
+        if vocals_measured and not vocal.measured(track) and track_style(track) in critic.VOCAL_GENRES:
+            continue
+        if tight_grids and track_style(track) in TIGHT_GRID_STYLES and (
+                not track.get("grid_lock") or (track.get("grid_error_ms") or 0.0) > clean_grid_limit(track)):
+            continue        # clean sets blend everything: only tracks whose grid is locked onto their kicks
         pool.append(track)
     add_energy_scores(pool)
+    # v9 timbre: what each record sounds like, stretch by stretch (dj/timbre.py), from the sidecar file
+    # DJ_TIMBRE_FILE. Without the file nothing is tagged and every set plans as before.
+    timbre.attach(pool, family=sound_family)
+    attach_endings(pool, store_path)
     return pool
+
+
+SOUND_FAMILY = {"techno": "hard club", "hard_techno": "hard club", "hardcore": "hard club"}
+
+
+def sound_family(track):
+    """The crate a record's sound is compared in (dj/timbre.py z-scores inside it): techno, hard techno
+    and hardcore together (one request plays across them), every other style on its own."""
+    style = track_style(track)
+    return SOUND_FAMILY.get(style, style)
 
 
 class _BandSource:
@@ -1023,6 +1145,7 @@ def _mix_points(track, phase=None):
     phrases = [float(p) for p in track.get("phrases") or []]
     if not phrases:
         return play_from, mix_out
+    whole = mix_out - play_from                 # what the record has to play, before a long one is cut below
     bar = float(track.get("bar_seconds") or 2.0)
     if mix_out - play_from > MAX_TRACK_SECONDS:
         earlier = [p for p in phrases if play_from + MIN_MIX_SECONDS <= p <= play_from + MAX_TRACK_SECONDS]
@@ -1036,7 +1159,34 @@ def _mix_points(track, phase=None):
     if mix_out < earliest:
         return play_from, mix_out           # a short track plays to its outro
     target = play_from + play_target(phase) * scale
+    if clean_set():
+        # The listener 2026-12-24: "some songs are like 9 min in total, so 3 min for some of these songs". A long
+        # record plays LONG_PLAY_SHARE of itself, LONG_PLAY_MAX at most: its second part is heard too
+        target = max(target, play_from + min(LONG_PLAY_MAX, (LONG_PLAY_SHARE_HARD if hard else LONG_PLAY_SHARE) * whole))
     rises = critic.sections(track)["rises"] if track.get("bar_energy") else []
+    falls = critic.sections(track)["falls"] if track.get("bar_energy") else []
+    sings = vocal.measured(track) and track_style(track) in critic.VOCAL_GENRES
+    k0 = critic.section_origin(track) if sings else None
+    if clean_set() and track_style(track) in critic.VOCAL_GENRES:
+        # The listener 2026-12-25 ("let hip hop play out more so you at least get the total sections of lyrics in"): a record
+        # of a vocal genre plays at least SECTION_MIN_BARS from its first sung bar (verse, hook, verse, hook), from its
+        # mix-in when its vocal is not measured (tier 0 hip hop: three records left after 32 bars), when it has that
+        # much before its outro
+        k_first = k0 if k0 is not None else rulebook.bar_index(track, play_from)
+        floor = max(float(rulebook.bar_time(track, k_first + SECTION_MIN_BARS)), play_from + SECTION_MIN_HEARD_BARS * bar)
+        if floor <= mix_out - 8 * bar:
+            earliest = max(earliest, floor)
+            options = [p for p in options if p >= earliest - 1e-6 or p == mix_out]
+    if sings and k0 is not None:
+        # the one after each verse or hook (critic.section_origin) is a way out too, when the 8-bar phrase list
+        # runs on another count than the vocal (a hook that starts four bars into a phrase)
+        for j in range(1, 128):
+            t = float(rulebook.bar_time(track, k0 + critic.SECTION_HALF * j))
+            if t >= mix_out - 1e-6:
+                break
+            if t >= earliest - 1e-6 and all(abs(t - o) > 0.05 for o in options):
+                options.append(t)
+    style_club = track_style(track) in critic.MID_GROOVE_STYLES and bool(falls)
 
     def score(p):
         s = -abs(p - target) / (16 * bar)           # one point per 16 bars away from the target
@@ -1047,8 +1197,111 @@ def _mix_points(track, phase=None):
             s -= JUST_DROPPED                        # a DJ never leaves a track a few bars after its drop
         if p == mix_out:
             s += 0.5                                  # its own outro is a natural way out too
+        if style_club and not _breakdown_after(track, p):
+            # v9 structure: a blend from p lets the track go 8-32 bars later; a DJ starts it so that the
+            # track falls into its breakdown or outro just as it leaves, never mid-groove
+            if any(abs(f - k - b) <= critic.MID_GROOVE_ROOM for f in falls for b in STRUCTURE_BLEND_BARS):
+                s += STRUCTURE_END
+            elif all(critic.mid_groove(track, k + b) for b in (0,) + STRUCTURE_BLEND_BARS):
+                s -= STRUCTURE_END
+        if sings:
+            s += _vocal_way_out(track, p, bar)        # v8 vocals: out where a line ends, not mid-line
         return s
     return play_from, max(options, key=score)
+
+
+LONG_PLAY_SHARE = 0.6     # (clean sets) a record plays at least this share of its own length (v10 set-programming research R5) ...
+LONG_PLAY_SHARE_HARD = 0.4    # ... in a hard phase (quick mixing is the style there)
+LONG_PLAY_MAX = 330.0     # ... up to this many seconds (a 9-minute record: 5.5 minutes, was about 3)
+STRUCTURE_BLEND_BARS = (8, 16, 32)   # (v9) the blend lengths a mix-out is read for: where the track goes after them
+STRUCTURE_END = 0.75      # (v9, club styles) a mix-out whose blend ends where the track falls into its breakdown: nearly
+                          # as good as a breakdown right after it (1.0); one mid-groove at every length costs as much
+
+
+VOCAL_LINE_END = 0.75     # (vocal genres, measured) a mix-out where a line or verse ends: like a breakdown after it
+VOCAL_MID_LINE = 3.0      # ... one in the middle of a line (0.5 until 2026-12-25: a mid-line phrase at the target beat a line end 16 bars off)
+VOCAL_SECTION_END = 2.0   # ... the end of a whole section of lyrics (a verse or a hook heard complete)
+SECTION_MIN_BARS = 48     # a sung record plays at least this many bars from its first sung bar (verse, hook, verse, hook) ...
+SECTION_MIN_HEARD_BARS = 40   # ... and at least this many from where the set comes in (play_floor: mix_starts, points_from,
+                              # the opener), when the record has them before its outro
+
+
+def _vocal_way_out(track, p, bar):
+    """The mix-out score for the vocals at phrase `p`. The listener (2026-12-25, hip hop): a record leaves after a whole
+    section of lyrics, never "halfway vocals". The end of a SECTION (sung through the 4 bars before, quiet in the bar
+    from p on: the verse or hook is complete) scores VOCAL_SECTION_END, the end of a line VOCAL_LINE_END, the middle
+    of a line (sung on both sides) -VOCAL_MID_LINE: no mid-line phrase is chosen while a section end is on offer
+    (_mix_points: the section comb's points, every 8 bars from the first sung bar, join the phrase options)."""
+    before, after = vocal.sung_share(track, p - 2 * bar, p), vocal.sung_share(track, p, p + bar)
+    if before is None or after is None:
+        return 0.0
+    if before > 0.25 and after < 0.25:
+        section = vocal.sung_share(track, p - 4 * bar, p)
+        return VOCAL_SECTION_END if section is not None and section >= 0.5 else VOCAL_LINE_END
+    if critic.on_section(track, p):
+        return VOCAL_SECTION_END                  # the one after a verse or a hook (critic.section_origin: 16 + 8 bars,
+                                                  # so every 8-bar count may end a section; a 16-bar count alone lands mid-verse 2)
+    if before >= 0.5 and after >= 0.5:
+        return -VOCAL_MID_LINE
+    return 0.0
+
+
+def _section_starts(track, lo, hi):
+    """(measured) the 4-bar grid downbeats in [lo, hi) where a lyric section starts: quiet in the bar before, sung
+    through the two bars from there on (a verse or hook after an instrumental bar). The incoming comes in there,
+    not between two lines of a verse (the listener 2026-12-25: "halfway vocals")."""
+    if not vocal.measured(track):
+        return []
+    bar = float(track.get("bar_seconds") or 2.0)
+    found = []
+    for t in _grid_points(track, lo, hi):
+        if critic.on_section(track, t):
+            found.append(t)                       # a verse or hook starts on the count from the first sung bar
+            continue
+        before, after = vocal.sung_share(track, t - bar, t), vocal.sung_share(track, t, t + 2 * bar)
+        if before is not None and after is not None and before < 0.25 and after >= 0.5:
+            found.append(t)
+    return found
+
+
+def _grid_points(track, lo, hi, every=4):
+    """The downbeats in [lo, hi) on the track's `every`-bar grid (from its first phrase), on regular beats."""
+    k0 = rulebook.phrase_anchor(track)
+    found = []
+    for k in range(max(0, rulebook.bar_index(track, lo)), rulebook.bar_index(track, hi) + 1):
+        t = rulebook.bar_time(track, k)
+        if ((k - k0) % every and k) or t < lo - 1e-6 or t >= hi - 1e-6:
+            continue                 # the record's first downbeat counts too: nothing plays before it
+        if grid_regular(track, rulebook.bar_time(track, max(0, k - 1)), rulebook.bar_time(track, k + 1)):
+            found.append(t)
+    return found
+
+
+def _line_free(track, lo, hi):
+    """(measured; v8 polish) the 4-bar grid downbeats in [lo, hi) that are not inside a line: not sung on both
+    the beat before and the beat after (a line's end, a line's start, an intro or a beat between lines)."""
+    if not vocal.measured(track):
+        return []
+    b = float(track.get("bar_seconds") or 2.0) / 4
+    return [t for t in _grid_points(track, lo, hi) if not (vocal.sung_at(track, t - 0.5 * b) and vocal.sung_at(track, t + 0.5 * b))]
+
+
+def _vocal_ends(track, lo, hi):
+    """(vocal genres, measured) the downbeats in [lo, hi) on the track's 4-bar grid where a line,
+    verse or hook ends: sung in the bar before, quiet in the bar from there on. The hip hop DJ cuts
+    or throws there, on the one after the line (research: dj-vocals-research.md)."""
+    if not (vocal.measured(track) and track_style(track) in critic.VOCAL_GENRES):
+        return []
+    k0 = rulebook.phrase_anchor(track)
+    found = []
+    for k in range(rulebook.bar_index(track, lo), rulebook.bar_index(track, hi) + 1):
+        t, t_prev, t_next = rulebook.bar_time(track, k), rulebook.bar_time(track, k - 1), rulebook.bar_time(track, k + 1)
+        if (k - k0) % 4 or t < lo - 1e-6 or t >= hi - 1e-6 or not grid_regular(track, t_prev, t_next):
+            continue
+        before, after = vocal.sung_share(track, t_prev, t), vocal.sung_share(track, t, t_next)
+        if before is not None and after is not None and before > 0.25 and after < 0.25:
+            found.append(t)
+    return found
 
 
 def track_style(track):
@@ -1067,15 +1320,21 @@ def song_points(track, rule):
     starts at the fade-out, or at the end of the sound before a gap)."""
     if rule == "full":
         mix_out, _, _ = rulebook.segue_point(track, track_style(track))
-        return 0.0, max(1.0, mix_out)
+        measured = track.get("ending") if isinstance(track.get("ending"), dict) else {}
+        # from its first sound (endings.json): a file that opens with 1-3 s of silence left a hole after the
+        # song before it (two rock renders, 2026-12-25); unmeasured, from the file start
+        play_from = max(0.0, float(measured.get("sound_start") or 0.0))
+        return min(play_from, max(0.0, mix_out - 1.0)), max(1.0, mix_out)
     play_from = float(track.get("mix_in") or 0.0)
     return play_from, float(track.get("mix_out") or track.get("duration") or 0.0)
 
 
 def least_play(track, phase=None):
-    """The shortest a record that comes in late may play before its mix-out (mix_points' floor)."""
+    """The shortest a record that comes in late may play before its mix-out (mix_points' floor; in a clean set
+    at least play_floor: whole sections of a sung record)."""
     hard = bool(phase and phase.get("hard"))
-    return (MIN_PLAY_HARD_SECONDS if hard else MIN_PLAY_SECONDS) * rulebook.play_scale(track_style(track))
+    return max((MIN_PLAY_HARD_SECONDS if hard else MIN_PLAY_SECONDS) * rulebook.play_scale(track_style(track)),
+               play_floor(track))
 
 
 def playable_seconds(track, phase=None):
@@ -1379,15 +1638,30 @@ def _signed_step(a, b):
     return (tb - ta) / ta * 100
 
 
-def mix_score(prev, track, learner, switching=False, before=None, hard=False):
+def sound_cost(prev, track, mix_out=None, entry=None, switching=False):
+    """What the step in sound prev -> track costs (dj/timbre.py: the outgoing record's groove before its
+    mix-out against the incoming one's after its entry; a fall in heaviness costs extra). 0 without
+    measured timbre, and where the set changes genre on purpose (`switching`): there the jump is the change."""
+    if switching or not prev.get("timbre") or not track.get("timbre"):
+        return 0.0
+    return timbre.cost(prev, track, timbre.weight(), mix_out, entry)
+
+
+def mix_score(prev, track, learner, switching=False, before=None, hard=False, mix_out=None):
     """How well `track` follows `prev`: tempo step (tempo_step_score), key move
-    (harmonic_score), grid confidence, what the learner has seen of exactly
+    (harmonic_score), the step in sound (sound_cost; `mix_out`: where `prev` is
+    planned to go out), grid confidence, what the learner has seen of exactly
     this order (prev -> track; the reverse is another pair). `before` (the
     record before `prev`): the tempo should ride one way for a while, not
     wobble up and down. `hard`: a hard phase keeps the tempo steady."""
     gap = tempo_gap(work_bpm(prev), work_bpm(track))
     score = tempo_step_score(gap, switching, hard)
     score += harmonic_score(prev.get("camelot"), track.get("camelot"))
+    if clean_set() and key_clash_raw(prev, track):
+        score -= CLEAN_KEY_CLASH        # v9 smooth: a pair that clashes cannot be blended long
+    if clean_set() and track_style(track) in critic.MID_GROOVE_STYLES and (long_exit(prev) or long_entry(track)):
+        score += CLEAN_LONG_ROOM        # v10: a pair that can carry a 32-bar blend (the order search was blind to it)
+    score -= sound_cost(prev, track, mix_out, None, switching)
     if before is not None:
         last, step = _signed_step(before, prev), _signed_step(prev, track)
         if abs(last) >= ZIGZAG and abs(step) >= ZIGZAG and last * step < 0:
@@ -1623,11 +1897,24 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             # nothing left inside can be mixed in from here (over 6 %), a record of a
             # close genre (RELATED) that can, may compete: its own fit pays for that.
             inside = [t for t in free if t["playlist"] in wanted]
+            own_left = [t for t in inside if t["playlist"] in phase["genres"]]
+            if own_left and len(own_left) < len(inside):
+                # the asked playlists lead while any of their records are left (a "jazz dinner" played 2 crooners and
+                # 15 jazzy house records from the welcome lists while 17 jazz records waited, 2026-12-26). Full songs
+                # asked: only they, the welcome lists (also) fill when they run out. Club records asked: a welcome
+                # record that follows at the tempo may compete (it bridges where the asked ones would jump: a deep
+                # house dinner lost 3 of 25 beat-matched mixes without them), one that would jump never does.
+                # The first record is always an asked one
+                if not seq or _asks_full_songs(phase):
+                    inside = own_left
+                else:
+                    # a welcome full song never competes in a club set: its segue would break the beat-matched flow
+                    inside = own_left + [t for t in inside if t["playlist"] not in phase["genres"] and _follows(seq[-1], t)
+                                         and rulebook.play_rule(track_style(t)) != "full"]
             if inside and seq and not switching:
-                prev_bpm = work_bpm(seq[-1])
-                if not any(tempo_gap(prev_bpm, work_bpm(t)) <= 6 for t in inside):
+                if not any(_follows(seq[-1], t) for t in inside):
                     inside += [t for t in free if t["playlist"] not in wanted and _related_genre(t, wanted)
-                               and tempo_gap(prev_bpm, work_bpm(t)) <= 6]
+                               and _follows(seq[-1], t)]
             if not inside and wanted:
                 # the asked playlists ran out: top up only from their closest styles; when
                 # those run out too, the set ends here: a shorter set beats wrong music
@@ -1646,6 +1933,8 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                     free = liked
             hard = bool(phase.get("hard"))
             before = seq[-2] if len(seq) >= 2 else None
+            # where the last record goes out in the phase it plays in: its sound there is what the next follows
+            out_at = _points(pairs, seq[-1], event["phases"][last_index])[1] if seq else None
             options = []
             if len(free) > MIX_CANDIDATES:
                 # the mix score only for the tracks that fit this phase best on their own
@@ -1653,9 +1942,10 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
             for t in free:
                 s = own[t["track_id"]]
                 if seq:
-                    s += mix_score(seq[-1], t, learner, switching, before, hard)
+                    s += mix_score(seq[-1], t, learner, switching, before, hard, out_at)
                     s -= setflow.flow_cost(seq, t, phase, work_bpm)
                     s += sound_score(seq, t)
+                    s -= setflow.rise_cost(seq, t, phase, work_bpm, setflow.event_minutes(event))    # v10: the set's tempo cap
                 options.append((s, t))
             if not options:
                 finished.append((score, seq, elapsed, last_index))
@@ -1685,7 +1975,8 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
     skipped = None if start else {t["track_id"] for t in candidates if learned[t["track_id"]] <= DISLIKED}
     seq = refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep_first=bool(start),
                       opening=skipped)
-    return rechain(seq, learner, keep_first=bool(start))
+    linked = rechain(seq, learner, keep_first=bool(start))
+    return linked if _chapters_kept(event, seq, linked) else seq
 
 
 REFINE_PASSES = 3     # rounds of the path polish (the same seed gives the same set) ...
@@ -1718,10 +2009,12 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
             phase = phases[index]
             switching = bool(wanted[k] and prev["playlist"] not in wanted[k]
                              and not _related_genre(prev, wanted[k]))
-            score += mix_score(prev, t, learner, switching, seq[k - 2] if k >= 2 else None, bool(phase.get("hard")))
+            score += mix_score(prev, t, learner, switching, seq[k - 2] if k >= 2 else None, bool(phase.get("hard")),
+                               _points(pairs, prev, phases[places[k - 1]])[1])
             score -= _pair_cost(pairs, prev, t, phases[places[k - 1]])
             score -= setflow.flow_cost(seq[:k], t, phase, work_bpm)
             score += sound_score(seq[:k], t)
+            score -= setflow.rise_cost(seq[:k], t, phase, work_bpm, setflow.event_minutes(event))
         return score
 
     def fits(k, t):
@@ -1762,13 +2055,17 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
             # with both neighbours (a step under 6 %), when that scores better
             here = seq[i]
             inside = here["playlist"] in wanted[i]
-            lo = work_bpm(seq[i - 1]) if i else None
-            hi = work_bpm(seq[i + 1]) if i + 1 < n else None
+            # the asked playlists lead while any of their records are left (order_tracks): an asked record is never
+            # traded for a welcome one (also), a welcome one is traded up (a jazz dinner lost a crooner to a jazzy
+            # house record here, 2026-12-26); a full song next to the place takes any tempo (_follows)
+            own = set(phases[places[i]]["genres"])
+            own_spare = inside and _asks_full_songs(phases[places[i]]) and any(t["playlist"] in own for t in spare)
             others = {_song(x) for j, x in enumerate(seq) if j != i}
             options = [t for t in spare if (t["playlist"] in wanted[i]) == inside and _song(t) not in others
                        and (inside or allowed_at(t, i))
-                       and (lo is None or tempo_gap(lo, work_bpm(t)) <= 6)
-                       and (hi is None or tempo_gap(work_bpm(t), hi) <= 6)]
+                       and (not own_spare or t["playlist"] in own)
+                       and (i == 0 or _follows(seq[i - 1], t))
+                       and (i + 1 >= n or _follows(t, seq[i + 1]))]
             ks = touched([i])
             before = sum(step(k) for k in ks)
             best, best_gain = None, 1e-6
@@ -1881,6 +2178,188 @@ def _phase_index(event, seconds):
     return len(event["phases"]) - 1
 
 
+# (clean sets) the styles whose records are beat-matched and so need a grid locked onto their kicks (load_pool): every
+# club play rule but Latin (4 records, 1 locked). Was MID_GROOVE_STYLES: disco, pop and hip hop records with loose
+# grids then flammed 9-16 ms in the first renders of those sets (2026-12-26); 69-84 % of them are locked
+TIGHT_GRID_STYLES = tuple(s for s, rule in rulebook.PLAY_RULES.items() if rule == "club" and s != "latin_club")
+CLEAN_GRID_MS = 5.0       # (clean sets) a club track's grid error (analysis grid_error_ms) at most this, and a lock at all
+CLEAN_GRID_MS_STYLE = {"dnb": 3.0}   # ... breakbeats: tighter (v10 tier 1: a 4.9 ms drum and bass grid ran 20-27 ms off at p95 and
+                                     # failed both its mixes; 75 of the 90 locked records are within 3 ms)
+
+
+def clean_grid_limit(track):
+    """(clean sets) the grid error a record of this style may have and still be blended (CLEAN_GRID_MS_STYLE, else CLEAN_GRID_MS)."""
+    return CLEAN_GRID_MS_STYLE.get(track_style(track), CLEAN_GRID_MS)
+CLEAN_BLENDS = ("blend", "loop_blend")   # (clean sets) the smooth moves: these lead and may run past the incoming's intro
+CLEAN_BLEND_BARS = (32, 16)   # ... the lengths that lead where the keys are sure (ok or near); a guessed key: the shorter only
+CLEAN_INTRO_SLACK = 2         # ... bars an intro may be short of half the blend (a 7-bar intro: 16 bars)
+CLEAN_LONG_BARS = 32          # ... a blend over an incoming without an intro runs this long when it ends on the outgoing's fall
+CLEAN_KEY_CLASH = 1.0         # (clean sets) what a key clash costs on top in the set order: clashing pairs get the short swap
+CLEAN_LONG_ROOM = 0.5         # (clean sets) the set order's bonus for a pair that has room for a 32-bar blend: the
+                              # incoming's 16+ bar intro, or a fall of the outgoing CLEAN_LONG_BARS after a phrase start
+                              # in its mix-out window (constraint experiment v10: with every rule off, a clean 32 exists
+                              # for 25 % of the techno pairs and 33 % of house; the order search did not look for them)
+KEY_TRUST = 0.6               # essentia key_strength under this: the key is a guess (structure research v10: 28 % of
+                              # the techno records); its clash is at most "near", and it never leads a 32-bar blend
+
+
+LAYER_LOW_DB = 3.0       # (v10 structure research) a bar whose low band is this close to the record's groove low level ...
+LAYER_TOP_DB = 4.5       # ... and whose top (K-weighted minus low power) is this close to the groove top is full ...
+LAYER_HOLD_BARS = 4      # ... for this many bars in a row: the record's drop. Before it a blend has room
+LAYER_MIN_BEATS = 64
+
+
+def _layer_drops(track):
+    """{'low': t, 'full': t} from the measured per-beat bands (dj/levels.py powers): the first time the record's
+    low layer is at its groove level for LAYER_HOLD_BARS bars (its kick and bass are in), and the first time its
+    low AND top layers both are (its drop). None without the bands or where a layer never gets there."""
+    v = track.get("_layer_drops")
+    if v is not None:
+        return v
+    v = {"low": None, "full": None}
+    try:
+        K, L, measured = levels.powers(track)
+        beats = levels.beats_of(track)
+        if measured and len(K) == len(beats) and len(beats) >= LAYER_MIN_BEATS:
+            lo_db = 10 * np.log10(np.maximum(np.asarray(L, dtype=float), 1e-12))
+            top_db = 10 * np.log10(np.maximum(np.asarray(K, dtype=float) - np.asarray(L, dtype=float), 1e-12))
+            kb = np.array([rulebook.bar_index(track, float(t)) for t in beats])
+            bars = sorted({int(b) for b in kb if b >= 0})
+            lo_bar = np.array([float(lo_db[kb == b].mean()) for b in bars])
+            top_bar = np.array([float(top_db[kb == b].mean()) for b in bars])
+            low_in = lo_bar >= np.percentile(lo_bar, 75) - LAYER_LOW_DB
+            full = low_in & (top_bar >= np.percentile(top_bar, 75) - LAYER_TOP_DB)
+            for key, flags in (("low", low_in), ("full", full)):
+                for i in range(len(bars) - LAYER_HOLD_BARS + 1):
+                    if flags[i:i + LAYER_HOLD_BARS].all():
+                        v[key] = float(rulebook.bar_time(track, bars[i]))
+                        break
+    except (TypeError, ValueError, IndexError, ZeroDivisionError):
+        v = {"low": None, "full": None}
+    track["_layer_drops"] = v
+    return v
+
+
+def layer_drop(track):
+    """(clean sets) the time the record's low AND top layers are first both at their groove level for
+    LAYER_HOLD_BARS bars: its drop. The full-band intro detector (intro_end) calls 70 % of the club records
+    'no intro' because their first bars are loud; a record whose kick or whose hats arrive later still gives
+    a blend room up to that bar (the incoming comes in under the outgoing before it)."""
+    return _layer_drops(track)["full"]
+
+
+def low_drop(track):
+    """The time the record's kick and bass are in (its low layer at groove level): a blend's swap must not
+    come before it, or the master has no bass until it does (groove_entry_for)."""
+    return _layer_drops(track)["low"]
+
+
+def long_entry(track):
+    """(clean sets) the record has an intro of 16+ bars to come in over (the full-band intro or the bars before its
+    layer drop): a 32-bar blend fits (room_from)."""
+    bar = float(track.get("bar_seconds") or 2.0)
+    mix_in = float(track.get("mix_in") or 0.0)
+    drop = layer_drop(track) if track_style(track) in critic.MID_GROOVE_STYLES else None
+    room = max(float(track.get("intro_end") or 0.0), drop or 0.0) - mix_in
+    return room / bar >= 16 - 1e-6
+
+
+def long_exit(track):
+    """(clean sets) the record falls into a breakdown or outro CLEAN_LONG_BARS after a phrase start inside its
+    mix-out window (mix_starts' room, past play_floor): a 32-bar blend out of it can end on that fall."""
+    v = track.get("_long_exit")
+    if v is None:
+        v = False
+        if track_style(track) in critic.MID_GROOVE_STYLES and track.get("bar_energy"):
+            bar = float(track.get("bar_seconds") or 2.0)
+            mix_out = float(track.get("mix_out") or track.get("duration") or 0.0)
+            end = grid_end(track)
+            lo = float(track.get("mix_in") or 0.0) + play_floor(track)
+            long_t = {round(float(rulebook.bar_time(track, f - CLEAN_LONG_BARS)), 3)
+                      for f in critic.sections(track)["falls"] if f - CLEAN_LONG_BARS >= 0}
+            v = any(round(float(t), 3) in long_t and (end - t) / bar >= CLEAN_LONG_BARS - 0.01
+                    for t in _structure_starts(track, lo, mix_out, bar, end))
+        track["_long_exit"] = v
+    return v
+
+
+def key_sure(a, b):
+    """Both records' keys measured with KEY_TRUST or more (a record without the figure counts as sure)."""
+    return min(float(a.get("key_strength") or 1.0), float(b.get("key_strength") or 1.0)) >= KEY_TRUST
+
+
+def key_class_of(a, b):
+    """rulebook.key_class for two records, an unsure clash softened to near (the transition choice: a pair the
+    order could not keep apart is still blended)."""
+    k = rulebook.key_class(a.get("camelot"), b.get("camelot"))
+    return "near" if k == "clash" and not key_sure(a, b) else k
+
+
+def key_clash_raw(a, b):
+    """rulebook.key_class 'clash' as measured, trust or not: the set ORDER keeps every such pair apart (a crate of
+    245 techno records has 85+ clash-free partners for each). v10 (2026-12-25): with the softened class in the
+    builder, a 30-minute techno set linked 8A-3B-1A-6B-2A (unsure keys), and the critic, which hears the keys
+    as measured, then gave those pairs the quick 8-bar swap: 6 of 9 links."""
+    return rulebook.key_class(a.get("camelot"), b.get("camelot")) == "clash"
+CLEAN_SWAP_GAP = 6.0      # (clean sets) tempo gap in % up to which a pair with only exits gets the quick bass swap
+
+
+def clean_set():
+    """DJ_SET_STYLE=clean (the listener 2026-12-24: "you shouldn't hear a transition unless it's for a build up"; a
+    layered loop was "some random cut of music going into it", an effect drop-in "just a spin", an echo throw
+    "sounded quite awful"): the club styles are mixed with blends, bass swaps, loops and the breakdown moves
+    only, and nothing is performed on top (no layers, tricks, effects, key shifts, jumps). Default: show."""
+    return os.getenv("DJ_SET_STYLE", "show").strip().lower() == "clean"
+
+
+STRUCTURE_LATE_BARS = 16  # (v9) a blend may start up to this far after the planned mix-out, to end on a breakdown
+
+
+def _structure_starts(track, lo, mix_out, bar, end):
+    """(v9, club styles) mix starts from which an 8/16/32-bar blend ends where the track falls into its
+    breakdown or outro: from `lo` up to STRUCTURE_LATE_BARS past mix_out (and room for the blend)."""
+    if track_style(track) not in critic.MID_GROOVE_STYLES or not track.get("bar_energy"):
+        return []
+    found = set()
+    for f in critic.sections(track)["falls"]:
+        for b in (0,) + STRUCTURE_BLEND_BARS:       # 0: an exit right where the breakdown starts
+            k = f - b
+            if k < 0:
+                continue
+            t = rulebook.bar_time(track, k)
+            if lo - 1e-6 <= t <= mix_out + STRUCTURE_LATE_BARS * bar and (end - t) / bar >= b - 0.01 and abs(t - mix_out) > 0.05:
+                found.add(round(float(t), 3))
+    return sorted(found)
+
+
+CLEAN_PLAY_SHARE = 0.55    # (clean sets) a mix out of a record starts no earlier than this share of its own length (v10 R5) ...
+CLEAN_PLAY_MAX = 300.0     # ... or this many seconds after it came in (a 9-minute record: 5 minutes at least)
+CLEAN_PLAY_FAST = ("hardcore",)   # the fastest style keeps its quick mixing
+
+
+CLEAN_LATER_PHRASES = 4    # a blend that faults at the planned mix-out is tried at this many later phrases of the record
+_FLOOR_OFF = [False]       # choose_transition's second try: an early blend is better than an exit
+
+
+def play_floor(track):
+    """Seconds a record plays before a mix out of it may start: MIN_MIX_SECONDS, in a clean set half of
+    the record (the listener 2026-12-24: 9-minute songs got 3 minutes; an earlier start to find a clean blend
+    left 5-minute records 2 minutes). Just under _mix_points' LONG_PLAY_SHARE, so the phrase it picks stays allowed."""
+    if _FLOOR_OFF[0] or not clean_set():
+        return MIN_MIX_SECONDS
+    style = track_style(track)
+    whole = float(track.get("mix_out") or track.get("duration") or 0.0) - float(track.get("mix_in") or 0.0)
+    bar = float(track.get("bar_seconds") or 0.0)
+    if style in critic.VOCAL_GENRES and rulebook.play_rule(style) == "club" and bar > 0:
+        # The listener 2026-12-25 (hip hop, "let it play out more so you at least get the total sections of lyrics in"):
+        # whole sections from where the set comes in (tier 0 hip hop: a mix that started 16 bars before the planned
+        # mix-out left three records 32 bars), as far as the record has them before its outro
+        return max(MIN_MIX_SECONDS, min(SECTION_MIN_HEARD_BARS * bar, whole - 8 * bar))
+    if style in CLEAN_PLAY_FAST or style not in critic.MID_GROOVE_STYLES:
+        return MIN_MIX_SECONDS
+    return max(MIN_MIX_SECONDS, min(CLEAN_PLAY_MAX, CLEAN_PLAY_SHARE * whole))
+
+
 def mix_starts(track, mix_out, bar, play_from=None):
     """Where a mix out of `track` may start, latest first: mix_out itself, then the
     phrase starts up to EARLY_BARS before it (never in the first MIN_MIX_SECONDS
@@ -1888,7 +2367,7 @@ def mix_starts(track, mix_out, bar, play_from=None):
     Starting on an earlier phrase lets the outgoing track's last phrases run under
     the incoming intro when the grid ends soon after mix_out."""
     play_from = float(track.get("mix_in") or 0.0) if play_from is None else float(play_from)
-    lowest = max(play_from + MIN_MIX_SECONDS, mix_out - EARLY_BARS * bar - 1e-6)
+    lowest = max(play_from + play_floor(track), mix_out - EARLY_BARS * bar - 1e-6)
     phrases = track.get("phrases") or []
     if phrases:
         earlier = [float(p) for p in phrases if lowest <= float(p) < mix_out - 1e-6]
@@ -1901,6 +2380,21 @@ LATE_ENTRY_BARS = 32     # the incoming may start up to this many bars after its
 
 
 CUT_GROOVE = 0.6         # a cut or echo-out enters where the next 4 bars reach this share of the loud level
+
+
+def _snap_downbeat(track, t):
+    """`t` moved to the incoming's nearest downbeat: where the engine drops a no-grid move's incoming in
+    (dj_core.js snapToDownbeat). The critic then hears the beat that is played: a line start one beat after
+    the downbeat (hip hop 1645 -> 1608, a spinback) was judged there, while the engine dropped the record one
+    beat earlier, onto a quiet pickup beat (a -8 dB hole in the render, 2026-12-25)."""
+    if not track.get("bar_energy") or not float(track.get("bar_seconds") or 0.0):
+        return t
+    if rulebook.play_rule(track_style(track)) == "full":
+        return t                      # a full song starts where it starts (its first sound), never on a bar count
+    k = rulebook.bar_index(track, float(t))
+    if k == 0 and float(t) <= float(rulebook.bar_time(track, 0)) + 1e-6:
+        return t                      # a lead before the first downbeat is played as it is (dj_core.js OPEN_LEAD)
+    return float(rulebook.bar_time(track, k))
 
 
 def groove_entry(track, entries):
@@ -2050,28 +2544,56 @@ def runup_entry(track, entry):
     return pick if pick <= intro + 1e-6 else entry
 
 
-def groove_entry_for(track, entry, size, in_bar):
+FULL_DROP_SWAP_STYLES = ("dnb",)   # the swap of an EQ blend waits for the incoming's FULL drop (drums and bass), not its low layer alone
+
+
+def groove_entry_for(track, entry, size, in_bar, swap=None):
     """An entry no earlier than `entry` such that the mix (`size` bars) does not end
     before the incoming reaches its groove: else the outgoing has left while the
     incoming is still in its quiet intro (a level hole). The first phrase (else
-    downbeat) from groove - size bars on, never past the groove itself."""
+    downbeat) from groove - size bars on, never past the groove itself.
+    v10, `swap` (bars; the EQ blend family): the incoming's lows take over on the swap bar, so its kick and
+    bass (low_drop) must be in by then: the groove is placed on the swap, not at the mix end."""
     g = groove_time(track)
-    if g is None or entry + size * in_bar >= g - 0.01:
+    target = size
+    if swap is not None:
+        target = swap
+        ld = low_drop(track)
+        if track_style(track) in FULL_DROP_SWAP_STYLES and layer_drop(track) is not None:
+            # drum and bass: the drums come with the drop, and a bass swell before it reads as the low layer "in"
+            # (v10 tier 1, 627 -> 610: the swap on that swell, 27 bars before the drop, dipped the mix 2.9 dB)
+            ld = max(ld or 0.0, layer_drop(track))
+        if ld is not None:
+            g = max(g or 0.0, ld)
+    if g is None or entry + target * in_bar >= g - 0.01:
         return entry
-    ideal = g - size * in_bar
+    ideal = g - target * in_bar
     phrases = [float(p) for p in track.get("phrases") or [] if ideal - 1e-6 <= float(p) <= g + 1e-6]
     later = phrases[0] if phrases else _downbeat_at_or_after(track, ideal)
     return later if later <= g + 1e-6 else entry
+
+
+EQ_SWAP_TECHS = ("bass_swap", "blend")    # the EQ blend family: the lows change hands on the swap bar (the middle by default)
+EQ_TRIM_TECHS = ("bass_swap", "blend", "loop_blend")   # ... and a hotter incoming bass is trimmed on the swap (levels.low_trim)
+CLEAN_LONG_PULL = 0.5                      # (clean sets) what each doubling of an EQ blend's length over 8 bars is worth in the ranking
+
+
+def swap_of(tech, size):
+    """Bars into a mix where its lows change hands, for groove_entry_for; None for the other moves."""
+    return size / 2 if tech in EQ_SWAP_TECHS else None
 
 
 PRUNE_PLACES = 4         # placements per move the whole critic hears (the rest: heard level only)
 QUICK_PLACES = 3         # placements per move the order search's estimate tries
 # Measured transition lengths (setstats 2026-12-20, rulebook.PRO): share of mixes per length bucket
 # (1: a cut or a 1-2 bar no-grid move; 8: 3-8 bars; 16: 9-16; 32: 17 and longer). M setstats 4.
+# Since v8 (the listener 2026-12-23: the measured hard cuts sound like the music is cut off) the 1-bar bucket is no
+# longer the measured cut share (techno 0.47, industrial 0.6, hardcore 0.52): it holds the effect exits and the
+# rare landing cut (rulebook.HARD_SWITCHES); the rest moves to the long swaps and blends, in the measured ratios.
 LENGTH_SHARES = {
-    "techno": {1: 0.47, 8: 0.05, 16: 0.22, 32: 0.26},          # Awakenings: cut 47%, 17-32 bars 26%, 5-8 only 5%
-    "industrial": {1: 0.6, 8: 0.1, 16: 0.3},                  # Brutalismus: 3 of 5 cuts, swaps of 9-10 bars
-    "hardcore": {1: 0.52, 8: 0.08, 16: 0.07, 32: 0.33},       # Thunderdome: cut 52%, 17+ bars 33%
+    "techno": {1: 0.1, 8: 0.1, 16: 0.38, 32: 0.42},           # festival sets measured: 1: 0.47, 8: 0.05, 16: 0.22, 32: 0.26
+    "industrial": {1: 0.12, 8: 0.38, 16: 0.5},                # Brutalismus measured: 1: 0.6, 8: 0.1, 16: 0.3
+    "hardcore": {1: 0.12, 8: 0.3, 16: 0.18, 32: 0.4},         # Thunderdome measured: 1: 0.52, 8: 0.08, 16: 0.07, 32: 0.33
 }
 HOUR_ACCENT_MAX = 2      # an accent move (echo throw, spinback, reverb wash ...) this often an hour at most (fx.RECIPE_HOUR_MAX)
 LENGTH_PULL = 1.5        # what the whole gap between the measured share and the set's own share is worth (E)
@@ -2123,11 +2645,18 @@ def learner_bonus(score):
 LEVEL_NOTES = critic.LEVEL_NOTES
 
 
+def _hole_faulted(notes):
+    """A heard gap in the master: a hole, silence or a switch onto a quiet beat (the faults an exit may cure)."""
+    return any(("hole of" in n or "silence in" in n or "quiet beat" in n) for n in notes or ())
+
+
 def _level_faulted(notes):
     """True when the critic's notes hold a level fault (critic.level_faults)."""
     return any(n.startswith(LEVEL_NOTES) for n in notes)
 
 
+GROOVE_BASS_DB = 5.0  # ... and every beat of its first bar this close to the track's loud low band (an FX drop is one beat:
+                      # levels.BASS_STEP_DB less levels.SWITCH_MARGIN_DB)
 GROOVE_DB = 4.0       # a bar is in the groove when its next 4 bars are this close to the track's loud level
 GROOVE_REPAIR_BARS = 96  # ... for a no-grid move the level repair looks this far (a long build-up intro)
 GROOVE_BARS = 32      # how far into the incoming the groove start is looked for
@@ -2140,57 +2669,204 @@ def _groove_start(track, start, limit, bars=None):
     downs = rulebook._energy_downbeats(track)
     if not downs:
         return None
-    K = levels.steady(track)[0]
+    K, L = levels.steady(track)
     if not len(K):
         return None
     kdb = 10 * np.log10(np.maximum(K, 1e-12))
-    loud = float(np.percentile(kdb, 75))
+    ldb = 10 * np.log10(np.maximum(L, 1e-12))
+    loud, loud_low = float(np.percentile(kdb, 75)), float(np.percentile(ldb, 75))
     k0 = rulebook.bar_index(track, start)
     for k in range(k0, min(k0 + (bars or GROOVE_BARS), len(downs) - 4)):
         t = float(downs[k])
         if t > limit:
             return None
         b = levels.beat_index(track, t)
-        part = kdb[b:b + 4 * levels.BEATS]
-        if len(part) and float(np.mean(part)) >= loud - GROOVE_DB:
+        part, low = kdb[b:b + 4 * levels.BEATS], ldb[b:b + levels.BEATS]
+        # v8 exits: the groove has its bassline: a hip hop intro as loud as the verse but 15 dB short of bass (1616)
+        # counted as the groove, and an FX exit onto it lost the low end on the drop (measured -11.5 dB)
+        if len(part) and float(np.mean(part)) >= loud - GROOVE_DB and (not len(low) or float(np.min(low)) >= loud_low - GROOVE_BASS_DB):
             return None if k == k0 else t
     return None
 
 
 REPAIR_MOVES = 3      # moves (in rank order) the level repair tries other placements for
+LATE_LINE_BARS = 32   # the wide level repair may let the outgoing play on this far past its mix-out ...
+LATE_LINE_BARS_SUNG = 48  # ... and the line rule (vocal styles) this far, to where the verse or hook ends
+LINE_PLACES = 6       # ... and the whole critic hears this many line-clean placements per move (the nearest first)
 
 
-def _level_repair(ranked, placed, verdicts, level_only, places, critique, extra=()):
+def _level_repair(ranked, placed, verdicts, level_only, places, critique, extra=(), ok=None, wide_places=None,
+                  lines=None, cut=True):
     """The ranked choice is level-faulted (a step, a hole, a bass drop the listener
     hears): the best-ranked placed move that is clean, else the first of the top
     moves (and a cut) at another start or entry that is clean. Updates placed and
-    verdicts; returns the move, the original choice when nothing is clean."""
+    verdicts; returns the move, the original choice when nothing is clean.
+    `ok(technique, start, entry)`: False for a placement the rules refuse (a hard
+    switch that does not land, rulebook.HARD_SWITCHES): never the repair.
+    `wide_places(technique, bars)` (v8 polish): the same moves at the outgoing's later and earlier
+    phrases too, tried when nothing at the usual places is clean (a breakdown or bassless outro over
+    the whole mix-out window: every move from it steps the level). `lines(technique, bars, start, entry)`: True
+    for a placement that cuts a vocal line (vocal styles): never the repair either."""
+    ok = ok or (lambda tech, s, e: True)
+    lines = lines or _no_lines
     for tb in ranked:
         if tb[0] != "segue" and not _level_faulted(verdicts[tb][1]):
             return tb
     tries = [tb for tb in ranked[:REPAIR_MOVES]]
-    if ("cut", 1) not in tries:
+    if cut and ("cut", 1) not in tries:
         tries.append(("cut", 1))
     # the style's other no-grid moves last: an echo throw or reverb wash covers a quiet intro a cut leaves as a hole
-    tries += [tb for tb in extra if tb not in tries]
-    for tb in tries:
-        for s, e, size in places(*tb):
-            if level_only(tb[0], size, s, e) < 0:
+    tries += [tb for tb in extra if tb not in tries and (cut or tb[0] != "cut")]   # no cut where cuts are barred
+    # v8 vocals: never a repair into a clash; a cut line only when no line-clean repair exists (a level
+    # fault is the worse of the two)
+    for strict in (True, False):
+        for where in (places, wide_places):
+            if where is None:
                 continue
-            key = (tb[0], size)
-            v = critique(key, (s, e))
-            if not _level_faulted(v[1]):
-                placed[key] = (s, e, None)
-                verdicts[key] = v
-                return key
+            for tb in tries:
+                for s, e, size in where(*tb):
+                    if not ok(tb[0], s, e):
+                        continue
+                    if level_only(tb[0], size, s, e) < 0 or (strict and lines(tb[0], size, s, e)):
+                        continue
+                    key = (tb[0], size)
+                    v = critique(key, (s, e))
+                    if not _level_faulted(v[1]) and not vocal_clashed(v[1]) and not (strict and critic.line_noted(v[1])):
+                        placed[key] = (s, e, None)
+                        verdicts[key] = v
+                        return key
+        if lines is _no_lines:
+            break
     return ranked[0]
 
 
-def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
-                      play_from=None, hard=False, phase_energy=None, recent=(), quick=False, recent_bars=(),
-                      front=False, lengths=(), hour=(), no_clash=False):
+def _no_lines(tech, bars, s, e):
+    return False
+
+
+def _line_rule(allowed, placed, verdicts, tries, places, lines, ok, critique):
+    """v8 polish (vocal styles, critic.VOCAL_GENRES, both vocals measured): a transition never cuts a line.
+    The outgoing is taken away at the end of a line, the incoming comes in at the start of one (or of its
+    hook or intro), as a hip hop DJ cuts on the one after the line. A placed move that cuts a line is moved
+    to a placement that does not (the best the critic hears, no clash, no level fault); what cannot move
+    leaves the options while a clean one is left; when none is, the style's no-grid ways out (`tries`: a
+    scratch-in, an echo throw, a spinback, a cut that lands) join, placed where the line ends. Only when
+    nothing at all is clean do the options stay as they were (the critic's price still counts)."""
+    def cut_line(tb):
+        return critic.line_noted(verdicts[tb][1])
+
+    def good(tb):
+        return not cut_line(tb) and not _level_faulted(verdicts[tb][1])
+    if not any(cut_line(tb) for tb in allowed):
+        return allowed
+
+    def moved(tb):
+        best = None
+        heard = 0
+        for s, e, size in places(*tb):
+            if size != tb[1] or not ok(tb[0], s, e) or lines(tb[0], size, s, e):
+                continue
+            if heard >= LINE_PLACES:
+                break
+            heard += 1
+            v = critique(tb, (s, e))
+            if _level_faulted(v[1]) or vocal_clashed(v[1]) or critic.line_noted(v[1]):
+                continue
+            if best is None or v[0] > best[1][0]:
+                best = ((s, e), v)
+        if best:
+            placed[tb] = (best[0][0], best[0][1], None)
+            verdicts[tb] = best[1]
+            return True
+        return False
+    clean = [tb for tb in allowed if good(tb) or (cut_line(tb) and moved(tb))]
+    if not clean:
+        for tb in tries:
+            if tb not in allowed and moved(tb):
+                clean.append(tb)
+    # a level fault is worse than a cut line: without a clean move, the level-clean ones stay
+    return clean or [tb for tb in allowed if not _level_faulted(verdicts[tb][1])] or allowed
+
+
+VOCAL_CLASH_NOTE = "vocal over vocal for"      # critic.vocal_checks' measured note ends in "(measured)"
+
+
+def vocal_clashed(notes):
+    """True when the critic measured two vocals at full level together (critic.vocal_checks)."""
+    return any(str(n).startswith(VOCAL_CLASH_NOTE) and str(n).endswith("(measured)") for n in notes or [])
+
+
+def _vocal_rule(allowed, placed, verdicts, style, sit, place_no_grid, critique):
+    """v8 vocals, a hard rule in every genre: two vocals are never heard together at full level.
+    The moves the critic measured a vocal clash on leave the options while one without is left;
+    when every placed move clashes, the style's no-grid ways out join (hip hop: the cut on the
+    one after the line, the scratch-in, the echo throw, the spinback; elsewhere the style's echo
+    or wash) and the critic places them where the outgoing's line ends. Only when nothing at all
+    is free of a clash does the least bad stay (the critic's price still counts)."""
+    # a segue is a full song's ending (the crossfade over its fade-out, or the gap and tail after it), the only move
+    # it has: a vocal still singing in those last seconds never costs it the segue (a soul evening lost its segue
+    # here and left through the bare cut on the line end, live 2026-12-26)
+    clean = [tb for tb in allowed if tb[0] == "segue" or not vocal_clashed(verdicts[tb][1])]
+    if len(clean) == len(allowed):
+        return allowed
+    if not clean:
+        for tb in rulebook.fallbacks(style, sit) or [("cut", 1)]:
+            if tb in placed:
+                continue
+            place_no_grid(tb[0], tb[1], placed)
+            if tb in placed:
+                verdicts[tb] = critique(tb)
+                if not vocal_clashed(verdicts[tb][1]):
+                    clean.append(tb)
+    return clean or allowed
+
+
+def _clean_exit(transition):
+    # an exit, or any level fault (a step, a hole): what an earlier start may mend
+    return _level_faulted(((transition or {}).get("critic") or {}).get("notes") or [])
+
+
+def choose_transition(out, inc, *args, **kwargs):
+    """_choose_transition; in a clean set the outgoing record plays play_floor first. When that leaves
+    only an exit or a level fault: the record plays on to one of its next phrases (CLEAN_LATER_PHRASES)
+    and blends there, else it blends earlier than the floor (an exit is the worse fault: the listener hears
+    it as a dry cut)."""
+    transition = _choose_transition(out, inc, *args, **kwargs)
+    if _FLOOR_OFF[0] or not _clean_exit(transition) or play_floor(out) <= MIN_MIX_SECONDS:
+        return transition
+    planned, last = kwargs.get("mix_out"), float(out.get("mix_out") or out.get("duration") or 0.0)
+    if planned is not None:
+        later = [float(p) for p in out.get("phrases") or [] if planned + 1e-3 < float(p) <= last + 1e-6]
+        for p in later[:CLEAN_LATER_PHRASES]:
+            longer = _choose_transition(out, inc, *args, **dict(kwargs, mix_out=p))
+            if not _clean_exit(longer):
+                return longer
+    _FLOOR_OFF[0] = True
+    try:
+        early = _choose_transition(out, inc, *args, **kwargs)
+    finally:
+        _FLOOR_OFF[0] = False
+    if _clean_exit(early):
+        return transition
+    early["early"] = True          # told apart in the plan: the record leaves before play_floor
+    return early
+
+
+# how a record leaves at a genre change no beat match can cross, best first: a reverb has no rhythm to run against the
+# next record's tempo, an echo throw repeats at its own
+CHANGE_EXITS = (("reverb_wash", 1), ("echo_throw", 2))
+
+
+def _choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, phase=None, mix_out=None,
+                       play_from=None, hard=False, phase_energy=None, recent=(), quick=False, recent_bars=(),
+                       front=False, lengths=(), hour=(), no_clash=False, switch_ago=None, change=False):
     """Length (bars), technique, start and incoming entry for going from `out` into `inc`.
 
+    `change`: the set changes genre here on purpose (a chapter edge, _chaptered): when the two cannot be
+    beat-matched, the outgoing rings out into the next genre (CHANGE_EXITS) and that is no fault.
+
+    `switch_ago`: seconds since the set's last hard switch (a cut or drop-in), None for none: the next one
+    waits rulebook.HARD_SWITCH_GAP_S.
     `hour`: the techniques of the set's transitions in the last hour (an accent move such as an echo
     throw or a spinback at most fx.RECIPE_HOUR_MAX times an hour, as the effects).
     `lengths`: the bars of every transition so far in the set; in a lively techno, hard techno or hardcore
@@ -2228,22 +2904,60 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         mix_out = out.get("mix_out") or out.get("duration") or 0.0
     mix_out = float(mix_out)
     end = grid_end(out)
-    starts = mix_starts(out, mix_out, bar, play_from)
+    out_style, in_style = track_style(out), track_style(inc)
+    out_full = rulebook.play_rule(out_style) == "full"
+    if out_full:
+        # a full song's move starts at its ending (song_points: the measured sound end, or where its fade-out is 6 dB
+        # down), never at an earlier phrase: the earlier starts left the song playing 2-16 s past the planned point,
+        # the next song waiting and a segue tail's send open long before the end (rock renders, 2026-12-25)
+        starts = [mix_out]
+    else:
+        starts = mix_starts(out, mix_out, bar, play_from)
     out_room = max(0.0, (end - starts[-1]) / bar)       # the most an earlier start can give
+    if not out_full:
+        starts = starts[:1] + sorted(set(starts[1:]) | set(_vocal_ends(out, starts[-1], mix_out)), reverse=True)
+        starts = starts[:1] + sorted(set(starts[1:]) | set(_structure_starts(out, starts[-1], mix_out, bar, end)), reverse=True)
     intro_end = float(inc.get("intro_end") or 0)
+    # v10 (constraint experiment): 70 % of the club records start on their drop (no intro), so the incoming's
+    # intro room was the gate that kept 85 % of the mixes at 8-16 bars. A long blend over such a record is clean
+    # when it ends where the OUTGOING falls into its breakdown or outro (the incoming's groove, lows killed and
+    # tops held back, under the outgoing's last phrase; the swap on its fall): the starts 32 bars before a fall
+    long_starts = []
+    if clean_set() and track_style(out) in critic.MID_GROOVE_STYLES and out.get("bar_energy"):
+        long_starts = [float(rulebook.bar_time(out, f - CLEAN_LONG_BARS)) for f in critic.sections(out)["falls"]
+                       if f - CLEAN_LONG_BARS >= 0]
 
-    def room_from(entry):
+    drop_at = layer_drop(inc) if clean_set() and track_style(inc) in critic.MID_GROOVE_STYLES else None
+
+    def room_from(entry, tech=None, start=None):
         in_room = max(0.0, (intro_end - entry) / in_bar)
+        if drop_at is not None and tech in CLEAN_BLENDS:
+            in_room = max(in_room, (drop_at - entry) / in_bar)     # v10: room up to the layer drop (layer_drop)
+        if in_room and tech in CLEAN_BLENDS and clean_set():
+            # v9 smooth: a blend hands the lows over in its middle, so the incoming's intro only has to
+            # carry the first half (an 8-bar intro: a 16-bar blend, its groove arrives with its bass)
+            in_room = 2 * in_room + CLEAN_INTRO_SLACK
+        if (not in_room and tech in CLEAN_BLENDS and start is not None
+                and any(abs(float(start) - t) < 0.01 for t in long_starts)):
+            return min(out_room, CLEAN_LONG_BARS)
         # no intro to blend over means the incoming starts at full energy: keep it short
         return min(out_room, in_room) if in_room else min(out_room, 16)
 
-    out_style, in_style = track_style(out), track_style(inc)
-    out_full = rulebook.play_rule(out_style) == "full"
-    # a full song starts at its very beginning, never at a later phrase
+    # a full song starts at its very beginning (its first sound, song_points), never at a later phrase
     entries = [mix_points(inc)[0]] if rulebook.play_rule(in_style) == "full" else entry_points(inc)
-    if conf < SOME_CONFIDENCE:
+    # a sung incoming (vocal styles, measured) comes in where a lyric section starts, or on an instrumental intro
+    # (the listener 2026-12-25: never "halfway vocals"); its first entry stays when nothing is sung in the bar after it
+    section_entries = []
+    if track_style(inc) in critic.VOCAL_GENRES and vocal.measured(inc):
+        hi = min(mix_points(inc)[1] - 2 * MIN_MIX_SECONDS, entries[0] + LATE_ENTRY_BARS * in_bar)
+        section_entries = [e for e in entries if (vocal.sung_share(inc, e, e + in_bar) or 0.0) < 0.25]
+        section_entries += [t for t in _section_starts(inc, entries[0], hi) if all(abs(t - e) > 0.05 for e in section_entries)]
+        section_entries.sort()
+    flipping = out.get("grid_ambiguous_ms") or inc.get("grid_ambiguous_ms")
+    if conf < SOME_CONFIDENCE and not flipping:
         # unsure model, but steady bars where this mix would run: medium mixes are safe
-        # (the 64-bar blends keep asking for the track-wide confidence, see cap below)
+        # (the 64-bar blends keep asking for the track-wide confidence, see cap below).
+        # Not for a grid that flips between two hits: its bars look steady, its beats are not
         out_lo = min(starts) - LEAD_BARS * bar
         if (downbeats_regular(out, max(0.0, out_lo), end)
                 and downbeats_regular(inc, entries[0], entries[0] + (32 + LEAD_BARS) * in_bar)):
@@ -2255,14 +2969,59 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     style = rulebook.pair_style(out_style, in_style, hard)
     step = float(inc.get("energy01", 0.5) or 0.5) - float(out.get("energy01", 0.5) or 0.5)
     sit = rulebook.Situation(
-        gap=gap, direct=direct, key=rulebook.key_class(out.get("camelot"), inc.get("camelot")), conf=conf_mix,
+        gap=gap, direct=direct, key=key_class_of(out, inc), conf=conf_mix,
         tags=rulebook.tags_for(phase_energy, step, room_from(entries[0]), (intro_end - entries[0]) / in_bar,
                                gap, direct, from_club=not out_full, same_style=out_style == in_style))
+    gated = style in rulebook.SWITCH_STYLES
+    vocal_gated = style in critic.VOCAL_SWITCH_STYLES      # v8 polish: hip hop, rnb ... cut only where the line ends
+    calm = phase_energy is not None and float(phase_energy) < rulebook.CALM_ENERGY
+    hour_switches = sum(1 for t in hour if t in rulebook.HARD_SWITCHES)
+    hour_chops = sum(1 for t in hour if t == "chop")
+    landing = {}
+
+    def switch_ok(tech, s, e):
+        """v8: False for a hard switch the rules refuse here (rulebook.HARD_SWITCHES, CHOP_STYLES)."""
+        if tech == "chop":
+            return style in rulebook.CHOP_STYLES and hour_chops < rulebook.CHOP_HOUR_MAX
+        if (gated or vocal_gated) and tech in rulebook.HARD_SWITCHES and calm:
+            return False        # v8 polish: no hard switch in a calm phase (its lead-in would break FX_RESTRAINT)
+        if vocal_gated and tech in rulebook.HARD_SWITCHES:
+            if (tech, s, e) not in landing:
+                landing[(tech, s, e)] = critic.vocal_switch_lands(out, inc, tech, s, e)[0]
+            return landing[(tech, s, e)]
+        if not gated or tech not in rulebook.HARD_SWITCHES:
+            return True
+        if hour_switches >= rulebook.HARD_SWITCH_HOUR_MAX or (
+                switch_ago is not None and switch_ago < rulebook.HARD_SWITCH_GAP_S):
+            return False
+        if (tech, s, e) not in landing:
+            landing[(tech, s, e)] = critic.switch_lands(out, inc, tech, s, e)[0]
+        return landing[(tech, s, e)]
     allowed = skills.lead(rulebook.moves(style, sit), out, inc, style, sit.tags)    # DJ_SKILLS: off = the rulebook's own
+    if (clean_set() and style in critic.MID_GROOVE_STYLES and not flipping and max(gap, direct) <= CLEAN_SWAP_GAP
+            and conf_mix >= min(LOCAL_CONF, SOME_CONFIDENCE)
+            and not any(t in ("bass_swap", "blend") for t, _ in allowed)):
+        # clean sets: the rules give this pair only exits and the filter (keys far apart, an unsure bar count). The quick 8-bar
+        # bass swap is the DJ's answer there (research v9, rule 5c: short when keys clash; key is a soft
+        # constraint, an echo throw an emergency exit): one bassline at a time, tops traded, over in 8 bars
+        allowed = [("bass_swap", 8)] + allowed
+    if (clean_set() and style in critic.MID_GROOVE_STYLES and not flipping and sit.key != "clash"
+            and any(t in ("bass_swap", "blend") for t, _ in allowed)):
+        # v9 smooth (the listener 2026-12-24: "the blend needs to be smoother"; the mix he called really close was a
+        # 16-bar loop blend, the two he heard after it 8- and 16-bar bass swaps): where the keys allow an
+        # overlap, the long EQ blend leads (the incoming rises over the first half, the lows change hands in
+        # the middle, the outgoing thins away); the swap stays for the pairs whose keys clash
+        # v10: a near key leads at 32 too (the critic prices it, KEY_NEAR_LONG); a guessed key (KEY_TRUST) only at 16
+        lead = [("blend", b) for b in (CLEAN_BLEND_BARS if key_sure(out, inc) else CLEAN_BLEND_BARS[-1:])]
+        allowed = lead + [tb for tb in allowed if tb not in lead]
+    if style not in rulebook.LOOP_STYLES:
+        allowed = [(t, b) for t, b in allowed if t not in LOOPS]
     place = min(rulebook.BREAKDOWN_PLACE, len(allowed))
     allowed[place:place] = rulebook.breakdown_moves(style, sit)
-    # a grid that is only fairly regular gets medium-length blends, never the long ones
-    cap = 64 if conf >= CONFIDENT else 16
+    # a grid that is only fairly regular gets medium-length blends, never the long ones. v10: 32 bars where the bars
+    # are regular round the mix (grid_regular checks every placement over size + LEAD_BARS bars anyway; the
+    # track-wide confidence kept 30 of 54 short techno mixes at 16 while every 32-bar window was regular)
+    cap = 64 if conf >= CONFIDENT else (32 if conf_mix >= SOME_CONFIDENCE and not flipping else 16)
 
     # never longer than the outro/intro leaves room for (cut and echo need almost none)
     def fit(bars, room):
@@ -2286,6 +3045,19 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             heard[key] = -critic.LEVEL_STEP * len(critic.level_faults(out, inc, tech, bars, start, entry, swap))
         return heard[key]
 
+    sung = {}
+
+    def vocal_cost(tech, bars, start, entry):
+        # v8 vocals: a measured vocal over vocal costs its critic price already in the pruning (else the
+        # placements without one may never reach the whole critic)
+        key = (tech, bars, start, entry)
+        if key not in sung:
+            clash = 0
+            if vocal.measured(out) and vocal.measured(inc):
+                clash = critic.vocal_overlap(out, inc, tech, bars, start, entry, _swap_at(out, inc, tech, bars, start, entry))[0]
+            sung[key] = critic.VOCAL_CLASH if clash >= critic.VOCAL_CLASH_BEATS else 0.0
+        return sung[key]
+
     def judge(tech, bars, start, entry):
         if quick:
             return level_only(tech, bars, start, entry) * CRITIC_WEIGHT
@@ -2294,7 +3066,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
 
     def place_no_grid(tech, bars, into):
         # the latest start with room, unless the critic hears a better one (not a few bars after a drop)
-        entry = groove_entry(inc, entries)
+        entry = _snap_downbeat(inc, groove_entry(inc, section_entries or entries))
         options = [s for s in starts if (end - s) / bar >= bars - 0.01] or starts[-1:]
         if quick:
             options = options[-QUICK_PLACES:]      # the search's estimate: the latest starts only
@@ -2346,8 +3118,8 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             continue
         if tech in LOOPS:
             for entry in entries:
-                size = fit(bars, room_from(entry))
-                entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar)
+                size = fit(bars, room_from(entry, tech))
+                entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar, swap_of(tech, size))
                 if not grid_regular(inc, entry, entry + (size + LEAD_BARS) * in_bar):
                     continue
                 fitting = [s for s in starts if (end - s) / bar >= size - 0.01]
@@ -2359,21 +3131,29 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                     break
             continue
         candidates = []
-        for entry in entry_options:
-            size = fit(bars, room_from(entry))
-            entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar)
-            if not in_ok(entry, size):
-                continue
-            fitting = [s for s in starts if (end - s) / bar >= size - 0.01] or starts[-1:]
-            for s in fitting:
-                if out_ok(s, size):
-                    candidates.append((size, s, entry))
+        entered = {}
+        for entry0 in entry_options:
+            sizes = {}
+            for s in starts:                    # v10: the size per (entry, start): a start on the outgoing's fall gives more room
+                sizes.setdefault(fit(bars, room_from(entry0, tech, s)), []).append(s)
+            for size, at in sorted(sizes.items(), reverse=True):
+                if (entry0, size) not in entered:
+                    e = groove_entry_for(inc, runup_entry(inc, entry0), size, in_bar, swap_of(tech, size))
+                    entered[(entry0, size)] = e if in_ok(e, size) else None
+                entry = entered[(entry0, size)]
+                if entry is None:
+                    continue
+                fitting = [s for s in at if (end - s) / bar >= size - 0.01] or starts[-1:]
+                for s in fitting:
+                    if out_ok(s, size):
+                        candidates.append((size, s, entry))
         if candidates:
             if quick:
                 candidates = candidates[:QUICK_PLACES]      # the search's estimate: the rule's first placements
             elif len(candidates) > PRUNE_PLACES:
                 # the whole critic only for the placements the heard level likes best
-                by_level = sorted(enumerate(candidates), key=lambda c: (-level_only(tech, *c[1]), c[0]))
+                by_level = sorted(enumerate(candidates), key=lambda c: (-level_only(tech, *c[1]) + vocal_cost(tech, *c[1]),
+                                                                        c[0]))
                 candidates = [c for _, c in sorted(by_level[:PRUNE_PLACES])]
             ranked_places = sorted(enumerate(candidates),
                                    key=lambda c: (-judge(tech, c[1][0], c[1][1], c[1][2]), c[0]))
@@ -2381,28 +3161,56 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
             placed.setdefault((tech, size), (s, entry, None))
     wide = [False]      # set below: the repair of a no-grid choice looks further for the groove
 
-    def repair_places(tech, bars):
+    def repair_places(tech, bars, early=False, late=False):
         # every placement of the move the grids allow: (start, entry, bars) latest start
         # first; the incoming may also come in where its groove starts (past a quiet intro;
         # a beat-matched move so that the groove arrives at the mix end)
+        # early (v8 polish): also the outgoing's earlier phrases, back to MIN_MIX_SECONDS after it came in
         if tech in critic.BREAKDOWN_MOVES or tech in LOOPS or tech == "segue":
             return []
+        # late (v8 polish): the outgoing's phrases after mix_out, up to LATE_LINE_BARS on (vocal styles: its 4-bar
+        # grid): a hip hop DJ lets the verse or hook finish and cuts on the one after it, never in the middle of a
+        # line; a techno DJ lets a breakdown play out rather than mix out of it into a full bassline
+        pool = starts
+        if early:
+            lowest = (float(play_from) if play_from is not None else float(out.get("mix_in") or 0.0)) + play_floor(out)
+            pool = sorted({float(p) for p in out.get("phrases") or [] if lowest <= float(p) < starts[-1] - 1e-6}
+                          | set(_vocal_ends(out, lowest, starts[-1]))
+                          | set(_grid_points(out, lowest, starts[-1]) if sung_pair else ()), reverse=True)
+        elif late:
+            hi = min(end - 2 * bar, mix_out + (LATE_LINE_BARS_SUNG if sung_pair else LATE_LINE_BARS) * bar)
+            pool = (_grid_points(out, mix_out + 1e-3, hi) if sung_pair
+                    else [float(p) for p in out.get("phrases") or [] if mix_out + 1e-3 < float(p) < hi])
+        if not pool:
+            return []
         # a cut into a long quiet intro (hardcore: 64 bars of build) may come in where the groove is (B2: hole fix)
-        found, groove = [], _groove_start(inc, entries[0], mix_points(inc)[1] - 2 * MIN_MIX_SECONDS,
+        # v8 exits: the groove may be found up to MIN_MIX_SECONDS before the incoming's mix-out (it was 2x: a hip hop
+        # record planned for ~2 minutes never got its groove entry, 1616 dropped onto its bassless intro, -11.5 dB)
+        found, groove = [], _groove_start(inc, entries[0], mix_points(inc)[1] - MIN_MIX_SECONDS,
                                          GROOVE_REPAIR_BARS if tech not in BEAT_MATCHED and wide[0] else None)
         options = list(entry_options if tech in BEAT_MATCHED else entries)
+        if sung_pair:
+            # v8 polish: the incoming may come in where a line or its hook starts (a hip hop DJ cues the verse),
+            # or from its first downbeat when its vocal starts before the analysed mix-in
+            lo = 0.0
+            hi = min(mix_points(inc)[1] - 2 * MIN_MIX_SECONDS, entries[0] + LATE_ENTRY_BARS * in_bar)
+            # ... from 2026-12-25 at a lyric section's start (or an instrumental bar), not between two lines of a verse
+            starts_in = _section_starts(inc, lo, hi) or _line_free(inc, lo, hi)
+            options += [t for t in starts_in if all(abs(t - e) > 0.05 for e in options)]
         if groove is not None:
             lead = rulebook.bar_time(inc, rulebook.bar_index(inc, groove) - bars) if tech in BEAT_MATCHED else groove
             if lead >= entries[0] - 1e-6 and all(abs(lead - e) > 0.05 for e in options):
                 options.append(lead)
         for entry in options:
-            size = fit(bars, room_from(entry)) if tech in BEAT_MATCHED else bars
+            size = fit(bars, room_from(entry, tech)) if tech in BEAT_MATCHED else bars
             if tech in BEAT_MATCHED:
-                entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar)
+                entry = groove_entry_for(inc, runup_entry(inc, entry), size, in_bar, swap_of(tech, size))
                 if not in_ok(entry, size):
                     continue
-            for s in reversed([s for s in starts if (end - s) / bar >= size - 0.01]):
-                if tech not in BEAT_MATCHED or out_ok(s, size):
+            else:
+                entry = _snap_downbeat(inc, entry)
+            for s in (sorted(pool, reverse=True) if early else sorted(pool) if late else reversed(pool)):
+                if (end - s) / bar >= size - 0.01 and (tech not in BEAT_MATCHED or out_ok(s, size)):
                     found.append((s, entry, size))
         return found
 
@@ -2462,11 +3270,14 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                 allowed.insert(allowed.index(key), blend)
     # the same move at the same length twice in a row in a lively phase: the style's no-grid moves (an echo
     # throw, a reverb wash, a cut) join the options, so a third one is never forced by the grid (REPEAT_SAME)
-    if (not quick and len(recent) >= 2 and len(recent_bars) >= 2 and recent[-1] == recent[-2]
+    # (v8: in techno and hard techno, the styles mixed by the measured lengths, one length twice in a row is
+    # enough: the cut no longer breaks such a run)
+    if (not quick and len(recent) >= 2 and len(recent_bars) >= 2
+            and (recent[-1] == recent[-2] or (recent_bars[-1] >= 4 and _length_ref(style, out, inc) is not None))
             and recent_bars[-1] == recent_bars[-2] and phase_energy is not None
             and float(phase_energy) >= rulebook.CALM_ENERGY + 0.1):
         for tb in rulebook.fallbacks(style, sit):
-            if tb != (recent[-1], recent_bars[-1]) and tb not in placed:
+            if tb != (recent[-1], recent_bars[-1]) and tb not in placed and tb not in allowed:
                 place_no_grid(tb[0], tb[1], placed)
                 allowed.append(tb)
     # the measured length shares (LENGTH_SHARES): a set short of cuts gets a cut on the phrase among the options
@@ -2475,10 +3286,13 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         rulebook.PEAK_ENERGY if style == "techno" else LIVELY_ENERGY)) else None
     done = collections.Counter(_length_bucket(b) for b in lengths)
     want = (lambda b: ref.get(b, 0.0) - done[b] / (len(lengths) + 1)) if ref else (lambda b: 0.0)
-    if ref and want(1) > 0.1 and ("cut", 1) not in placed:
-        place_no_grid("cut", 1, placed)
-        if ("cut", 1) in placed:
-            allowed.append(("cut", 1))
+    if ref and want(1) > 0.1:
+        # since v8 an effect exit (an echo throw, a reverb wash), not a cut (rulebook.HARD_SWITCHES)
+        exits = [tb for tb in rulebook.fallbacks(style, sit) if tb[0] in rulebook.EXITS] if gated else [("cut", 1)]
+        if exits and exits[0] not in placed:
+            place_no_grid(exits[0][0], exits[0][1], placed)
+            if exits[0] in placed and exits[0] not in allowed:
+                allowed.append(exits[0])
     if no_clash and rulebook.far_key_clash(out.get("camelot"), inc.get("camelot")):
         # a hot club set's order is fixed by its slots: a far key clash it could not avoid is never blended,
         # the style's cuts and throws join the options (rulebook.far_key_clash)
@@ -2487,6 +3301,19 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
                 place_no_grid(tb[0], tb[1], placed)
             if tb in placed and tb not in allowed:
                 allowed.append(tb)
+    # v8 (rulebook.HARD_SWITCHES): a cut or drop-in only where it lands, HARD_SWITCH_HOUR_MAX an hour; a chop
+    # only in hard techno, CHOP_HOUR_MAX an hour. What is left out makes room for the style's effect exits.
+    refused = [tb for tb in allowed if not switch_ok(tb[0], placed[tb][0], placed[tb][1])]
+    if refused:
+        allowed = [tb for tb in allowed if tb not in refused]
+        for tb in rulebook.fallbacks(style, sit):
+            if tb[0] in rulebook.EXITS:
+                if tb not in placed:
+                    place_no_grid(tb[0], tb[1], placed)
+                if tb in placed and tb not in allowed:
+                    allowed.append(tb)
+        if not allowed:
+            allowed = refused[:1]          # nothing else can be placed at all: the switch stays (last resort)
     context = {"bpm_gap_pct": round(gap, 1) if out["bpm"] and inc["bpm"] else None,
                "key_ok": key_ok, "phase": phase or "?", "style": style,
                "energy_step": round(step, 2)}
@@ -2497,6 +3324,24 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         swap = _swap_at(out, inc, tb[0], tb[1], s0, e0)
         verdicts[tb] = ((level_only(tb[0], tb[1], s0, e0), []) if quick
                         else critic.critique(out, inc, tb[0], tb[1], s0, e0, swap, style))
+    def critique_at(tb, p):
+        return critic.critique(out, inc, tb[0], tb[1], p[0], p[1], _swap_at(out, inc, tb[0], tb[1], p[0], p[1]), style)
+    sung_pair = style in critic.VOCAL_GENRES and vocal.measured(out) and vocal.measured(inc)
+
+    def lines(tech, bars, s, e):
+        # v8 polish: the cheap line check (critic.line_faults) before the whole critic hears a placement
+        return sung_pair and any(critic.line_faults(out, inc, tech, bars, s, e, _swap_at(out, inc, tech, bars, s, e)))
+    if not quick:
+        allowed = _vocal_rule(allowed, placed, verdicts, style, sit, place_no_grid,
+                              lambda tb: critic.critique(out, inc, tb[0], tb[1], placed[tb][0], placed[tb][1],
+                                                         _swap_at(out, inc, tb[0], tb[1], placed[tb][0], placed[tb][1]),
+                                                         style))
+    if not quick and sung_pair:
+        line_tries = [tb for tb in rulebook.fallbacks(style, sit) if tb not in allowed]
+        allowed = _line_rule(allowed, placed, verdicts, line_tries,
+                             lambda tech, bars: (repair_places(tech, bars) + repair_places(tech, bars, late=True)
+                                                 + repair_places(tech, bars, early=True)),
+                             lines, switch_ok, critique_at)
     # never the same move three times in a row (`recent`: the last techniques of the set),
     # unless it is the style's everyday move (a techno bass swap, a hip hop blend)
     default = (rulebook.moves(style, sit) or [(None, 0)])[0][0]
@@ -2509,9 +3354,14 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     same2 = (awake and len(recent) >= 2 and len(recent_bars) >= 2 and recent[-1] == recent[-2]
              and recent_bars[-1] == recent_bars[-2])
     window = set(recent[-NOVELTY_WINDOW:])
+    # v10 (constraint experiment): a clean set wants the same long blend wherever the records allow it (the variety
+    # terms overturned ties for 32-bar blends and broke runs of them on the third); its variety is the records
+    steady = clean_set() and style in critic.MID_GROOVE_STYLES
 
     def habit_cost(tb):
         cost = 0.0
+        if steady:
+            return cost
         if same2 and (tb[0], tb[1]) == (recent[-1], recent_bars[-1]):
             cost += REPEAT_SAME
         elif habit and tb[0] == default:
@@ -2527,32 +3377,108 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         if ref and not _level_faulted(verdicts[tb][1]):
             cost -= LENGTH_PULL * want(_length_bucket(tb[1]))     # towards the measured length shares
             if tb[1] >= 4 and len(recent_bars) >= 2 and recent_bars[-1] == recent_bars[-2] == tb[1]:
-                cost += REPEAT_DEFAULT                            # one length three times in a row is the machine tell
+                # one length three times in a row is the machine tell; since v8 (no cut to break the run) as
+                # much as any third same move (REPEAT_SAME, was REPEAT_DEFAULT)
+                cost += REPEAT_SAME
         return cost
+    clean = clean_set() and style in critic.MID_GROOVE_STYLES
+    if clean:
+        # only where a smooth move can be placed at all: a pair no grid can match keeps its exits. A far key clash
+        # too: the critic's key cost leads it to the short bass swap (one bassline at a time), not to a cut
+        smooth = [tb for tb in allowed if (tb[0] in BEAT_MATCHED and tb[0] != "chop") or tb[0] == "breakdown_swap"]
+        if smooth:
+            allowed = smooth
+    no_cut = ringing = False
+    if change and clean_set() and not out_full:
+        # a genre change: a blend where the tempos allow one; else the record rings out under the first bars of the
+        # next genre. Never a drop-in, a spinback, a brake or a cut (house 145 -> hardcore 190 was a bare drop-in,
+        # 2026-12-26): "just a spin", "a dry cut off" (the listener)
+        smooth = [tb for tb in allowed if (tb[0] in BEAT_MATCHED and tb[0] != "chop") or tb[0] == "breakdown_swap"]
+        for tb in () if smooth else CHANGE_EXITS:
+            if tb not in placed:
+                place_no_grid(tb[0], tb[1], placed)
+            if tb in placed:
+                verdicts[tb] = critique_at(tb, placed[tb])
+        ringing = not smooth and any(tb in placed for tb in CHANGE_EXITS)
+        allowed = smooth or [tb for tb in CHANGE_EXITS if tb in placed] or allowed
+        no_cut = any(tb[0] != "cut" for tb in allowed)
+    if out_full and any(tb[0] != "cut" for tb in allowed):
+        # a full song plays to its ending and then segues (rulebook PLAY_RULES): a cut mid-song is a defect whatever
+        # the critic hears at the entry (tier 0 "rock night", 2026-12-25: 3 of 9 moves were cuts, 8 dry switches an hour);
+        # any other way out (its segue, an echo or a wash) beats the cut
+        allowed = [tb for tb in allowed if tb[0] != "cut"]
+        no_cut = True
+    if clean_set() and rulebook.play_rule(in_style) == "full" and any(tb[0] != "cut" for tb in allowed):
+        # into a full song (a crooner after jazzy house, tier 0 "jazz dinner" 2026-12-26: a bare cut): the club record
+        # leaves through its echo throw or reverb wash, never a dry cut (the listener: "a dry cut off", in any set)
+        allowed = [tb for tb in allowed if tb[0] != "cut"]
+        no_cut = True
+    if clean_set() and style in critic.VOCAL_SWITCH_STYLES and not ringing:
+        # The listener (2026-12-24/25): a bare cut is "a dry cut off" in any set. Hip hop's native switch stays, led by a
+        # scratch, an echo throw or a spinback (exits with fx, never dry); the plain cut only when nothing else fits
+        led = [tb for tb in allowed if tb[0] != "cut"]
+        if not led and not quick:
+            # the vocal rule left only the cut on the line (every other move sang over the other record): the
+            # style's led exits at that line end take its place when the critic hears no clash or level fault in them
+            for tb in rulebook.fallbacks(style, sit):
+                if tb[0] in rulebook.HARD_SWITCHES or tb[0] not in NO_GRID or tb in placed:
+                    continue
+                place_no_grid(tb[0], tb[1], placed)
+                if tb in placed:
+                    verdicts[tb] = critic.critique(out, inc, tb[0], tb[1], placed[tb][0], placed[tb][1],
+                                                   _swap_at(out, inc, tb[0], tb[1], placed[tb][0], placed[tb][1]), style)
+                    if not vocal_clashed(verdicts[tb][1]) and not _level_faulted(verdicts[tb][1]):
+                        led.append(tb)
+        if led:
+            allowed, no_cut = led, True
+    # v10 (clean sets): the longer EQ blend leads unless the critic hears it clearly worse (a note or two of phrase
+    # or structure is not a reason to fall back to the quick swap: the listener wants the long, smooth blend)
+    long_pull = lambda tb: (CLEAN_LONG_PULL * math.log2(max(8, tb[1]) / 8)
+                            if steady and tb[0] in EQ_SWAP_TECHS and not _hole_faulted(verdicts[tb][1]) else 0.0)
     ranked = sorted(allowed, key=lambda tb: -allowed.index(tb) * RULE_STEP + CRITIC_WEIGHT * verdicts[tb][0]
-                    + learner_bonus(_call(learner, "technique_score", tb[0], context))
-                    - (REPEAT if tb[0] in tired else 0.0) - habit_cost(tb), reverse=True)
+                    + learner_bonus(_call(learner, "technique_score", tb[0], context)) + long_pull(tb)
+                    - (REPEAT if tb[0] in tired and not steady else 0.0) - habit_cost(tb), reverse=True)
     technique, bars = ranked[0]
     if not quick and technique != "segue" and _level_faulted(verdicts[(technique, bars)][1]):
         # a no-grid choice (a cut forced by a tempo step) that leaves a hole: the cut may come in at the groove of
         # a long build-up intro, or an echo throw / reverb wash may cover it (B2: hardcore holes)
         wide[0] = technique not in BEAT_MATCHED
-        technique, bars = _level_repair(ranked, placed, verdicts, level_only, repair_places,
-                                        lambda tb, p: critic.critique(out, inc, tb[0], tb[1], p[0], p[1],
-                                                                      _swap_at(out, inc, tb[0], tb[1], p[0], p[1]), style),
-                                        extra=tuple(rulebook.fallbacks(style, sit)) if wide[0] else ())
-    if rulebook.far_key_clash(out.get("camelot"), inc.get("camelot")) and technique not in NO_GRID:
+        extras = () if ringing else tuple(rulebook.fallbacks(style, sit)) if wide[0] or gated else ()
+        # clean sets: first the smooth moves alone, at the outgoing's later and earlier phrases too; an exit
+        # only when no blend is clean anywhere
+        for extra, tries in (((), [tb for tb in ranked if tb[0] != "cut"]), (extras, ranked)) if clean else ((extras, ranked),):
+            technique, bars = _level_repair(tries, placed, verdicts, level_only, repair_places,
+                                            lambda tb, p: critic.critique(out, inc, tb[0], tb[1], p[0], p[1],
+                                                                          _swap_at(out, inc, tb[0], tb[1], p[0], p[1]), style),
+                                            extra=extra,
+                                            ok=switch_ok, wide_places=lambda tech, bars: (repair_places(tech, bars, late=True)
+                                                                                          + repair_places(tech, bars, early=True)),
+                                            lines=lines if sung_pair else None, cut=not (clean and not extra) and not no_cut)
+            if not _level_faulted(verdicts[(technique, bars)][1]):
+                break
+            if clean and not extra and not _hole_faulted(verdicts[(technique, bars)][1]):
+                # v10 (the listener 2026-12-24: any exit is "a dry cut"): a blend that leaves mid-groove or steps a little
+                # is still music; only a real hole or silence in the master sends a clean set to an exit
+                break
+    if rulebook.far_key_clash(out.get("camelot"), inc.get("camelot")) and technique not in NO_GRID and not clean:
         # a far key clash is never mixed with a long overlap: the best cut or throw (rulebook.far_key_clash)
         # (and never one that leaves a level hole: then the repaired choice stays, B2)
-        safe = [tb for tb in ranked if tb[0] in NO_GRID and tb in placed and not _level_faulted(verdicts[tb][1])]
+        safe = [tb for tb in ranked if tb[0] in NO_GRID and tb in placed and not _level_faulted(verdicts[tb][1])
+                and not (sung_pair and critic.line_noted(verdicts[tb][1]))]
         if safe:
             technique, bars = safe[0]
     explore = False
     # an experiment stays close to the rules: one of the next two options, and only
     # when the keys agree (a chop or loop into a clashing key is a test of nothing)
-    if explore_allowed and key_ok and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
-        technique, bars = rng.choice(ranked[1:1 + EXPLORE_NEAR])
-        explore = True
+    if explore_allowed and not clean and key_ok and len(ranked) > 1 and _call(learner, "should_explore", rng, default=False):
+        near = ranked[1:1 + EXPLORE_NEAR]
+        if not quick and not _level_faulted(verdicts[(technique, bars)][1]):
+            # v8 polish: an experiment never trades a clean mix for a level fault or a cut line
+            near = [tb for tb in near if tb in verdicts and not _level_faulted(verdicts[tb][1])
+                    and not (sung_pair and critic.line_noted(verdicts[tb][1]))]
+        if near:
+            technique, bars = rng.choice(near)
+            explore = True
     start, entry, loop_bars = placed[(technique, bars)]
     # beat-matched techniques run both decks at the outgoing tempo; the no-grid ones
     # (echo, cut, spinback, ...) let the incoming play at its own tempo
@@ -2563,6 +3489,24 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
     if loop_bars:
         result["loop_bars"] = int(loop_bars)
     score, notes = verdicts[(technique, bars)]
+    if clean and not ringing and (technique not in BEAT_MATCHED or technique == "chop") \
+            and technique not in ("breakdown_swap", "segue"):
+        # The listener 2026-12-24 19:31 on an echo throw in a clean set (1355 -> 1895): "again dry cut off". In a clean
+        # set an exit is a fault like a level hole: the set's repairs (another order, another record, the faulted
+        # one skipped) take it out wherever a blend is in reach. The drop-in too: a hard switch onto the incoming's
+        # drop (3 of 9 rendered ones failed the level check that day: a hole or a bass step)
+        score, notes = score - critic.LEVEL_STEP, [critic.CLEAN_EXIT_NOTE] + list(notes)
+    elif clean_set() and sung_pair and critic.line_noted(notes):
+        # The listener (2026-12-25, hip hop): a line cut "halfway vocals" or an echo over the incoming's first line is as bad
+        # as a dry cut. The line rule took every clean placement it could find; what is left is marked as a fault so the
+        # set's repairs (another order, another record there) take the spot out
+        score, notes = score - critic.LEVEL_STEP, [critic.CLEAN_EXIT_NOTE] + list(notes)
+    elif clean_set() and technique == "cut" and style in critic.VOCAL_SWITCH_STYLES:
+        # The listener (2026-12-24/25): a bare cut is "a dry cut off" in any set. It is left only where every led exit leaves a
+        # hole (an incoming that starts quiet, its first line inside the intro: hip hop 1645 -> 1584) and every blend
+        # sings over the other record: marked as a clean set marks an exit, so the set's repairs (another order,
+        # another record at that spot) take it out, and the order search steers round such a pair
+        score, notes = score - critic.LEVEL_STEP, [critic.CLEAN_EXIT_NOTE] + list(notes)
     if notes or score:
         result["critic"] = {"score": score, "notes": notes[:6]}
     if technique in BEAT_MATCHED and inc.get("bar_energy"):
@@ -2574,16 +3518,30 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         sa = _swap_at(out, inc, technique, bars, start, entry)
         if sa != 0.5:
             fx = dict(fx or {}, swap_at=sa)    # the lows swap where the outgoing drops its kick
+    if technique in EQ_TRIM_TECHS:
+        trim = levels.low_trim(out, inc, bars, start, entry, (fx or {}).get("swap_at"))
+        if trim:
+            fx = dict(fx or {}, low_trim_db=trim)     # v10: the incoming's hotter bass comes in trimmed on the swap
     if technique == "segue":
         # in time, not on the grid: a crossfade over the outgoing fade-out, or a gap
         if out_full:
             _, overlap, pause = rulebook.segue_point(out, out_style)
             max_overlap, gap_s = rulebook.segue_params(style)
+            if isinstance(out.get("ending"), dict):
+                max_overlap = max(max_overlap, rulebook.MEASURED_FADE_OVERLAP)   # a measured fade-out keeps its crossfade
             overlap = min(overlap, max_overlap)
             pause = 0.0 if overlap else max(pause, gap_s)
         else:
             overlap, pause = min(4.0, rulebook.segue_params(style)[0]), 0.0
         fx = {"gap_seconds": round(float(pause), 2), "overlap_seconds": round(float(overlap), 2)}
+        if out_full and not overlap:
+            tail = rulebook.segue_tail(out_style, in_style, out.get("track_id"), inc.get("track_id"))
+            if tail:
+                # The listener (2026-12-25, rock): "distort the last piece of sound of one track and blend it, effect wise,
+                # into the other, like some of the pros do": the ending goes into an echo or a reverb that rings on
+                # under the next song (dj_engine.js segueTailOpen); the tail bridges the gap (rulebook.TAIL_GAP_S)
+                fx.update({"tail": tail["kind"], "tail_seconds": tail["seconds"], "tail_delay_beats": tail["delay_beats"],
+                           "tail_grit": tail["grit"], "gap_seconds": rulebook.TAIL_GAP_S})
         result["bars"] = int(round(overlap / bar)) if overlap else 0
     if fx:
         result["fx"] = fx
@@ -2617,25 +3575,43 @@ def build_plan(event, sequence, learner=None, rng=None, start_seconds=0.0):
 
 
 FIRST_MIX_SECONDS = 120   # a hot start mixes into the second record about this soon (coordinator 12-21: 1.5-2.5 min)
+FIRST_MIX_EARLIEST = 90   # and never sooner: the opening record is heard from its start for 1.5 minutes at least
 
 
-def _hot_first_start(t, play_from, mix_out):
-    """Where the opening record of a peak request starts: on a phrase (8 bars) in its groove about
-    FIRST_MIX_SECONDS before its mix-out, so the first mix comes at ~2 min, not after a 4-min intro;
-    its own start when the record is that short already or no groove phrase is found."""
-    if mix_out - play_from <= FIRST_MIX_SECONDS + 30:
-        return play_from
+def _opening_points(t, phase, mix_out, hot):
+    """(play_from, mix_out) of the record that opens a set. A set opens like a DJ opens it: the first
+    record plays from its own start (file second 0), never from a mix-in, a groove phrase or a drop in its
+    body (the listener 12-23: "you are also starting your dj set half way a song": 98.4 s, 47.2 s). Its mix-out
+    stays mix_points' choice; on a hot start (taste.starts_hot) it moves to the groove phrase nearest
+    FIRST_MIX_SECONDS, never before FIRST_MIX_EARLIEST, the intro plus MAIN_BARS_HARD bars and the hard
+    floor (MIN_PLAY_HARD_SECONDS), so the first mix still comes at about 2 minutes, after the record was heard
+    from its start. A 'song'/'full' style record keeps its own mix-out (it plays whole)."""
+    if not hot or rulebook.play_rule(track_style(t)) != "club":
+        return 0.0, mix_out
+    bar = float(t.get("bar_seconds") or 2.0)
+    earliest = max(MIN_PLAY_HARD_SECONDS * rulebook.play_scale(track_style(t)),
+                   float(t.get("intro_end") or 0.0) + MAIN_BARS_HARD * bar)
     energy = t.get("bar_energy") or []
-    k = rulebook.bar_index(t, mix_out - FIRST_MIX_SECONDS)
-    k -= k % 8
-    while k > 0:
-        at = rulebook.bar_time(t, k)
-        if at <= play_from + 1e-6:
-            break
-        if not energy or (k < len(energy) and energy[k] >= critic.QUIET):
-            return round(at, 3)
-        k -= 8
-    return play_from
+
+    def groove(p):
+        k = rulebook.bar_index(t, p)
+        return not energy or (k < len(energy) and energy[k] >= critic.QUIET)
+    lo = max(earliest, FIRST_MIX_EARLIEST)
+    options = [float(p) for p in t.get("phrases") or [] if lo - 1e-6 <= float(p) < mix_out - 1e-6 and groove(float(p))]
+    if not options:
+        return 0.0, mix_out
+    first = max(FIRST_MIX_SECONDS, play_floor(t))      # a clean set: the opener too plays half of itself
+    best = min(options, key=lambda p: abs(p - first))
+    return 0.0, round(best, 3)
+
+
+def _switch_ago(tracks, clock):
+    """Seconds from the set's last hard switch (rulebook.HARD_SWITCHES) to `clock`, None for none yet."""
+    for x in reversed(tracks):
+        tr = x.get("transition") or {}
+        if tr.get("technique") in rulebook.HARD_SWITCHES:
+            return clock - (float(x["set_time"]) + float(x["mix_out"]) - float(x["play_from"]))
+    return None
 
 
 def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_explored, old=None, resume=None):
@@ -2660,12 +3636,16 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
         play_from, mix_out = mix_points(t, phase)
         if entry is not None:       # a late entry (on the drop) picks its mix-out again from there (setflow)
             play_from, mix_out = setflow.points_from(t, phase, entry, mix_out, _mix_points, least_play(t, phase))
-        elif i == 0 and taste.starts_hot(event):
-            play_from = _hot_first_start(t, play_from, mix_out)
+        opener = entry is None and i == 0 and clock < 1.0  # the set's opening record (also when a re-plan keeps it)
+        if opener:                                          # plays from its start
+            play_from, mix_out = _opening_points(t, phase, mix_out, taste.starts_hot(event))
         transition, entry = None, None
+        # the opener's first mix: never before FIRST_MIX_EARLIEST (mix_starts may start a mix up to
+        # EARLY_BARS early, but never sooner than MIN_MIX_SECONDS after where it is told the record started)
+        out_from = max(play_from, FIRST_MIX_EARLIEST - MIN_MIX_SECONDS) if opener else play_from
         if nxt:
             transition = choose_transition(t, nxt, learner, rng, explore_allowed=not last_explored,
-                                           phase=phase["name"], mix_out=mix_out, play_from=play_from,
+                                           phase=phase["name"], mix_out=mix_out, play_from=out_from,
                                            hard=bool(phase.get("hard")), phase_energy=phase.get("energy"),
                                            recent=tuple(x["transition"]["technique"] for x in tracks[-NOVELTY_WINDOW:]),
                                            recent_bars=tuple(x["transition"]["bars"] for x in tracks[-NOVELTY_WINDOW:]),
@@ -2673,7 +3653,9 @@ def _build_from(event, sequence, learner, rng, tracks, i0, clock, entry, last_ex
                                            no_clash=event.get("_slot_notes") is not None,     # a hot club set (_hot_set)
                                            lengths=tuple(x["transition"]["bars"] for x in tracks if x.get("transition")),
                                            hour=tuple(x["transition"]["technique"] for x in tracks
-                                                      if x.get("transition") and float(x["set_time"]) > clock - 3600.0))
+                                                      if x.get("transition") and float(x["set_time"]) > clock - 3600.0),
+                                           switch_ago=_switch_ago(tracks, clock),
+                                           change=_chapter_of(event, t) != _chapter_of(event, nxt))
             mix_out = transition.pop("start")
             entry = transition.pop("play_from")
             last_explored = transition["explore"]
@@ -2725,8 +3707,32 @@ def _runs(event, tracks):
     return out
 
 
-def _steps_ok(old, new):
-    """A repair never makes the set's biggest tempo step worse than 6 % or than it already was."""
+def _chapter_of(event, track):
+    """The chapter of a set of different genres a record plays in (by its playlist), None in any other set."""
+    if not _chaptered(event):
+        return None
+    home = {g: p["chapter"] for p in event["phases"] for g in p["genres"]}
+    return home.get(track["playlist"]) or occasions.chapter_name(track["playlist"])
+
+
+def _chapters_kept(event, old, new):
+    """(a set of different genres) a repair leaves every chapter whole: the genres follow each other as before, none
+    is split by a swap across its edge and none loses its last record. True for every other set."""
+    if not _chaptered(event):
+        return True
+
+    def runs(seq):
+        names = [_chapter_of(event, t) for t in seq]
+        return [n for i, n in enumerate(names) if i == 0 or n != names[i - 1]]
+    was, now = runs(old), runs(new)
+    return now == was or (len(now) < len(was) and {p["chapter"] for p in event["phases"]} & set(was) <= set(now))
+
+
+def _steps_ok(old, new, event=None):
+    """A repair never makes the set's biggest tempo step worse than 6 % or than it already was, and never breaks a
+    chapter (`event`: _chapters_kept)."""
+    if event is not None and not _chapters_kept(event, old, new):
+        return False
     big = lambda seq: max((tempo_gap(work_bpm(a), work_bpm(b)) for a, b in zip(seq, seq[1:])), default=0.0)
     return big(new) <= max(6.0, big(old)) + 1e-6
 
@@ -2758,7 +3764,7 @@ def vary_runs(event, sequence, tracks, learner, seed, start_seconds=0.0):
             seq2, built = _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds)
             v = _plan_verdict(built)
             r2 = _runs(event, built)
-            if v[0] <= base[0] and v[1] >= base[1] - VARY_SLACK and len(r2) < len(runs) and _steps_ok(sequence, seq2):
+            if v[0] <= base[0] and v[1] >= base[1] - VARY_SLACK and len(r2) < len(runs) and _steps_ok(sequence, seq2, event):
                 best = (seq2, built, r2)
                 break
         if not best:
@@ -2794,13 +3800,16 @@ def _rebuild_repicked(event, sequence, tracks, k, track, learner, seed, start_se
 
 
 REPICK_TRIES = 6      # spares tried per record of a level hole mend_levels left (setflow re-pick) ...
+CLEAN_REPICK_TRIES, CLEAN_REPICK_SPAN, CLEAN_REPICK_ROUNDS = 20, 5.0, 3   # (clean sets) the wider re-pick for an exit left in
+CLEAN_REPICK_SECONDS = 15.0   # ... for this long at most (a house hour planned 96 s without the limit)
 REPICK_SPAN = 4.0     # ... from the unused records within this many % of its tempo
 
 
-def _repick_holes(event, sequence, tracks, spares, learner, seed, start_seconds):
+def _repick_holes(event, sequence, tracks, spares, learner, seed, start_seconds, tries=None, span=None, until=None):
     """A level hole mend_levels could not mend (no order of these records is clean): the incoming record is
     re-picked from the unused ones of its crate at the closest tempos, when the set gets fewer holes, ends
     as late and no tempo step grows. Returns (sequence, tracks)."""
+    tries, span = tries or REPICK_TRIES, span or REPICK_SPAN
     for f in list(_faulted_at(tracks)):
         done = False
         for k in (f + 1, f):                 # the incoming first, then the outgoing
@@ -2809,13 +3818,18 @@ def _repick_holes(event, sequence, tracks, spares, learner, seed, start_seconds)
             here = work_bpm(sequence[k])
             phase = setflow.phase_of(event, float(tracks[k]["set_time"]))
             taken = {_song(t) for t in sequence}
+            # clean sets: of the spares at the closest tempos, the ones that clash with neither neighbour first
+            clashes = (lambda t: sum(1 for nb in (sequence[k - 1:k] + sequence[k + 1:k + 2]) if key_clash_raw(nb, t))) \
+                if clean_set() else (lambda t: 0)
             near = sorted((t for t in spares if _song(t) not in taken and _in_crate(t, phase)
-                           and tempo_gap(here, work_bpm(t)) <= REPICK_SPAN),
-                          key=lambda t: tempo_gap(here, work_bpm(t)))[:REPICK_TRIES]
+                           and tempo_gap(here, work_bpm(t)) <= span),
+                          key=lambda t: (clashes(t), tempo_gap(here, work_bpm(t))))[:tries]
             base = len(_faulted_at(tracks))
             for t in near:
+                if until is not None and time.monotonic() > until:
+                    return sequence, tracks         # out of time: what is mended so far stays
                 seq2, built = _rebuild_repicked(event, sequence, tracks, k, t, learner, seed, start_seconds)
-                if built and len(_faulted_at(built)) < base and _steps_ok(sequence, seq2) \
+                if built and len(_faulted_at(built)) < base and _steps_ok(sequence, seq2, event) \
                         and _set_end(built) >= min(_set_end(tracks), float(event["minutes"]) * 60 - 60):
                     sequence, tracks, done = seq2, built, True
                     break
@@ -2951,7 +3965,22 @@ def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said
     setflow.mark_songs(pool)
     setflow.mark_heat(pool, work_bpm)
     crate = _hot_crate(event, pool, played)
-    keys = lambda a, b: harmonic_score(a.get("camelot"), b.get("camelot"))
+    # a link between two records: the key move, and the step in sound (v9 timbre) where each record is about
+    # to be played: out at its mix-out for a peak play, in at its mix-in
+    peak = dict(max(event["phases"], key=lambda p: float(p.get("energy") or 0.0)), energy=0.9)
+    outs = {}
+
+    def out_at(t):
+        if t["track_id"] not in outs:
+            outs[t["track_id"]] = mix_points(t, peak)
+        return outs[t["track_id"]]
+    sound = lambda a, b: sound_cost(a, b, out_at(a)[1], out_at(b)[0]) if a.get("timbre") and b.get("timbre") else 0.0
+    # v10 (clean sets): a pair with room for a 32-bar blend scores (CLEAN_LONG_ROOM), and any key clash counts as a
+    # clash for the builder (its CLASH_COST): clashing pairs only get the quick 8-bar swap
+    long_room = lambda a, b: CLEAN_LONG_ROOM if clean_set() and (long_exit(a) or long_entry(b)) else 0.0
+    keys = lambda a, b: harmonic_score(a.get("camelot"), b.get("camelot")) - HOT_SOUND * sound(a, b) + long_room(a, b)
+    clashing = key_clash_raw if clean_set() else \
+        (lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot")))
     warm = not re.search(_GO_HARD, (said or "").lower())
     want = float(event["minutes"]) * 60
     minutes = float(event["minutes"])
@@ -2960,9 +3989,10 @@ def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said
     for _ in range(HOT_LENGTH_TRIES):
         ev = dict(event, phases=[dict(p) for p in base], minutes=minutes)
         order, slots, phases, notes, heat = setflow.build_peak(ev, crate, work_bpm, keys, play_target, warm, start,
-                                                       lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot")),
-                                                       random.Random(seed))
+                                                       clashing, random.Random(seed))
         event["phases"], event["_shaped"], event["_slot_notes"] = phases, True, notes
+        order = _hot_sound(dict(event, phases=base), order, slots, crate, heat, sound, keep_first=bool(start))
+        order = _hot_keys(dict(event, phases=base), order, slots, crate, heat, keep_first=bool(start))
         seq = order[:head] if head else order
         tracks = build_plan(event, seq, learner, random.Random(seed), elapsed)
         end = _set_end(tracks) if tracks else 0.0
@@ -2983,11 +4013,281 @@ def _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head, said
         seq, slots = seq[:1] + seq[2:], slots[:1] + slots[2:]
         tracks = build_plan(event, seq, learner, random.Random(seed), elapsed)
     if tracks and not head:
+        tracks = _play_longer(event, seq, tracks, slots, want, learner, seed, elapsed)
         seq, tracks = _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed, heat)
     for entry, slot, rec in zip(tracks, slots, seq):
         entry["slot"] = slot
         entry["slot_heat"] = round(heat(rec), 4)       # the crate heat the slot rules were built on
     return seq, tracks, slots
+
+
+HOT_SOUND = 1.0           # how much of sound_cost a link of a hot set pays (setflow.build_peak weighs links 0.3 to heat 1)
+HOT_SOUND_MEND = 1.5      # a step in sound that costs this much or more in a built hot set is mended (the complaint pair: 1.6) ...
+HOT_SOUND_TRIES = 12      # ... at most this many records traded per set ...
+HOT_SOUND_HEAT = 0.15     # ... for an unused record of the crate this close in heat and SLOT_WINDOW in tempo ...
+HOT_SOUND_GAIN = 0.5      # ... that makes the two steps around it at least this much cheaper
+
+
+HOT_KEY_TRIES = 12        # (clean sets) clashing links a hot set's key mend trades away, at most ...
+HOT_KEY_WINDOW = 2.5      # ... for an unused record of the crate within this many % in tempo (a slot's own step) ...
+HOT_KEY_HEAT = 0.25       # ... and this close in heat (the sound mend's 0.15 and SLOT_WINDOW left 0-13 of 245 records to pick from)
+
+
+def _hot_keys(event, seq, slots, crate, heat_of, keep_first=False, heat_window=HOT_KEY_HEAT):
+    """(clean sets) the key mend of a hot club set: build_peak fills its slots by tempo and heat, a clash costs a
+    link only 0.3 x CLASH_COST against them, and a 30-minute techno set still linked 8A-3B-1A-6B-2A (v10,
+    2026-12-25: 6 of 9 links clashed, every one of them a quick 8-bar swap). Every clashing link: the record on
+    either side is traded for an unused record of the crate near its tempo and heat (HOT_KEY_WINDOW, HOT_KEY_HEAT)
+    that clashes with fewer neighbours, the closest key first; never the last record (the
+    anthem), never a slot rule fewer (setflow.slot_faults). Returns the order.
+    With slots None (_plain_keys: a set order_tracks built) there are no slot rules; instead a trade may not
+    widen a tempo gap to a neighbour past what it was, or past LONG_GAP (the 32-bar blends stay possible)."""
+    if not clean_set() or len(seq) < 3:
+        return seq
+    seq = list(seq)
+    if slots is None:
+        rules = lambda q: {}
+    else:
+        depth = setflow.breath_depth(event)
+        rules = lambda q: setflow.slot_faults(q, slots, work_bpm, heat_of, depth)
+    n = len(seq)
+
+    def gaps_ok(q, j, old, t):
+        if slots is not None:
+            return True
+        for nb in ([q[j - 1]] if j else []) + ([q[j + 1]] if j + 1 < len(q) else []):
+            was = abs(setflow._signed(work_bpm(nb), work_bpm(old)))
+            if abs(setflow._signed(work_bpm(nb), work_bpm(t))) > max(was, rulebook.LONG_GAP):
+                return False
+        return True
+
+    def clashes_at(q, j, t):
+        both = ([(q[j - 1], t)] if j else []) + ([(t, q[j + 1])] if j + 1 < len(q) else [])
+        return sum(1 for a, b in both if key_clash_raw(a, b))
+
+    def fit(q, j, t):
+        both = ([(q[j - 1], t)] if j else []) + ([(t, q[j + 1])] if j + 1 < len(q) else [])
+        return sum(harmonic_score(a.get("camelot"), b.get("camelot")) for a, b in both)
+    for _ in range(HOT_KEY_TRIES):
+        bad = [k for k in range(1, n) if key_clash_raw(seq[k - 1], seq[k])]
+        if not bad:
+            break
+        base = rules(seq)
+        used = set().union(*(setflow._tunes(t) for t in seq))
+        best = None
+        for k in bad:
+            for j in (k, k - 1):
+                if j >= n - 1 or j < (1 if keep_first else 0):
+                    continue
+                old = seq[j]
+                before = clashes_at(seq, j, old)
+                for t in crate:
+                    if setflow._tunes(t) & used \
+                            or abs(setflow._signed(work_bpm(old), work_bpm(t))) > HOT_KEY_WINDOW \
+                            or abs(heat_of(t) - heat_of(old)) > heat_window:
+                        continue
+                    after = clashes_at(seq, j, t)
+                    if after >= before or not gaps_ok(seq, j, old, t):
+                        continue
+                    score = (before - after, fit(seq, j, t), -abs(heat_of(t) - heat_of(old)))
+                    if best is not None and score <= best[0]:
+                        continue
+                    seq2 = seq[:j] + [t] + seq[j + 1:]
+                    new = rules(seq2)
+                    if any(new[r][0] < base[r][0] for r in base):
+                        continue
+                    best = (score, seq2)
+            if best:
+                break               # one link mended per pass: the next pass sees the new neighbours
+        if not best:
+            break
+        seq = best[1]
+    return seq
+
+
+def _plain_keys(event, seq, pool, played, keep_first=False):
+    """(clean sets) the key mend of a set order_tracks built (drum and bass, trance, plain house ...): its beam
+    search pays CLEAN_KEY_CLASH for a clash and still linked 6 of 24 drum and bass records on clashes (v10,
+    2026-12-25, every one a quick 8-bar swap). Every clashing link: the record on either side is traded for an
+    unused record of the set's own playlists near its tempo and energy (_hot_keys with no slot rules: the tempo
+    gaps to the neighbours stay as small as they were). Returns the order."""
+    if not clean_set() or len(seq) < 3:
+        return seq
+    names = {g for p in event.get("phases") or [] for g in (p.get("genres") or [])}
+    gone = set(played or ())
+    setflow.mark_songs(pool)
+    crate = [t for t in pool if t["track_id"] not in gone and (not names or t.get("playlist") in names)]
+    heat = lambda t: float(t["energy01"]) if t.get("energy01") is not None else 0.5
+    seq = _hot_keys(event, seq, None, crate, heat, keep_first=keep_first, heat_window=PLAIN_KEY_HEAT)
+    return _plain_swaps(seq, heat, keep_first)
+
+
+PLAIN_KEY_HEAT = 0.4      # (plain clean sets) how far in energy (energy01) a traded or swapped record may sit from the one it
+                          # replaces: a plain order picks the hottest records, its leftovers sit cooler (HOT_KEY_HEAT left 5, 1, 0)
+
+
+def _clash_count(seq):
+    """Links of the order whose keys clash as measured (key_clash_raw)."""
+    return sum(1 for a, b in zip(seq, seq[1:]) if key_clash_raw(a, b))
+
+
+def _mend_groups(old, new):
+    """The changes a key mend made to `old` (same length), as disjoint groups of positions that only make sense
+    together, in order of position: a swap's two positions (or a longer cycle of moved records), a traded-in
+    record's one, a trade whose old record moved on: both. Applying one group alone keeps every record once."""
+    where = {t["track_id"]: i for i, t in enumerate(old)}
+    changed = [i for i, (a, b) in enumerate(zip(old, new)) if a["track_id"] != b["track_id"]]
+    parent = {i: i for i in changed}
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for i in changed:
+        j = where.get(new[i]["track_id"])        # the record now at i came from j (moved) or from outside (traded)
+        if j is not None and j in parent:
+            parent[find(i)] = find(j)
+    groups = {}
+    for i in changed:
+        groups.setdefault(find(i), []).append(i)
+    return sorted(sorted(g) for g in groups.values())
+
+
+def _plain_swaps(seq, heat_of, keep_first=False):
+    """(clean sets) what no trade mends, a swap of two records of the set may: two positions exchanged when the
+    set's clashing links get fewer and no new one appears, the two records within PLAIN_KEY_HEAT in energy, and
+    no tempo gap to a neighbour wider than it was or than LONG_GAP. The first (keep_first) and the last record
+    stay. Greedy: one swap per pass, HOT_KEY_TRIES passes at most."""
+    seq = list(seq)
+    n = len(seq)
+    if n < 3:
+        return seq
+    lo = 1 if keep_first else 0
+
+    def bad_links(q):
+        return {i for i in range(1, n) if key_clash_raw(q[i - 1], q[i])}
+
+    def gap(a, b):
+        return abs(setflow._signed(work_bpm(a), work_bpm(b)))
+
+    def gaps_ok(q, q2):
+        return all(gap(q2[i - 1], q2[i]) <= max(gap(q[i - 1], q[i]), rulebook.LONG_GAP) + 1e-9 for i in range(1, n))
+
+    for _ in range(HOT_KEY_TRIES):
+        bad = bad_links(seq)
+        if not bad:
+            break
+        movers = {i for k in bad for i in (k - 1, k) if lo <= i < n - 1}
+        best = None
+        for j in sorted(movers):
+            for m in range(lo, n - 1):
+                if m == j or abs(heat_of(seq[j]) - heat_of(seq[m])) > PLAIN_KEY_HEAT:
+                    continue
+                q2 = list(seq)
+                q2[j], q2[m] = q2[m], q2[j]
+                bad2 = bad_links(q2)
+                if len(bad2) >= len(bad) or bad2 - bad or not gaps_ok(seq, q2):
+                    continue
+                score = (len(bad) - len(bad2), -abs(heat_of(seq[j]) - heat_of(seq[m])), -abs(j - m))
+                if best is None or score > best[0]:
+                    best = (score, q2)
+        if not best:
+            break
+        seq = best[1]
+    return seq
+
+
+def _hot_sound(event, seq, slots, crate, heat_of, sound, keep_first=False):
+    """The sound mend of a hot club set (v9 timbre): build_peak fills its slots by tempo, heat and key, and a
+    link's sound counts only a little there, so a record that sounds unlike its neighbours can still land
+    between them. Where a step costs HOT_SOUND_MEND or more, the record on either side of it is traded for
+    an unused record of the crate at the same tempo and heat that sounds closer to both its neighbours: the
+    same place in the arc, another sound. Never the last record (the anthem), never a new far key clash,
+    never a slot rule fewer (setflow.slot_faults). `sound(a, b)`: what the step costs. Returns the order."""
+    if timbre.weight() <= 0 or not any(t.get("timbre") for t in seq):
+        return seq
+    seq = list(seq)
+    depth = setflow.breath_depth(event)
+    clash = key_clash_raw if clean_set() else (lambda a, b: rulebook.far_key_clash(a.get("camelot"), b.get("camelot")))
+    rules = lambda q: setflow.slot_faults(q, slots, work_bpm, heat_of, depth)
+    n = len(seq)
+    for _ in range(HOT_SOUND_TRIES):
+        base = rules(seq)
+        steps = sorted(((sound(seq[k - 1], seq[k]), k) for k in range(1, n)), reverse=True)
+        used = set().union(*(setflow._tunes(t) for t in seq))
+        best = None
+        for cost, k in steps:
+            if cost < HOT_SOUND_MEND or best:
+                break
+            for j in (k, k - 1):
+                if j >= n - 1 or j < (1 if keep_first else 0):
+                    continue
+                old = seq[j]
+                around = lambda t: (sound(seq[j - 1], t) if j else 0.0) + sound(t, seq[j + 1])
+                before = around(old)
+                for t in crate:
+                    if setflow._tunes(t) & used or not t.get("timbre") \
+                            or abs(setflow._signed(work_bpm(old), work_bpm(t))) > setflow.SLOT_WINDOW \
+                            or abs(heat_of(t) - heat_of(old)) > HOT_SOUND_HEAT:
+                        continue
+                    if (j and clash(seq[j - 1], t) and not clash(seq[j - 1], old)) or (clash(t, seq[j + 1]) and not clash(old, seq[j + 1])):
+                        continue
+                    gain = before - around(t)
+                    if gain < HOT_SOUND_GAIN or (best and gain <= best[0]):
+                        continue
+                    seq2 = seq[:j] + [t] + seq[j + 1:]
+                    new = rules(seq2)
+                    if any(new[r][0] < base[r][0] for r in base):
+                        continue
+                    best = (gain, seq2)
+        if not best:
+            break
+        seq = best[1]
+    return seq
+
+
+PLAY_LONGER_TRIES = 4     # rebuilds a short hot set may spend playing its records longer
+PLAY_SCALE_MAX = 4.0      # ... a hot phase's play target at most this many times its own (a record stops at its outro)
+
+
+def _phases_as_played(phases, tracks, slots):
+    """The slot phases (one per run of a moment, setflow.build_peak) with their minutes cut to where
+    each run really starts in `tracks`, so phase_at gives every record its own moment after its plays
+    changed length. The phases as they are when runs and phases do not line up."""
+    runs = []
+    for i, m in enumerate(slots):
+        if runs and runs[-1][0] == m:
+            runs[-1][1].append(i)
+        else:
+            runs.append((m, [i]))
+    if len(runs) != len(phases) or len(slots) != len(tracks) or any(p.get("moment") != m for p, (m, _) in zip(phases, runs)):
+        return [dict(p) for p in phases]
+    starts = [float(tracks[ix[0]]["set_time"]) for _, ix in runs] + [_set_end(tracks)]
+    return [dict(p, minutes=round(max(0.05, (b - a) / 60.0), 2)) for p, a, b in zip(phases, starts, starts[1:])]
+
+
+def _play_longer(event, seq, tracks, slots, want, learner, seed, elapsed):
+    """A hot set its crate left short (fewer records keep the slot rules than the hour needs: hardcore's
+    small crate) plays its records longer, each at most to its own outro: mix_points never goes past the
+    analysed mix-out (nor MAX_TRACK_SECONDS) and the engine plays exactly play_from..mix_out, no loop
+    stretches a record past its own length. The set clock is measured on the rebuilt plan, so a scale the
+    records cannot honour adds nothing and stops the rounds. Returns the tracks (event["phases"] updated)."""
+    for _ in range(PLAY_LONGER_TRIES):
+        end = _set_end(tracks)
+        if end >= want - LENGTH_SLACK:
+            break
+        phases = _phases_as_played(event["phases"], tracks, slots)
+        k = want / max(60.0, end)
+        phases = [dict(p, play_scale=round(min(PLAY_SCALE_MAX, float(p.get("play_scale") or 1.0) * k), 3)) for p in phases]
+        trial = dict(event, phases=phases)
+        built = build_plan(trial, seq, learner, random.Random(seed), elapsed)
+        if not built or _set_end(built) < end + 30:
+            break
+        event["phases"], tracks = phases, built
+    if tracks:
+        event["phases"] = _phases_as_played(event["phases"], tracks, slots)
+    return tracks
 
 
 HOT_HOLE_TRIES = 18    # rebuilds a hot club set may spend on its level holes
@@ -3018,7 +4318,9 @@ def _hot_holes(event, seq, tracks, slots, crate, learner, seed, elapsed, heat=No
                 cands = [t for t in crate if not (setflow._tunes(t) & used)
                          and abs(setflow._signed(work_bpm(old), work_bpm(t))) <= HOT_HOLE_SPAN
                          and not clash(seq[k - 1], t) and not clash(t, seq[k + 1])]
-                cands.sort(key=lambda t: abs(heat_of(t) - heat_of(old)))
+                # nearest in heat, and no new jump in sound on either side (v9 timbre)
+                cands.sort(key=lambda t: abs(heat_of(t) - heat_of(old))
+                           + 0.1 * (sound_cost(seq[k - 1], t) + sound_cost(t, seq[k + 1])))
                 for t in cands[:HOT_HOLE_PICKS]:
                     seq2 = seq[:k] + [t] + seq[k + 1:]
                     if not all(
@@ -3043,7 +4345,7 @@ def _set_end(tracks):
     return float(last["set_time"]) + float(last["mix_out"]) - float(last["play_from"])
 
 
-LEVEL_TRIES = 16     # swaps the level repair tries per set (each rebuilds a window of the set once)
+LEVEL_TRIES = 32     # swaps the level repair tries per set (each rebuilds a window of the set once; 16 until v8 polish)
 LEVEL_DROP_SLACK = 60  # ... and a set may end this much past SHORT_SET_SECONDS for a skipped record (E)
 LEVEL_REACH = 3      # ... and how far away the track it trades the faulted incoming with may sit
 
@@ -3074,14 +4376,14 @@ def mend_levels(event, sequence, tracks, learner, seed, start_seconds=0.0):
                 continue
             tries += 1
             seq2, built = _rebuild_swapped(event, sequence, tracks, k, learner, seed, start_seconds, m)
-            if _plan_verdict(built)[0] < base[0] and len(_runs(event, built)) <= runs and _steps_ok(sequence, seq2):
+            if _plan_verdict(built)[0] < base[0] and len(_runs(event, built)) <= runs and _steps_ok(sequence, seq2, event):
                 best = (seq2, built)
                 break
         if not best and f + 1 < len(sequence) and tries < LEVEL_TRIES:
             # no order is clean: the DJ skips the record that leaves the hole, when the set still ends on time
             tries += 1
             seq2, built = _rebuild_dropped(event, sequence, tracks, f + 1, learner, seed, start_seconds)
-            if built and _steps_ok(sequence, seq2) and _plan_verdict(built)[0] < base[0] and len(_runs(event, built)) <= runs + 1 \
+            if built and _steps_ok(sequence, seq2, event) and _plan_verdict(built)[0] < base[0] and len(_runs(event, built)) <= runs + 1 \
                     and _set_end(built) >= float(event["minutes"]) * 60 - SHORT_SET_SECONDS - LEVEL_DROP_SLACK:
                 best = (seq2, built)
         if not best:
@@ -3098,11 +4400,148 @@ SHORT_SET_SECONDS = 180    # a set this much shorter than asked says why
 HEAD_TRACKS = 5      # most tracks a head plan (plan(head=...)) holds
 
 
+def _follows(prev, track):
+    """order_tracks, refine_path: `track` can come after `prev` without a tempo jump: within 6 % (half or double
+    time counted, tempo_gap), or a full song (rulebook PLAY_RULES "full": it is never beat-matched, a segue takes
+    any tempo)."""
+    if rulebook.play_rule(track_style(track)) == "full" or rulebook.play_rule(track_style(prev)) == "full":
+        return True
+    return tempo_gap(work_bpm(prev), work_bpm(track)) <= 6
+
+
+def _asks_full_songs(phase):
+    """order_tracks, refine_path: the phase asks for song playlists only (jazz, rock, downtempo, soul...: the rulebook
+    style of each name has a play rule other than "club"). There the asked lists lead strictly: welcome club records
+    would otherwise win every mix on beat-matching alone."""
+    styles = [rulebook.playlist_style(g) for g in phase.get("genres") or []]
+    return bool(styles) and all(rulebook.play_rule(s) != "club" for s in styles)
+
+
 def _in_crate(track, phase):
     """setflow.stretch_plays: the track is of the phase's own playlists and in its tempo band."""
     lo, hi = phase.get("bpm") or (0, 1e9)
     bpm = work_bpm(track)
     return track["playlist"] in phase["genres"] and any(lo * 0.97 <= bpm * k <= hi * 1.03 for k in (0.5, 1.0, 2.0))
+
+
+PLANNED_KEYS = ("_shaped", "_slot_notes", "_slot_rules", "borrow")   # what planning a set adds to its event
+
+
+def as_asked(previous):
+    """The previous plan's event as the request asked it, before it was planned: its phases as
+    parsed (event["_base"]), not the moments, slots, tempo bands and stretched plays one plan cut
+    them into. A re-plan (the full set after the head, a nudge) starts from these again, so it
+    never takes one cut moment (a 3-minute top at 135-147 BPM, its plays already stretched) for
+    the whole peak. An old plan without "_base" whose phases were already cut is read again
+    from the text (None); one never cut is returned as it is."""
+    if not previous:
+        return previous
+    base = previous.get("_base")
+    if not base:
+        return None if previous.get("_shaped") else previous
+    event = {k: v for k, v in previous.items() if k not in PLANNED_KEYS and k != "_base"}
+    event["phases"] = copy.deepcopy(base["phases"])
+    event["notes"] = list(base.get("notes") or [])
+    if not event["notes"]:
+        event.pop("notes")
+    return event
+
+
+FRESH_HEARD_DAYS = 3       # (DJ_POOL_FRESH) a record heard in a set this many days back sits the next sets out
+FRESH_PLANNED_HOURS = 12   # ... and one a set planned in the last hours listed, heard or not
+FRESH_PLAN_GRACE_S = 180   # ... but not the plan of a moment ago: the head of the set that is starting now
+FRESH_MIN_POOL = 80        # a style keeps at least this many records, and at least FRESH_MIN_SHARE of its own: the longest
+FRESH_MIN_SHARE = 0.85     # rested come back first (resting everything listed left a 105-record techno crate too thin: a
+                           # fourth hour ended after 24 minutes). A small crate rests its last-heard records only
+FRESH_KEEP = 0.7           # of the rested records a set draws this share at random: two requests, two crates
+
+
+def fresh_pool():
+    """DJ_POOL_FRESH=on: every set from a rested, shuffled crate (the listener 2026-12-24: "it always makes
+    the same playlist": six 30-minute techno requests opened five times with the same four records and
+    used 21 records of 105). Off by default: the seeded checks plan from the whole pool."""
+    return os.getenv("DJ_POOL_FRESH", "off").strip().lower() in ("on", "true", "1", "yes")
+
+
+def recent_tracks(store_path, now=None, planned=True, own=()):
+    """{track_id: when it was last heard or listed (epoch seconds)}: track_start events of the last
+    FRESH_HEARD_DAYS, and (planned) the records of plans made in the last FRESH_PLANNED_HOURS, the
+    last FRESH_PLAN_GRACE_S left out, and a plan that lists one of `own` (this set's played records:
+    it is this set's own plan, its coming records are not "listed before"). {} when the store has no history."""
+    now = time.time() if now is None else now
+    seen = {}
+    try:
+        dj = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+    except sqlite3.Error:
+        return seen
+    try:
+        for tid, at in dj.execute("SELECT track_id, MAX(received_at) FROM dj_events WHERE type = 'track_start' "
+                                  "AND received_at >= ? AND track_id IS NOT NULL GROUP BY track_id",
+                                  (now - FRESH_HEARD_DAYS * 86400,)):
+            seen[int(tid)] = float(at)
+        if planned:
+            for at, body in dj.execute("SELECT created_at, plan FROM dj_plans WHERE created_at >= ? AND created_at <= ?",
+                                       (now - FRESH_PLANNED_HOURS * 3600, now - FRESH_PLAN_GRACE_S)):
+                try:
+                    ids = [int(t["track_id"]) for t in json.loads(body).get("tracks") or []]
+                except (TypeError, ValueError, KeyError, AttributeError):
+                    continue
+                if own and not set(ids).isdisjoint(own):
+                    continue
+                for k, tid in enumerate(ids):       # a set's first records count as the latest: they are the ones heard
+                    seen[tid] = max(seen.get(tid, 0.0), float(at) + (len(ids) - k) * 1e-3)
+    except sqlite3.Error:
+        pass
+    finally:
+        dj.close()
+    return seen
+
+
+def freshen(pool, recent, keep_ids, rng):
+    """The pool a set is drawn from, per style: the records in `recent` rest (the longest rested come
+    back first when fewer than FRESH_MIN_POOL or FRESH_MIN_SHARE of the style would be left), and of
+    the rest a random FRESH_KEEP share is taken, never under that floor. `keep_ids` (this set's own played records) always stay."""
+    groups = {}
+    for t in pool:
+        groups.setdefault(track_style(t), []).append(t)
+    out = []
+    for style in sorted(groups):
+        tracks = groups[style]
+        kept = [t for t in tracks if t["track_id"] in keep_ids]
+        rested = [t for t in tracks if t["track_id"] not in recent and t["track_id"] not in keep_ids]
+        tired = sorted((t for t in tracks if t["track_id"] in recent and t["track_id"] not in keep_ids),
+                       key=lambda t: recent[t["track_id"]])
+        least = max(FRESH_MIN_POOL, int(round(len(tracks) * FRESH_MIN_SHARE)))
+        if len(rested) < least:
+            rested += tired[:least - len(rested)]
+        want = max(min(least, len(rested)), int(round(len(rested) * FRESH_KEEP)))
+        if want < len(rested):
+            rested = rng.sample(rested, want)
+        out += kept + rested
+    order = {t["track_id"]: i for i, t in enumerate(pool)}
+    return sorted(out, key=lambda t: order[t["track_id"]])
+
+
+CHAPTER_DRAW = 0.5         # (DJ_POOL_FRESH) a chapter picks from this share of its playlist, drawn anew for every set ...
+CHAPTER_HEARD = 0.25       # ... where a record heard or listed lately has this much of the chance of another
+CHAPTER_DRAW_MIN = 12      # ... at least this many records for the usual chapter, two more per minute it is longer (a
+                           # 20-minute disco chapter ran out of 20 and borrowed a soul record), half as many again
+                           # for a hard genre (played short)
+
+
+def draw_chapters(event, pool, recent, keep_ids, rng):
+    """The pool of a set of different genres: each chapter's playlist cut to a random share, a record in `recent` with
+    CHAPTER_HEARD of the chance of another (a weighted draw: heard ones sorted last left the same twelve). A chapter plays three or four records of a small playlist, freshen() rests nothing in a style under
+    FRESH_MIN_POOL, and the best-fitting record then came back every time (one crooner opened 5 of 5 jazz chapters
+    over eight sets, 2026-12-26). `keep_ids` (this set's own records) stay."""
+    out = {t["track_id"] for t in pool}
+    for p in event["phases"]:
+        own = [t for t in pool if t["playlist"] in p["genres"] and t["track_id"] not in keep_ids]
+        longer = max(0.0, float(p["minutes"]) - occasions.CHAPTER_MINUTES)
+        least = int((CHAPTER_DRAW_MIN + 2 * longer) * (1.5 if p.get("hard") else 1.0))
+        order = sorted(own, key=lambda t: -rng.random() ** (1.0 / (CHAPTER_HEARD if t["track_id"] in recent else 1.0)))
+        out -= {t["track_id"] for t in order[max(least, int(len(own) * CHAPTER_DRAW)):]}
+    return [t for t in pool if t["track_id"] in out]
 
 
 def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, previous=None,
@@ -3122,10 +4561,19 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
             sound.attach(pool, None)
     vibes.attach_pool(pool, store_path, library_db)    # DJ_SKILLS: a genre per record, off by default
     playlists = sorted({t["playlist"] for t in pool if t["playlist"]})
+    if fresh_pool():
+        # its own random stream (the set's stays the same)
+        own = [int(i) for i in (played or []) if isinstance(i, (int, float))]
+        recent = recent_tracks(store_path, own=set(own))
+        pool = freshen(pool, recent, set(own), random.Random(seed if seed is not None else None))
     rng = random.Random(seed)
-    event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))
+    event = parse_event(text, playlists, minutes, as_asked(previous) or (previous if nudge else None), nudge, llm=llm, ask=ask, bpms=library_bpms(pool),
+                        rng=random.Random(seed))      # its own stream: which genres a mixed set plays
+    event["_base"] = {"phases": copy.deepcopy(event["phases"]), "notes": list(event.get("notes") or [])}
     mark_hard_phases(event, " ".join(str(x or "") for x in (text, nudge)))
     setflow.set_pace(event)                      # hard techno's own pace, before the moments are cut
+    if fresh_pool() and _chaptered(event):
+        pool = draw_chapters(event, pool, recent, set(own), random.Random(seed))
 
     by_id = {t["track_id"]: t for t in pool}
     played = list(played or [])
@@ -3136,7 +4584,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     prefs = prefs if isinstance(prefs, dict) else None
     head = max(2, min(int(head), HEAD_TRACKS)) if head else None
     # a hot club request (go loco / peak: techno, hard techno, hardcore) is built by construction
-    hot = setflow.hot_club(event) and not before
+    hot = setflow.hot_club(event) and not before and not _chaptered(event)
     if hot:
         sequence, tracks, slots = _hot_set(event, pool, played, start, learner, rng, seed, elapsed, head,
                                            " ".join(str(x or "") for x in (text, nudge)))
@@ -3161,7 +4609,16 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         more = order_tracks(event, pool, learner, rng, start=sequence[-1], start_seconds=last["set_time"],
                             exclude=played + [t["track_id"] for t in sequence], prefs=prefs)
         if event.get("borrow"):
-            more = more[:1] + setflow.fitting(sequence, more[1:], work_bpm)      # borrowed records keep the tempo
+            kept = more[:1] + setflow.fitting(sequence, more[1:], work_bpm)      # borrowed records keep the tempo
+            if len(kept) <= 1 < len(more) and end < event["minutes"] * 60 - setflow.SHORT_OK:
+                # v10 (deep house dinner, 2026-12-25): every borrowed record sagged or jumped in tempo, the whole
+                # round was thrown away and a 60-minute request ended at 49. Once more, from the records that keep
+                # the set's tempo only (setflow.fits_borrowed), so the round has something to add
+                away = [t["track_id"] for t in pool if not setflow.fits_borrowed(sequence, t, work_bpm)]
+                more = order_tracks(event, pool, learner, rng, start=sequence[-1], start_seconds=last["set_time"],
+                                    exclude=played + [t["track_id"] for t in sequence] + away, prefs=prefs)
+                kept = more[:1] + setflow.fitting(sequence, more[1:], work_bpm)
+            more = kept
         if len(more) <= 1:
             break
         sequence = sequence + more[1:]
@@ -3222,6 +4679,61 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
                                      keep_first=bool(start))
         sequence, tracks = _trim_long(event, sequence, tracks, learner, seed, elapsed)
         sequence, tracks = setflow.end_on_top(event, sequence, tracks, drop_last, _set_end)   # still on the anthem
+        if _faulted_at(tracks):
+            # v8 polish: a level fault is never played while a clean set is in reach: the mend and the re-pick get
+            # a second go at what the arc gate, the trim and the ending left (each keeps only a set with fewer faults)
+            sequence, tracks = mend_levels(event, sequence, tracks, learner, seed, elapsed)
+            if _faulted_at(tracks):
+                taken = {_song(t) for t in sequence} | {_song(by_id[i]) for i in played if i in by_id}
+                spares = [t for t in pool if t["track_id"] not in played and _song(t) not in taken
+                          and t["playlist"] not in (event.get("avoid") or [])]
+                sequence, tracks = _repick_holes(event, sequence, tracks, spares, learner, seed, elapsed)
+        until = time.monotonic() + CLEAN_REPICK_SECONDS
+        for _ in range(CLEAN_REPICK_ROUNDS if clean_set() else 0):
+            # clean sets: an exit left in is "a dry cut off" (the listener 2026-12-24). A wider look for a record that
+            # blends on both sides, from the closest tempos, as long as a round still takes a fault out
+            before = len(_faulted_at(tracks))
+            if not before:
+                break
+            taken = {_song(t) for t in sequence} | {_song(by_id[i]) for i in played if i in by_id}
+            spares = [t for t in pool if t["track_id"] not in played and _song(t) not in taken
+                      and t["playlist"] not in (event.get("avoid") or [])]
+            sequence, tracks = _repick_holes(event, sequence, tracks, spares, learner, seed, elapsed,
+                                             tries=CLEAN_REPICK_TRIES, span=CLEAN_REPICK_SPAN, until=until)
+            if len(_faulted_at(tracks)) >= before or time.monotonic() > until:
+                break
+        if clean_set() and not hot and len(sequence) >= 3:
+            # the level mends and re-picks above are key-blind (a neighbour swap, a spare by tempo): 0-2 clashes in
+            # the order became 2-6 in the plan (v10, 2026-12-25). The key mend gets the last word, kept only when
+            # the set stays as clean (level faults), as long and without a bigger tempo step
+            seq2 = _plain_keys(event, sequence, pool, played, keep_first=bool(start))
+            if [t["track_id"] for t in seq2] != [t["track_id"] for t in sequence]:
+                faulted = set(_faulted_at(tracks))
+                end_min = min(_set_end(tracks), float(event["minutes"]) * 60 - 60)
+
+                def clean(seq, built):
+                    return bool(built) and not (set(_faulted_at(built)) - faulted) and _steps_ok(sequence, seq, event) \
+                        and _set_end(built) >= end_min
+                built = build_plan(event, seq2, learner, random.Random(seed), elapsed)
+                if clean(seq2, built):
+                    sequence, tracks = seq2, built
+                elif len(seq2) == len(sequence):
+                    # a mend that mixes clean but for one new level fault is not thrown away whole: a live drum and
+                    # bass hour lost a mend of 8 clashes to one new fault and played all 8 (2026-12-25). Change by
+                    # change (a swap's two records together, _mend_groups): each kept when the set still mixes
+                    # as clean with it and has no more clashes than without
+                    cur, cur_built = list(sequence), tracks
+                    for group in _mend_groups(sequence, seq2):
+                        trial = list(cur)
+                        for p in group:
+                            trial[p] = seq2[p]
+                        if _clash_count(trial) > _clash_count(cur):
+                            continue
+                        trial_built = build_plan(event, trial, learner, random.Random(seed), elapsed)
+                        if clean(trial, trial_built):
+                            cur, cur_built = trial, trial_built
+                    if cur_built is not tracks:
+                        sequence, tracks = cur, cur_built
         setflow.ride_out(event, tracks[-1], sequence[-1])
         for entry, t in zip(tracks, sequence):       # the tempo the set is planned at (a half-time read folded)
             entry["bpm_work"] = round(float(work_bpm(t)), 2)
@@ -3244,7 +4756,9 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     hooks, vocals = dj_tricks.load_hooks(store_path)
     # perform.py: the one pass for everything performed on top (keys, moves, layers, tricks, effects);
     # with nothing new to place it adds exactly the tricks place_tricks added before
-    performed = perform.place(event, sequence, tracks, seed, hooks, vocals, phase_at)
+    performed = ({"counts": {}, "notes": []} if clean_set()
+                 else perform.place(event, sequence, tracks, seed, hooks, vocals, phase_at))
+    mark_sound_steps(sequence, tracks)
     plan_id = f"p-{time.strftime('%Y%m%d-%H%M')}-{uuid.uuid4().hex[:4]}"
     result = {"plan_id": plan_id, "event": event, "tracks": tracks}
     if any(performed["counts"].get(k) for k in ("keys", "moves", "layers", "fx")) or performed["notes"]:
@@ -3252,6 +4766,20 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     if head:
         result["partial"] = True
     return result
+
+
+def mark_sound_steps(sequence, tracks):
+    """entry["sound_step"] on every planned record but the first whose pair has measured timbre: how
+    different it comes in from how the record before goes out, at the planned mix points (timbre.distance:
+    1.0 = two random records of the crate, timbre.JUMP or more = a jump), and "sound_drop": the heaviness
+    lost. For the plan checks and the listener's notes; the order search has paid for it already."""
+    for k in range(1, min(len(sequence), len(tracks))):
+        a, b = sequence[k - 1], sequence[k]
+        d = timbre.distance(a, b, tracks[k - 1].get("mix_out"), tracks[k].get("play_from"))
+        if d is not None:
+            tracks[k]["sound_step"] = round(d, 2)
+            tracks[k]["sound_drop"] = round(timbre.drop(a, b, tracks[k - 1].get("mix_out"), tracks[k].get("play_from")), 2)
+    return tracks
 
 
 def save_plan(store_path, request, result):

@@ -206,6 +206,12 @@ async function twoDeck(withPlugin) {
     const events = [];
     const engine = new E({ emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx.currentTime }, f)), onState: () => {}, decks: 'stretch',
         loadGrid: e => Promise.resolve(e.track_id === 1 ? gA : gB), streamUrl: e => (e.track_id === 1 ? A.url : B.url) });
+    // the delay cycle probe (DJFx.probeCycle) is a one-off per page and sample rate on its own
+    // offline context: done before counting, so neither run counts it
+    if (window.DJFx && window.DJFx.probeCycle) {
+        const c = new (window.AudioContext || window.webkitAudioContext)();
+        await window.DJFx.probeCycle(c); c.close();
+    }
     made.n = 0;
     engine.unlock();
     const ctx = engine.ctx, [dA, dB] = engine.decks;
@@ -467,6 +473,61 @@ async function b4Layers() {
     await ctx.close();
 }
 
+// ── 5. kick offsets of non-attack grids (the layer path's correction, real-music fix) ──
+/** A 2-bar loop of a 136 bpm track over a 140 bpm host, 16 bars; the host's grid as `hostGrid` makes it, the
+ * layer's as `layerGrid`. Returns the layer's kicks against the host's (from each deck's own sound). */
+async function kickCase(name, hostGrid, layerGrid) {
+    const E = window.DJEngine;
+    const A = kickTrack(140, 0.3, 60), T = kickTrack(136, 0.25, 60);
+    const gA = hostGrid(gridOf(A, 140, 60)), gT = layerGrid(gridOf(T, 136, 60));
+    const L = { id: 'K', deck: 'C', kind: 'loop', role: 'tool', source: { track_id: 3, from: gT.downbeats[8], bpm: 136 }, loop: { bars: 2 },
+                at: gA.downbeats[4], until: gA.downbeats[20], gain_db: -6, hp: 0, eq: { low: 0, mid: 0, high: 0 }, auto: [[0, 'fader', 1, 'step'], [64, 'fader', 0, 'step']] };
+    const plan = { plan_id: 'k' + name, event: { title: 'k' }, tracks: [
+        { track_id: 1, bpm: 140, set_time: 0, play_from: gA.downbeats[0], mix_out: gA.downbeats[24] + 0.01, layers: [L], transition: null } ] };
+    const urls = { 1: A.url, 3: T.url }, grids = { 1: gA, 3: gT };
+    const engine = new E({ emit: () => {}, onState: () => {}, decks: 'stretch', loadGrid: e => Promise.resolve(grids[e.track_id] || null), streamUrl: e => urls[e.track_id] });
+    engine.unlock();
+    const ctx = engine.ctx;
+    await engine.start(plan);
+    for (let k = 0; k < 40 && engine.decks.length < 4; k++) await sleep(50);
+    const [dA, , dC] = engine.decks;
+    const rec = await recorder(ctx, [[dA.src, { lp: true }], [dC.src, { lp: true }]]);
+    const [rA, rC] = rec.chans, lay = engine.layers;
+    let snap = null;
+    const t0 = performance.now();
+    while (performance.now() - t0 < 60000) {
+        await sleep(100);
+        const R = lay.runs.get('K');
+        if (R && R.state === 'playing') {
+            const c = lay.beatClock('K');
+            snap = { t0: R.t0, tEnd: R.tEnd, kick: R.kick, hostKick: dA.kickOffset, corr: R.corr,
+                     clock: c && { rate: c.rate(), deckRate: dC.rate, sec: c.beatSec(3), sec5: c.beatSec(5), host: 60 / 140 / dA.rate } };
+        }
+        if (R && R.state === 'done') break;
+    }
+    engine.stop(); rec.stop(); await ctx.close();
+    const s = snap ? st(offsets(rC.onsets, rA.onsets, snap.t0 + 0.05, snap.tEnd - 0.05)) : { n: 0 };
+    log(fmt(`kick offsets, ${name}: layer vs host`, s) + `; layer grid measured ${snap && snap.kick && snap.kick.measured}, host detector ${ms(snap && snap.hostKick)} ms, correction ${ms(snap && snap.corr)} ms`);
+    return { s, snap };
+}
+
+async function kickOffsets() {
+    // a v7 grid the core does not call an attack grid (grid error 5 ms), its beats on the kicks: no correction from the engine's detector
+    const v7 = g => Object.assign(g, { version: 7, grid_error_ms: 5 });
+    const a = await kickCase('v7 fallback grid on its kicks', v7, g => g);
+    ok(a.s.n >= 48 && Math.abs(a.s.med) < 0.0005 && a.s.worst < 0.001 && a.snap.corr === 0,
+       `decks_kick_offset: a v7 host grid on its kicks gets no detector offset (median ${ms(a.s.med)}, worst ${ms(a.s.worst)} ms, correction ${ms(a.snap && a.snap.corr)} ms)`);
+    const c = a.snap && a.snap.clock;
+    log(`layer beatClock: rate ${c && c.rate.toFixed(5)} (deck ${c && c.deckRate.toFixed(5)}), beatSec ${c && c.sec.toFixed(6)} / ${c && c.sec5.toFixed(6)} s, host beat ${c && c.host.toFixed(6)} s`);
+    ok(c && c.rate === c.deckRate && Math.abs(c.sec - c.host) < 2e-4 && Math.abs(c.sec5 - c.host) < 2e-4,
+       'beatClock: the layer deck\'s rate, and a beat = its grid beat over that rate (= the host beat while locked)');
+    // old grids (v3) on both sides, the host's beats 6 ms before its kicks: the layer follows the host's kicks, not its grid
+    const early = g => Object.assign(g, { version: 3, beats: g.beats.map(b => b - 0.006), downbeats: g.downbeats.map(b => b - 0.006) });
+    const b = await kickCase('v3 grids, host grid 6 ms early', early, g => Object.assign(g, { version: 3 }));
+    ok(b.s.n >= 48 && Math.abs(b.s.med) < 0.0005 && b.s.worst < 0.001 && !b.snap.kick.measured,
+       `decks_kick_offset: old grids follow the detector, the host's kicks 6 ms after its grid (median ${ms(b.s.med)}, worst ${ms(b.s.worst)} ms)`);
+}
+
 async function main() {
     const r0 = await twoDeck(false), r1 = await twoDeck(true);
     ok(r1.decks === 2 && !r1.layers && r0.decks === 2, `decks_two_deck_plan_no_cd: a plan without layers keeps 2 decks (${r1.decks}) and no layer state`);
@@ -475,6 +536,7 @@ async function main() {
        `decks_two_deck_plan_no_cd: kicks together in both (${ms(r0.s.med)} / ${ms(r1.s.med)} ms)`);
     await layered();
     await b4Layers();
+    await kickOffsets();
     await cpu();
 }
 

@@ -269,9 +269,14 @@ TABLE = (
      (0.4, 0.75), "more", None),
     (A, ("colleagues", "collega", "collegas", "team"), ("pop", "disco", "house"), (0.35, 0.7), "more", None),
 )
-# "a bit of everything": no genre limit at all (the set is still a mixable path)
+# "a bit of everything": a set in chapters, one genre after the other (chapters() below)
 MIXED_WORDS = ("mixed", "mixed genre", "mixed genres", "variety", "everything", "all genres", "any genre", "eclectic",
-               "gemengd", "van alles", "alles", "allerlei", "mix van alles")
+               "gemengd", "van alles", "alles", "allerlei", "mix van alles", "open format", "surprise me", "verras me",
+               "all kinds of music", "all sorts of music")
+# ... and what no list of phrases catches: the plural "genres" however the words around it are spelled ("do a random
+# mix diffrent genres 1h", the listener 2026-12-26: read as no genre at all, 19 house and techno records), a random mix
+_MIXED_RE = re.compile(r"\b(?:genres|styles|stijlen)\b|\b(?:random|willekeurige?)\s+(?:mix|set|music|muziek|songs|tracks|playlist)\b")
+_MIXED_NOT = re.compile(r"\bmixed crowd\b|\bgemengd publiek\b")      # an audience (TABLE), not a wish for every genre
 
 # how much each kind counts when several match (the occasion leads)
 KIND_WEIGHT = {O: 1.0, M: 0.8, E: 0.7, T: 0.5, A: 0.4}
@@ -313,9 +318,86 @@ def infer(text):
 
 
 def says_mixed(text):
-    """True when the text asks for a bit of everything."""
-    low = _norm(text)
-    return any(_matches(low, w) for w in MIXED_WORDS)
+    """True when the text asks for a bit of everything (several genres, a random mix)."""
+    low = _MIXED_NOT.sub(" ", _norm(text))
+    return any(_matches(low, w) for w in MIXED_WORDS) or bool(_MIXED_RE.search(low))
+
+
+# ── a set of different genres: chapters ───────────────────────────────────
+# "No genre limit" let the order search take the smoothest path, and the smoothest path through this library is house
+# into techno: every "mixed" request came out as one of those two. An open-format DJ plays chapters instead: a few
+# records of one genre, a clear change, the next genre. (name, styles, world), calm to wild: the order of the set.
+CHAPTERS = (
+    ("classical and ambient", ("classical", "ambient"), "calm"),
+    ("jazz", ("jazz",), "songs"),
+    ("soul and downtempo", ("soul", "downtempo", "lofi"), "songs"),
+    ("country and folk", ("country", "acoustic"), "songs"),
+    ("reggae", ("reggae",), "songs"),
+    ("hip hop", ("hiphop",), "groove"),
+    ("latin and afro", ("latin", "afro"), "groove"),
+    ("rock", ("rock", "metal"), "songs"),
+    ("pop", ("pop",), "groove"),
+    ("disco", ("disco",), "groove"),
+    ("house", ("house", "deep_house"), "groove"),
+    ("techno", ("techno", "hard_techno"), "hard"),
+    ("trance", ("trance",), "hard"),
+    ("drum and bass", ("dnb",), "hard"),
+    ("hardcore", ("hardcore",), "hard"),
+)
+# which worlds take turns giving a chapter: an hour (5) holds two song genres, two groove genres and one hard one
+WORLDS = {"calm": ("songs", "calm", "groove"), "any": ("songs", "groove", "hard"), "hot": ("groove", "hard", "songs")}
+NOT_CALM = ("rock",)        # a song genre, but not at a dinner
+CHAPTER_MINUTES = 12        # about this long a chapter: three or four records, up to CHAPTERS_HOUR of them ...
+CHAPTERS_HOUR = 5
+CHAPTER_MINUTES_LONG = 20   # ... a longer set adds one per this many minutes (two hours: 8)
+CHAPTER_CRATE = 12          # records a playlist needs to carry a chapter by itself
+
+
+def chapter_name(playlist):
+    """The chapter a playlist belongs to (CHAPTERS), or None. A disco list that says house is a house list."""
+    style = playlist_style(playlist)
+    if style == "disco" and "house" in _WORD.findall(_norm(playlist)):
+        style = "house"
+    return next((name for name, styles, _ in CHAPTERS if style in styles), None)
+
+
+def chapters(playlists, minutes, rng, counts=None, mood="any", only=None):
+    """[(chapter name, its playlists)] for a set of different genres, calm to wild; [] when the library has fewer
+    than two genres to play. Which genres, and which playlist of a genre leads, is the draw of `rng`: two requests,
+    two sets. `counts`: {playlist: records}, a genre without CHAPTER_CRATE records sits out (None: not known, all
+    may play). `mood`: a key of WORLDS. `only`: the playlists of the genres the text named: all of those play."""
+    crates = {}
+    for name in playlists:
+        chapter = chapter_name(name)
+        if chapter and (name in only if only is not None else not (mood == "calm" and chapter in NOT_CALM)):
+            crates.setdefault(chapter, []).append(name)
+    size = lambda name: CHAPTER_CRATE if counts is None else counts.get(name, 0)
+    if only is not None and "disco" in crates and all(playlist_style(n) == "disco" for n in crates.get("house", ())):
+        crates.pop("house", None)       # "disco" also names the disco house lists: no house chapter for that word
+    if only is None:
+        crates = {c: names for c, names in crates.items() if sum(size(n) for n in names) >= CHAPTER_CRATE}
+    minutes = float(minutes or 60)
+    want = max(2, int(minutes / CHAPTER_MINUTES + 0.5))
+    if want > CHAPTERS_HOUR:
+        want = CHAPTERS_HOUR + int((minutes - CHAPTERS_HOUR * CHAPTER_MINUTES) // CHAPTER_MINUTES_LONG)
+    if only is not None:
+        picked = set(crates)
+    else:
+        left = {w: rng.sample(sorted(c), len(c)) for w in WORLDS[mood]
+                for c in [[c for c, _, world in CHAPTERS if world == w and c in crates]]}
+        picked = set()
+        while len(picked) < want and any(left.values()):
+            for world in WORLDS[mood]:
+                if left[world] and len(picked) < want:
+                    picked.add(left[world].pop())
+    if len(picked) < 2:
+        return []
+    out = []
+    for name, _, _ in CHAPTERS:
+        if name in picked:
+            full = sorted(n for n in crates[name] if size(n) >= CHAPTER_CRATE)
+            out.append((name, [rng.choice(full)] if full and only is None else sorted(crates[name])))
+    return out
 
 
 def styles_in_library(styles, playlists, main=2, extra=2):

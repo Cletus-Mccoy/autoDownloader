@@ -380,6 +380,47 @@ async function cpuTest(sr) {
     return per;
 }
 
+// The track goes over in pieces (loadChannels): every sample lands where it belongs, the
+// caller's arrays are let go once sent (load(buffer) keeps its AudioBuffer), a newer load wins
+// over one still sending, an unload stops one, and reads come back whole.
+async function loadTest(sr) {
+    const ctx = new OfflineAudioContext(2, sr, sr);
+    await S.loadStretchModule(ctx);
+    const d = await S.createStretchNode(ctx, { channels: 2 });
+    const track = (n, seed) => [0, 1].map(c => Float32Array.from({ length: n }, (_, i) => Math.sin(i * 0.001 * (c + 1) + seed) * 0.5 + (i % 7) * 1e-4));
+    const same = async (chans, name) => {
+        const n = chans[0].length, step = Math.round(sr * 1.3);
+        let bad = 0;
+        for (let a = 0; a < n; a += step) {
+            const got = await d.readFrames(a, Math.min(step, n - a));
+            for (let c = 0; c < 2; c++) for (let i = 0; i < got[c].length; i++) if (got[c][i] !== chans[c][a + i]) bad++;
+        }
+        ok(bad === 0, `${name}: ${bad} samples differ`);
+    };
+    const a = track(Math.round(sr * 7.3) + 17, 0.3);       // not a whole number of pieces
+    const given = a.map(x => x.slice());
+    const r1 = await d.loadChannels(given);
+    ok(r1 && r1.type === 'loaded', 'a load resolves loaded');
+    ok(typeof ArrayBuffer.prototype.transfer !== 'function' || given[0].length === 0, 'the caller\'s arrays are let go once sent');
+    await same(a, 'pieces in place');
+    const ab = new AudioBuffer({ numberOfChannels: 2, length: a[0].length, sampleRate: sr });
+    ab.copyToChannel(a[0], 0); ab.copyToChannel(a[1], 1);
+    await d.load(ab);
+    ok(ab.getChannelData(1).length === a[0].length && ab.getChannelData(1)[1234] === a[1][1234], 'load(buffer) leaves the AudioBuffer alone');
+    await same(a, 'load(buffer) in place');
+    const b = track(Math.round(sr * 9.1), 1.7), c2 = track(Math.round(sr * 4.4) + 3, 2.9);
+    const pb = d.loadChannels(b.map(x => x.slice())), pc = d.loadChannels(c2.map(x => x.slice()));
+    const [rb, rc] = await Promise.all([pb, pc]);
+    ok(rb === null, 'a load overtaken by a newer one resolves null');
+    ok(rc && rc.type === 'loaded', 'the newer load resolves loaded');
+    ok(d.length === c2[0].length, 'the deck has the newer track');
+    await same(c2, 'the newer track only');
+    const pd = d.loadChannels(track(Math.round(sr * 12), 4.1));
+    d._post({ type: 'unload' });
+    ok((await pd) === null, 'an unload stops a load still sending');
+    log(`load in pieces: ${checks} checks so far`);
+}
+
 async function loadFileTrack(path, sr) {
     const data = await new Promise((res, rej) => { const x = new XMLHttpRequest(); x.open('GET', path); x.responseType = 'arraybuffer'; x.onload = () => res(x.response); x.onerror = rej; x.send(); });
     const ctx = new OfflineAudioContext(2, sr, sr);
@@ -407,6 +448,7 @@ async function loadFileTrack(path, sr) {
     if (want('clicks')) { await clickTempoTest(44100, 130); await clickTempoTest(44100, 124); await clickTempoTest(48000, 130); }
     if (want('changes')) await changesTest(44100);
     if (want('pitch')) { await pitchTest(44100); await rampTest(44100); }
+    if (want('load')) await loadTest(44100);
     if (want('identity')) { await identityTest(44100); await stopEndTest(44100); }
     if (want('techno')) { await technoTest(44100, 130); await technoTest(44100, 124); }
     if (want('anchors')) { await anchorTest(44100, 1.035); await anchorTest(44100, 0.9965); }

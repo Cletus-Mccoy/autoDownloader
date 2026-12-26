@@ -878,6 +878,15 @@ def straight_beats(beats, audio, sample_rate=SAMPLE_RATE):
     return phase + k * period
 
 
+def settle_ms(grid, audio, sample_rate=SAMPLE_RATE):
+    """How far (ms) a locked grid moves when it is fitted to the sound again beat by beat
+    (about 0 for a settled lock), or None when the beats cannot be matched."""
+    fit = fit_to_sound(grid, audio, sample_rate, 1)
+    if fit is None or fit["attack"] is None:
+        return None
+    return abs(float(fit["attack"])) * 1000
+
+
 def lock_grid(beats, audio, sample_rate=SAMPLE_RATE):
     """(beats, stats), or (None, stats) when no lock holds. Tried in turn:
     the tracker's beats matched beat by beat (the track's average beat), then
@@ -900,7 +909,7 @@ def lock_grid(beats, audio, sample_rate=SAMPLE_RATE):
     off). The lock is refused on the track-wide numbers only: one bad
     stretch does not throw away a grid that holds everywhere else."""
     none = {"grid_confidence": 0.0, "grid_error_ms": None, "grid_off_spans": None, "grid_lock": None,
-            "grid_source": None}
+            "grid_source": None, "grid_ambiguous_ms": None}
     sources = (("tracker", lambda: np.asarray(beats, dtype=float)),
                ("onsets", lambda: straight_beats(beats, audio, sample_rate)))
     for source, make in sources:
@@ -932,10 +941,19 @@ def lock_grid(beats, audio, sample_rate=SAMPLE_RATE):
                     grid = np.maximum.accumulate(beat["beat_grid"] + beat["attack"])
                     error = max(error, float(np.percentile(np.abs(r1), 90)) * 1000,
                                 local_error_ms(beat["residual"]), beat["attack_spread"] * 1000)
+            # the lock must be a fixed point: fitted again beat by beat, it stays. A beat with two
+            # hits the fit can take for its attack (a click, and the kick's body ~90 ms later) flips
+            # from one to the other on every fit; the grid is kept (nothing better), but nothing
+            # beat-matched leans on it (one such grid once flammed a whole bass swap by 89 ms)
+            moved = settle_ms(grid, audio, sample_rate)
+            ambiguous = moved is not None and moved > LOCK_MAX_ERROR_MS
+            if ambiguous:
+                confidence, error = 0.0, max(error, moved)
             return grid, {"grid_lock": {1: "beat", BAR_GROUP: "bar"}.get(group, f"{group} beats"),
                           "grid_source": source, "grid_confidence": round(confidence, 3),
                           "grid_error_ms": round(error, 1),
-                          "grid_off_spans": off_spans(units, residual, span, least)}
+                          "grid_off_spans": off_spans(units, residual, span, least),
+                          "grid_ambiguous_ms": round(moved, 1) if ambiguous else None}
     return None, none
 
 
@@ -1010,7 +1028,7 @@ def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=
     idx, regular = regular_downbeat_indices(beats, downbeats, evidence)
     locked, kick_stats = (lock_grid(beats, audio, sample_rate) if audio is not None
                           else (None, {"grid_confidence": None, "grid_error_ms": None, "grid_off_spans": None,
-                                       "grid_lock": None, "grid_source": None}))
+                                       "grid_lock": None, "grid_source": None, "grid_ambiguous_ms": None}))
     if locked is not None and len(locked) != len(beats):
         # a grid folded from the onsets: other beats, so the bars and the
         # energy per beat are carried over by time
@@ -1059,6 +1077,7 @@ def build_grid(beats, downbeats, beat_energy, duration, frames=None, low_frames=
         "grid_off_spans": kick_stats["grid_off_spans"],
         "grid_lock": kick_stats["grid_lock"],
         "grid_source": kick_stats["grid_source"],
+        "grid_ambiguous_ms": kick_stats.get("grid_ambiguous_ms"),
         "phrase_offset": offset,
         "phrase_confidence": round(phrase_conf, 3),
         "beats": [round(float(t), 4) for t in beats],
@@ -1120,7 +1139,7 @@ def regrid(data, audio, sample_rate=SAMPLE_RATE):
     old = np.asarray(data.get("beats") or [], dtype=float)
     locked, stats = lock_grid(old, audio, sample_rate) if len(old) >= 16 else (None, {
         "grid_confidence": 0.0, "grid_error_ms": None, "grid_off_spans": None, "grid_lock": None,
-        "grid_source": None})
+        "grid_source": None, "grid_ambiguous_ms": None})
     out = {**data, **stats, "version": ANALYSIS_VERSION}
     if locked is None:
         return bands.add_bands(out, audio, sample_rate)

@@ -18,6 +18,7 @@
 (function (root) {
 'use strict';
 
+const SCRATCH_LOW_HZ = 200, SCRATCH_LOW_DB = -26;     // = DJCore.SCRATCH_LOW_HZ / SCRATCH_LOW_DB (the scratch voice's lows killed)
 const BPB = 4;                 // beats per bar
 const GATE_RAMP = 0.0015;      // seconds a crossfader cut takes (no click)
 const EDGE = 0.002;            // seconds a slice fades out at its end (no click)
@@ -598,7 +599,8 @@ function rollFilterPoints(stages, bars, opts) {
 /** The roll as audio. `srcAt(beat)` gives the file second the source track
  * is at `beat` beats after the roll's start (a number = the start, then
  * srcBeatSec seconds a beat). Each stage repeats the source captured at that
- * stage's start (slip roll: the track runs on underneath), each repeat on the
+ * stage's start (slip roll: the track runs on underneath; a stage that would
+ * catch a gap keeps the piece before it), each repeat on the
  * sample nearest its grid time, faded in over EDGE_IN and out over EDGE; the last repeat ends
  * on the drop sample. `when` = the roll's first beat, `beatSec` = seconds a
  * beat at the set tempo. Returns {channels, sampleRate, start, end, stages}. */
@@ -611,8 +613,22 @@ function renderLoopRoll(src, srcAt, srcBeatSec, when, beatSec, bars, sr, opts) {
     const edge = Math.max(4, Math.round(EDGE * sr)), edgeIn = Math.max(2, Math.round(EDGE_IN * sr));
     const gains = o.stageGains || stages.map((_, i) => 1 - 0.06 * i);     // the buzz of tiny repeats is louder: a little down
     const onsets = [];
+    // mean square of the source over `len` seconds from file second `t` (outside the source: 0)
+    const power = (t, len) => {
+        const x = s.channels[0], i0 = Math.round(t * ssr) - s.off, n1 = Math.max(1, Math.round(len * ssr));
+        let e = 0;
+        for (let k = i0; k < i0 + n1; k++) if (k >= 0 && k < x.length) e += x[k] * x[k];
+        return e / n1;
+    };
+    let held = at(0);
     stages.forEach((st, si) => {
-        const from = at(st.fromBeat);                    // file second captured for this stage
+        // a stage repeats the track where it is now (slip), unless the track is
+        // 6 dB or more quieter there than the piece rolled so far (a gap or a
+        // dropped kick before the drop): then it keeps rolling that piece
+        let from = at(st.fromBeat);
+        const win = Math.max(st.size, 0.25) * (srcBeatSec || beatSec);
+        if (si && power(from, win) < 0.25 * power(held, win)) from = held;
+        held = from;
         const reps = Math.round((st.toBeat - st.fromBeat) / st.size);
         for (let r = 0; r < reps; r++) {
             const a = sampleOf(when + (st.fromBeat + r * st.size) * beatSec, sr) - k0;
@@ -780,6 +796,7 @@ function play(ctx, dest, r, opts) {
         filter = ctx.createBiquadFilter();
         filter.type = o.filter.type || 'highpass';
         filter.Q.value = o.filter.q == null ? 0.9 : o.filter.q;
+        if (o.filter.gain != null) filter.gain.value = o.filter.gain;      // a shelf's depth (dB)
         filter.frequency.setValueAtTime(o.filter.from, r.start);
         filter.frequency.exponentialRampToValueAtTime(o.filter.to, o.filter.until || r.end);
         node.connect(filter); last = filter;
@@ -992,27 +1009,44 @@ function release(param, v, t, ctx) {
     param.setTargetAtTime(v, at, 0.002);
 }
 
+/** A delay time for a DelayNode in a feedback cycle: shorter by what the browser
+ * adds to each pass (DJFx.cycleLate: a render quantum in Chrome, nothing in
+ * Firefox; one quantum when the rack is not loaded), so repeats land k beats on. */
+function cycleSec(ctx, sec) {
+    const q = 128 / ctx.sampleRate, late = root.DJFx && root.DJFx.cycleLate ? root.DJFx.cycleLate(ctx) : q;
+    return Math.max(q, sec - late);
+}
+
 /** A send effect off the deck's dry tap: a delay line with feedback, a
- * high-pass in the loop, wet out to `dest`. Returns the nodes. */
+ * high-pass on the way in, wet out to `dest`. The first repeat comes through a
+ * plain delay, the next ones round one feedback cycle with a single delay in it
+ * (cycleSec: the browser's extra per pass is known only for that shape).
+ * Returns the nodes; `loops` = the cycle delays. */
 function delayLine(ctx, tap, dest, delaySec, feedback, hpHz, pingPong) {
     const send = ctx.createGain(), wet = ctx.createGain(), hp = ctx.createBiquadFilter();
     send.gain.value = 0; wet.gain.value = 1;
     hp.type = 'highpass'; hp.frequency.value = hpHz || 250;
     tap.connect(send);
+    const first = ctx.createDelay(4), bus = ctx.createGain(), loop = ctx.createDelay(4);
+    first.delayTime.value = delaySec;
     if (!pingPong) {
-        const d = ctx.createDelay(4), fb = ctx.createGain();
-        d.delayTime.value = delaySec; fb.gain.value = feedback;
-        send.connect(hp).connect(d); d.connect(fb).connect(d); d.connect(wet).connect(dest);
-        return { send, wet, nodes: [send, hp, d, fb, wet], delays: [d], fbs: [fb] };
+        const fb = ctx.createGain();
+        loop.delayTime.value = cycleSec(ctx, delaySec); fb.gain.value = feedback;
+        send.connect(hp).connect(first).connect(bus).connect(wet).connect(dest);
+        bus.connect(fb).connect(loop).connect(bus);
+        return { send, wet, nodes: [send, hp, first, bus, fb, loop, wet], delays: [first, loop], loops: [loop], fbs: [fb] };
     }
-    // ping-pong: mono into the left delay, left feeds right, right feeds left
-    const dl = ctx.createDelay(4), dr = ctx.createDelay(4), fl = ctx.createGain(), fr = ctx.createGain(), merge = ctx.createChannelMerger(2);
+    // ping-pong: mono in, left repeats on odd beats, right on even ones. The left goes round
+    // a two-beat cycle (feedback squared); the right is the left one beat later, outside it.
+    const right = ctx.createDelay(4), fr = ctx.createGain(), fl = ctx.createGain(), merge = ctx.createChannelMerger(2);
     const mono = ctx.createGain(); mono.channelCount = 1; mono.channelCountMode = 'explicit'; mono.channelInterpretation = 'speakers';
-    dl.delayTime.value = delaySec; dr.delayTime.value = delaySec; fl.gain.value = feedback; fr.gain.value = feedback;
-    send.connect(hp).connect(mono).connect(dl);
-    dl.connect(fl).connect(dr); dr.connect(fr).connect(dl);
-    dl.connect(merge, 0, 0); dr.connect(merge, 0, 1); merge.connect(wet).connect(dest);
-    return { send, wet, nodes: [send, hp, mono, dl, dr, fl, fr, merge, wet], delays: [dl, dr], fbs: [fl, fr] };
+    right.delayTime.value = delaySec; fr.gain.value = feedback;
+    loop.delayTime.value = cycleSec(ctx, 2 * delaySec); fl.gain.value = feedback * feedback;
+    send.connect(hp).connect(mono).connect(first).connect(bus);
+    bus.connect(merge, 0, 0); bus.connect(fr).connect(right).connect(merge, 0, 1);
+    bus.connect(fl).connect(loop).connect(bus);
+    merge.connect(wet).connect(dest);
+    return { send, wet, nodes: [send, hp, mono, first, bus, right, fr, fl, loop, merge, wet], delays: [first, right, loop], loops: [loop], fbs: [fl] };
 }
 
 /** RMS of a source (mid of its channels) over file seconds [a, b]. */
@@ -1231,7 +1265,10 @@ function perform(ctx, name, deck, when, params) {
         d.wet.gain.setValueAtTime(wetLevel, when);
         let end = when + open + tail;
         if (name === 'ramp_delay') {
-            for (const dl of d.delays) { dl.delayTime.setValueAtTime(delay, when); dl.delayTime.exponentialRampToValueAtTime(beatSec / 32, when + open); }
+            for (const dl of d.delays) {
+                const cyc = d.loops.includes(dl), sec = v => (cyc ? cycleSec(ctx, v) : v);
+                dl.delayTime.setValueAtTime(sec(delay), when); dl.delayTime.exponentialRampToValueAtTime(sec(beatSec / 32), when + open);
+            }
             for (const g of d.fbs) { g.gain.setValueAtTime(fb, when); g.gain.linearRampToValueAtTime(Math.min(0.85, fb + 0.2), when + open); }
             // cut on the drop: no tail into the new section
             d.wet.gain.setValueAtTime(wetLevel, when + open - 0.003); d.wet.gain.linearRampToValueAtTime(0, when + open);
@@ -1261,7 +1298,10 @@ const TRICK_NAMES = ['scratch', 'scratch_fill', 'loop_roll', 'pitch_roll', 'voca
 function scratch(ctx, dest, src, cue, when, bpm, beats, opts) {
     const o = opts || {}, p = scratchPattern(o.pattern || 'baby', 60 / bpm, beats, o);
     const r = renderScratch(src, cue, p, ctx.sampleRate, when, o);
-    const h = play(ctx, dest, r, { gain: 1 });
+    // the scratch channel's low EQ killed, as the engine's scratch-in (DJCore.SCRATCH_LOW_HZ/DB): a scratched
+    // downbeat's kick and bass would boom over the mix
+    // (opts.lows === false: full range, for a sample-exact comparison with renderScratch)
+    const h = play(ctx, dest, r, { gain: 1, filter: o.lows === false ? null : { type: 'lowshelf', from: SCRATCH_LOW_HZ, to: SCRATCH_LOW_HZ, gain: SCRATCH_LOW_DB } });
     h.pattern = p;
     return h;
 }
@@ -1396,7 +1436,7 @@ function performPlanned(ctx, t, deck, at, extra) {
 
 root.DJTricks = {
     BPB, GATE_RAMP, EDGE, EDGE_IN, FADER, MOTOR_RAMP, PATTERNS, PATTERN_NAMES, CHOPS, CHOP_NAMES, MAX_RATE, SCRIBBLE_TURNS, HYDRO,
-    readAt, scratchPattern, scratchAt, scratchStats, humanize, backspinProgram, renderScratch, findScratchSample, musicRms,
+    readAt, cycleSec, delayLine, scratchPattern, scratchAt, scratchStats, humanize, backspinProgram, renderScratch, findScratchSample, musicRms,
     JUGGLES, JUGGLE_NAMES, renderJuggle,
     loopRollPlan, rollFilterPoints, renderLoopRoll, renderChops, stretch, renderAcapella,
     play, duck, scratch, loopRoll, vocalChop, acapella, fromPlan,

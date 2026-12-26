@@ -55,7 +55,7 @@ def test_drop_beats():
 
 
 def test_chill_hiphop_set_scratches_lightly_and_regularly():
-    """Rainer's "hiphop chillings afternoon": no scratch at all before. Now light ones
+    """the listener's "hiphop chillings afternoon": no scratch at all before. Now light ones
     (baby, forward, chirp, release; quiet), at least every 4 transitions."""
     for seed in range(20):
         seq = _seq(16, "Hiphop RnB Rap")
@@ -138,6 +138,8 @@ def test_techno_rolls_into_drops_only_where_there_is_one():
                 assert tr["technique"] in ("cut", "bass_swap")
                 assert t["drop_beat"] == tricks.drop_beat(tr) and t["at_beat"] + t["beats"] == t["drop_beat"]
                 assert t["beats"] in (4, 8, 16) and t["deck"] == "out"
+                # a bass swap: the incoming has no lows before the drop, the roll keeps its own
+                assert t["hp_to"] == (0 if tr["technique"] == "bass_swap" else 2000)
                 beat = 240 / 132.0 / 4
                 assert abs(t["src_at"] - (220.0 + t["at_beat"] * beat)) < 1e-3
         # big tricks keep their distance
