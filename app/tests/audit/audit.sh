@@ -5,9 +5,10 @@
 #
 #   bash app/tests/audit/audit.sh <autoDownloader worktree> ["set description" ...] [n per plan]
 #   env: PARALLEL (3), OUT (local report dir), PLAN_FILES (saved plan JSONs to replay, space separated),
-#        KEEP=1 (keep the recordings on the host), AUDIT_HOST, LABEL, SELFTEST=1 (add the self-test)
+#        KEEP=1 (keep the recordings on the host), AUDIT_HOST (required: ssh target user@host, no default), LABEL, SELFTEST=1 (add the self-test)
 #   bash app/tests/audit/audit.sh <worktree> selftest      # only the made-up tracks with known errors
 set -euo pipefail
+: "${AUDIT_HOST:?usage: AUDIT_HOST=<user@test-host> bash $0 <worktree> [plans...] (AUDIT_HOST is required, there is no default)}"
 here=$(cd "$(dirname "$0")" && pwd)
 wt=$(cd "$1" && pwd); shift
 plans=(); n=${N:-0}
@@ -21,7 +22,7 @@ done
 if [ ${#plans[@]} -eq 0 ] && [ -z "${PLAN_FILES:-}" ] && [ -z "$st_flag" ]; then
   plans=("afternoon coding lets go disco funky for 1h uptempo fun song" "techno warehouse 1 hour")
 fi
-H=${AUDIT_HOST:-thinkcenteradmin@100.84.185.87}
+H=$AUDIT_HOST
 IMAGE_APP=${IMAGE_APP:-cletusmccoy/auto-downloader@sha256:13a964d61da2ad76b40914fdd41161901e38e7d2c8c50bd08ce89844e36acdee}
 SRC_DATA=${SRC_DATA:-/tmp/djviz-test/data}           # read only: copied, never written
 name=$(basename "$wt" | tr -c 'a-zA-Z0-9\n' '-' | cut -c1-30)
@@ -29,7 +30,7 @@ commit=$(git -C "$wt" rev-parse --short HEAD 2>/dev/null || echo nogit)
 [ -n "$(git -C "$wt" status --porcelain -- app 2>/dev/null)" ] && commit="$commit+dirty"
 id="djpro-audit-$name-$(date +%m%d%H%M%S)"
 port=$((18100 + RANDOM % 800))
-out=${OUT:-/tmp/claude-1000/s/231332898058/scratchpad/audit/$id}
+out=${OUT:-${TMPDIR:-/tmp}/djpro-audit/$id}
 label=${LABEL:-"$name @ $commit"}
 R=/tmp/$id
 mkdir -p "$out"
