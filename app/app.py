@@ -1,6 +1,7 @@
-from flask import Flask, jsonify, send_from_directory, request, redirect, Response, render_template
+from flask import Flask, jsonify, send_from_directory, request, redirect, Response, render_template, send_file
 import os
 import json
+import mimetypes
 import shutil
 import threading
 import subprocess
@@ -807,7 +808,7 @@ def sort_queue():
     queue = _read_json(SORT_QUEUE_FILE, {"tracks": [], "generated_at": None})
     return jsonify({
         "generated_at": queue.get("generated_at"),
-        "tracks": queue.get("tracks", []),
+        "tracks": _mark_playable(queue.get("tracks", [])),
         "playlists": sorted(_playlist_ids().keys()),
     })
 
@@ -992,31 +993,51 @@ def sort_typical():
         with np.load(npz) as data:
             vectors = {k: data[k] for k in data.files}
         result = typical_tracks(lib, vectors, exclude=_sorter_excludes())
-        audio_dir = os.path.join(VIBE_DIR, "audio")
-        for info in result.values():
-            for track in info["typical"] + info["atypical"]:
-                track["has_preview"] = any(
-                    os.path.exists(os.path.join(audio_dir, f"{track['videoId']}.{ext}"))
-                    for ext in ("m4a", "wav"))
         _typical_cache.update(key=key, value=result)
+    _mark_playable(t for info in _typical_cache["value"].values()
+                   for t in info["typical"] + info["atypical"])
 
     return jsonify({"backend": backend, "playlists": _typical_cache["value"]})
 
 
+def _mark_playable(tracks):
+    """Set on each track what /api/sort/preview can play for it: `full_song` when the
+    song is downloaded, `has_preview` when there is that or a snippet. Returns the list.
+
+    Looked up per request, never cached with an analysis: a song can be
+    downloaded, or a snippet fetched, after the analysis was made."""
+    tracks = list(tracks)
+    songs = get_library().video_ids()
+    audio_dir = os.path.join(VIBE_DIR, "audio")
+    try:
+        snippets = {name.rsplit(".", 1)[0] for name in os.listdir(audio_dir)
+                    if name.endswith((".m4a", ".wav"))}
+    except OSError:
+        snippets = set()
+    for t in tracks:
+        t["full_song"] = t.get("videoId") in songs
+        t["has_preview"] = t["full_song"] or t.get("videoId") in snippets
+    return tracks
+
+
 @app.route("/api/sort/preview/<video_id>")
 def sort_preview(video_id):
-    """Serve the cached 60s snippet as the preview.
+    """Play a track on the sorter pages: the whole downloaded song, else the snippet.
 
-    It already exists — it's what the embedding was computed from — and it's
-    taken from the middle of the track, which is the part worth judging. No
-    network call, so previews are instant. Mono 16kHz: fine for recognising a
-    track, not meant for listening pleasure.
+    The 60s snippet from the middle is what the embedding was computed from.
+    It is the fallback for tracks that are not downloaded, such as new likes
+    that are in no playlist yet; the sorter itself keeps using it. Both answer
+    range requests, so the browser can seek.
 
-    Returns 404 when the snippet was pruned (--prune-audio) or never fetched;
-    the UI falls back to a link out to YouTube Music.
+    Returns 404 when there is neither (snippet pruned with --prune-audio, or
+    never fetched); the UI falls back to a link out to YouTube Music.
     """
     if not re.fullmatch(r"[A-Za-z0-9_-]{5,20}", video_id or ""):
         return jsonify({"error": "bad id"}), 400
+    song = get_library().path_for_video(video_id)
+    if song:
+        return send_file(song, conditional=True,
+                         mimetype=mimetypes.guess_type(song)[0] or "application/octet-stream")
     audio_dir = os.path.join(VIBE_DIR, "audio")
     # m4a is what new fetches store; wav is the older format, still readable.
     for extension, mime in (("m4a", "audio/mp4"), ("wav", "audio/wav")):
@@ -1102,11 +1123,6 @@ def _overlap_state():
         exclude = _sorter_excludes()
         result = overlap.analyse(lib, vectors, exclude=exclude)
         if result is not None:
-            audio_dir = os.path.join(VIBE_DIR, "audio")
-            for t in result["tracks"]:
-                t["has_preview"] = any(
-                    os.path.exists(os.path.join(audio_dir, f"{t['videoId']}.{ext}"))
-                    for ext in ("m4a", "wav"))
             result["splits"] = overlap.split_summary(lib, vectors, exclude=exclude)
         _overlap_cache.update(key=key, value=result,
                               vectors=(lib, vectors, exclude))
@@ -1122,6 +1138,7 @@ def sort_overlap():
         return jsonify({"playlists": [], "stats": {}, "matrix": {},
                         "centroid_similarity": {}, "pairs": [], "tracks": [],
                         "splits": {}, "destinations": []})
+    _mark_playable(state["value"]["tracks"])
     # Every playlist a review move may target, embedded or not yet.
     return jsonify({**_json_safe(state["value"]), "destinations": sorted(_playlist_ids())})
 
@@ -1138,12 +1155,7 @@ def sort_split():
     detail = overlap.split_detail(lib, vectors, title, exclude=exclude)
     if detail is None:
         return jsonify({"error": f"unknown playlist {title!r}"}), 404
-    audio_dir = os.path.join(VIBE_DIR, "audio")
-    for cluster in detail["clusters"]:
-        for ex in cluster["examples"]:
-            ex["has_preview"] = any(
-                os.path.exists(os.path.join(audio_dir, f"{ex['videoId']}.{ext}"))
-                for ext in ("m4a", "wav"))
+    _mark_playable(ex for cluster in detail["clusters"] for ex in cluster["examples"])
     return jsonify(_json_safe(detail))
 
 
@@ -1166,12 +1178,6 @@ def _groups_files():
 
 def _groups_llm_configured():
     return bool(os.getenv("VIBE_LLM_URL") and os.getenv("VIBE_LLM_MODEL"))
-
-
-def _has_preview(video_id):
-    audio_dir = os.path.join(VIBE_DIR, "audio")
-    return any(os.path.exists(os.path.join(audio_dir, f"{video_id}.{ext}"))
-               for ext in ("m4a", "wav"))
 
 
 def _save_confirmed(confirmed):
@@ -1241,9 +1247,9 @@ def sort_groups():
         gs = []
         for g in prop.get("groups") or []:
             gs.append({**{k: v for k, v in g.items() if k != "centroid"},
-                       "examples": [{**e, "has_preview": _has_preview(e["videoId"])}
-                                    for e in g.get("examples") or []]})
+                       "examples": [dict(e) for e in g.get("examples") or []]})
         playlists[title] = {**prop, "groups": gs}
+    _mark_playable(e for p in playlists.values() for g in p["groups"] for e in g["examples"])
     with _groups_job_lock:
         job = dict(_groups_job)
     return jsonify(_json_safe({
@@ -1270,10 +1276,10 @@ def sort_groups_members():
     lib, raw, exclude = state["vectors"]
     found = groups.memberships(lib, groups.track_vectors(raw), {title: confirmed[title]},
                                exclude=exclude)
-    return jsonify({"playlist": title, "groups": {
-        name: [{"videoId": t["videoId"], "artist": t.get("artist"), "title": t.get("title"),
-                "has_preview": _has_preview(t["videoId"])} for t in tracks]
-        for name, tracks in found.items()}})
+    members = {name: [{"videoId": t["videoId"], "artist": t.get("artist"), "title": t.get("title")}
+                      for t in tracks] for name, tracks in found.items()}
+    _mark_playable(t for tracks in members.values() for t in tracks)
+    return jsonify({"playlist": title, "groups": members})
 
 
 @app.route("/api/sort/groups/confirm", methods=["POST"])
@@ -1396,7 +1402,6 @@ def _record_remodel_decision(video_id, **fields):
 @app.route("/api/sort/remodel")
 def sort_remodel():
     decided = _remodel_decisions()
-    audio_dir = os.path.join(VIBE_DIR, "audio")
     tracks = []
     for row in _remodel_rows():
         video_id, current = row.get("videoId"), row.get("current")
@@ -1414,9 +1419,8 @@ def sort_remodel():
             "p_suggested": float(row.get("p_suggested") or 0),
             "runner_up": row.get("runner_up") or None,
             "p_runner_up": float(row.get("p_runner_up") or 0),
-            "has_preview": any(os.path.exists(os.path.join(audio_dir, f"{video_id}.{ext}"))
-                               for ext in ("m4a", "wav")),
         })
+    _mark_playable(tracks)
     generated_at = None
     if os.path.exists(REMODEL_REVIEW_FILE):
         generated_at = datetime.datetime.utcfromtimestamp(
@@ -1599,12 +1603,6 @@ def sort_remodel_keep():
 # or the same song under different uploads (C). Computed from the cached
 # library on request — no model involved — and resolved one group at a time.
 
-def _has_preview(video_id):
-    audio_dir = os.path.join(VIBE_DIR, "audio")
-    return any(os.path.exists(os.path.join(audio_dir, f"{video_id}.{ext}"))
-               for ext in ("m4a", "wav"))
-
-
 def _dupes():
     from scripts.vibe.dedupe import find_duplicates
     lib = _read_json(VIBE_LIBRARY_FILE, None) or {"playlists": []}
@@ -1711,7 +1709,6 @@ def sort_duplicates():
         groups.append({
             "key": key, "tier": "B", "videoId": entry["videoId"],
             "artist": track.get("artist"), "title": track.get("title"),
-            "has_preview": _has_preview(entry["videoId"]),
             "options": [{"value": p, "label": p} for p in entry["playlists"]],
             "note": "in several playlists — keep it in which one?",
             "resurfaced": _dupes_resurfaced(decided, key),
@@ -1727,17 +1724,17 @@ def sort_duplicates():
         groups.append({
             "key": key, "tier": "C", "videoId": ids[0],
             "artist": first.get("artist"), "title": first.get("title"),
-            "has_preview": _has_preview(ids[0]),
             "options": [{"value": vid,
                          "label": f"{copies[vid]['track'].get('artist') or '?'} — "
                                   f"{copies[vid]['track'].get('title') or '?'}",
                          "playlists": copies[vid]["playlists"],
-                         "videoId": vid, "has_preview": _has_preview(vid)}
+                         "videoId": vid}
                         for vid in ids],
             "note": ("same song uploaded twice in one playlist" if len(all_playlists) == 1
                      else "copies live in different playlists — the loser leaves its playlist entirely"),
             "resurfaced": _dupes_resurfaced(decided, key),
         })
+    _mark_playable([*groups, *(o for g in groups for o in g["options"] if o.get("videoId"))])
     groups.sort(key=lambda g: (g["tier"], (g["artist"] or "").lower(), (g["title"] or "").lower()))
     return jsonify({"tier_a": tier_a, "tier_a_extra": sum(t["extra"] for t in tier_a),
                     "groups": groups, "playlists": dupes["playlists"]})

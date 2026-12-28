@@ -297,7 +297,8 @@ class Library:
                         vals = dict(t, source=source, size=st.st_size, mtime=st.st_mtime,
                                     search=" ".join((t["title"], t["artist"], t["album"], rel)).lower())
                         if rel in existing:
-                            sets = ",".join(f"{k}=?" for k in vals)
+                            # a changed file may be another song: its id is read again below
+                            sets = ",".join(f"{k}=?" for k in vals) + ",ext_provider=NULL,ext_id=NULL"
                             c.execute(f"UPDATE tracks SET {sets} WHERE root=? AND relpath=?",
                                       [*vals.values(), root, rel])
                             stats["updated"] += 1
@@ -310,8 +311,47 @@ class Library:
                     c.execute("DELETE FROM tracks WHERE root=? AND relpath=?", (root, rel))
                     stats["removed"] += 1
             self._sync_folder_playlists(c)
+        self._fill_video_ids()
+        with self._conn() as c:
             stats["total"] = c.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
         return stats
+
+    def _fill_video_ids(self):
+        """ext_id = the YouTube id a download carries in its tags, '' when it has none, NULL = not read yet.
+
+        Only rows not read yet, so the first scan after an update reads the whole library once and later
+        scans only new files. The files are read with no transaction open: on a NAS that takes a while."""
+        with self._conn() as c:
+            rows = c.execute("SELECT id, root, relpath, source FROM tracks WHERE ext_id IS NULL").fetchall()
+        if not rows:
+            return
+        from housekeeping import video_id
+        for start in range(0, len(rows), 200):
+            found = []
+            for r in rows[start:start + 200]:
+                path = self.resolve(r)
+                if path is None or not os.path.isfile(path):     # moved since: the next scan reads it
+                    continue
+                vid = video_id(path) if r["source"] == "ytmusic" else None
+                found.append(("youtube" if vid else None, vid or "", r["id"], r["relpath"]))
+            with self._conn() as c:
+                c.executemany("UPDATE tracks SET ext_provider=?, ext_id=? WHERE id=? AND relpath=?", found)
+
+    def video_ids(self):
+        """The YouTube ids of all downloaded songs, as of the last scan."""
+        with self._conn() as c:
+            return {r[0] for r in c.execute("SELECT DISTINCT ext_id FROM tracks WHERE ext_provider='youtube'")}
+
+    def path_for_video(self, video_id):
+        """The downloaded file of a YouTube id, or None; the biggest one when it is saved twice."""
+        with self._conn() as c:
+            rows = c.execute("SELECT root, relpath FROM tracks WHERE ext_provider='youtube' AND ext_id=? "
+                             "ORDER BY size DESC, id", (video_id,)).fetchall()
+        for r in rows:
+            path = self.resolve(r)
+            if path and os.path.isfile(path):
+                return path
+        return None
 
     def _sync_folder_playlists(self, c):
         """Every top-level folder of a download root is a read-only playlist (what the downloader creates)."""

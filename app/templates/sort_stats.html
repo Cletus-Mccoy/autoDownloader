@@ -176,7 +176,7 @@ function play(videoId, label) {
     $('player').classList.remove('hidden');
     $('player-label').textContent = label;
     a.src = `/api/sort/preview/${videoId}`;
-    a.onerror = () => toast('No cached snippet for that track.');
+    a.onerror = () => toast('Not downloaded, and no snippet for that track.');
     a.play().catch(() => {});
     markPlaying();
 }
@@ -190,7 +190,7 @@ function markPlaying() {
         const mine = id && b.dataset.id === id;
         b.classList.toggle('play-on', !!(mine && on));
         b.innerHTML = mine && on ? '&#10074;&#10074;' : '&#9654;&#xFE0E;';
-        b.setAttribute('aria-label', mine && on ? 'Pause snippet' : 'Play snippet');
+        b.setAttribute('aria-label', mine && on ? 'Pause' : 'Play');
         b.setAttribute('aria-pressed', mine && on ? 'true' : 'false');
     });
     document.querySelectorAll('[data-row]').forEach(r => {
@@ -203,10 +203,10 @@ const playBtn = (t, extra = '') => t.source === 'local'
     : t.has_preview === false
     ? `<a href="https://music.youtube.com/watch?v=${esc(t.videoId)}" target="_blank" rel="noopener"
           class="w-7 h-7 rounded-lg bg-gray-800 text-gray-500 text-[11px] flex items-center justify-center flex-none ${extra}"
-          title="No cached snippet — open on YouTube Music" aria-label="Open on YouTube Music">&#8599;&#xFE0E;</a>`
+          title="Not downloaded and no snippet — open on YouTube Music" aria-label="Open on YouTube Music">&#8599;&#xFE0E;</a>`
     : `<button data-act="play" data-id="${esc(t.videoId)}" data-label="${esc((t.artist || '?') + ' — ' + (t.title || '?'))}"
           class="w-7 h-7 rounded-lg bg-gray-800 hover:bg-indigo-600 text-gray-200 text-[11px] flex-none ${extra}"
-          title="Play 60 s snippet" aria-label="Play snippet">&#9654;&#xFE0E;</button>`;
+          title="${t.full_song ? 'Play the full song' : 'Play 60 seconds: the full song is not downloaded'}" aria-label="Play">&#9654;&#xFE0E;</button>`;
 
 // ── Small components ──────────────────────────────────────────────────
 function tile(label, value, note, accent) {

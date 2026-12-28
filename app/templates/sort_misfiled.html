@@ -113,6 +113,9 @@ function optionButton(n, playlist, p) {
       </div>`;
 }
 
+// What the player plays: the whole song once it is downloaded, else the sorter's snippet.
+const previewNote = t => t.full_song ? 'Full song' : '60 seconds from the middle: the full song is not downloaded';
+
 function show() {
     const card = document.getElementById('card');
     const empty = document.getElementById('empty');
@@ -154,7 +157,7 @@ function show() {
 
         <audio id="player" class="w-full mb-1" controls preload="auto"
                src="/api/sort/preview/${t.videoId}"></audio>
-        <div id="preview-note" class="text-[11px] text-gray-600 mb-5">60s from the middle of the track</div>
+        <div id="preview-note" class="text-[11px] text-gray-600 mb-5">${previewNote(t)}</div>
 
         <div class="grid gap-2 mb-4">${options}</div>
 
@@ -179,7 +182,7 @@ function show() {
     const player = document.getElementById('player');
     player.onerror = () => {
         document.getElementById('preview-note').innerHTML =
-            `No cached preview — <a class="text-indigo-400 hover:text-indigo-300 underline"
+            `Not downloaded and no snippet — <a class="text-indigo-400 hover:text-indigo-300 underline"
              href="https://music.youtube.com/watch?v=${t.videoId}" target="_blank">open in YT Music</a>`;
         player.classList.add('hidden');
     };

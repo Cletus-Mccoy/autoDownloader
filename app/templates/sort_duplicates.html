@@ -120,7 +120,7 @@ function show() {
         </button>
         ${o.videoId ? (o.has_preview
             ? `<button type="button" onclick="playCopy('${o.videoId}')" title="play this copy" class="flex-none w-9 rounded-lg border border-gray-700 text-gray-500 hover:text-indigo-200 hover:bg-indigo-600 hover:border-indigo-500 transition-colors text-sm">▶</button>`
-            : `<a href="https://music.youtube.com/watch?v=${o.videoId}" target="_blank" title="no cached snippet — open on YouTube Music" class="flex-none w-9 rounded-lg border border-gray-700 text-gray-600 text-sm flex items-center justify-center">↗</a>`) : ''}
+            : `<a href="https://music.youtube.com/watch?v=${o.videoId}" target="_blank" title="not downloaded and no snippet — open on YouTube Music" class="flex-none w-9 rounded-lg border border-gray-700 text-gray-600 text-sm flex items-center justify-center">↗</a>`) : ''}
       </div>`).join('');
 
     card.innerHTML = `
@@ -135,7 +135,7 @@ function show() {
             <div class="text-sm text-gray-400 mt-0.5">${escapeHtml(g.artist || '?')}</div>
         </div>
         <audio id="player" class="w-full mb-1" controls preload="auto" src="/api/sort/preview/${g.videoId}"></audio>
-        <div id="preview-note" class="text-[11px] text-gray-600 mb-5">60s from the middle of the track${g.tier === 'C' ? ' · ▶ next to a copy plays that upload' : ''}</div>
+        <div id="preview-note" class="text-[11px] text-gray-600 mb-5">${previewNote(g)}${g.tier === 'C' ? ' · ▶ next to a copy plays that upload' : ''}</div>
         <div class="grid gap-2 mb-4">${options}</div>
         <div class="flex items-center gap-2">
             <button onclick="skip()" class="px-3 py-2 text-sm text-gray-200 border border-gray-600 rounded-lg bg-gray-800 hover:bg-gray-700 transition-colors">Skip</button>
@@ -146,14 +146,19 @@ function show() {
     const player = document.getElementById('player');
     player.onerror = () => {
         document.getElementById('preview-note').innerHTML =
-            `No cached preview — <a class="text-indigo-400 hover:text-indigo-300 underline" href="https://music.youtube.com/watch?v=${g.videoId}" target="_blank">open in YT Music</a>`;
+            `Not downloaded and no snippet — <a class="text-indigo-400 hover:text-indigo-300 underline" href="https://music.youtube.com/watch?v=${g.videoId}" target="_blank">open in YT Music</a>`;
         player.classList.add('hidden');
     };
 }
 
+// What the player plays: the whole song once it is downloaded, else the sorter's snippet.
+const previewNote = t => t.full_song ? 'Full song' : '60 seconds from the middle: the full song is not downloaded';
+
 function playCopy(videoId) {
     const p = document.getElementById('player');
     p.classList.remove('hidden'); p.src = `/api/sort/preview/${videoId}`; p.play().catch(() => {});
+    const copy = groups[index].options.find(o => o.videoId === videoId);
+    document.getElementById('preview-note').textContent = `${previewNote(copy)} · playing ${copy.label}`;
 }
 function move(step) { index += step; show(); }
 function setMsg(text, cls) { const m = document.getElementById('msg'); m.textContent = text; m.className = 'text-xs mt-3 h-4 ' + cls; }
