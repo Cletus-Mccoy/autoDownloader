@@ -308,6 +308,107 @@ def _unique(path):
     return f"{stem}.{n}{ext}"
 
 
+def files_of(folder_path, vid):
+    """Names of the audio files in a folder that carry this YouTube id."""
+    if not os.path.isdir(folder_path):
+        return []
+    return sorted(n for n in os.listdir(folder_path)
+                  if n.lower().endswith(AUDIO_EXT)
+                  and video_id(os.path.join(folder_path, n)) == vid)
+
+
+def new_run_folder():
+    return os.path.join(QUARANTINE,
+                        datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S"))
+
+
+def quarantine_file(src, folder, dest_root):
+    """Move one file under the run folder, next to others from its playlist."""
+    dest = os.path.join(dest_root, folder)
+    os.makedirs(dest, exist_ok=True)
+    shutil.move(src, _unique(os.path.join(dest, os.path.basename(src))))
+
+
+def append_ledger(dest_root, ledger):
+    """Add rows to the run folder's housekeeping.json: what was moved, and why."""
+    if not ledger:
+        return
+    os.makedirs(dest_root, exist_ok=True)
+    path = os.path.join(dest_root, "housekeeping.json")
+    previous = []
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                previous = json.load(f)
+        except ValueError:
+            previous = []
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(previous + ledger, f, indent=2, ensure_ascii=False)
+
+
+def quarantine_removed(library, vid, title, keep, base=BASE_DIR, dest_root=None):
+    """Quarantine the download a duplicate left behind in `title`'s folder, as
+    `apply` would, right after `vid` was taken out of that playlist.
+
+    `library` is the cached library after the removal; `keep` is the videoId of
+    the copy that stays (`vid` itself when only the playlist differed). The file
+    moves only when another copy of the track is on disk in the folder of a
+    playlist that still holds it. Returns (status, file names):
+
+      moved      quarantined, and the id dropped from the folder's archive
+      gone       no file for this video in the folder
+      in_use     the track still belongs in this folder
+      only_copy  no other copy on disk, so the file stays
+    """
+    root = os.path.realpath(base)
+
+    def inside(path):
+        full = os.path.realpath(path)
+        return full != root and os.path.commonpath([root, full]) == root
+
+    def home_folders(video):
+        return {folder_name(p["title"]) for p in library.get("playlists", [])
+                if any(t.get("videoId") == video for t in p.get("tracks", []))}
+
+    folder = folder_name(title)
+    src_dir = os.path.join(base, folder)
+    if not folder or not inside(src_dir):
+        raise OSError(f"{title!r} is not a folder in the music library")
+    if folder in home_folders(vid):
+        return "in_use", []
+    names = files_of(src_dir, vid)
+    if not names:
+        return "gone", []
+    sources = [os.path.join(src_dir, n) for n in names]
+    if not all(inside(s) for s in sources):
+        raise OSError(f"a file in {folder} points outside the music library")
+
+    def is_other_copy(path):
+        return (inside(path) and os.path.getsize(path) > 0
+                and not any(os.path.samefile(path, s) for s in sources))
+
+    if not any(is_other_copy(os.path.join(base, home, n))
+               for video in dict.fromkeys((keep, vid))
+               for home in sorted(home_folders(video))
+               for n in files_of(os.path.join(base, home), video)):
+        return "only_copy", names
+
+    dest_root = dest_root or new_run_folder()
+    kind = "spare" if keep == vid else "removed"
+    ledger = []
+    try:
+        for name, src in zip(names, sources):
+            quarantine_file(src, folder, dest_root)
+            ledger.append({"kind": kind, "videoId": vid, "file": name, "from": title})
+    finally:       # a failure halfway still records what did move
+        append_ledger(dest_root, ledger)
+    archive = os.path.join(src_dir, ARCHIVE)
+    ids = read_archive(archive)
+    if vid in ids:
+        write_archive(archive, [v for v in ids if v != vid])
+    return "moved", names
+
+
 def relocate_one(base, vid, from_folder, to_folder):
     """Move one track's file from one playlist folder to another right away,
     and fix both archives, so a move made in the UI is neither downloaded
@@ -318,11 +419,9 @@ def relocate_one(base, vid, from_folder, to_folder):
     nightly run downloads it).
     """
     src_dir, dst_dir = os.path.join(base, from_folder), os.path.join(base, to_folder)
-    if not os.path.isdir(src_dir) or from_folder == to_folder:
+    if from_folder == to_folder:
         return {}
-    names = sorted(n for n in os.listdir(src_dir)
-                   if n.lower().endswith(AUDIO_EXT)
-                   and video_id(os.path.join(src_dir, n)) == vid)
+    names = files_of(src_dir, vid)
     if not names:
         return {}
     os.makedirs(dst_dir, exist_ok=True)
@@ -384,9 +483,7 @@ def apply(report, base=BASE_DIR, include_unexplained=False,
                 src = os.path.join(base, folder, f["file"])
                 if not os.path.exists(src):
                     continue
-                dest = os.path.join(dest_root, folder)
-                os.makedirs(dest, exist_ok=True)
-                shutil.move(src, _unique(os.path.join(dest, f["file"])))
+                quarantine_file(src, folder, dest_root)
                 quarantined += 1
                 # A double's id stays: the copy we kept is still here.
                 if kind != "double" and f["videoId"] in src_archive:
@@ -412,18 +509,7 @@ def apply(report, base=BASE_DIR, include_unexplained=False,
         if os.path.isdir(os.path.dirname(path)):
             write_archive(path, ids)
 
-    if ledger:
-        os.makedirs(dest_root, exist_ok=True)
-        path = os.path.join(dest_root, "housekeeping.json")
-        previous = []
-        if os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as f:
-                    previous = json.load(f)
-            except ValueError:
-                previous = []
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(previous + ledger, f, indent=2, ensure_ascii=False)
+    append_ledger(dest_root, ledger)
     return relocated, quarantined, dest_root
 
 

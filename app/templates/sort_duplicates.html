@@ -44,6 +44,8 @@
         </div>
     </div>
 
+    <div id="file-notice" class="hidden mb-5 px-4 py-3 rounded-lg bg-amber-900/20 border border-amber-800/40 text-xs text-amber-200/90"></div>
+
     <div id="card" class="hidden bg-gray-900 border border-gray-800 rounded-xl p-6"></div>
 
     <div id="empty" class="hidden text-center py-20">
@@ -164,7 +166,18 @@ async function resolve(keep) {
     const g = groups[index];
     setMsg('Removing the other copies…', 'text-gray-500');
     const d = await post('/api/sort/duplicates/resolve', {key: g.key, keep});
+    showFileNotice(d);
     if (d.ok) consume(); else setMsg(d.error || 'Failed', 'text-red-400');
+}
+// Outside the card, so it survives the jump to the next group.
+function showFileNotice(d) {
+    const lines = [
+        ...(d.file_errors || []).map(e => `Removed from the playlist, but moving its file to quarantine failed. ${e}`),
+        ...(d.files_kept || []).map(f => `File left in place, it is the only copy on disk. ${f}`),
+    ];
+    const n = document.getElementById('file-notice');
+    n.innerHTML = lines.map(l => `<div>${escapeHtml(l)}</div>`).join('');
+    n.classList.toggle('hidden', !lines.length);
 }
 async function skip() {
     const d = await post('/api/sort/duplicates/skip', {key: groups[index].key});

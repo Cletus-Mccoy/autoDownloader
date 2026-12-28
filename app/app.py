@@ -1659,6 +1659,39 @@ def _ledger_removals(removals, reason):
                                 "removed_at": stamp}, ensure_ascii=False) + "\n")
 
 
+def _quarantine_resolved(lib, removals, keep_of):
+    """The file follows its playlist removal into housekeeping's quarantine.
+
+    Without this the loser of a resolved duplicate stayed in its old folder
+    (card 17). Only placements that really left the cached library count, so a
+    failed YouTube call never touches a file. Returns response fields, each
+    present only when it has something to say."""
+    from scripts.housekeeping import new_run_folder, quarantine_removed
+    still = {(p["title"], t.get("videoId"))
+             for p in lib.get("playlists", []) for t in p.get("tracks", [])}
+    gone = [pair for pair in dict.fromkeys((r["playlist"], r["videoId"]) for r in removals)
+            if pair not in still]
+    dest_root = new_run_folder()          # one run folder for the whole click
+    moved, kept, errors = 0, [], []
+    for title, video_id in gone:
+        try:
+            status, names = quarantine_removed(lib, video_id, title, keep_of(video_id),
+                                               base=DOWNLOAD_DIR, dest_root=dest_root)
+        except Exception as e:  # noqa: BLE001 - the removal stands; the user is told
+            app.logger.warning("resolve %s in %s: file not quarantined: %s",
+                               video_id, title, e)
+            errors.append(f"{title}: {e}")
+            continue
+        if status == "moved":
+            moved += len(names)
+        elif status == "only_copy":
+            kept += [f"{title}: {n}" for n in names]
+    if moved or errors:
+        get_library().scan_async()        # the player drops what left the folder
+    fields = {"quarantined": moved, "files_kept": kept, "file_errors": errors}
+    return {k: v for k, v in fields.items() if v}
+
+
 @app.route("/api/sort/duplicates")
 def sort_duplicates():
     lib, dupes = _dupes()
@@ -1769,11 +1802,16 @@ def sort_duplicates_resolve():
         _save_library(lib)
         _ledger_removals([r for r in removals], reason)
         _log_decision({"kind": "dedupe", "tier": key[0], "removed": done, "keep": keep})
-    if failed:
-        return jsonify({"error": "; ".join(errors), "removed": done}), 500
-    if key != "A":
+    if key != "A" and not failed:
         _record_dupes_decision(key, action="resolve", keep=keep, removed=done)
-    return jsonify({"ok": True, "removed": done})
+    # Tier A keeps one placement in the same playlist, so its file stays.
+    files = {}
+    if done and key != "A":
+        files = _quarantine_resolved(lib, removals,
+                                     lambda vid: keep if key.startswith("C:") else vid)
+    if failed:
+        return jsonify({"error": "; ".join(errors), "removed": done, **files}), 500
+    return jsonify({"ok": True, "removed": done, **files})
 
 
 @app.route("/api/sort/duplicates/skip", methods=["POST"])
