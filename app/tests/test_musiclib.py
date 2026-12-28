@@ -92,6 +92,57 @@ def test_stream_unknown_id_404(lib_client):
     assert lib_client.get("/api/stream/999999").status_code == 404
 
 
+def test_download_name_is_readable_and_safe():
+    from scripts.musiclib import download_name
+    row = {"artist": "240 KM/H, Kø:lab", "title": "Čas ¿? 夜", "relpath": "PL/x.MP3"}
+    assert download_name(row) == "240 KM_H, Kø_lab - Čas ¿_ 夜.mp3"
+    assert download_name({**row, "artist": ""}) == "Čas ¿_ 夜.mp3"                        # no artist, no loose dash
+    assert download_name({**row, "artist": "R.E.M.", "title": "Stand"}) == "R.E.M. - Stand.mp3"
+    assert download_name({**row, "artist": "../..", "title": "a/../b\r\nX: 1"}) == "_.. - a_.._b__X_ 1.mp3"
+    assert download_name({**row, "artist": "", "title": " . "}) == "Untitled.mp3"
+
+
+def test_download_saves_the_file_under_artist_and_title(lib_client, data_dir):
+    from urllib.parse import quote
+    import app as flask_module
+    f = data_dir / "downloads" / "PL" / "Kølsch - Grey 夜.wav"
+    _wav(f)
+    lib = flask_module.get_library()
+    lib.scan()
+    tid = lib.list_tracks(q="kølsch")["tracks"][0]["id"]
+    r = lib_client.get(f"/api/download/{tid}")
+    assert r.status_code == 200 and r.data == f.read_bytes()
+    assert r.mimetype in ("audio/wav", "audio/x-wav")
+    disposition = r.headers["Content-Disposition"]
+    assert disposition.startswith("attachment;")
+    assert "filename*=UTF-8''" + quote("Kølsch - Grey 夜.wav") in disposition
+    # the stream still plays in the page instead of being saved
+    assert "attachment" not in lib_client.get(f"/api/stream/{tid}").headers.get("Content-Disposition", "")
+    f.unlink()
+    for route in ("stream", "download"):       # gone from disk since the last scan
+        assert lib_client.get(f"/api/{route}/{tid}").status_code == 404
+
+
+def test_download_never_leaves_the_library(lib_client, data_dir):
+    import app as flask_module
+    (data_dir / "secret.wav").write_bytes(b"private")
+    lib = flask_module.get_library()
+    tid = lib.list_tracks()["tracks"][0]["id"]
+    rel = lib.get_track(tid)["relpath"]
+    with lib._conn() as c:
+        c.execute("UPDATE tracks SET relpath='../secret.wav' WHERE id=?", (tid,))
+    assert lib_client.get(f"/api/download/{tid}").status_code == 404
+    with lib._conn() as c:
+        c.execute("UPDATE tracks SET relpath=? WHERE id=?", (rel, tid))
+    assert lib_client.get("/api/download/999999").status_code == 404
+    assert lib_client.get("/api/download/..%2Fsecret.wav").status_code == 404
+
+
+def test_player_has_download_buttons(client):
+    html = client.get("/").get_data(as_text=True)
+    assert 'id="dl-btn"' in html and 'href="/api/download/${t.id}" download' in html
+
+
 def test_art_missing_404(lib_client):
     tid = lib_client.get("/api/library/tracks").get_json()["tracks"][0]["id"]
     assert lib_client.get(f"/api/art/{tid}").status_code == 404

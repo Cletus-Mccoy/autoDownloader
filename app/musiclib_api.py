@@ -1,9 +1,11 @@
 """Library, streaming and artwork endpoints for the player."""
 
 import mimetypes
+import os
+
 from flask import Blueprint, Response, abort, current_app, jsonify, request, send_file
 
-from scripts.musiclib import extract_art
+from scripts.musiclib import download_name, extract_art
 
 bp = Blueprint("library", __name__)
 
@@ -141,18 +143,29 @@ def scan_status():
     return jsonify(_lib().scan_status())
 
 
-@bp.route("/api/stream/<int:track_id>")
-def stream(track_id):
+def _track_file(track_id):
+    """(row, absolute path, mime type) of a track that is on disk inside its library root; 404 for anything else."""
     lib = _lib()
     row = lib.get_track(track_id)
-    if row is None:
+    path = lib.resolve(row) if row is not None else None
+    if path is None or not os.path.isfile(path):
         abort(404)
-    path = lib.resolve(row)
-    if path is None:
-        abort(404)
-    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    return row, path, mimetypes.guess_type(path)[0] or "application/octet-stream"
+
+
+@bp.route("/api/stream/<int:track_id>")
+def stream(track_id):
+    _, path, mime = _track_file(track_id)
     # conditional=True enables HTTP Range so the browser can seek
     return send_file(path, mimetype=mime, conditional=True)
+
+
+@bp.route("/api/download/<int:track_id>")
+def download(track_id):
+    """The same file as /api/stream, saved by the browser as "Artist - Title.ext"."""
+    row, path, mime = _track_file(track_id)
+    return send_file(path, mimetype=mime, conditional=True, as_attachment=True,
+                     download_name=download_name(row))
 
 
 @bp.route("/api/art/<int:track_id>")

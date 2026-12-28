@@ -92,6 +92,13 @@ def _clean_part(part, fallback):
     return _UNSAFE.sub("_", part or "").strip(" .")[:120] or fallback
 
 
+def download_name(row):
+    """The file name a visitor gets: "Artist - Title.ext", safe on every system, whatever the file is called here."""
+    parts = [_UNSAFE.sub("_", row[k] or "").strip()[:120] for k in ("artist", "title")]
+    stem = " - ".join(p for p in parts if p).lstrip(" .")       # no hidden files; "R.E.M." keeps its last dot
+    return (stem or "Untitled") + os.path.splitext(row["relpath"])[1].lower()
+
+
 def _first_int(value):
     m = _INT_RE.search(value or "")
     return int(m.group()) if m else None
