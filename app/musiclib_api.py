@@ -35,6 +35,7 @@ def tracks():
         album_artist=request.args.get("album_artist"),
         source=request.args.get("source"),
         credit=request.args.get("credit"),
+        by=request.args.get("by"),
         needs_tags=request.args.get("needs_tags") == "1",
         sort=request.args.get("sort", "artist"),
         direction=request.args.get("dir"),

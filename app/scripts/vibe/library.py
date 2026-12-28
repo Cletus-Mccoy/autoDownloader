@@ -28,6 +28,9 @@ def _track(item):
         "setVideoId": item.get("setVideoId"),
         "title": item.get("title"),
         "artist": ", ".join(a.get("name", "") for a in artists if a.get("name")),
+        # Each artist apart, for the player's Artists view: the joined text
+        # above can't be split back safely ("Earth, Wind & Fire").
+        "artists": [{"name": a["name"], "id": a.get("id")} for a in artists if a.get("name")],
         "duration_seconds": item.get("duration_seconds"),
     }
 

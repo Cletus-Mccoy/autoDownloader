@@ -20,6 +20,11 @@ from contextlib import contextmanager
 from mutagen import File as MutagenFile
 from mutagen.id3 import ID3
 
+try:
+    from scripts import artists as artist_names
+except ImportError:                 # run from the scripts folder, as the scheduler does
+    import artists as artist_names
+
 MUSIC_EXTENSIONS = {".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".aac", ".wma"}
 
 SCHEMA = """
@@ -68,6 +73,14 @@ CREATE TABLE IF NOT EXISTS playlist_tracks (
     position    INTEGER NOT NULL,
     PRIMARY KEY (playlist_id, track_id)
 );
+
+-- every artist a track belongs under (scripts/artists.py), rebuilt on scan
+CREATE TABLE IF NOT EXISTS track_artists (
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    name     TEXT NOT NULL,
+    PRIMARY KEY (track_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_track_artists_name ON track_artists (name);
 """
 
 SORTS = {
@@ -224,17 +237,21 @@ def extract_art(path):
 
 
 class Library:
-    def __init__(self, db_path, roots):
-        """roots: list of (absolute_dir, source_label) tuples."""
+    def __init__(self, db_path, roots, youtube_library=None):
+        """roots: list of (absolute_dir, source_label) tuples; youtube_library: the sorter's library.json."""
         self.db_path = db_path
+        self.youtube_library = youtube_library
         self.roots = [(os.path.abspath(p), s) for p, s in roots]
         os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
         with self._conn() as c:
+            had_artists = c.execute("SELECT 1 FROM sqlite_master WHERE name='track_artists'").fetchone()
             c.executescript(SCHEMA)
             cols = {r["name"] for r in c.execute("PRAGMA table_info(tracks)")}
             if "tagged" not in cols:      # DB from before the tagged flag: add it and force a re-read
                 c.execute("ALTER TABLE tracks ADD COLUMN tagged INTEGER NOT NULL DEFAULT 1")
                 c.execute("UPDATE tracks SET mtime=0")
+            if not had_artists:           # DB from before the table: the Artists view works before the next scan
+                self._sync_artists(c)
 
     @contextmanager
     def _conn(self):
@@ -311,8 +328,11 @@ class Library:
                     c.execute("DELETE FROM tracks WHERE root=? AND relpath=?", (root, rel))
                     stats["removed"] += 1
             self._sync_folder_playlists(c)
-        self._fill_video_ids()
+            self._sync_artists(c)
+        filled = self._fill_video_ids()
         with self._conn() as c:
+            if filled:                    # new ids lead to more of YouTube's artist lists
+                self._sync_artists(c)
             stats["total"] = c.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
         return stats
 
@@ -320,11 +340,11 @@ class Library:
         """ext_id = the YouTube id a download carries in its tags, '' when it has none, NULL = not read yet.
 
         Only rows not read yet, so the first scan after an update reads the whole library once and later
-        scans only new files. The files are read with no transaction open: on a NAS that takes a while."""
+        scans only new files. Returns how many were read. The files are read with no transaction open: on a NAS that takes a while."""
         with self._conn() as c:
             rows = c.execute("SELECT id, root, relpath, source FROM tracks WHERE ext_id IS NULL").fetchall()
         if not rows:
-            return
+            return 0
         from housekeeping import video_id
         for start in range(0, len(rows), 200):
             found = []
@@ -336,6 +356,7 @@ class Library:
                 found.append(("youtube" if vid else None, vid or "", r["id"], r["relpath"]))
             with self._conn() as c:
                 c.executemany("UPDATE tracks SET ext_provider=?, ext_id=? WHERE id=? AND relpath=?", found)
+        return len(rows)
 
     def video_ids(self):
         """The YouTube ids of all downloaded songs, as of the last scan."""
@@ -352,6 +373,23 @@ class Library:
             if path and os.path.isfile(path):
                 return path
         return None
+
+    def _sync_artists(self, c):
+        """Which artists each track is listed under. Grouping only: the track's own tags stay as they are."""
+        youtube = artist_names.youtube_artists(self.youtube_library) if self.youtube_library else {}
+        tracks = c.execute("SELECT id, artist, album_artist, ext_id FROM tracks").fetchall()
+        known = artist_names.known_names({t[k] for t in tracks for k in ("artist", "album_artist")}, youtube)
+        rows = [(t["id"], name) for t in tracks for name in artist_names.track_artists(
+            t["artist"], t["album_artist"], youtube.get(t["ext_id"]), known)]
+        # one entry per artist when the case differs between files: the spelling most tracks use
+        spellings = {}
+        for _, name in rows:
+            counts = spellings.setdefault(name.casefold(), {})
+            counts[name] = counts.get(name, 0) + 1
+        shown = {key: min(counts, key=lambda n: (-counts[n], n)) for key, counts in spellings.items()}
+        c.execute("DELETE FROM track_artists")
+        c.executemany("INSERT INTO track_artists (track_id, name) VALUES (?,?)",
+                      [(tid, shown[name.casefold()]) for tid, name in rows])
 
     def _sync_folder_playlists(self, c):
         """Every top-level folder of a download root is a read-only playlist (what the downloader creates)."""
@@ -397,7 +435,8 @@ class Library:
 
     # ── queries ──────────────────────────────────────────────────────────
     def list_tracks(self, q="", artist=None, album=None, album_artist=None,
-                    source=None, sort="artist", page=1, limit=50, credit=None, direction=None, needs_tags=False):
+                    source=None, sort="artist", page=1, limit=50, credit=None, direction=None, needs_tags=False,
+                    by=None):
         where, args = [], []
         for term in q.lower().split():
             where.append("search LIKE ? ESCAPE '\\'")
@@ -409,7 +448,10 @@ class Library:
                 args.append(val)
         if needs_tags:
             where.append("tagged=0")
-        if credit is not None:  # same display name artists()/albums() group by
+        if by is not None:      # one artist, as artists() lists them, also when the track has more
+            where.append("id IN (SELECT track_id FROM track_artists WHERE name=?)")
+            args.append(by)
+        if credit is not None:  # same display name albums() groups by
             where.append("COALESCE(NULLIF(album_artist,''),NULLIF(artist,''),'Unknown Artist')=?")
             args.append(credit)
         clause = ("WHERE " + " AND ".join(where)) if where else ""
@@ -431,11 +473,12 @@ class Library:
             return c.execute("SELECT * FROM tracks WHERE id=?", (track_id,)).fetchone()
 
     def artists(self):
+        """Every artist with their tracks; a track by several artists counts under each of them."""
         with self._conn() as c:
             rows = c.execute(
-                "SELECT COALESCE(NULLIF(album_artist,''),NULLIF(artist,''),'Unknown Artist') AS name, "
-                "COUNT(*) AS tracks, COUNT(DISTINCT album) AS albums FROM tracks "
-                "GROUP BY name COLLATE NOCASE ORDER BY name COLLATE NOCASE").fetchall()
+                "SELECT a.name, COUNT(*) AS tracks, COUNT(DISTINCT NULLIF(t.album,'')) AS albums "
+                "FROM track_artists a JOIN tracks t ON t.id=a.track_id "
+                "GROUP BY a.name ORDER BY a.name COLLATE NOCASE").fetchall()
         return [dict(r) for r in rows]
 
     def albums(self, artist=None):
@@ -445,7 +488,7 @@ class Library:
                "FROM tracks WHERE album != '' ")
         args = []
         if artist is not None:
-            sql += "AND COALESCE(NULLIF(album_artist,''),NULLIF(artist,''),'Unknown Artist')=? "
+            sql += "AND id IN (SELECT track_id FROM track_artists WHERE name=?) "
             args.append(artist)
         sql += "GROUP BY album, artist ORDER BY artist COLLATE NOCASE, album COLLATE NOCASE"
         with self._conn() as c:
@@ -675,4 +718,4 @@ def default_library(data_dir="/app/data", download_dir="/app/downloads", music_d
     roots = [(download_dir, "ytmusic")]
     if os.path.isdir(music_dir):
         roots.append((music_dir, "import"))
-    return Library(os.path.join(data_dir, "library.db"), roots)
+    return Library(os.path.join(data_dir, "library.db"), roots, os.path.join(data_dir, "vibe", "library.json"))

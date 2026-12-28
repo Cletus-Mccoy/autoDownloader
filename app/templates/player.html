@@ -217,7 +217,7 @@ $('vol-icon').innerHTML = ICON.volume; $('rescan-btn').innerHTML = ICON.refresh;
 
 // ── State ───────────────────────────────────────────────────────────────────
 let view = 'songs';
-let filter = {};           // {credit, album} when drilled into artist/album
+let filter = {};           // {by} when drilled into an artist, {credit, album} into an album
 let listTracks = [];       // tracks currently shown in the songs view
 let listPage = 1, listPages = 1, loading = false, reqId = 0;
 let queue = store.get('queue', []);
@@ -247,7 +247,7 @@ function setView(v, f = {}) {
     $('view-title').classList.toggle('hidden', libView);
     document.querySelectorAll('.lib-tab').forEach(t => t.classList.toggle('active', t.dataset.tab === (v === 'playlist' ? 'playlists' : v)));
     $('back-btn').classList.toggle('hidden', !drilled);
-    $('view-title').textContent = v === 'sort' ? f.title : drilled ? (f.name || f.album || f.credit) : ({songs:'Songs',artists:'Artists',albums:'Albums',home:'Home',sort:'Sort',media:'Media',playlists:'Playlists','needs-tags':'Needs tags',downloads:'Downloads',dj:'Resident DJ'}[v] || 'Songs');
+    $('view-title').textContent = v === 'sort' ? f.title : drilled ? (f.name || f.album || f.by || f.credit) : ({songs:'Songs',artists:'Artists',albums:'Albums',home:'Home',sort:'Sort',media:'Media',playlists:'Playlists','needs-tags':'Needs tags',downloads:'Downloads',dj:'Resident DJ'}[v] || 'Songs');
     if (v === 'dj') return;
     if (v === 'downloads') return renderDownloads();
     if (v === 'home') return renderHome();
@@ -291,7 +291,7 @@ async function loadTracks(reset) {
     if (listPage > listPages) return;
     loading = true; const my = ++reqId;
     const p = new URLSearchParams({ q: $('search').value.trim(), sort: sortKey, dir: sortDir, page: listPage, limit: 100 });
-    for (const k of ['credit', 'album']) if (filter[k] != null) p.set(k, filter[k]);
+    for (const k of ['by', 'credit', 'album']) if (filter[k] != null) p.set(k, filter[k]);
     if (view === 'needs-tags') p.set('needs_tags', '1');
     try {
         const d = await fetch('/api/library/tracks?' + p).then(r => r.json());
@@ -709,7 +709,7 @@ $('np-pl').addEventListener('click', () => { const t = queue[qIdx]; if (t) moveY
 async function renderArtists() {
     const list = await fetch('/api/library/artists').then(r => r.json());
     $('content').innerHTML = list.length ? `<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">${list.map(a => `
-        <div class="card" data-credit="${esc(a.name)}"><div class="text-sm font-semibold truncate">${esc(a.name)}</div>
+        <div class="card" data-by="${esc(a.name)}"><div class="text-sm font-semibold truncate">${esc(a.name)}</div>
         <div class="text-xs text-gray-500">${a.tracks} track${a.tracks === 1 ? '' : 's'}${a.albums ? ' · ' + a.albums + ' album' + (a.albums === 1 ? '' : 's') : ''}</div></div>`).join('')}</div>`
         : '<p class="text-sm text-gray-500">No artists yet.</p>';
 }
@@ -854,8 +854,7 @@ $('content').addEventListener('click', async e => {
     if (!card) return;
     if (card.dataset.newpl) { const id = await newPlaylist(); if (id) setView('playlist', { id, name: '', kind: 'local' }); return; }
     if (card.dataset.pl) return setView('playlist', { id: Number(card.dataset.pl), name: card.dataset.name, kind: card.dataset.kind });
-    const f = { credit: card.dataset.credit };
-    if (card.dataset.album != null) f.album = card.dataset.album;
+    const f = card.dataset.by != null ? { by: card.dataset.by } : { credit: card.dataset.credit, album: card.dataset.album };
     setView('tracks', f);
 });
 $('content').addEventListener('scroll', () => {

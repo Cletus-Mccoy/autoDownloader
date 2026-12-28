@@ -20,6 +20,7 @@ autoDownloader is a self-hosted YouTube Music service in one Docker container:
 | `app/templates/` | `player.html` (entrypoint); `sort*.html` are the sorter pages, loaded in an iframe inside the player; `crontab` |
 | `app/scripts/scheduler.py` | Nightly pipeline. Order matters: retrain the sorter, sort liked tracks, find misfiled tracks, then download playlists. Sorter failures are logged and stepped over, so downloads still run. |
 | `app/scripts/cron_run.py` | What cron starts: restores the container environment from PID 1 (cron drops it), then runs `scheduler.py`. New nightly settings need nothing extra here. |
+| `app/scripts/artists.py` | Which artists a track is listed under in the player: YouTube Music's own list first, careful text rules second |
 | `app/scripts/download.py` | yt-dlp per playlist |
 | `app/scripts/ytmusic_auth.py` | Loading auth headers, merged with the yt-dlp cookie jar |
 | `app/scripts/vibe/` | Sorter package. Read its `README.md`. `app/scripts/vibe_*.py` are the command-line entry points. |
