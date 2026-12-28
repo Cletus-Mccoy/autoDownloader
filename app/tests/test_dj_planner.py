@@ -1256,8 +1256,14 @@ def test_a_hard_phase_plays_tracks_short():
 
 def test_a_hard_phase_chops_matched_tracks():
     out, inc = _grooving(breakdown_bar=None), _intro_in(intro_bars=16)
-    t = planner.choose_transition(out, inc, explore_allowed=False, hard=True)
-    assert t["technique"] in ("chop", "bass_swap", "cut") and t["bars"] <= 16
+    # fixed seeds, so every run checks the same mixes; the 2 or 3 % spinbacks (rulebook.HARD_SPINBACK_SHARE) are
+    # meant, and once failed this test at random
+    seen = set()
+    for seed in range(60):
+        t = planner.choose_transition(out, inc, explore_allowed=False, hard=True, rng=random.Random(seed))
+        assert t["technique"] in ("chop", "bass_swap", "cut", "spinback") and t["bars"] <= 16
+        seen.add(t["technique"])
+    assert {"chop", "cut", "spinback"} <= seen
     # the rule's first move; a cut on the phrase leads now and then (rulebook.HARD_CUT_SHARE, from pro sets)
     keep = random.Random(5)
     keep.random = lambda: 0.99
