@@ -6,7 +6,7 @@ name: ci
 # by the runner). The sorter's numpy/scikit-learn/joblib are installed; the
 # tests never load essentia, so the TensorFlow-sized wheel is left out.
 # No credentials belong in this file: the runner executes PR code. The image job reads
-# the Docker Hub secrets only on a push to main.
+# the registry secrets only on a push to main.
 
 on:
   pull_request:
@@ -81,6 +81,29 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/Cletus-Mccoy/autoDownloader" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
             -t "auto-downloader:${{ github.sha }}" /work/app
+      # The same image as a forge package, next to the Docker Hub one (card 29; same names as barrelgirl's workflow).
+      # Runs only on main with the repo variable PUBLISH_FORGE_PACKAGE true. The owner's package token (repo secrets
+      # FORGE_REGISTRY_USER and FORGE_REGISTRY_TOKEN, set by the forge deploy) publishes; FORGE_REGISTRY is the forge's
+      # plain host port, set by the runner. The path is lower case: image names allow no capitals. Tags: the commit sha
+      # and latest.
+      - name: Push to the forge registry (main only, when PUBLISH_FORGE_PACKAGE is true)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUBLISH_FORGE_PACKAGE == 'true'
+        env:
+          REG_USER: ${{ secrets.FORGE_REGISTRY_USER }}
+          REG_TOKEN: ${{ secrets.FORGE_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FORGE_REGISTRY:-}" ] || [ -z "${REG_USER}" ] || [ -z "${REG_TOKEN}" ]; then
+            echo "no forge registry or no push secrets on this repo (forge deploy, forgejo_actions_secrets): not pushed"
+            exit 0
+          fi
+          IMG="${FORGE_REGISTRY}/$(echo "${{ github.repository }}" | tr 'A-Z' 'a-z')"
+          echo "${REG_TOKEN}" | docker login "${FORGE_REGISTRY}" -u "${REG_USER}" --password-stdin
+          for t in "${{ github.sha }}" latest; do
+            docker tag "auto-downloader:${{ github.sha }}" "${IMG}:${t}"
+            docker push "${IMG}:${t}"
+          done
+          docker logout "${FORGE_REGISTRY}" >/dev/null || true
       - name: Push to Docker Hub (push to main only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
