@@ -469,7 +469,7 @@ def test_cron_line_uses_absolute_interpreter(client, flask_app):
     assert r.status_code == 200
     with open(flask_module.CRON_FILE) as f:
         line = f.read().strip()
-    assert line.startswith("0 3 * * * root /usr/local/bin/python3 /app/scripts/scheduler.py")
+    assert line.startswith("0 3 * * * root /usr/local/bin/python3 /app/scripts/cron_run.py")
 
 
 def test_sort_pages_wire_playlist_sound_preview(client):

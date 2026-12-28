@@ -47,7 +47,9 @@ CRON_FILE        = "/etc/cron.d/ytmusic"
 # environment; a freshly created container fired at 03:00 and logged
 # "python: not found" instead of running. Whole-line comparison in
 # _cron_file_matches means existing containers pick this up on startup.
-CRON_SUFFIX      = ("root /usr/local/bin/python3 /app/scripts/scheduler.py "
+# cron_run.py, not scheduler.py: cron drops the container's environment, so the
+# nightly settings (DJ_ANALYZE_NIGHTLY, ...) have to be put back first.
+CRON_SUFFIX      = ("root /usr/local/bin/python3 /app/scripts/cron_run.py "
                     ">> /app/data/logs/cron.log 2>&1")
 # The schedule's home is here, on the bind mount. /etc/cron.d lives in the
 # container's writable layer, so every `docker compose up` that recreates the
