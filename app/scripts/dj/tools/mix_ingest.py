@@ -5,6 +5,7 @@
     python -m dj.tools.mix_ingest read /work/clip.mp4 --out /work/cues --vision-url URL --vision-model NAME
     python -m dj.tools.mix_ingest measure /work/set.m4a --genre tech_house
     python -m dj.tools.mix_ingest measure /work/clip.mp4 --cues /work/clip.cues.json --genre ukg
+    python -m dj.tools.mix_ingest references /work/set.m4a      # scan against the set's own listed tracks
     python -m dj.tools.mix_ingest summary                       # per genre, from the saved records
 
 One path for any mix. `measure` uses whatever guidance the recording carries:
@@ -83,6 +84,61 @@ def read_cues(path, out_dir, ask, out=print):
         json.dump(found, f)
     out(f"{stem}: {len(readings)} pictures read, {len(found['cues'])} cues, {time.time() - began:.0f}s")
     return found
+
+
+def reference_scan(path, data_dir, name=None, keep_audio=False, limit=None, mb=None, library=True, out=print):
+    """Scan one set against the library index plus its own listed tracks (dj/references.py):
+    fetch and fingerprint the tracks of its track list, scan, write the report next to the
+    other set reports, and delete the fetched audio. Returns the report, or None when the set
+    lists no tracks."""
+    from dj import references, sets
+
+    name = name or os.path.splitext(os.path.basename(path))[0]
+    try:
+        with open(os.path.splitext(path)[0] + ".info.json") as f:
+            listed = references.entries(json.load(f))
+    except (OSError, ValueError):
+        listed = []
+    if not listed:
+        out(f"{name}: no track list next to the file (chapter titles or a list in the description): nothing to "
+            "fetch. Without a list a set can only be measured blind.")
+        return None
+    out(f"{name}: {len(listed)} listed tracks")
+    analyse = None
+    try:
+        from dj.analysis import Analyzer
+
+        analyse = Analyzer(data_dir)
+    except Exception as e:
+        out(f"  no analysis of the references ({type(e).__name__}): bars are estimated")
+    pool = references.build(name, listed, data_dir, setstats.load_audio, analyse=analyse, limit=limit, mb=mb, out=out)
+    if not pool["fetched"]:
+        out("  no reference could be fetched")
+        return None
+    own = None
+    directory = os.path.join(data_dir, "dj", "sets")
+    if library and os.path.isfile(os.path.join(directory, sets.FingerprintIndex.META)):
+        own = sets.FingerprintIndex.load(directory)
+    signal = setstats.load_audio(path, pool["index"].params.sample_rate)
+    report = references.scan(signal, pool, library=own, load=setstats.load_audio, name=name)
+    report["listed"] = len(listed)
+    reports = os.path.join(directory, "reports")
+    os.makedirs(reports, exist_ok=True)
+    with open(os.path.join(reports, f"{slug(name)}-references.json"), "w") as f:
+        json.dump(report, f, indent=1)
+    if not keep_audio:
+        freed = references.drop_audio(data_dir, name)
+        out(f"  reference audio deleted ({freed:.0f} MB); fingerprints and analyses kept")
+    r = report["references"]
+    out(f"{name}: {len(report['tracks'])} tracks found ({r['found']} references of {r['fetched']} fetched, "
+        f"{r['library_found']} of the library), {report['coverage']:.0%} of {report['duration'] / 60:.0f} min covered; "
+        f"{r['not_found']} fetched but not in the set; {r['both_known']} transitions with both sides known, "
+        f"{r['measured']} measured")
+    for t in report["transitions"]:
+        if t["adjacent"] and t["technique"] != "unknown":
+            out(f"  {t['in_at'] / 60:6.1f} min  {t['technique']:<10} {t['overlap_bars']:5.1f} bars  "
+                f"lows together {t['low_overlap_bars'] if t['low_overlap_bars'] is not None else '-'} bars")
+    return report
 
 
 def sidecar_changes(path):
@@ -294,6 +350,13 @@ def main(argv=None):
     p_measure.add_argument("--changes", help="JSON list of known change times in seconds (one mix only)")
     p_measure.add_argument("--out", help="folder for the records (default: data/dj/mixes)")
     p_measure.add_argument("--blind", action="store_true", help="search the track changes even when a track list is known")
+    p_refs = sub.add_parser("references", help="scan a set against its own listed tracks, fetched as references")
+    p_refs.add_argument("mix")
+    p_refs.add_argument("--name", help="name for the report and the reference folder")
+    p_refs.add_argument("--keep-audio", action="store_true", help="leave the fetched reference audio on disk")
+    p_refs.add_argument("--max-tracks", type=int, help="references for this set (default: DJ_REF_MAX_TRACKS, 40)")
+    p_refs.add_argument("--max-mb", type=float, help="audio held for this set (default: DJ_REF_MAX_MB, 1500)")
+    p_refs.add_argument("--no-library", action="store_true", help="leave the library's own index out")
     p_summary = sub.add_parser("summary", help="the numbers per genre of the saved records, as JSON")
     p_summary.add_argument("--records", help="folder of records (default: data/dj/mixes)")
     args = parser.parse_args(argv)
@@ -327,6 +390,9 @@ def main(argv=None):
                            "frozen": cuelib.frozen_spans(frames)}, f)
             print(f"{stem}: {len(frames)} frames, {len(keep)} with text, {len(made)} sheets")
         return 0
+    if args.command == "references":
+        return 0 if reference_scan(args.mix, args.data_dir, name=args.name, keep_audio=args.keep_audio,
+                                   limit=args.max_tracks, mb=args.max_mb, library=not args.no_library) else 1
     if args.command == "summary":
         print(json.dumps(summary(load_records(args.records or mixes_dir(args.data_dir))), indent=1))
         return 0

@@ -192,6 +192,44 @@ The fingerprint path (`dj_sets.py scan`, library tracks recognised in a set) is 
 check: where both tracks of a transition are in the library their keys, cue points and exact
 tempos are known. It needs the fingerprint index of the library to be built first.
 
+### A set's own tracks as references
+
+A DJ's set holds few tracks of the library, so the fingerprint path seldom has both sides of a
+transition. `mix_ingest.py references MIX` widens it for a set that comes with a track list
+(chapter marks with titles, or a list in its description): each listed track is looked up
+with the same yt-dlp the service downloads with, fingerprinted and analysed with the existing
+code, and kept in a reference index of that set under `data/dj/sets/references/`, apart from
+the library index. Nothing reaches the library, the sorter or `library.db`; the audio is
+deleted after the scan unless `--keep-audio` is given. `DJ_REF_MAX_TRACKS` (40) and
+`DJ_REF_MAX_MB` (1500) cap one set. The match thresholds are those of the library scan,
+unchanged: a wrong match is worse than none, and a track that was fetched but is not found in
+the set is counted on its own. There is no search in the app itself, only the downloader's.
+
+First set tried (house, 59 minutes, 23 listed tracks):
+
+| What | Count |
+|---|---|
+| listed tracks fetched | 12 of 23 (why the rest failed was not recorded in this run; it is now, and a refused request is tried once more) |
+| fetched and found in the set | 5 of 12, each inside the slot the track list gives it: no wrong match |
+| fetched but not in the set | 7 (4 of them listed as an edit or a remix: most likely another version than the search hit) |
+| share of the set covered | 17% |
+| transitions with both tracks known | 0 within 30 seconds of each other; one pair 35 seconds apart |
+| transitions measured band by band | 0 |
+
+That is not a gain yet. Two things stand in the way. The first search hit is probably often
+another version than the one in the set, and a fingerprint does not match across versions. And a
+found track is recognised only while it plays alone (80 to 150 seconds of each here): the
+match stops where the next track is mixed in, which is the part to be measured. On the one
+pair with both tracks known, the references give what the blind measurement cannot be sure of
+(the outgoing left 192 seconds into the track, the incoming came in from its start, 130.3 to
+135.0 BPM as played, same key), and the blind tempos of that change agree with them within
+0.3%. The overlap itself is not measured by either. The next step would be to carry a found
+track's time line on through the unmatched stretch (its speed and offset are known) and fit
+the bands there; that is not built.
+
+Without a track list there is nothing to look up: such a set can only be measured blind.
+Recognising its tracks would need an outside recognition service, which this does not use.
+
 ### Mapped onto the code
 
 - **Technique**: every skill is played as a technique the rulebook already has (`bass_swap`,
