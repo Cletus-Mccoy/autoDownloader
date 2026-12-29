@@ -179,7 +179,9 @@ hop, a classic DJ move: the jazz track finishes, the beat comes in after it.
 Three recorded sets were measured transition by transition (DJ Rush at Awakenings 2018,
 techno; DJ Promo's Thunderdome 25 years mix, hardcore; Brutalismus 3000's reworked live set,
 industrial). The numbers, the method and what is still apart are in
-[dj-pro-reference.md](dj-pro-reference.md); the rulebook keeps them in `PRO`. What changed:
+[dj-pro-reference.md](dj-pro-reference.md); the rulebook keeps them in `PRO`.
+Skills per genre (house, tech house, UK garage and the others the rulebook has no reference
+for), learned from mixes with or without cues, are in [dj-skills.md](dj-skills.md). What changed:
 
 - **Pros cut or blend long, rarely in between.** About half the transitions in all three sets
   are cuts on the one (into the incoming's groove, the downbeat kept); a quarter to a third

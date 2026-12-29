@@ -11,7 +11,12 @@ transition critic (`critic.py`) and the audit can use these numbers as targets.
 | hardcore | Thunderdome 25 years mix by DJ Promo | 55 min | 150-200 BPM, median 164 |
 | industrial techno | Brutalismus 3000, "Goodbye Salo" reworked live set | 13 min | 150 BPM, constant |
 
-No pro reference yet for house, minimal, disco or any other style.
+No pro reference of this kind yet for house, minimal, disco or any other style. Since then the
+measurement is in the repository (`app/scripts/dj/setstats.py`, run through
+`python -m dj.tools.mix_ingest measure`), and what it gave for other genres, together with
+transition skills per genre read from mixes with on-screen cues, is in
+[dj-skills.md](dj-skills.md). The script that made the numbers below was a one-off; `setstats.py`
+follows the same method and is the one to use for a new set.
 
 ## How it was measured
 

@@ -384,6 +384,8 @@ def _trim(times, seconds=TRIM_BIN):
         return times
     edges = np.arange(times[0], times[-1] + seconds, seconds)
     counts = np.histogram(times, bins=np.append(edges, edges[-1] + seconds))[0].astype(float)
+    if len(counts) < 3:           # a run under two bins has no ends to trim (and "same" would widen it)
+        return times
     smooth = np.convolve(counts, np.ones(3) / 3, mode="same")
     level = TRIM_SHARE * float(np.median(smooth[smooth > 0]))
     dense = np.nonzero(smooth >= level)[0]

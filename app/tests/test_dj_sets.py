@@ -136,6 +136,13 @@ def test_a_track_is_found_after_a_small_tempo_change_with_and_without_key_lock()
         assert found[0]["end"] - found[0]["start"] > 25
 
 
+def test_trimming_a_run_shorter_than_two_seconds_leaves_it_alone():
+    # agreeing hashes inside two density bins: there are no ends to trim, and it must not fail
+    times = np.array([10.0, 10.2, 10.5, 10.9, 11.3])
+    assert list(sets._trim(times)) == list(times)
+    assert list(sets._trim(np.array([3.0, 3.1, 3.2, 3.3]))) == [3.0, 3.1, 3.2, 3.3]
+
+
 def test_lookup_skips_hashes_that_are_too_common():
     index = sets.FingerprintIndex(P)
     index._hash = np.array([5, 5, 5, 7], dtype=np.uint32)
