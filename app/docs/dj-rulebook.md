@@ -339,6 +339,68 @@ not know a trick skips it.
 - Learned overlap lengths (from scanned DJ mixes) replace the rule's length for blends and
   bass swaps, kept inside the style's range (hard techno 8-16 bars, house 8-64, ...).
 
+## 10. Experiment: how two records sound (off by default)
+
+Track order knows tempo, key, energy and what the learner saw. It never hears what a record
+sounds like. The vibe sorter does: it keeps one audio vector per track. As an experiment
+(card 31) the order search can count those vectors as one more score for "b after a"
+(`app/scripts/dj/sound.py`). It is off unless you set it:
+
+| Setting | Meaning |
+|---|---|
+| `DJ_SOUND_WEIGHT` | `0` (default) = off. `1.0` is a fair first try: the term then weighs about as much as a good tempo step. |
+| `DJ_SOUND_SHAPE` | `close`, `contrast` (default) or `drift`, see below. |
+| `DJ_SOUND_DIR` | The sorter's data folder, when it is not the sorter's own setting (`VIBE_DATA_DIR`, `/app/data/vibe`). |
+
+The shapes, each a score from -1 to 1 times the weight:
+
+- **close.** The more alike two records sound, the better: a smooth set.
+- **contrast.** A middle distance is best. A near-twin in sound costs, and so does a far
+  jump. The band is not a fixed number: it lies between the 35th and 70th percentile of how
+  alike two records of one playlist are in this library.
+- **drift.** Stay in one of the playlist's kept groups (the sorter's sub-groups) for 3
+  records, then move to the nearest other group. A record in no kept group, or a playlist
+  without kept groups, is scored as `contrast`.
+
+What it does and does not touch:
+
+- The term counts in the order search and in its polish (`refine_path`), with the same
+  score in both. A pair where a record has no vector, or where the two vectors come from
+  different models (another backend or another length), scores nothing: the planner decides
+  as before. Without any vectors, or with weight 0, a plan is exactly the plan of today.
+- A download finds its vector by its YouTube id (read from the file's tags by the library
+  scan), an own file by the sorter's file key (name, size, modification time). Records the
+  sorter has not embedded yet take no part.
+- The set-flow rules that run after the search know the term when it is on. `setflow.ripen`
+  (tempo blocks from calm to hot) lets neighbours about as hot stand the way round that
+  sounds better, and when a re-order would cost the set more than a margin of sound score it
+  only applies its hard rules: half-time records first, and a top or the final ending on
+  its hottest record. `setflow.arc_repair` always clears an arc fault (the hard rule) and
+  never adds key clashes for sound; a swap that only betters the heat placement is left
+  when it costs more than the margin, and among swaps that are equal on arc faults and key
+  clashes the better sounding one is taken. So part of what the search found is still given
+  up where the arc rules need it. The other steps (a tail tucked into the climb, level
+  faults, runs of one move, the ending) do not know the term.
+- A hot club request is built by construction (`setflow.build_peak`), not by the search.
+  There the term is a bounded bonus (at most 0.15 per unit of weight, weight counted up to
+  2) on picks that already keep a slot's rules: the warm-up and lift runs, a top's fillers
+  under its anchor, and the breath. The last record, its mate and the tops' anchors are
+  picked as before. In a small crate the rules leave little to choose, and the effect is
+  small.
+- The vector is one 60 s snippet from the middle of the track. A transition plays an outro
+  over an intro, which may sound different from the middle.
+
+To hear what it does, plan one event four ways with one seed:
+
+    python -m dj.tools.sound_compare --library /data/library.db --store /data/dj/dj.db \
+        --vibe /data/vibe --seed 3 --weight 1.0 "deep house dinner 90 min"
+
+It prints, for off / close / contrast / drift: how many records had a vector, how many
+places differ from the plan without the term, the mean and spread of the similarity between
+neighbours, the term's own mean score for the plan without the term (`plain`), after the
+search (`search`) and in the plan as it plays (`shape`), and the critic's mean score. Below that the four orders side by side, a `*` where a place differs:
+those are the transitions to listen to. It only reads; nothing is written back.
+
 ## Sources
 
 - Mixed In Key: "Harmonic Mixing Guide" and "Energy Boost Mixing: Official Tutorial for DJs"

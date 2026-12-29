@@ -17,9 +17,11 @@ mixable set out.
    energy, BPM, a tempo that rides with the phases), how they follow the
    previous track (tempo steps of 1-3 %, harmonic Camelot moves, no tempo
    wobble), whether the transition can be beat-matched (choose_transition is
-   asked for the best candidates), what the learner knows (pair and track
-   scores; skips weigh more than plays, and a skipped track does not open the
-   set), and variety (no artist twice in a row of six). A phase stays in its
+   asked for the best candidates), how the two records sound next to each
+   other (an experiment, off by default: sound.py), what the learner knows
+   (pair and track scores; skips weigh more than plays, and a skipped track
+   does not open the set), and variety (no artist twice in a row of six). A
+   phase stays in its
    playlists while any are left (a close genre may step in where none of them
    mixes any more). The peak's hottest tracks are kept for the peak. The
    result is polished as a whole (swaps, moves, trades: refine_path); liked
@@ -56,6 +58,7 @@ from . import levels
 from . import occasions
 from . import rulebook
 from . import setflow
+from . import sound
 from . import taste
 from . import perform
 from . import tricks as dj_tricks
@@ -1397,6 +1400,19 @@ def mix_score(prev, track, learner, switching=False, before=None, hard=False):
     return score
 
 
+def sound_score(seq, track):
+    """The experiment of sound.py: what the sorter's audio vectors say about `track` after the
+    records in `seq`. 0.0 unless DJ_SOUND_WEIGHT turned it on (plan) and both records have a vector."""
+    model = track.get("_sound")
+    return model.score(seq, track) if model is not None and seq else 0.0
+
+
+def _sound_reach(seq):
+    """How many places back sound_score looks (1, or more for the drift shape); 0 when it is off."""
+    model = seq[0].get("_sound") if seq else None
+    return model.reach if model is not None else 0
+
+
 UNSURE_GRID = 1.0     # a track whose downbeats are not trusted is never beat-matched, in or out:
                       # it waits until the beat-matchable ones of its phase are used up
 MIX_CANDIDATES = 120  # per step, the tracks that fit the phase best on their own are scored as the next mix
@@ -1638,6 +1654,7 @@ def order_tracks(event, pool, learner=None, rng=None, start=None, start_seconds=
                 if seq:
                     s += mix_score(seq[-1], t, learner, switching, before, hard)
                     s -= setflow.flow_cost(seq, t, phase, work_bpm)
+                    s += sound_score(seq, t)
                 options.append((s, t))
             if not options:
                 finished.append((score, seq, elapsed, last_index))
@@ -1703,6 +1720,7 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
             score += mix_score(prev, t, learner, switching, seq[k - 2] if k >= 2 else None, bool(phase.get("hard")))
             score -= _pair_cost(pairs, prev, t, phases[places[k - 1]])
             score -= setflow.flow_cost(seq[:k], t, phase, work_bpm)
+            score += sound_score(seq[:k], t)
         return score
 
     def fits(k, t):
@@ -1724,8 +1742,10 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
         """The tempo step into place k."""
         return tempo_gap(work_bpm(seq[k - 1]), work_bpm(seq[k]))
 
+    span = max(2, _sound_reach(seq))     # a place's score looks this many places back (the tempo wobble: 2)
+
     def touched(ks):
-        return sorted({j for k in ks for j in (k, k + 1, k + 2) if j < n})
+        return sorted({j for k in ks for j in range(k, k + span + 1) if j < n})
 
     first = 1 if keep_first else 0
     used = {t["track_id"] for t in seq}
@@ -1795,7 +1815,7 @@ def refine_path(event, seq, places, own_scores, learner, pairs, candidates, keep
                         (seq[i]["playlist"] in wanted[i]) != (seq[i]["playlist"] in wanted[j]) or \
                         not allowed_at(seq[i], j):
                     continue        # a move never takes a record out of its genre
-                ks = range(lo_k, min(n, hi_k + 3))
+                ks = range(lo_k, min(n, hi_k + span + 1))
                 old = list(seq)
                 old_seams = [k for k in {i, i + 1} if 0 < k < n]
                 worst = max([flow(k) for k in old_seams] or [0.0])
@@ -3093,6 +3113,12 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
     pool = load_pool(library_db, store_path)
     if not pool:
         raise LookupError("no analysed tracks yet: run scripts/dj_analyze.py first")
+    if sound.settings()[0]:                      # the sound experiment (DJ_SOUND_WEIGHT), off by default
+        try:
+            sound.attach(pool, sound.build(pool, library_db))
+        except Exception as e:                   # an experiment never costs a set
+            print(f"DJ planner: sound vectors not used ({type(e).__name__})", file=sys.stderr)
+            sound.attach(pool, None)
     playlists = sorted({t["playlist"] for t in pool if t["playlist"]})
     rng = random.Random(seed)
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))

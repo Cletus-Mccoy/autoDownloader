@@ -710,6 +710,38 @@ def tuck_tail(event, sequence, bpm, keep_first=False):
 
 
 # ── each tempo block ends on its hottest record ──────────────────────────
+# ── the sound experiment (sound.py, card 31): off unless the planner put a model on the records ──
+SOUND_MARGIN = 0.5          # a re-order for a soft rule may cost the set this much sound score (one link is -1..1), not more
+SOUND_HEAT_TIE = 0.08       # ripen: two neighbours this close in heat may stand either way round (the better sounding one)
+SOUND_SLOT = 0.15           # build_peak: what the sound of a pick is worth at most per unit of weight (the night's luck: 0.15)
+SOUND_SLOT_WEIGHT = 2.0     # ... and the weight counts up to this
+
+
+def sound_model(seq):
+    """The planner's sound model (sound.Sound, on every record of the pool) or None: the experiment is off."""
+    return seq[0].get("_sound") if seq else None
+
+
+def sound_total(seq, model=None, start=1):
+    """The sound score of an order, unweighted: the sum over its links from place `start` (each -1..1; a
+    link the model cannot judge counts 0). 0.0 when the experiment is off."""
+    model = model or sound_model(seq)
+    if model is None:
+        return 0.0
+    return sum(model.raw(seq[:k], seq[k]) or 0.0 for k in range(max(1, start), len(seq)))
+
+
+def sound_bonus(order, run):
+    """build_peak: a bounded bonus for the records `run` after `order`: the mean sound score of
+    the links into them, times SOUND_SLOT and the weight (capped). 0.0 when the experiment is off."""
+    model = sound_model(run) if run else None
+    if model is None or not (order or len(run) > 1):
+        return 0.0
+    seq = list(order) + list(run)
+    first = max(1, len(order))
+    return SOUND_SLOT * min(SOUND_SLOT_WEIGHT, model.weight) * sound_total(seq, model, first) / (len(seq) - first)
+
+
 BLOCK_SPAN = 3.0            # % a tempo block spans
 BLOCK_STEP = 3.5           # ... and no tempo step gets bigger than this (or than it was)
 BLOCK_KEY_SLACK = 0.4       # a block is re-ordered when its key moves lose at most this much
@@ -730,6 +762,10 @@ def ripen(event, sequence, bpm, keys, keep_first=False, seconds=None, start=0.0)
     biggest record instead of spending it early (critic: a strict tempo sort makes the energy
     random). A block keeps its old order when its key moves would get worse
     (`keys(a, b)`: planner.harmonic_score on the two records' Camelot keys). Shaped sets only.
+    With the sound experiment on (sound_model): neighbours about as hot (SOUND_HEAT_TIE) stand the
+    way round that sounds better, and a re-order that costs the set more than SOUND_MARGIN of sound
+    score is cut down to the block's hard rules: half-time records first, and a top or the final
+    ending on its hottest record.
     Returns the new order, or None when nothing moved."""
     if not any(p.get("moment") for p in event.get("phases") or []) or len(sequence) < 4:
         return None
@@ -740,6 +776,8 @@ def ripen(event, sequence, bpm, keys, keep_first=False, seconds=None, start=0.0)
         where.append(phase.get("moment") or phase.get("name"))
         clock += seconds(t, phase) if seconds else 240.0
     heat = lambda t: rank(t) - (1.0 if _half_time(t, bpm(t)) else 0.0)
+    model = sound_model(seq)
+    sound0 = sound_total(seq, model)        # the margin is from the order that came in, over all blocks together
     while i < len(seq):
         j = i + 1
         while j < len(seq) and where[j] == where[i] and \
@@ -757,7 +795,29 @@ def ripen(event, sequence, bpm, keys, keep_first=False, seconds=None, start=0.0)
 
                 def step(b):
                     return max(abs(_signed(bpm(x), bpm(y))) for x, y in zip(full(b), full(b)[1:]))
-                if links(new) >= links(block) - BLOCK_KEY_SLACK and step(new) <= max(step(block), BLOCK_STEP):
+                ok = lambda b: links(b) >= links(block) - BLOCK_KEY_SLACK and step(b) <= max(step(block), BLOCK_STEP)
+                if model is not None:
+                    sound = lambda b: sound_total(seq[:i] + b + seq[j:], model)
+                    was = sound(block)
+                    for _ in range(len(new)):           # near-ties in heat: the better sounding way round
+                        swapped = False
+                        for k in range(len(new) - 1):
+                            if _half_time(new[k], bpm(new[k])) != _half_time(new[k + 1], bpm(new[k + 1])) or \
+                                    abs(heat(new[k]) - heat(new[k + 1])) > SOUND_HEAT_TIE or \
+                                    (k + 2 == len(new) and where[i] in ("top", "final")):
+                                continue                # half-time first and the hottest last are not ties
+                            alt = new[:k] + [new[k + 1], new[k]] + new[k + 2:]
+                            if ok(alt) and sound(alt) > sound(new) + 1e-9:
+                                new, swapped = alt, True
+                        if not swapped:
+                            break
+                    if sound(new) < min(was, sound0 - SOUND_MARGIN):
+                        # too dear in sound: only the hard rules move (half-time first, the hottest last)
+                        new = [t for t in block if _half_time(t, bpm(t))] + [t for t in block if not _half_time(t, bpm(t))]
+                        if where[i] in ("top", "final"):
+                            top = max(new, key=heat)
+                            new = [t for t in new if t is not top] + [top]
+                if [id(t) for t in new] != [id(t) for t in block] and ok(new):
                     seq[i:j] = new
                     moved = True
         i = j
@@ -865,6 +925,10 @@ def arc_repair(event, sequence, tracks, bpm, clash, keep_first=False, spares=(),
     clash as a cut on the one). When no swap helps, a record may be re-picked: `spares` are unused records
     of the request, `fits(t, i)` says whether one belongs at place i (its crate and
     tempo band); a spare takes the place when it keeps the same rules.
+    With the sound experiment on (sound_model): the arc faults stay the hard rule (a swap or re-pick
+    that clears one is always taken); a swap that only betters the soft heat placement is left when it
+    costs the set more than SOUND_MARGIN of sound score; and among the swaps that pass, those equal on
+    arc faults and key clashes are told apart by sound first, by the soft heat score second.
     Returns the new order, or None when nothing helps."""
     if not any(p.get("moment") for p in event.get("phases") or []):
         return None
@@ -905,6 +969,11 @@ def arc_repair(event, sequence, tracks, bpm, clash, keep_first=False, spares=(),
 
     best = score(seq)
     clash0 = best[1]
+    model = sound_model(seq)
+    sound0 = sound_total(seq, model)        # the margin is from the order that came in, not per swap
+    # the order a candidate is preferred in: today's score, or with the model sound before the soft score
+    prefer = (lambda sc, q: sc) if model is None else \
+        (lambda sc, q: (sc[0], sc[1], -round(sound_total(q, model), 6), sc[2]))
     spares = sorted(spares, key=bpm)
     tempos = [bpm(t) for t in spares]
     for _ in range(ARC_SWAPS):
@@ -925,7 +994,10 @@ def arc_repair(event, sequence, tracks, bpm, clash, keep_first=False, spares=(),
                 sc = score(q)
                 if sc >= best or (sc[1] > best[1] and sc[0] >= best[0]) or sc[1] > clash0 + ARC_CLASH_SLACK:
                     continue
-                if found is None or sc < found[0]:
+                if model is not None and sc[0] >= best[0] and \
+                        sound_total(q, model) < sound0 - SOUND_MARGIN:
+                    continue        # no arc fault cleared: not worth this much of the set's sound
+                if found is None or prefer(sc, q) < prefer(found[0], found[1]):
                     found = (sc, q)
         if not found and spares and fits:
             used = {t.get("_song") for t in seq}
@@ -951,7 +1023,7 @@ def arc_repair(event, sequence, tracks, bpm, clash, keep_first=False, spares=(),
                     sc = score(q)
                     if sc[0] >= best[0] or sc[1] > clash0 + ARC_CLASH_SLACK:
                         continue
-                    if found is None or sc < found[0]:
+                    if found is None or prefer(sc, q) < prefer(found[0], found[1]):
                         found = (sc, q)
         if not found:
             break
@@ -1100,6 +1172,10 @@ def build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=No
     4. The rest fills around them by tempo fit, heat and key: a go loco set opens at GO_LOCO_FIRST
        or hotter and lifts straight up, a warm set has a calm warm-up first; each top climbs calm
        to hot to its anchor; each breath is the calmest record at the tempo reached (never an anthem).
+    With the sound experiment on (sound_model) a pick that already keeps the slot's rules gets a
+    bounded bonus for how it sounds after the records before it (sound_bonus): the warm-up and lift
+    runs, a top's fillers under its anchor, and the breath. The last record, its mate and the tops'
+    anchors are picked as before.
     Returns (records, slots, phases, notes, heat): the order, each record's slot, the event phases
     cut to the slots, a note when the crate made the set shorter, and heat(track) -> 0..1."""
     peak = max(event["phases"], key=lambda p: float(p.get("energy") or 0.0))
@@ -1260,6 +1336,7 @@ def build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=No
                 aim_h = WARM_HEAT if moment == "warm-up" else (LIFT_HEAT_HOT if not warm_up else LIFT_HEAT)
                 score = -abs(sum(map(heat, run)) / len(run) - aim_h) + 0.3 * (
                     link(prev, run[0]) + sum(link(x, y) for x, y in zip(run, run[1:]))) + sum(map(lucky, run))
+                score += sound_bonus(order, run)
                 if moment == "lift" and not warm_up:
                     score -= 0.5 * abs(bpm(run[0]) - t0) / max(1.0, t0) * 100 / SLOT_STEP
                 if best is None or (len(run), score) > (best[2], best[0]):
@@ -1323,7 +1400,7 @@ def build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=No
                                         <= max(map(bpm, run)) * (1 + bspan / 100) for t in pool):
                                     continue                # the breath after this top must exist (no hole, no skip)
                                 score = h + 0.3 * (link(prev, run[0]) + sum(link(x, y) for x, y in zip(run, run[1:]))) \
-                                    + sum(map(lucky, run)) / len(run)
+                                    + sum(map(lucky, run)) / len(run) + sound_bonus(order, run)
                                 moves = not stalls(run + ([] if later else final))     # no 15 min on one tempo
                                 if best is None or (moves, score) > (best[2], best[0]):
                                     best = (score, run, moves)
@@ -1354,7 +1431,7 @@ def build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=No
                     [t for t in cands if far and bpm(t) >= max(map(bpm, cands)) * (1 - CLIMB_SAG / 100)]
                 gain = lambda t: BREATH_CLIMB * max(0.0, _signed(reached or t0, bpm(t))) if far else 0.0
                 got = [max(bridge or cands, key=lambda t: -abs(heat(t) - (top_h - BREATH_DROP)) + 0.3 * link(prev, t)
-                           + 0.3 * link(t, nxt) + lucky(t) + gain(t)
+                           + 0.3 * link(t, nxt) + lucky(t) + gain(t) + sound_bonus(order, [t])
                            - (0.0 if far else BREATH_NEAR * max(0.0, _signed(reached or t0, bpm(t))))
                            - (1.0 if stalls([t] + ([] if nxt is not None else final)) else 0.0))]
         if not got:
