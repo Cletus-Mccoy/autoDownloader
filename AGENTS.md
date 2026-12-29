@@ -16,7 +16,8 @@ autoDownloader is a self-hosted YouTube Music service in one Docker container:
 
 | Path | What |
 |---|---|
-| `app/app.py` | Flask app: player, downloads, auth, sorter pages and APIs. The music library API is the blueprint in `app/musiclib_api.py`. |
+| `app/app.py` | Flask app: player, downloads, auth. The music library API is the blueprint in `app/musiclib_api.py`, the Resident DJ the one in `app/dj_api.py`. |
+| `app/sort_api.py` | Sorter pages and `/api/sort/...`, registered from `app.py` with `sort_api.register`. The file paths stay in `app.py` (`sorter_paths`). A new top-level module also needs its `COPY` line in `app/Dockerfile`. |
 | `app/templates/` | `player.html` (entrypoint); `sort*.html` are the sorter pages, loaded in an iframe inside the player; `crontab` |
 | `app/scripts/scheduler.py` | Nightly pipeline. Order matters: retrain the sorter, sort liked tracks, find misfiled tracks, then download playlists. Sorter failures are logged and stepped over, so downloads still run. |
 | `app/scripts/cron_run.py` | What cron starts: restores the container environment from PID 1 (cron drops it), then runs `scheduler.py`. New nightly settings need nothing extra here. |

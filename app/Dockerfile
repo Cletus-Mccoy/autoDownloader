@@ -24,6 +24,7 @@ COPY ./app.py /app/app.py
 COPY ./musiclib_api.py /app/musiclib_api.py
 COPY ./dj_api.py /app/dj_api.py
 COPY ./dj_view.py /app/dj_view.py
+COPY ./sort_api.py /app/sort_api.py
 # Whole directory, not index.html alone — the sorter's page lives here too and
 # naming files one by one silently 404s anything new.
 COPY ./templates/ /app/templates

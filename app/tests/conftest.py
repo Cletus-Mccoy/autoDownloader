@@ -24,6 +24,7 @@ def data_dir(tmp_path_factory):
 @pytest.fixture
 def flask_app(data_dir, monkeypatch, tmp_path):
     import app as flask_module
+    import sort_api
     from scripts import ytmusic_auth
 
     auth_dir       = str(data_dir / "auth")
@@ -58,8 +59,8 @@ def flask_app(data_dir, monkeypatch, tmp_path):
     monkeypatch.setattr(flask_module, "MOVES_LEDGER_FILE",      str(vibe_dir / "reports" / "moves.jsonl"))
     monkeypatch.setattr(flask_module, "DUPES_DECISIONS_FILE",   str(vibe_dir / "dupes_decisions.json"))
     monkeypatch.setattr(flask_module, "REMOVALS_LEDGER_FILE",   str(vibe_dir / "reports" / "removals.jsonl"))
-    flask_module._typical_cache.update(key=None, value=None)
-    flask_module._overlap_cache.update(key=None, value=None, vectors=None)
+    sort_api._typical_cache.update(key=None, value=None)
+    sort_api._overlap_cache.update(key=None, value=None, vectors=None)
 
     # Also patch ytmusic_auth's constants — the /auth/status route imports
     # has_oauth/has_headers from there, which read these paths directly.

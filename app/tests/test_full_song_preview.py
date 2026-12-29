@@ -146,8 +146,8 @@ def test_the_bigger_of_two_copies_plays(tmp_path):
 
 @pytest.fixture
 def own_file(client, tmp_path, monkeypatch):
-    """One own file with a vector, in a mapped folder; returns (app module, path, key)."""
-    import app as m
+    """One own file with a vector, in a mapped folder; returns (sort_api module, path, key)."""
+    import sort_api as m
     from scripts.vibe import config, local_import, local_train
     base = tmp_path / "own"
     path = str(base / "Techno" / "sub" / "A - Mine.wav")

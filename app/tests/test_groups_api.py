@@ -15,8 +15,9 @@ from tests.test_groups import _library
 def vibe(flask_app, monkeypatch):
     """A library where H holds three sounds and O one, embedded, with proposals."""
     import app as flask_module
-    monkeypatch.setattr(flask_module, "_groups_job", {"state": "idle", "steps": [], "started": None,
-                                                      "finished": None, "error": None})
+    import sort_api
+    monkeypatch.setattr(sort_api, "_groups_job", {"state": "idle", "steps": [], "started": None,
+                                                  "finished": None, "error": None})
     monkeypatch.delenv("VIBE_LLM_URL", raising=False)
     monkeypatch.delenv("VIBE_LLM_MODEL", raising=False)
     root = pathlib.Path(flask_module.VIBE_DIR)
@@ -32,9 +33,9 @@ def vibe(flask_app, monkeypatch):
 
 
 def test_nothing_yet(client, flask_app, monkeypatch):
-    import app as flask_module
-    monkeypatch.setattr(flask_module, "_groups_job", {"state": "idle", "steps": [], "started": None,
-                                                      "finished": None, "error": None})
+    import sort_api
+    monkeypatch.setattr(sort_api, "_groups_job", {"state": "idle", "steps": [], "started": None,
+                                                  "finished": None, "error": None})
     d = client.get("/api/sort/groups").get_json()
     assert d["playlists"] == {} and d["confirmed"] == {} and d["job"]["state"] == "idle"
 
@@ -131,12 +132,12 @@ def _fake_run(calls, rc=0):
 
 
 def test_discover_runs_in_the_background(client, vibe, monkeypatch):
-    import app as flask_module
+    import sort_api
     calls = []
-    monkeypatch.setattr(flask_module.subprocess, "run", _fake_run(calls))
+    monkeypatch.setattr(sort_api.subprocess, "run", _fake_run(calls))
     r = client.post("/api/sort/groups/discover", json={})
     assert r.status_code == 202 and r.get_json()["started"] == ["discover"]
-    flask_module._groups_thread.join(5)
+    sort_api._groups_thread.join(5)
     assert [c[0][-1] for c in calls] == ["discover"] and calls[0][1] == str(vibe)
     assert calls[0][0][-2].endswith("vibe_groups.py")
     job = client.get("/api/sort/groups").get_json()["job"]
@@ -144,13 +145,13 @@ def test_discover_runs_in_the_background(client, vibe, monkeypatch):
 
 
 def test_discover_names_when_a_model_is_set_and_redo(client, vibe, monkeypatch):
-    import app as flask_module
+    import sort_api
     calls = []
-    monkeypatch.setattr(flask_module.subprocess, "run", _fake_run(calls))
+    monkeypatch.setattr(sort_api.subprocess, "run", _fake_run(calls))
     monkeypatch.setenv("VIBE_LLM_URL", "http://llm/v1")
     monkeypatch.setenv("VIBE_LLM_MODEL", "m")
     assert client.post("/api/sort/groups/discover", json={"redo": True}).get_json()["started"] == ["discover --redo", "name"]
-    flask_module._groups_thread.join(5)
+    sort_api._groups_thread.join(5)
     assert [c[0][-2:] for c in calls] == [["discover", "--redo"], [calls[1][0][-2], "name"]]
     assert calls[1][0][-2].endswith("vibe_groups.py")
 
@@ -161,17 +162,17 @@ def test_naming_alone_needs_a_model(client, vibe):
 
 
 def test_a_failed_run_reports_its_last_lines(client, vibe, monkeypatch):
-    import app as flask_module
-    monkeypatch.setattr(flask_module.subprocess, "run", _fake_run([], rc=1))
+    import sort_api
+    monkeypatch.setattr(sort_api.subprocess, "run", _fake_run([], rc=1))
     client.post("/api/sort/groups/discover", json={})
-    flask_module._groups_thread.join(5)
+    sort_api._groups_thread.join(5)
     job = client.get("/api/sort/groups").get_json()["job"]
     assert job["state"] == "failed" and job["error"] == "discover: boom / last line"
 
 
 def test_one_run_at_a_time(client, vibe, monkeypatch):
-    import app as flask_module
-    flask_module._groups_job["state"] = "running"
+    import sort_api
+    sort_api._groups_job["state"] = "running"
     r = client.post("/api/sort/groups/discover", json={})
     assert r.status_code == 409
 
@@ -263,11 +264,11 @@ def test_another_name_when_the_model_fails_or_repeats(client, vibe, model):
 
 
 def test_another_name_leaves_the_file_to_a_run(client, vibe, model):
-    import app as flask_module
+    import sort_api
     answers, _, _ = model
-    flask_module._groups_job["state"] = "running"
+    sort_api._groups_job["state"] = "running"
     assert client.post("/api/sort/groups/another-name", json={"playlist": "H", "number": 1}).status_code == 409
-    flask_module._groups_job["state"] = "idle"
+    sort_api._groups_job["state"] = "idle"
 
     # A run finishes while the model is thinking: its new proposals stay as they are.
     new = {"backend": "effnet", "at": "2026-12-29T09:00:00", "playlists": {}}
