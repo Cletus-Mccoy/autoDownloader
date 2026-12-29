@@ -283,6 +283,81 @@ def test_yt_playlist_removed_when_folder_emptied_but_local_playlists_stay(tmp_pa
     assert kinds == {"local"}
 
 
+# ── A music folder that is away must not empty the index ─────────────────────
+def _big(tmp_path, songs=60):
+    root = tmp_path / "dl"
+    for i in range(songs):
+        _wav(root / ("PL%d" % (i % 3)) / ("Artist - Song %02d.wav" % i))
+    library = Library(str(tmp_path / "data" / "library.db"), [(str(root), "ytmusic")])
+    assert library.scan()["added"] == songs
+    return library, root, {t["relpath"]: t["id"] for t in library.list_tracks(limit=500)["tracks"]}
+
+
+def test_a_share_that_is_not_mounted_does_not_empty_the_index(tmp_path):
+    library, root, ids = _big(tmp_path)
+    os.rename(root, tmp_path / "away")
+    root.mkdir()                                              # what an unmounted share leaves: an empty folder
+    r = library.scan()
+    assert (r["removed"], r["kept"], r["total"]) == (0, 60, 60)
+    assert len(library.playlists()) == 3                      # the folder playlists stay too
+    root.rmdir()
+    os.rename(tmp_path / "away", root)                        # the share is back
+    r = library.scan()
+    assert (r["added"], r["removed"], r["total"]) == (0, 0, 60) and "kept" not in r
+    assert {t["relpath"]: t["id"] for t in library.list_tracks(limit=500)["tracks"]} == ids     # every song kept its id
+
+
+def test_a_root_that_is_gone_keeps_its_rows_whatever_the_size(lib):
+    library, root = lib
+    library.scan()
+    os.rename(root, root.parent / "away")
+    r = library.scan()
+    assert (r["removed"], r["kept"], r["unread"], r["total"]) == (0, 2, 2, 2)
+    assert library.scan(force=True)["kept"] == 2              # a forced scan does not remove them either
+
+
+def test_songs_under_a_folder_that_cannot_be_read_are_kept(tmp_path, monkeypatch):
+    library, root, ids = _big(tmp_path, songs=9)
+    os.remove(root / "PL1" / "Artist - Song 01.wav")          # really deleted: goes
+    real = os.scandir
+
+    def scandir(path="."):
+        if os.path.basename(os.fspath(path)) == "PL2":          # a network drop while this folder is listed
+            raise OSError(112, "Host is down", os.fspath(path))
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    r = library.scan()
+    assert (r["removed"], r["kept"], r["unread"], r["total"]) == (1, 3, 3, 8)
+    monkeypatch.undo()
+    r = library.scan()
+    assert (r["added"], r["removed"]) == (0, 0) and "kept" not in r
+    left = {t["relpath"]: t["id"] for t in library.list_tracks(limit=500)["tracks"]}
+    assert left == {rel: i for rel, i in ids.items() if rel != "PL1/Artist - Song 01.wav"}
+
+
+def test_most_of_a_library_is_only_removed_by_a_forced_scan(tmp_path):
+    library, root, _ = _big(tmp_path)
+    for i in range(45):
+        os.remove(root / ("PL%d" % (i % 3)) / ("Artist - Song %02d.wav" % i))
+    r = library.scan()                                        # 45 of 60: under MASS_REMOVAL_MIN, removed as before
+    assert (r["removed"], r["total"]) == (45, 15) and "kept" not in r
+
+    library, root, _ = _big(tmp_path / "second", songs=120)
+    for i in range(100):
+        os.remove(root / ("PL%d" % (i % 3)) / ("Artist - Song %02d.wav" % i))
+    r = library.scan()
+    assert (r["removed"], r["kept"], r["total"]) == (0, 100, 120) and "unread" not in r
+    r = library.scan(force=True)
+    assert (r["removed"], r["total"]) == (100, 20) and "kept" not in r
+
+
+def test_rescan_can_be_forced(lib_client):
+    assert lib_client.post("/api/library/rescan?force=1").status_code in (200, 202)
+    page = lib_client.get("/").get_data(as_text=True)         # the player offers it when songs were kept
+    assert "/api/library/rescan?force=1" in page and 'id="scan-remove"' in page
+
+
 # ── Organize (sorter) ────────────────────────────────────────────────────────
 from scripts import musiclib as L
 

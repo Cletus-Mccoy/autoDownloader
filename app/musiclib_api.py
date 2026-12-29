@@ -135,7 +135,8 @@ def stats():
 
 @bp.route("/api/library/rescan", methods=["POST"])
 def rescan():
-    started = _lib().scan_async()
+    """`?force=1` lets the scan remove most of a root in one go (see MASS_REMOVAL_SHARE in musiclib)."""
+    started = _lib().scan_async(force=request.args.get("force") in ("1", "true"))
     return jsonify({"started": started}), 202 if started else 200
 
 

@@ -96,6 +96,13 @@ _INT_RE = re.compile(r"\d+")
 _scan_state = {}          # db_path -> status dict
 _scan_state_lock = threading.Lock()
 
+# A scan removes the rows of files that are gone. A music folder that is away for a moment (a share that is not
+# mounted yet after a restart, a network drop in the middle of a scan) looks the same as a folder someone emptied,
+# and a row that is removed comes back with a new id when its file is back: playlists, play history and the DJ
+# analysis all hang on that id. So a scan keeps the rows under a folder it could not read, and it does not remove
+# most of a library that is not small unless it is told to (`force`).
+MASS_REMOVAL_SHARE = 0.5      # more than this share of a root's songs gone in one scan ...
+MASS_REMOVAL_MIN = 50         # ... and at least this many: kept until a forced scan
 
 
 _UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -280,8 +287,11 @@ class Library:
         return full
 
     # ── scanning ─────────────────────────────────────────────────────────
-    def scan(self):
-        """Incremental scan of all roots. Returns {added, updated, removed, total}."""
+    def scan(self, force=False):
+        """Incremental scan of all roots. Returns {added, updated, removed, total}, and "kept" when songs that are
+        gone stayed in the index: they are under a folder the scan could not read ("unread" counts those), or they
+        are most of a root (MASS_REMOVAL_SHARE). `force` accepts such a mass removal; a folder that cannot be read
+        never loses rows."""
         stats = {"added": 0, "updated": 0, "removed": 0}
         now = time.time()
         with self._conn() as c:
@@ -295,8 +305,14 @@ class Library:
                     r["relpath"]: (r["size"], r["mtime"])
                     for r in c.execute("SELECT relpath,size,mtime FROM tracks WHERE root=?", (root,))
                 }
-                seen = set()
-                for dirpath, dirnames, files in os.walk(root):
+                seen, unread = set(), []
+
+                def not_read(err, root=root, unread=unread):
+                    # os.walk skips a folder it cannot list without a word: remember it ("" = the root itself)
+                    rel = os.path.relpath(err.filename or root, root).replace(os.sep, "/")
+                    unread.append("" if rel == "." else rel + "/")
+
+                for dirpath, dirnames, files in os.walk(root, onerror=not_read):
                     dirnames[:] = [d for d in dirnames if not d.startswith(".")]   # .trash etc.
                     for fname in files:
                         if os.path.splitext(fname)[1].lower() not in MUSIC_EXTENSIONS:
@@ -324,7 +340,18 @@ class Library:
                             c.execute(f"INSERT INTO tracks ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                                       [root, rel, now, *vals.values()])
                             stats["added"] += 1
-                for rel in set(existing) - seen:
+                gone = set(existing) - seen
+                kept = {rel for rel in gone if any(rel.startswith(folder) for folder in unread)}
+                why = "it could not be read" if kept else ""
+                gone -= kept
+                if kept:
+                    stats["unread"] = stats.get("unread", 0) + len(kept)
+                if not force and len(gone) >= MASS_REMOVAL_MIN and len(gone) > MASS_REMOVAL_SHARE * len(existing):
+                    kept, gone, why = kept | gone, set(), why or "most of its songs are missing"
+                if kept:
+                    stats["kept"] = stats.get("kept", 0) + len(kept)
+                    print(f"[library] {root}: {why}, {len(kept)} of {len(existing)} songs stay in the index", flush=True)
+                for rel in gone:
                     c.execute("DELETE FROM tracks WHERE root=? AND relpath=?", (root, rel))
                     stats["removed"] += 1
             self._sync_folder_playlists(c)
@@ -409,8 +436,8 @@ class Library:
         marks = ",".join("?" * len(keep))
         c.execute(f"DELETE FROM playlists WHERE kind='folder'" + (f" AND folder NOT IN ({marks})" if keep else ""), keep)
 
-    def scan_async(self):
-        """Start a background scan unless one is running. Returns True if started."""
+    def scan_async(self, force=False):
+        """Start a background scan unless one is running. Returns True if started. `force`: see scan()."""
         with _scan_state_lock:
             st = _scan_state.get(self.db_path)
             if st and st["running"]:
@@ -420,7 +447,7 @@ class Library:
 
         def work():
             try:
-                st["result"] = self.scan()
+                st["result"] = self.scan(force=force)
             except Exception as e:  # surface in scan-status rather than killing the thread silently
                 st["error"] = str(e)
             finally:

@@ -104,6 +104,8 @@
                 <div id="lib-stats" class="text-gray-300 font-medium truncate">&nbsp;</div>
                 <div id="scan-msg" class="text-gray-600 truncate">&nbsp;</div>
             </button>
+            <button id="scan-remove" class="hidden flex-shrink-0 rounded-lg px-2 py-1 text-amber-300 hover:bg-white/5"
+                    title="Songs whose files went missing all at once are kept in the library: a music folder that is not there looks the same as an emptied one. Remove them here when they are really gone.">Remove</button>
             <button id="rescan-btn" class="tbtn flex-shrink-0" title="Rescan library" aria-label="Rescan library"></button>
         </div>
     </aside>
@@ -1083,16 +1085,33 @@ async function refreshStats() {
     } catch {}
 }
 function scanSummary(r) {
-    const parts = [r.added && `${r.added} new`, r.updated && `${r.updated} updated`, r.removed && `${r.removed} removed`].filter(Boolean);
+    const parts = [r.added && `${r.added} new`, r.updated && `${r.updated} updated`, r.removed && `${r.removed} removed`,
+                   r.kept && `${r.kept} missing, kept`].filter(Boolean);
     return parts.length ? parts.join(' · ') : 'Up to date';
 }
+// Songs that went missing all at once stay in the library (a music folder that is not mounted looks the same as an
+// emptied one). The Remove button is the way to say "they are really gone"; songs under a folder that could not be
+// read never go.
+let removable = 0;
+function offerRemoval(r) {
+    removable = (r.kept || 0) - (r.unread || 0);
+    $('scan-remove').classList.toggle('hidden', removable <= 0);
+    $('scan-msg').title = r.kept ? 'In the library, but their files were not found at the last scan' : '';
+}
+$('scan-remove').addEventListener('click', async () => {
+    if (!await askConfirm({ title: `Remove ${removable} missing song${removable === 1 ? '' : 's'} from the library?`,
+                            message: 'Only when the music folder is really there: they leave their playlists and lose their play history.',
+                            confirm: 'Remove', danger: true })) return;
+    $('scan-remove').classList.add('hidden'); $('scan-msg').textContent = 'Scanning…'; $('rescan-btn').classList.add('spin');
+    await fetch('/api/library/rescan?force=1', { method: 'POST' }); pollScan();
+});
 async function pollScan() {
     const s = await fetch('/api/library/scan-status').then(r => r.json()).catch(() => null);
     if (!s) return;
     $('rescan-btn').classList.toggle('spin', !!s.running);
     if (s.running) { $('scan-msg').textContent = 'Scanning…'; setTimeout(pollScan, 1000); return; }
     if (s.error) $('scan-msg').textContent = 'Scan failed: ' + s.error;
-    else if (s.result) { $('scan-msg').textContent = scanSummary(s.result); refreshStats(); refreshSidebarPlaylists(); if (['songs', 'needs-tags'].includes(view)) loadTracks(true); else if (view === 'playlists') renderPlaylists(); else if (view === 'home') renderHome(); else if (view === 'playlist') loadPlaylist(filter.id); }
+    else if (s.result) { $('scan-msg').textContent = scanSummary(s.result); offerRemoval(s.result); refreshStats(); refreshSidebarPlaylists(); if (['songs', 'needs-tags'].includes(view)) loadTracks(true); else if (view === 'playlists') renderPlaylists(); else if (view === 'home') renderHome(); else if (view === 'playlist') loadPlaylist(filter.id); }
 }
 $('rescan-btn').addEventListener('click', async () => { $('scan-msg').textContent = 'Scanning…'; $('rescan-btn').classList.add('spin'); await fetch('/api/library/rescan', { method: 'POST' }); pollScan(); });
 
