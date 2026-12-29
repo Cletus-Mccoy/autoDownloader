@@ -1145,16 +1145,29 @@ def sort_overlap():
 
 @app.route("/api/sort/split")
 def sort_split():
-    """One playlist's two clusters, with plot coordinates."""
+    """One playlist's plot: coordinates, its two halves, and the groups in it.
+
+    A point's g is its group: the index in the kept groups (groups: "kept") or
+    in the proposal ("proposed"); null for a track in none of them. groups is
+    null when the playlist has neither.
+    """
     title = request.args.get("playlist", "")
     state = _overlap_state()
     if state is None:
         return jsonify({"error": "nothing embedded yet"}), 404
-    from scripts.vibe import overlap
+    from scripts.vibe import groups, overlap
     lib, vectors, exclude = state["vectors"]
     detail = overlap.split_detail(lib, vectors, title, exclude=exclude)
     if detail is None:
         return jsonify({"error": f"unknown playlist {title!r}"}), 404
+    proposals_file, confirmed_file = _groups_files()
+    kept = groups.load(confirmed_file, {}).get(title)
+    gs = kept or ((groups.load(proposals_file, {}).get("playlists") or {}).get(title) or {}).get("groups")
+    ids = [pt["videoId"] for pt in detail["points"]]
+    of = groups.plot_groups(ids, groups.track_vectors({i: vectors[i] for i in ids}), gs or [], bool(kept))
+    for pt in detail["points"]:
+        pt["g"] = of.get(pt["videoId"])
+    detail["groups"] = ("kept" if kept else "proposed") if of else None
     _mark_playable(ex for cluster in detail["clusters"] for ex in cluster["examples"])
     return jsonify(_json_safe(detail))
 

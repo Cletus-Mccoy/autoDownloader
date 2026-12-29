@@ -188,8 +188,9 @@ local-folder model): one library, one set of groups, and local files pass the
 same cutoff and margin rule. On one library this took the playlists with
 stable groups from 1 to 8.
 
-The owner works with them on the **Sorter page**, in the Groups tab or under the
-plot in the Splits tab (the same cards):
+The owner works with them on the **Sorter page, Splits tab** (Groups was a tab of
+its own before). A plot shows the playlist's YouTube tracks in the colour of
+their group; a playlist the run has not checked shows a quick two-way cut instead:
 
 - **Look for groups** runs `vibe_groups.py discover` in the background at idle
   priority (and `name` after it when `VIBE_LLM_URL` and `VIBE_LLM_MODEL` are

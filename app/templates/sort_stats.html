@@ -139,14 +139,14 @@ const S = {
     moved: new Set(), movesMade: 0,
     playing: null,            // videoId in the player (card 18)
     splitSel: null, splitDetail: {},
-    groups: null, groupSel: null, groupEdit: {}, groupMembers: {},
+    groups: null, groupEdit: {}, groupMembers: {},
     groupAsking: {},          // proposalKey|number -> true while the model thinks of a name
     soundQ: '',
 };
 
 const TABS = [
     ['overview', 'Overview'], ['playlists', 'Playlists'], ['overlap', 'Overlap'],
-    ['review', 'Review'], ['splits', 'Splits'], ['groups', 'Groups'], ['sound', 'Sound'],
+    ['review', 'Review'], ['splits', 'Splits'], ['sound', 'Sound'],
 ];
 
 // ── Tooltip / toast / player ──────────────────────────────────────────
@@ -261,7 +261,7 @@ function attentionItems() {
             body: `Two clusters of ${split[1].sizes.join(' and ')} tracks, clearly apart.`});
     }
     const waiting = groupsWaiting();
-    if (waiting) items.push({tab: 'groups', tone: 'info',
+    if (waiting) items.push({tab: 'splits', split: splitNames()[0], tone: 'info',
         title: `${plural(waiting, 'playlist')} ${waiting === 1 ? 'holds' : 'hold'} groups waiting for names`,
         body: 'Keep the sounds you hear as groups, under names of your own.'});
     const p = S.stats.pipeline || {};
@@ -578,10 +578,14 @@ function renderReview() {
 }
 
 // ── Splits ────────────────────────────────────────────────────────────
+// How many sounds a playlist holds, and the groups the owner makes of them.
+// The groups run (Look for groups) gives the answer; until it has looked at a
+// playlist, a quick two-way cut of the plot stands in for it.
+//
 // Any cloud of points splits into two clusters, so an absolute separation
-// means little: the baseline depends on the embedding. A playlist is flagged
-// only when it splits much more cleanly than the typical playlist in this
-// library, and neither side is a handful of outliers.
+// means little: the baseline depends on the embedding. An unchecked playlist is
+// flagged only when it splits much more cleanly than the typical playlist in
+// this library, and neither side is a handful of outliers.
 function splitVerdict(s) {
     const scores = Object.values(S.overlap.splits).map(x => x.score).sort((a, b) => a - b);
     const median = scores[Math.floor(scores.length / 2)] || 1e-9;
@@ -592,84 +596,96 @@ function splitVerdict(s) {
 }
 function topSplit() {
     if (!S.overlap || !S.overlap.splits) return null;
-    const e = Object.entries(S.overlap.splits).sort((a, b) => b[1].score - a[1].score)[0];
+    // Only playlists the groups run has not looked at: its answer beats this one.
+    const e = Object.entries(S.overlap.splits).filter(x => !groupsKnown(x[0])).sort((a, b) => b[1].score - a[1].score)[0];
     return e && splitVerdict(e[1])[1] === 'Likely two' ? e : null;
 }
-// The groups run is the stricter check, and it hears local files too: once it
-// has looked at a playlist, its answer is the label.
-function splitChip(name, s) {
-    const g = S.groups;
-    return g && (g.playlists[name] || g.confirmed[name]) ? groupChip(name) : splitVerdict(s);
+const GROUP_COLORS = ['#818cf8', '#f59e0b', '#34d399', '#f472b6', '#22d3ee', '#ef4444'];
+const NO_GROUP = '#6b7280';
+const groupDot = i => `<i class="w-2.5 h-2.5 rounded-full flex-none" style="background:${GROUP_COLORS[i % GROUP_COLORS.length]}"></i>`;
+
+const groupsKnown = name => !!(S.groups && (S.groups.playlists[name] || S.groups.confirmed[name]));
+const splitScore = name => S.overlap && S.overlap.splits && S.overlap.splits[name];
+function splitChip(name) {
+    if (groupsKnown(name)) return groupChip(name);
+    return splitScore(name) ? splitVerdict(splitScore(name)) : ['chip-mute', 'Not checked'];
 }
-const CLUSTER_COLORS = ['#818cf8', '#f59e0b'];
+// Waiting for names first, then by how clearly the playlist splits.
+function splitNames() {
+    const g = S.groups || {playlists: {}, confirmed: {}}, score = n => (splitScore(n) || {score: 0}).score;
+    return [...new Set([...Object.keys((S.overlap && S.overlap.splits) || {}), ...Object.keys(g.playlists), ...Object.keys(g.confirmed)])]
+        .sort((a, b) => groupOrder(a) - groupOrder(b) || score(b) - score(a) || byNumber(a, b));
+}
 
 function renderSplits() {
-    const o = S.overlap;
-    if (!o) return skeleton();
-    const entries = Object.entries(o.splits || {}).sort((a, b) => b[1].score - a[1].score);
-    if (!entries.length) return empty('No playlist is big enough to split', 'A playlist needs about 20 embedded tracks before two clusters mean anything.');
-    if (!S.splitSel) S.splitSel = entries[0][0];
-    const maxScore = Math.max(...entries.map(e => e[1].score), 0.001);
-
-    const list = entries.map(([name, s]) => {
-        const [cls, label] = splitChip(name, s), on = name === S.splitSel;
+    if (!S.overlap || !S.groups) return skeleton();
+    const g = S.groups, running = g.job && g.job.state === 'running', names = splitNames();
+    const head = `<div class="card p-4 mb-5 flex flex-wrap items-center gap-3">${jobLine()}<div class="ml-auto flex flex-wrap items-center gap-2">
+        <button class="btn btn-primary" data-act="grp-discover" ${running ? 'disabled' : ''}>Look for groups</button>
+        ${g.llm ? `<button class="btn" data-act="grp-name" ${running ? 'disabled' : ''} title="Ask the local model for new names for every proposed group">Suggest names</button>` : ''}
+        <button class="btn btn-ghost" data-act="grp-redo" ${running ? 'disabled' : ''} title="Also look again inside playlists that already have groups">Look again everywhere</button></div></div>`;
+    if (!names.length) return head + empty('No playlist is big enough to split', 'A playlist needs about 20 embedded tracks before a split means anything, and 30 before groups are proposed.');
+    if (!names.includes(S.splitSel)) S.splitSel = names[0];
+    const list = names.map(name => {
+        const [cls, label] = splitChip(name), on = name === S.splitSel, n = (g.playlists[name] || splitScore(name) || {}).tracks;
         return `<button data-act="split" data-name="${esc(name)}" class="w-full text-left p-3 rounded-xl border ${on ? 'border-indigo-500/70 bg-indigo-500/5' : 'border-gray-800 hover:bg-gray-800/40'} transition-colors">
-            <div class="flex items-center gap-2"><span class="text-[13px] text-gray-100 font-medium truncate">${esc(parts(name).label)}</span><span class="chip ${cls} ml-auto">${label}</span></div>
-            <div class="flex items-center gap-2 mt-2"><div class="bar flex-1"><i style="width:${s.score / maxScore * 100}%;background:#818cf8"></i></div>
-            <span class="text-[11px] text-gray-500 num w-24 text-right">${s.sizes[0]} / ${s.sizes[1]} tracks</span></div></button>`;
+            <div class="flex items-center gap-2"><span class="text-[13px] text-gray-100 font-medium truncate">${esc(parts(name).label)}</span><span class="chip ${cls} ml-auto flex-none">${esc(label)}</span></div>
+            ${n ? `<div class="text-[11px] text-gray-500 mt-1 num">${n} tracks</div>` : ''}</button>`;
     }).join('');
-
-    return `<div class="grid lg:grid-cols-[320px_1fr] gap-5">
-        <div class="card p-4 lg:max-h-[78vh] lg:overflow-y-auto">
-            <div class="eyebrow mb-1">Playlists by split strength</div>
-            <div class="text-[11px] text-gray-500 mb-3">Two-means clustering inside each playlist.</div>
+    return head + `<div class="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-5">
+        <div id="split-list" class="card p-4 max-h-[40vh] lg:max-h-[78vh] overflow-y-auto">
+            <div class="eyebrow mb-3">Playlists, waiting first</div>
             <div class="space-y-2">${list}</div></div>
-        <div id="split-detail" class="min-w-0">${skeleton()}</div></div>
-        ${help('Strength is how far apart the two clusters are, weighted by how even they are: a 98/2 split is outliers, not a second playlist. The label is the result of Look for groups; a playlist it has not checked is compared with your other playlists instead (Likely two, Maybe two). Listen to the groups before you keep them.')}`;
+        <div class="min-w-0"><div id="split-plot">${splitScore(S.splitSel) ? plotCard(S.splitSel, null) : ''}</div>${groupDetail(S.splitSel)}</div></div>
+        ${help(groupsHelp())}`;
+}
+
+// The plot above the groups. d is null while it loads, so the page keeps its height.
+function plotCard(name, d) {
+    const [cls, label] = splitChip(name), halves = d && !groupsKnown(name);
+    return `<div class="card p-5 mb-5">
+        <div class="flex flex-wrap items-center gap-2 mb-3"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2><span class="chip ${cls}">${esc(label)}</span></div>
+        <canvas id="scatter" class="w-full rounded-xl" style="height:320px;background:#0b1220;border:1px solid #1f2937" role="img"
+            aria-label="Scatter plot of the playlist's tracks, coloured by group"></canvas>
+        <div class="text-[11px] text-gray-600 mt-1.5">Each dot is a YouTube track, placed by the two directions this playlist varies most in${
+            d && d.groups ? `, in the colour of its group${d.groups === 'kept' ? ' (grey: in none of the groups you keep)' : ''}` : ''}. Hover to identify, click to play.</div>
+        ${halves ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">${d.clusters.map(c => `
+            <div class="rounded-xl border border-gray-800 p-3.5">
+                <div class="flex items-center gap-2 mb-2">${groupDot(c.id)}
+                    <span class="text-xs font-semibold text-gray-200">Half ${c.id ? 'B' : 'A'}</span>
+                    <span class="text-[11px] text-gray-500 ml-auto num">${c.size} tracks · cohesion ${c.cohesion.toFixed(2)}</span></div>
+                <div class="eyebrow mb-1">Most typical</div>${exampleRows(c.examples)}
+            </div>`).join('')}</div>` : ''}</div>`;
 }
 
 async function loadSplitDetail() {
-    const name = S.splitSel, el = $('split-detail');
-    if (!el) return;
+    const name = S.splitSel, el = $('split-plot');
+    if (!el || !splitScore(name)) return;
     if (!S.splitDetail[name]) {
-        try { S.splitDetail[name] = await (await fetch('/api/sort/split?playlist=' + encodeURIComponent(name))).json(); }
-        catch (e) { el.innerHTML = empty('Could not load', 'Try again in a moment.'); return; }
+        const cache = S.splitDetail;   // replaced when the groups change: a late answer then lands in the old one
+        try { cache[name] = await (await fetch('/api/sort/split?playlist=' + encodeURIComponent(name))).json(); }
+        catch (e) { cache[name] = {error: 'Try again in a moment.'}; }
+        if (cache !== S.splitDetail) return;
     }
-    if (S.splitSel !== name || !$('split-detail')) return;
-    const d = S.splitDetail[name], s = S.overlap.splits[name], [cls, label] = splitChip(name, s);
-    if (d.error) { el.innerHTML = empty('Could not load', esc(d.error)); return; }
-    const found = S.groups && S.groups.playlists[name], hasGroups = !!(found && found.groups.length);
-    el.innerHTML = `<div class="card p-5">
-        <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2><span class="chip ${cls}">${label}</span>
-</div>
-        <div class="text-[12px] text-gray-500 mb-3">${s.tracks} tracks · clusters ${s.separation.toFixed(2)} apart · smaller side holds ${pct(s.balance)}</div>
-        <canvas id="scatter" class="w-full rounded-xl" style="height:320px;background:#0b1220;border:1px solid #1f2937" role="img"
-            aria-label="Scatter plot of the playlist's tracks in two clusters"></canvas>
-        <div class="text-[11px] text-gray-600 mt-1.5">Each dot is a track, placed by the two directions this playlist varies most in. Hover to identify, click to play.</div>
-        <details class="mt-4" ${hasGroups ? '' : 'open'}><summary class="text-[12px] text-gray-400"><span class="caret">▸</span> The two halves of the plot</summary>
-        <div class="grid sm:grid-cols-2 gap-4 mt-3">${d.clusters.map(c => `
-            <div class="rounded-xl border border-gray-800 p-3.5">
-                <div class="flex items-center gap-2 mb-2"><i class="w-2.5 h-2.5 rounded-full" style="background:${CLUSTER_COLORS[c.id]}"></i>
-                    <span class="text-xs font-semibold text-gray-200">Cluster ${c.id ? 'B' : 'A'}</span>
-                    <span class="text-[11px] text-gray-500 ml-auto num">${c.size} tracks · cohesion ${c.cohesion.toFixed(2)}</span></div>
-                <div class="eyebrow mb-1">Most typical</div>
-                ${c.examples.map(t => `<div class="flex items-center gap-2 py-1">${playBtn(t)}<span class="text-xs text-gray-300 truncate" title="${esc((t.artist || '?') + ' — ' + (t.title || '?'))}">${esc(t.artist || '?')} — ${esc(t.title || '?')}</span></div>`).join('')}
-            </div>`).join('')}</div></details>
-    </div><div class="mt-5">${splitGroups(name)}</div>`;
-    drawScatter(d.points);
+    const d = S.splitDetail[name], now = $('split-plot');
+    if (S.tab !== 'splits' || S.splitSel !== name || !now) return;
+    if (d.error) { now.innerHTML = `<div class="card p-5 mb-5 text-[12px] text-gray-400">The plot could not load: ${esc(d.error)}</div>`; delete S.splitDetail[name]; return; }
+    now.innerHTML = plotCard(name, d);
+    drawPlot(); markPlaying();
 }
 
-// The plot always cuts in two; the groups run finds how many sounds there really
-// are. Naming and keeping them happens here too, with the Groups tab's own cards.
-function splitGroups(name) {
-    const g = S.groups;
-    if (!g) return '';
-    const known = g.playlists[name] || g.confirmed[name];
-    const running = g.job && g.job.state === 'running';
-    return `<div class="flex flex-wrap items-center gap-2 mb-3"><h3 class="text-sm font-semibold text-white">The groups in this playlist</h3>
-        ${known ? '' : `<span class="chip chip-mute">Not checked yet</span>
-            <button class="btn btn-primary ml-auto" data-act="grp-discover" ${running ? 'disabled' : ''}>${running ? 'Looking…' : 'Look for groups'}</button>`}</div>
-        ${known ? groupDetail(name) : '<div class="card p-5 text-[12px] text-gray-400">Look for groups checks every playlist with 30 or more tracks. With many local files that can take a quarter of an hour.</div>'}`;
+// A dot's colour and group name; the name follows what is typed in the card.
+function drawPlot() {
+    const name = S.splitSel, d = S.splitDetail[name];
+    if (!d || !d.points) return;
+    const known = groupsKnown(name), kept = d.groups === 'kept', prop = known && S.groups.playlists[name];
+    const edit = S.groupEdit[proposalKey(name)] || {};
+    const title = i => kept ? (S.groups.confirmed[name] || [])[i]?.name
+        : prop && prop.groups[i] ? (edit[prop.groups[i].number] || {}).name || `Group ${prop.groups[i].number}` : '';
+    drawScatter(d.points.map(pt => {
+        if (d.groups) return {...pt, color: pt.g === null ? NO_GROUP : GROUP_COLORS[pt.g % GROUP_COLORS.length], group: () => pt.g === null ? 'in no group' : title(pt.g)};
+        return {...pt, color: known ? GROUP_COLORS[0] : GROUP_COLORS[pt.c], group: () => ''};
+    }));
 }
 
 function drawScatter(points) {
@@ -687,7 +703,7 @@ function drawScatter(points) {
         ctx.clearRect(0, 0, W, H);
         for (const p of pts) {
             ctx.beginPath(); ctx.arc(p.px, p.py, p === hover ? 6 : 3.6, 0, 7);
-            ctx.fillStyle = CLUSTER_COLORS[p.c] + (p === hover ? 'ff' : 'b3'); ctx.fill();
+            ctx.fillStyle = p.color + (p === hover ? 'ff' : 'b3'); ctx.fill();
             if (p === hover) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke(); }
         }
     };
@@ -699,12 +715,12 @@ function drawScatter(points) {
     };
     paint(null);
     cv.onmousemove = e => { const p = near(e); paint(p); cv.style.cursor = p ? 'pointer' : 'default';
-        p ? showTip(e, esc(p.label)) : hideTip(); };
+        p ? showTip(e, esc(p.label) + (p.group() ? `<div class="text-gray-400">${esc(p.group())}</div>` : '')) : hideTip(); };
     cv.onmouseleave = () => { paint(null); hideTip(); };
     cv.onclick = e => { const p = near(e); if (p) play(p.videoId, p.label); };
 }
 
-// ── Groups ────────────────────────────────────────────────────────────
+// ── The groups in the Splits tab ──────────────────────────────────────
 // A broad playlist often holds several sounds. The nightly-free discovery run
 // (vibe/groups.py) proposes how many, with names from the local model when one
 // is set; here the owner keeps groups under names of their own, renames or
@@ -741,39 +757,16 @@ function jobLine() {
     return `<span class="text-[12px] text-gray-500">${at ? 'Last looked ' + esc(at.replace('T', ' ')) : 'Not looked for groups yet.'}</span>`;
 }
 
-function renderGroups() {
-    const g = S.groups;
-    if (!g) return skeleton();
-    const running = g.job && g.job.state === 'running';
-    const names = [...new Set([...Object.keys(g.playlists), ...Object.keys(g.confirmed)])]
-        .sort((a, b) => groupOrder(a) - groupOrder(b) || byNumber(a, b));
-    const actions = `<button class="btn btn-primary" data-act="grp-discover" ${running ? 'disabled' : ''}>Look for groups</button>
-        ${g.llm ? `<button class="btn" data-act="grp-name" ${running ? 'disabled' : ''} title="Ask the local model for names again">Suggest names</button>` : ''}
-        <button class="btn btn-ghost" data-act="grp-redo" ${running ? 'disabled' : ''} title="Also look again inside playlists that already have groups">Look again everywhere</button>`;
-    const head = `<div class="card p-4 mb-5 flex flex-wrap items-center gap-3">${jobLine()}<div class="ml-auto flex items-center gap-2">${actions}</div></div>`;
-    if (!names.length) return head + empty('No proposals yet', 'Press Look for groups: every playlist with 30 or more embedded tracks is checked for sounds of its own.')
-        + help(groupsHelp());
-    if (!S.groupSel || !names.includes(S.groupSel)) S.groupSel = names[0];
-    const list = names.map(n => {
-        const [cls, label] = groupChip(n), on = n === S.groupSel, p = g.playlists[n];
-        return `<button data-act="grp-sel" data-name="${esc(n)}" class="w-full text-left p-3 rounded-xl border ${on ? 'border-indigo-500/70 bg-indigo-500/5' : 'border-gray-800 hover:bg-gray-800/40'} transition-colors">
-            <div class="flex items-center gap-2"><span class="text-[13px] text-gray-100 font-medium truncate">${esc(parts(n).label)}</span><span class="chip ${cls} ml-auto flex-none">${esc(label)}</span></div>
-            ${p ? `<div class="text-[11px] text-gray-500 mt-1 num">${p.tracks} tracks</div>` : ''}</button>`;
-    }).join('');
-    return head + `<div class="grid lg:grid-cols-[320px_1fr] gap-5">
-        <div class="card p-4 lg:max-h-[78vh] lg:overflow-y-auto">
-            <div class="eyebrow mb-3">Playlists, waiting first</div>
-            <div class="space-y-2">${list}</div></div>
-        <div class="min-w-0">${groupDetail(S.groupSel)}</div></div>` + help(groupsHelp());
-}
-
 function groupsHelp() {
-    return 'A split is only proposed when every group has at least 10 tracks, the groups are clearly more apart than one shapeless cloud of the same spread would be, and they come back the same on random samples. Keep the groups you hear, give them your own names, and leave out the rest. A track can belong to two groups when it sits right between them. Groups are a layer on top of your playlists: the sorter, YouTube and your files stay as they are.';
+    return 'A split is only proposed when every group has at least 10 tracks, the groups are clearly more apart than one shapeless cloud of the same spread would be, and they come back the same on random samples. Keep the groups you hear, give them your own names, and leave out the rest. A track between two sounds joins neither group. Groups are a layer on top of your playlists: the sorter, YouTube and your files stay as they are.';
 }
 
 function exampleRows(examples) {
     return examples.map(t => `<div class="flex items-center gap-2 py-1">${playBtn(t)}<span class="text-xs text-gray-300 truncate" title="${esc((t.artist || '?') + ' — ' + (t.title || '?'))}">${esc(t.artist || '?')} — ${esc(t.title || '?')}</span></div>`).join('');
 }
+
+// The plot above already carries the playlist's name.
+const groupsTitle = name => splitScore(name) ? 'Groups' : name;
 
 function groupDetail(name) {
     const g = S.groups, p = g.playlists[name], conf = g.confirmed[name];
@@ -783,7 +776,10 @@ function groupDetail(name) {
         ? `<details class="card px-5 py-3 mb-5"><summary class="text-[12px] text-gray-400"><span class="caret">▸</span> The last run proposed ${esc(p.verdict)} here: open to keep a different set (it replaces the groups above)</summary>
             <div class="-mx-5 -mb-3 mt-3">${proposalCard(name, p, true)}</div></details>`
         : proposalCard(name, p, false);
-    else if (!conf && p) html += `<div class="card p-5"><h2 class="text-sm font-semibold text-white mb-1">${esc(name)}</h2>
+    else if (!conf && !p) html += `<div class="card p-5 text-[12px] text-gray-400">${g.at
+        ? 'Not checked for groups: at the last run it had fewer than 30 tracks to go by, or it is newer than that run.'
+        : 'Not checked for groups yet. Look for groups checks every playlist with 30 or more tracks.'}</div>`;
+    else if (!conf && p) html += `<div class="card p-5"><h2 class="text-sm font-semibold text-white mb-1">${esc(groupsTitle(name))}</h2>
         <div class="text-[12px] text-gray-400">${p.verdict === 'unstable'
             ? `The groups found here change from one sample to the next (stability ${p.stability}), so none are proposed. They would shift with every new like.`
             : 'One sound: no split beats what one cloud of the same spread would give.'}</div></div>`;
@@ -807,11 +803,11 @@ function proposalCard(name, p, hasConfirmed) {
     const edit = S.groupEdit[proposalKey(name)] || (S.groupEdit[proposalKey(name)] = Object.fromEntries(
         p.groups.map(x => [x.number, {keep: true, name: x.proposed_name || ''}])));
     const dismissed = groupsDismissed.has(proposalKey(name));
-    const cards = p.groups.map(x => {
+    const cards = p.groups.map((x, i) => {
         const e = edit[x.number];
         return `<div class="rounded-xl border ${e.keep ? 'border-gray-700' : 'border-gray-800 opacity-60'} p-3.5">
             <div class="flex items-center gap-2 mb-2">
-                <input type="checkbox" class="accent-indigo-500" data-act="grp-keep" data-k="${esc(proposalKey(name))}" data-n="${x.number}" ${e.keep ? 'checked' : ''} aria-label="Keep group ${x.number}">
+                <input type="checkbox" class="accent-indigo-500" data-act="grp-keep" data-k="${esc(proposalKey(name))}" data-n="${x.number}" ${e.keep ? 'checked' : ''} aria-label="Keep group ${x.number}">${hasConfirmed ? '' : groupDot(i)}
                 <input class="field flex-1 min-w-0" maxlength="60" data-act="grp-label" data-k="${esc(proposalKey(name))}" data-n="${x.number}"
                     value="${esc(e.name)}" placeholder="Name for group ${x.number}" aria-label="Name for group ${x.number}">
                 ${S.groups.llm ? `<button class="btn flex-none" data-act="grp-other" data-name="${esc(name)}" data-n="${x.number}" ${S.groupAsking[proposalKey(name) + '|' + x.number] ? 'disabled' : ''}
@@ -823,7 +819,7 @@ function proposalCard(name, p, hasConfirmed) {
             ${x.examples.length > 5 ? `<details><summary class="text-[11px] text-indigo-300 mt-1"><span class="caret">▸</span> ${x.examples.length - 5} more</summary>${exampleRows(x.examples.slice(5))}</details>` : ''}</div>`;
     }).join('');
     return `<div class="card p-5 mb-5">
-        <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2>
+        <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(groupsTitle(name))}</h2>
             <span class="chip chip-info">${esc(p.verdict)}</span>${dismissed ? '<span class="chip chip-mute">Set aside</span>' : ''}
             <div class="ml-auto flex items-center gap-2">
             <button class="btn btn-primary" data-act="grp-confirm" data-name="${esc(name)}">Keep the ticked groups</button>
@@ -832,15 +828,15 @@ function proposalCard(name, p, hasConfirmed) {
             </div></div>
         <div class="text-[12px] text-gray-500 mb-4">${p.tracks} tracks · silhouette ${p.silhouette} against ${p.chance} for one cloud · stability ${p.stability}
             ${hasConfirmed ? ' · <span class="text-amber-300">keeping these replaces the confirmed groups above</span>' : ''}</div>
-        <div class="grid sm:grid-cols-2 gap-4">${cards}</div></div>`;
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">${cards}</div></div>`;
 }
 
 function confirmedCard(name, conf) {
     const members = S.groupMembers[name];
-    const rows = conf.map(x => {
+    const rows = conf.map((x, i) => {
         const tracks = members && members.groups ? members.groups[x.name] : null;
         return `<div class="rounded-xl border border-gray-800 p-3.5">
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-2">${groupDot(i)}
                 <input class="field flex-1 min-w-0" maxlength="60" value="${esc(x.name)}" data-act="grp-rename-in" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Group name">
                 <button class="btn" data-act="grp-rename" data-name="${esc(name)}" data-old="${esc(x.name)}">Rename</button>
                 <button class="btn btn-ghost" data-act="grp-remove" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Remove group">✕</button></div>
@@ -849,11 +845,11 @@ function confirmedCard(name, conf) {
                 <div class="max-h-72 overflow-y-auto mt-1">${exampleRows(tracks)}</div></details>` : ''}</div>`;
     }).join('');
     return `<div class="card p-5 mb-5">
-        <div class="flex flex-wrap items-center gap-2 mb-3"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2><span class="chip chip-ok">${plural(conf.length, 'confirmed group')}</span>
+        <div class="flex flex-wrap items-center gap-2 mb-3"><h2 class="text-sm font-semibold text-white">${esc(groupsTitle(name))}</h2><span class="chip chip-ok">${plural(conf.length, 'confirmed group')}</span>
             <div class="ml-auto flex gap-2">${members ? '' : `<button class="btn" data-act="grp-members" data-name="${esc(name)}">Show tracks</button>`}
             <button class="btn btn-ghost" data-act="grp-forget" data-name="${esc(name)}">Remove all groups</button></div></div>
         ${members && members.error ? `<div class="text-[12px] text-amber-300 mb-2">${esc(members.error)}</div>` : ''}
-        <div class="grid sm:grid-cols-2 gap-4">${rows}</div></div>`;
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">${rows}</div></div>`;
 }
 
 let groupsPoll;
@@ -867,8 +863,8 @@ async function loadGroups() {
     // Re-render on the first load and when a run starts or ends, never in
     // between, so a name being typed is not wiped by the poll.
     if (before !== now || before === null) {
-        if (before === 'running' && now !== 'running') { S.groupEdit = {}; S.groupMembers = {}; toast(now === 'done' ? 'Done looking for groups.' : 'The run failed.'); }
-        if (['groups', 'overview', 'splits'].includes(S.tab)) render(); else renderTabs();
+        if (before === 'running' && now !== 'running') { S.groupEdit = {}; S.groupMembers = {}; S.splitDetail = {}; toast(now === 'done' ? 'Done looking for groups.' : 'The run failed.'); }
+        if (['overview', 'splits'].includes(S.tab)) render(); else renderTabs();
     }
 }
 
@@ -910,7 +906,6 @@ function renderKeepingFocus() {
 
 async function groupsAction(act, d, el) {
     switch (act) {
-        case 'grp-sel': S.groupSel = d.name; render(); break;
         case 'grp-discover': case 'grp-redo': case 'grp-name': {
             if (act === 'grp-redo' && !confirm('Look again inside every playlist, also the ones with groups? Their groups stay until you keep new ones.')) break;
             const body = act === 'grp-name' ? {only: 'name'} : {redo: act === 'grp-redo'};
@@ -954,6 +949,7 @@ async function groupsAction(act, d, el) {
     }
 }
 async function loadGroupsNow() {
+    S.splitDetail = {};   // the plot shows the groups too
     try { S.groups = await (await fetch('/api/sort/groups')).json(); } catch (e) {}
     render();
 }
@@ -991,7 +987,7 @@ function renderSound() {
 // ── Shell: tabs, routing, rendering ───────────────────────────────────
 function renderTabs() {
     const badge = {review: S.overlap ? S.overlap.tracks.filter(t => t.kind === 'misfiled' && !gone(t)).length : 0,
-                   groups: groupsWaiting()};
+                   splits: groupsWaiting()};
     $('tabs').innerHTML = TABS.map(([id, label]) => `<button class="tab" role="tab" id="tab-${id}" data-act="tab" data-id="${id}"
         aria-selected="${S.tab === id}" tabindex="${S.tab === id ? 0 : -1}">${label}${badge[id] ? ` <span class="chip chip-warn ml-1 !px-1.5">${badge[id]}</span>` : ''}</button>`).join('');
 }
@@ -1001,10 +997,10 @@ function render() {
     const view = $('view');
     if (!S.stats) { view.innerHTML = skeleton(); return; }
     view.setAttribute('role', 'tabpanel'); view.setAttribute('aria-labelledby', 'tab-' + S.tab);
-    const scroll = scrollY;
+    const scroll = scrollY, list = $('split-list'), listScroll = list ? list.scrollTop : 0;
     view.innerHTML = {overview: renderOverview, playlists: renderPlaylists, overlap: renderOverlap,
-                      review: renderReview, splits: renderSplits, groups: renderGroups, sound: renderSound}[S.tab]();
-    if (S.tab === 'splits') loadSplitDetail();
+                      review: renderReview, splits: renderSplits, sound: renderSound}[S.tab]();
+    if (S.tab === 'splits') { if ($('split-list')) $('split-list').scrollTop = listScroll; loadSplitDetail(); }
     markPlaying();
     scrollTo(0, scroll);
 }
@@ -1122,7 +1118,7 @@ document.addEventListener('keydown', e => {
     go(TABS[(n + TABS.length) % TABS.length][0]);
     $('tab-' + S.tab).focus();
 });
-window.addEventListener('resize', () => { if (S.tab === 'splits' && S.splitDetail[S.splitSel]) drawScatter(S.splitDetail[S.splitSel].points); });
+window.addEventListener('resize', () => { if (S.tab === 'splits') drawPlot(); });
 
 ['play', 'pause', 'ended'].forEach(ev => $('audio').addEventListener(ev, markPlaying));
 
@@ -1130,6 +1126,7 @@ window.addEventListener('resize', () => { if (S.tab === 'splits' && S.splitDetai
 (async function boot() {
     const h = location.hash.slice(1);
     if (TABS.some(t => t[0] === h)) S.tab = h;
+    else if (h === 'groups') S.tab = 'splits';   // its own tab once, maybe bookmarked
     render();
     try { S.stats = await (await fetch('/api/sort/stats')).json(); }
     catch (e) { $('view').innerHTML = empty('Could not load stats', 'The server did not answer. Reload to retry.'); return; }

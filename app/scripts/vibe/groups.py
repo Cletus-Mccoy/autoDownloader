@@ -305,6 +305,25 @@ def members(rows, M, gs):
     return out
 
 
+def plot_groups(ids, vectors, gs, kept):
+    """{track id: index into gs} for the plot of one playlist.
+
+    Kept groups follow the membership rule (members), so a track in none of
+    them is left out. Proposed groups show the split itself: every track goes
+    to its nearest centre. Empty when the vectors are from another backend.
+    """
+    ids = [i for i in ids if i in vectors]
+    if not ids or not gs:
+        return {}
+    M, C = np.vstack([vectors[i] for i in ids]), _centres(gs)
+    if M.shape[1] != C.shape[1]:
+        return {}
+    if not kept:
+        return {i: int(j) for i, j in zip(ids, (M @ C.T).argmax(axis=1))}
+    found = members([{"videoId": i} for i in ids], M, gs)
+    return {t["videoId"]: j for j, g in enumerate(gs) for t in found[g["name"]]}
+
+
 def memberships(lib, vectors, confirmed, exclude=()):
     """{group name: [track]} for every confirmed group."""
     tracks = playlist_tracks(lib, vectors, exclude, min_tracks=1)

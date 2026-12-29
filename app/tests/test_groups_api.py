@@ -1,4 +1,4 @@
-"""The Sorter page's Groups tab: the endpoints over vibe/groups.py."""
+"""The groups on the Sorter page's Splits tab: the endpoints over vibe/groups.py."""
 import io
 import json
 import pathlib
@@ -89,6 +89,38 @@ def test_keep_refuses_bad_input(client, vibe, body, needle):
     r = client.post("/api/sort/groups/confirm", json=body)
     assert r.status_code == 400 and needle in r.get_json()["error"]
     assert not (vibe / "groups_confirmed.json").exists()
+
+
+def test_the_plot_knows_the_groups(client, vibe):
+    def plot(title="H"):
+        d = client.get("/api/sort/split", query_string={"playlist": title}).get_json()
+        return d["groups"], d["points"]
+
+    # Proposed: the split itself, every track in its nearest group, in the proposal's order.
+    state, points = plot()
+    proposal = json.load(open(vibe / "groups.json"))["playlists"]["H"]["groups"]
+    assert state == "proposed"
+    assert [sum(p["g"] == i for p in points) for i in range(3)] == [g["size"] for g in proposal]
+    first = {e["videoId"] for e in proposal[0]["examples"]}
+    assert {p["g"] for p in points if p["videoId"] in first} == {0}
+
+    # Kept: the kept groups' own members, the rest in none.
+    client.post("/api/sort/groups/confirm", json={"playlist": "H", "names": {"3": "Jazz"}})
+    state, points = plot()
+    m = client.get("/api/sort/groups/members", query_string={"playlist": "H"}).get_json()["groups"]["Jazz"]
+    assert state == "kept" and {p["g"] for p in points} == {0, None}
+    assert {p["videoId"] for p in points if p["g"] == 0} == {t["videoId"] for t in m}
+
+    assert plot("O")[0] is None and {p["g"] for p in plot("O")[1]} == {None}
+
+
+def test_the_plot_ignores_groups_of_another_backend(client, vibe):
+    doc = json.load(open(vibe / "groups.json"))
+    for g in doc["playlists"]["H"]["groups"]:
+        g["centroid"] = g["centroid"][:-1]
+    json.dump(doc, open(vibe / "groups.json", "w"))
+    d = client.get("/api/sort/split", query_string={"playlist": "H"}).get_json()
+    assert d["groups"] is None and len(d["points"]) == 60
 
 
 def _fake_run(calls, rc=0):
