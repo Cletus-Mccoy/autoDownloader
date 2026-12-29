@@ -756,12 +756,16 @@ def checks(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None
     beat step, signed), step_min (worst drop), bass, bass_min, hole (beats),
     silence (beats), clash (beats with both basslines full), and `faults`: the
     kinds that fail as lagscope would fail them. On the steady levels: what the mix
-    does, not the tracks' own beat pattern (raw: both, as lagscope hears it)."""
+    does, not the tracks' own beat pattern (raw: both, as lagscope hears it).
+    The checks added since (v8-v10: the step up onto an exit's drop allowed, a hole excused by the outgoing's own
+    breakdown, a loop's own step, a switch onto a quiet beat, the swap beat, the made blend, the quiet beat under a
+    spin) are the clean style's (rulebook.clean_set): the default style is judged as before."""
+    clean = rulebook.clean_set()
     m, b, bo, bi, n = master(out, inc, technique, bars, start, entry, swap_at, loop_bars, raw, chop)
     ref = sorted(m[:PRE].tolist())[PRE // 2]
     a, z = PRE - 1, PRE + n + STEP_AFTER + 1        # steps onto beats -1 .. n + STEP_AFTER
     st, sb = np.diff(m[a - 1:z]), np.diff(b[a - 1:z])
-    if technique in FX_TECHNIQUES and n + 1 < len(st):
+    if clean and technique in FX_TECHNIQUES and n + 1 < len(st):
         # v8 exits (as lagscope's FX_EXITS): the incoming dropped on the downbeat may hit fuller than the thrown-out
         # outgoing (a step UP onto the drop is the drop); a fall there, or a step anywhere else, still counts
         st, sb = st.copy(), sb.copy()
@@ -771,8 +775,11 @@ def checks(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None
     # holes and silence as measured: a two-beat stop in the music is still a gap in the mix
     mr = master(out, inc, technique, bars, start, entry, swap_at, loop_bars, True, chop, limiter=True)[0]   # the depth as the limiter master plays it
     ref_r = sorted(mr[:PRE].tolist())[PRE // 2]
-    exc = hole_excuse(out, inc, technique, bars, start, entry, swap_at, chop, loop_bars)[:len(mr)]
-    res["hole"] = int(np.count_nonzero((mr - ref_r - exc)[PRE:] < -HOLE_DB))
+    if clean:
+        exc = hole_excuse(out, inc, technique, bars, start, entry, swap_at, chop, loop_bars)[:len(mr)]
+        res["hole"] = int(np.count_nonzero((mr - ref_r - exc)[PRE:] < -HOLE_DB))
+    else:
+        res["hole"] = int(np.count_nonzero(mr[PRE:] < ref_r - HOLE_DB))
     res["silence"] = int(np.count_nonzero(mr < ref_r - SILENCE_DB))
     if n:
         fo_db = _full_bass(out) - 6
@@ -788,41 +795,42 @@ def checks(out, inc, technique, bars, start, entry, swap_at=None, loop_bars=None
             faults.append("step")
         if (res["bass_min"] < -BASS_STEP_DB) if rise_ok else abs(res["bass"]) > BASS_STEP_DB:
             faults.append("bass")
-    if loop_bars and technique in LOOP_TECHNIQUES and n:
+    if clean and loop_bars and technique in LOOP_TECHNIQUES and n:
         res["loop_step"], res["loop_bass"] = loop_made(out, inc, technique, bars, start, entry, loop_bars)
         if abs(res["loop_step"]) > LOOP_STEP_DB and "step" not in faults:
             faults.append("step")
         if abs(res["loop_bass"]) > LOOP_BASS_DB and "bass" not in faults:
             faults.append("bass")
-    if res["hole"] and technique != "segue":    # a segue's pause after a hard ending is meant (radio style), like its silence
+    if res["hole"] and not (clean and technique == "segue"):    # (clean) a segue's pause after a hard ending is meant (radio style), like its silence
         faults.append("hole")
     if res["silence"] and technique != "segue":    # a segue's pause between two songs is meant
         faults.append("silence")
     if res["clash"] >= CLASH_BEATS:
         faults.append("clash")
-    res["dip"] = switch_dips(out, inc, technique, bars, start, entry, chop)
-    if res["dip"]:
-        faults.append("dip")
-    res["switch"] = switch_step(out, inc, technique, bars, start, entry)
-    if res["switch"] and res["switch"][0] < -(STEP_DB - SWITCH_MARGIN_DB) and "step" not in faults:
-        faults.append("step")
-    if res["switch"] and res["switch"][1] < -(BASS_STEP_DB - SWITCH_MARGIN_DB) and "bass" not in faults:
-        faults.append("bass")
-    res["swap"] = swap_step(out, inc, bars, start, entry, swap_at) if technique == "bass_swap" else None
-    if res["swap"]:
-        if abs(res["swap"][0]) > STEP_DB - SWITCH_MARGIN_DB and "step" not in faults:
+    if clean:
+        res["dip"] = switch_dips(out, inc, technique, bars, start, entry, chop)
+        if res["dip"]:
+            faults.append("dip")
+        res["switch"] = switch_step(out, inc, technique, bars, start, entry)
+        if res["switch"] and res["switch"][0] < -(STEP_DB - SWITCH_MARGIN_DB) and "step" not in faults:
             faults.append("step")
-        if (abs(res["swap"][1]) > BASS_STEP_DB - SWITCH_MARGIN_DB or res["swap"][2] < -DIP_DB) and "bass" not in faults:
+        if res["switch"] and res["switch"][1] < -(BASS_STEP_DB - SWITCH_MARGIN_DB) and "bass" not in faults:
             faults.append("bass")
-    res["made"] = blend_made(out, inc, technique, bars, start, entry, chop)
-    if res["made"]:
-        if abs(res["made"][0]) > STEP_DB - SWITCH_MARGIN_DB and "step" not in faults:
-            faults.append("step")
-        if abs(res["made"][1]) > BASS_STEP_DB - SWITCH_MARGIN_DB and "bass" not in faults:
+        res["swap"] = swap_step(out, inc, bars, start, entry, swap_at) if technique == "bass_swap" else None
+        if res["swap"]:
+            if abs(res["swap"][0]) > STEP_DB - SWITCH_MARGIN_DB and "step" not in faults:
+                faults.append("step")
+            if (abs(res["swap"][1]) > BASS_STEP_DB - SWITCH_MARGIN_DB or res["swap"][2] < -DIP_DB) and "bass" not in faults:
+                faults.append("bass")
+        res["made"] = blend_made(out, inc, technique, bars, start, entry, chop)
+        if res["made"]:
+            if abs(res["made"][0]) > STEP_DB - SWITCH_MARGIN_DB and "step" not in faults:
+                faults.append("step")
+            if abs(res["made"][1]) > BASS_STEP_DB - SWITCH_MARGIN_DB and "bass" not in faults:
+                faults.append("bass")
+        res["spin_quiet"] = spin_quiet(out, technique, bars, start)
+        if res["spin_quiet"] and "bass" not in faults:
             faults.append("bass")
-    res["spin_quiet"] = spin_quiet(out, technique, bars, start)
-    if res["spin_quiet"] and "bass" not in faults:
-        faults.append("bass")
     res["faults"] = faults
     if curve:
         res["curve"] = m - ref

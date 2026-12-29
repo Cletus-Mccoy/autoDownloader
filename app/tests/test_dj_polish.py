@@ -74,7 +74,7 @@ def test_a_hip_hop_cut_lands_only_after_the_line_into_the_start_of_one():
     assert not critic.vocal_switch_lands(a, b, "cut", 64 * BAR, 6 * BAR)[0]
 
 
-def test_the_critic_faults_a_hip_hop_cut_that_cuts_a_line():
+def test_the_critic_faults_a_hip_hop_cut_that_cuts_a_line(clean_set):
     rap = _track(1, set(ALL) - set(range(64, 66)))
     verse = _track(2, set(range(1, N)))
     bad, notes = critic.critique(rap, verse, "cut", 1, 60 * BAR, 0.0, style="hiphop")
@@ -84,7 +84,7 @@ def test_the_critic_faults_a_hip_hop_cut_that_cuts_a_line():
 
 
 # ── the planner ─────────────────────────────────────────────────────────
-def test_planner_never_cuts_a_line_where_the_line_ends_somewhere():
+def test_planner_never_cuts_a_line_where_the_line_ends_somewhere(clean_set):
     # the outgoing raps all through its mix-out window except two bars at bar 96 (a 4-bar line end)
     out = _track(1, set(ALL) - set(range(96, 98)), mix_out=104 * BAR)
     inc = _track(2, set(range(1, N)))

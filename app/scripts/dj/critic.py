@@ -291,9 +291,13 @@ def _vocal_part(track, t, outgoing):
 def critique(out, inc, technique, bars, start, entry, swap_at=0.5, style=None):
     """(score, notes) for the move `technique` of `bars` bars starting at `start`
     (seconds in `out`) with `inc` entering at `entry`. (0.0, []) when either track
-    has no bar energy: the critic says nothing it cannot hear."""
+    has no bar energy: the critic says nothing it cannot hear.
+    The rules added for the clean style (rulebook.clean_set: the cut-away softened under a long blend, never mid-groove,
+    a hard switch only where it lands, the measured vocals, a segue may start quiet) are heard in a clean set only:
+    the default style is scored as before."""
     if not out.get("bar_energy") or not inc.get("bar_energy"):
         return 0.0, []
+    clean = rulebook.clean_set()
     score, notes = 0.0, []
     so, si = sections(out), sections(inc)
     ko, ki = rulebook.bar_index(out, start), rulebook.bar_index(inc, entry)
@@ -341,11 +345,11 @@ def critique(out, inc, technique, bars, start, entry, swap_at=0.5, style=None):
         rest = sorted(out["bar_energy"][ko + span:ko + span + 4])
         cut_off = rest[len(rest) // 2] if rest else None        # a fill bar there does not count
         if technique != "chop" and bars > 4 and last >= FULL and cut_off is not None and cut_off >= FULL:
-            gentle = technique in EQ_BLENDS and bars >= EQ_BLEND_GENTLE_BARS
+            gentle = clean and technique in EQ_BLENDS and bars >= EQ_BLEND_GENTLE_BARS
             score -= (CUTAWAY_PHRASE if at_end else CUTAWAY) * (CUTAWAY_GENTLE if gentle else 1.0)
             notes.append("outgoing taken away at full energy: the mix-out is heard" + (" (softened by the long blend)" if gentle else ""))
     # v9: the outgoing leaves where its music changes, never mid-groove (club styles; loops hold their own groove)
-    if (style in MID_GROOVE_STYLES and not looped and technique not in BREAKDOWN_MOVES and technique != "segue"):
+    if (clean and style in MID_GROOVE_STYLES and not looped and technique not in BREAKDOWN_MOVES and technique != "segue"):
         k_leave = ko + bars
         if mid_groove(out, k_leave, lo=ko if not overlap else None):
             if technique in EQ_BLENDS and bars >= EQ_BLEND_GENTLE_BARS:
@@ -446,20 +450,21 @@ def critique(out, inc, technique, bars, start, entry, swap_at=0.5, style=None):
         score -= AUDIBLE_NO_DROP
         notes.append(f"an audible {technique} that does not land on the incoming's groove or drop")
     # 3a. a hard switch in a blend style only where it lands (v8: rulebook.HARD_SWITCHES)
-    if technique in rulebook.HARD_SWITCHES and (style in rulebook.SWITCH_STYLES or style in VOCAL_SWITCH_STYLES):
+    if clean and technique in rulebook.HARD_SWITCHES and (style in rulebook.SWITCH_STYLES or style in VOCAL_SWITCH_STYLES):
         lands, why = (switch_lands if style in rulebook.SWITCH_STYLES else vocal_switch_lands)(out, inc, technique, start, entry)
         if not lands:
             score -= SWITCH_OFF
             notes.append(f"a {technique.replace('_', '-')} that does not land: {why}")
     # 3b. rapper over rapper: measured (dj/vocal.py) in every genre, else guessed in the vocal styles
-    v_score, v_notes, v_measured = vocal_checks(out, inc, technique, bars, start, entry, swap_at, style)
+    v_score, v_notes, v_measured = vocal_checks(out, inc, technique, bars, start, entry, swap_at, style) if clean else (0.0, [], False)
     score += v_score
     notes.extend(v_notes)
     if not v_measured and style in VOCAL_STYLES and span:
         clash = 0
         for i in range(span):
             go, gi = _gains(technique, span, i, swap_at)
-            k_out = ko - 9 + (i + 1) % 8 if looped else ko + i     # a loop repeats its region's vocals, from its 2nd bar (levels.master)
+            # a loop repeats its region's vocals (clean: from its 2nd bar, as levels.master plays it; show: counted as before)
+            k_out = ko - 9 + ((i + 1) % 8 if clean else i % 8) if looped else ko + i
             if (go >= 0.4 and gi >= 0.4 and _vocal_part(out, rulebook.bar_time(out, k_out), True)
                     and _vocal_part(inc, rulebook.bar_time(inc, ki + i), False)):
                 clash += 1
@@ -467,7 +472,7 @@ def critique(out, inc, technique, bars, start, entry, swap_at=0.5, style=None):
             score -= min(VOCAL_MAX, (clash - 1) * VOCAL_BAR)
             notes.append(f"vocal over vocal for {clash} bars")
     after = _mean(inc.get("bar_energy"), ki + span, ki + span + 4)
-    if after is not None and after < QUIET and technique not in ("breakdown_swap", "segue"):   # a song starts quiet by design
+    if after is not None and after < QUIET and technique not in (("breakdown_swap", "segue") if clean else ("breakdown_swap",)):   # (clean) a song starts quiet by design
         score -= NO_GROOVE_AFTER
         notes.append("the outgoing is gone while the incoming is still quiet")
     # 4. the key

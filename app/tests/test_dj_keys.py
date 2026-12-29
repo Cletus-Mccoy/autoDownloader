@@ -61,6 +61,31 @@ def test_shift_fixes_clash():
     assert rulebook.key_class("8A", "1A") == "clash"
     assert keys.shift_for("8A", "1A") == 1
     assert rulebook.key_relation("8A", keys.camelot_after("1A", 1)) == "same"
+    # 3A, a semitone above, is "near" (the boost move): one down makes it the same key
+    assert keys.shift_for("8A", "3A") == -1
+    # 2A (a tritone): one semitone up reaches 9A, adjacent
+    assert keys.shift_for("8A", "2A") == 1
+    # in a set: a 32-bar blend between 8A and 1A gets the incoming shifted +1, heard in 8A
+    seq, tracks, pa = _set(["8A", "1A", "10A"], ["techno"] * 3, ["blend", "blend"])
+    counts = keys.plan_keys(_ctx(seq, tracks, pa))
+    assert tracks[1]["key_shift"] == 1 and tracks[1]["key_heard"] == "8A"
+    assert tracks[0]["transition"]["key_fix"] == {"st": 1, "from": "clash", "to": "same"}
+    assert "key_shift" not in tracks[2]          # 10A after a heard 8A: a +2, not a clash, and out of reach
+    assert counts["shift"] == 1
+    # a "near" pair is fixed only under the longest blends (32 bars), not under 16
+    seq, tracks, pa = _set(["8A", "3A"], ["techno"] * 2, ["blend"], bars=32)
+    keys.plan_keys(_ctx(seq, tracks, pa))
+    assert tracks[1]["key_shift"] == -1
+    seq, tracks, pa = _set(["8A", "3A"], ["techno"] * 2, ["blend"], bars=16)
+    keys.plan_keys(_ctx(seq, tracks, pa))
+    assert "key_shift" not in tracks[1]
+
+
+def test_shift_fixes_clash_in_a_clean_set(clean_set):
+    # 1A is a semitone below 8A: a clash; shifted up one it is 8A, the same key
+    assert rulebook.key_class("8A", "1A") == "clash"
+    assert keys.shift_for("8A", "1A") == 1
+    assert rulebook.key_relation("8A", keys.camelot_after("1A", 1)) == "same"
     # 3A, a semitone above, is a clash too (v10; the "boost" is a performed move): one down makes it the same key
     assert keys.shift_for("8A", "3A") == -1
     # 2A (a tritone): one semitone up reaches 9A, adjacent

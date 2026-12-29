@@ -38,7 +38,7 @@ import collections
 import math
 import re
 
-from . import occasions, taste
+from . import occasions, rulebook, taste
 
 # ── one song plays once ──────────────────────────────────────────────────
 _BRACKETS = re.compile(r"[\(\[\{].*?[\)\]\}]")
@@ -357,8 +357,9 @@ def rise_cost(seq, track, phase, bpm, minutes):
     """What a record above the set's tempo cap costs: the set climbs at most RISE_MAX (per hour, rise_cap) from
     the record it opened with. The shaped sets' aims are capped the same way (aim_tempos), but a record may sit
     a few % above its aim for AHEAD_MAX at most, and a 'house party 1 hour' so walked 120 -> 135 bpm (v10 tier 0)
-    while its aims stopped at 128. `bpm`: planner.work_bpm; `minutes`: the whole set's (event_minutes)."""
-    if not seq or phase.get("chapter"):      # a set of different genres: every chapter has its own tempo
+    while its aims stopped at 128. `bpm`: planner.work_bpm; `minutes`: the whole set's (event_minutes).
+    A rule of the clean style (rulebook.clean_set): the default style has no cap, 0.0."""
+    if not rulebook.clean_set() or not seq or phase.get("chapter"):      # (different genres: every chapter has its own tempo)
         return 0.0
     cap = rise_cap(style_of(phase), bpm(seq[0]), minutes)
     over = _signed(cap, bpm(track))
@@ -550,7 +551,9 @@ HEAT_COST = 10.0            # per unit of energy a record misses that by
 RESERVE_SHARE = 0.8         # this share of the final's place in the crate (by tempo) is kept for it
 RESERVE_COST = 1.5
 OUTLIER_SHARE = 0.03        # a thin crate's slowest records (this share) stay out of its tempo line
-TOP_STEP = 0.8              # % each top (and the final) aims above the moment before it (v10: was 1.4)
+TOP_STEP = 1.4              # % each top (and the final) aims above the moment before it
+CLEAN_TOP_STEP = 0.8        # ... in a clean set (v10)
+# The clean style's tempo cap (rulebook.clean_set; the default style climbs as before, without one).
 # v10 (set-programming research 2026-12-24): a pro rides the tempo up a few % over an hour and does the energy work with
 # the records, not the pitch fader (DJ Rush 134.3-134.8 bpm for 102 min; Kim 2020: 86 % of played tracks stretched
 # under 5 %; guides: +1 bpm a transition, ~10 bpm over a whole arc). The planner walked a crate from its slow end to its
@@ -622,7 +625,7 @@ def aim_tempos(event, pool, wanted, bpm):
             share = min(0.97, (clock + minutes / 2) / total)       # a thin crate: its place in time
         if crate and share is not None:
             aim = _quantile(crate, share)
-            if not p.get("thin"):           # a thin crate is played through (its place in time sets the aim)
+            if rulebook.clean_set() and not p.get("thin"):      # (a thin crate is played through: its place in time sets the aim)
                 key = tuple(p.get("genres") or ())
                 base.setdefault(key, aim)
                 aim = min(aim, rise_cap(style_of(p), base[key], total))
@@ -649,7 +652,8 @@ def aim_tempos(event, pool, wanted, bpm):
             cap = min(cap, rise_cap(style_of(p), base[key], total))
         moment = p.get("moment")
         if moment in ("top", "final") and last is not None:
-            p["bpm_aim"] = round(min(cap, max(float(p["bpm_aim"]), last * (1 + TOP_STEP / 100))), 1)
+            top_step = CLEAN_TOP_STEP if rulebook.clean_set() else TOP_STEP
+            p["bpm_aim"] = round(min(cap, max(float(p["bpm_aim"]), last * (1 + top_step / 100))), 1)
         if moment in ("breath", "close") and last is not None:
             p["bpm_aim"] = round(last, 1)              # a breath and the close hold the tempo reached
         if moment in ("lift", "top", "final"):
@@ -1115,8 +1119,10 @@ OPEN_LOW = 0.3              # the opener sits in the crate's slowest this share 
 ANCHOR_AHEAD = 0.6          # ... and above it (the climb never runs ahead of the hour)
 ANCHOR_RUN = 2.0            # % above the aim a top may still take its anchor before it runs ahead
 ANCHOR_SPAN = 1.5           # % around a top's tempo aim its anchor (the hottest record there) may sit
-SLOT_STEP = 2.5             # % a step between two records may climb (v10: was 3.5) ...
-SLOT_STEP_MAX = 3.5         # ... and, where a sparse crate leaves no other way up, this much (v10: was 5.0, a cut) ...
+SLOT_STEP = 3.5             # % a step between two records may climb ...
+SLOT_STEP_MAX = 5.0         # ... and, where a sparse crate leaves no other way up, this much (a cut) ...
+CLEAN_SLOT_STEP = 2.5       # ... in a clean set (v10): smaller steps, and no cut to cover a big one
+CLEAN_SLOT_STEP_MAX = 3.5
 STEP_MAX_STYLE = {"hardcore": 6.0}   # ... hardcore, whose crates jump 5 BPM at a time, this much
 CLASH_COST = 12.0           # a far key clash between neighbours weighs like a cold top: avoided where any other fits
 VARIETY = 0.15              # weight of the night's luck in a pick (heat counts 1.0): two nights differ
@@ -1218,9 +1224,12 @@ SHORT_SET = 1.1                      # ... short: under this times the records t
 
 
 def build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=None, rng=None):
-    """The whole hot club set by construction (see _build_peak). v10: the tempo cap (RISE_MAX) first; a crate whose
-    records inside the cap cannot fill the set (its rules then drop slots: tops must beat the lift and build to the
-    final) climbs more (CAP_WIDEN) rather than end the hour early; the same luck each try."""
+    """The whole hot club set by construction (see _build_peak). A clean set (v10): the tempo cap (RISE_MAX) first; a
+    crate whose records inside the cap cannot fill the set (its rules then drop slots: tops must beat the lift and
+    build to the final) climbs more (CAP_WIDEN) rather than end the hour early; the same luck each try.
+    The default style has no cap: one build, as before."""
+    if not rulebook.clean_set():
+        return _build_peak(event, crate, bpm, keys, play, warm_up, start, clash, rng)[:5]
     state = rng.getstate() if rng is not None else None
     best = None
     for scale in CAP_WIDEN:
@@ -1254,9 +1263,11 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
     Returns (records, slots, phases, notes, heat, short, bound): the order, each record's slot, the event phases
     cut to the slots, a note when the crate made the set shorter, heat(track) -> 0..1, whether the set came
     out short and whether the tempo cap cut records off the crate (build_peak widens it then)."""
+    clean = rulebook.clean_set()        # the tempo cap, the smaller steps and the warm mate are the clean style's
+    slot_step = CLEAN_SLOT_STEP if clean else SLOT_STEP
     peak = max(event["phases"], key=lambda p: float(p.get("energy") or 0.0))
     style = style_of(peak)
-    step_max = STEP_MAX_STYLE.get(style, SLOT_STEP_MAX)
+    step_max = STEP_MAX_STYLE.get(style, CLEAN_SLOT_STEP_MAX if clean else SLOT_STEP_MAX)
     depth = breath_depth(event)
     minutes = float(event.get("minutes") or 60)
     per = per0 = max(45.0, play(dict(peak, energy=0.9)) * 0.92)
@@ -1266,25 +1277,31 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
     clashes = lambda a, b: bool(clash and clash(a, b))
     pool = [t for t in crate if t is not start and not half(t)]
     lo_end, hi_end = END_BAND.get(style, (None, None))
-    # v10: the hour climbs RISE_MAX from where it opens; END_BAND stays a ceiling, no longer the aim. Heat is
-    # ranked inside the capped crate (below: crate_heat), so the final is its hottest record and the tops climb to it
-    whole = sorted(bpm(t) for t in pool) or [bpm(start) if start else 140.0]
-    t_open = bpm(start) if start else _quantile(whole, 0.05 if warm_up else OPEN_LOW / 2)
-    t_cap = rise_cap(style, t_open, minutes, scale)
-    hi_end = min(hi_end, t_cap) if hi_end else t_cap
-    if lo_end and lo_end > t_cap * (1 - FINAL_SPAN / 100):
-        lo_end = t_cap * (1 - FINAL_SPAN / 100)
-    inside = [t for t in pool if bpm(t) <= hi_end * 1.01]
-    # a small crate (the 37 hardcore records, 150-200 bpm) cannot fill the hour inside the cap: it is played
-    # through in tempo order, the cap moving up to the slowest records that make the hour (as a thin shaped set)
-    need = int(math.ceil(minutes * 60 / (per0 * stretch_max) / CRATE_USE)) + (0 if start else 1)
-    if len(inside) < need:
-        by_tempo = sorted(pool, key=bpm)
-        inside = by_tempo[:min(len(by_tempo), max(need, len(inside)))]
-        if inside:
-            hi_end = max(hi_end, bpm(inside[-1]))
-    pool = inside if len(inside) >= 12 else pool
-    bound = bool(whole) and whole[-1] > hi_end * 1.01          # the cap left records above it unused
+    bound = False
+    if not clean:
+        if hi_end:
+            inside = [t for t in pool if bpm(t) <= hi_end * 1.01]
+            pool = inside if len(inside) >= 12 else pool
+    else:
+        # v10: the hour climbs RISE_MAX from where it opens; END_BAND stays a ceiling, no longer the aim. Heat is
+        # ranked inside the capped crate (below: crate_heat), so the final is its hottest record and the tops climb to it
+        whole = sorted(bpm(t) for t in pool) or [bpm(start) if start else 140.0]
+        t_open = bpm(start) if start else _quantile(whole, 0.05 if warm_up else OPEN_LOW / 2)
+        t_cap = rise_cap(style, t_open, minutes, scale)
+        hi_end = min(hi_end, t_cap) if hi_end else t_cap
+        if lo_end and lo_end > t_cap * (1 - FINAL_SPAN / 100):
+            lo_end = t_cap * (1 - FINAL_SPAN / 100)
+        inside = [t for t in pool if bpm(t) <= hi_end * 1.01]
+        # a small crate (the 37 hardcore records, 150-200 bpm) cannot fill the hour inside the cap: it is played
+        # through in tempo order, the cap moving up to the slowest records that make the hour (as a thin shaped set)
+        need = int(math.ceil(minutes * 60 / (per0 * stretch_max) / CRATE_USE)) + (0 if start else 1)
+        if len(inside) < need:
+            by_tempo = sorted(pool, key=bpm)
+            inside = by_tempo[:min(len(by_tempo), max(need, len(inside)))]
+            if inside:
+                hi_end = max(hi_end, bpm(inside[-1]))
+        pool = inside if len(inside) >= 12 else pool
+        bound = bool(whole) and whole[-1] > hi_end * 1.01          # the cap left records above it unused
     every = pool + ([start] if start else [])
     H = crate_heat(every, style)
     heat = lambda t: H.get(id(t), rank(t))
@@ -1313,9 +1330,14 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
     stalls = lambda run: _stall_count([bpm(t) for t in order + run]) > stall_n
 
     # 2. the final: the end band's hottest record last, its hottest neighbour before it
-    end_lo = lo_end if lo_end else min(_quantile(tempos, 0.8), hi_end * (1 - FINAL_SPAN / 100))
-    under = sorted((t for t in pool if free(t) and bpm(t) <= hi_end * 1.01), key=bpm)
-    band = [t for t in under if end_lo * 0.99 <= bpm(t)] or under[-max(2, len(under) // 5):] or [t for t in pool if free(t)]
+    if clean:
+        end_lo = lo_end if lo_end else min(_quantile(tempos, 0.8), hi_end * (1 - FINAL_SPAN / 100))
+        under = sorted((t for t in pool if free(t) and bpm(t) <= hi_end * 1.01), key=bpm)
+        band = [t for t in under if end_lo * 0.99 <= bpm(t)] or under[-max(2, len(under) // 5):] or [t for t in pool if free(t)]
+    else:
+        end_lo = lo_end if lo_end else _quantile(tempos, 0.8)
+        band = [t for t in pool if end_lo * 0.99 <= bpm(t) and free(t)] or \
+            [t for t in pool if bpm(t) >= _quantile(tempos, 0.8) and free(t)] or [t for t in pool if free(t)]
     final = []
     if band:
         # the band's upper half first: a final low in the band leaves the tops no room to climb
@@ -1327,9 +1349,9 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
                 and bpm(last) / (1 + FINAL_MATE_STEP / 100) <= bpm(t) <= bpm(last) * (1 + CLIMB_SAG / 100)
                 and heat(t) <= heat(last)]
         level = [t for t in near if bpm(t) >= bpm(last) * (1 - CLIMB_SAG / 100) and heat(t) >= MATE_LEVEL_HEAT]
-        warm = [t for t in near if heat(t) >= MATE_MIN_HEAT]
-        # a mate at the last record's tempo keeps the climb going to the very end; a cold mate never (the final's
-        # heat caps every top: a 0.3 mate left no top that could beat a hot lift, and the set fell to 5 records)
+        warm = [t for t in near if heat(t) >= MATE_MIN_HEAT] if clean else []
+        # a mate at the last record's tempo keeps the climb going to the very end; in a clean set a cold mate never
+        # (the final's heat caps every top: a 0.3 mate left no top that could beat a hot lift, and the set fell to 5 records)
         near = level or warm or near
         # the hottest beside it, a close tempo counting a little (a cut covers a step of a few %)
         mate = max(near, key=lambda t: heat(t) + lucky(t) - 0.04 * abs(_signed(bpm(last), bpm(t)))
@@ -1410,8 +1432,8 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
         got = None
         if moment in ("warm-up", "lift"):
             lo_h, hi_h = (0.25, 0.6) if moment == "warm-up" else ((GO_LOCO_FIRST, 0.85) if not warm_up else (0.35, 0.75))
-            hi_t = base * (1 + (SLOT_STEP if moment == "warm-up" else 2 * SLOT_STEP) / 100)
-            ceil = max(ceil, base * (1 + SLOT_STEP / 100))
+            hi_t = base * (1 + (slot_step if moment == "warm-up" else 2 * slot_step) / 100)
+            ceil = max(ceil, base * (1 + slot_step / 100))
             for widen, reach in ((0.0, 1.0), (0.1, 1.0), (0.1, 1.03), (0.25, 1.03), (0.25, 1.06), (1.0, 1.06)):
                 cands = [t for t in pool if free_fill(t) and base * (1 - CLIMB_SAG / 100) <= bpm(t) <= min(ceil * reach, hi_t * reach)]
                 fit = [t for t in cands if lo_h - widen <= heat(t) <= hi_h + widen]
@@ -1433,7 +1455,7 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
                     link(prev, run[0]) + sum(link(x, y) for x, y in zip(run, run[1:]))) + sum(map(lucky, run))
                 score += sound_bonus(order, run)
                 if moment == "lift" and not warm_up:
-                    score -= 0.5 * abs(bpm(run[0]) - t0) / max(1.0, t0) * 100 / SLOT_STEP
+                    score -= 0.5 * abs(bpm(run[0]) - t0) / max(1.0, t0) * 100 / slot_step
                 if best is None or (len(run), score) > (best[2], best[0]):
                     best = (score, run, len(run))
             got = best[1] if best else None
@@ -1462,7 +1484,7 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
             needs_breath = i + 1 < len(template) and template[i + 1][0] == "breath"
             strong = (sum(top_avgs) / len(top_avgs)) if (top_avgs and not later) else None   # the last top: no sag
             pick = None
-            for strong, bspan in [(x, b) for b in (SLOT_STEP, step_max) for x in ([strong, None] if strong is not None else [None])]:
+            for strong, bspan in [(x, b) for b in (slot_step, step_max) for x in ([strong, None] if strong is not None else [None])]:
                 # a top whose breath sits near its tempo first (a breath far up skips the crate's records between)
                 if pick:
                     break
@@ -1512,7 +1534,7 @@ def _build_peak(event, crate, bpm, keys, play, warm_up=True, start=None, clash=N
             top_h = sum(map(heat, last_top)) / len(last_top) if last_top else 1.0
             lo_t = (reached or t0) * (1 - CLIMB_SAG / 100)
             far = nxt is not None and bpm(nxt) > (reached or t0) * (1 + 0.8 * step_max / 100)
-            spans = ((SLOT_STEP,) if far else (CLIMB_SAG, SLOT_STEP / 3))      # a breath holds the tempo reached
+            spans = ((slot_step,) if far else (CLIMB_SAG, slot_step / 3))      # a breath holds the tempo reached
             for span, anthem_ok in [(x, False) for x in spans] + [(step_max, False), (step_max, True)]:
                 top_t = (reached or t0) * (1 + span / 100)
                 cands = [t for t in pool if free_fill(t) and lo_t <= bpm(t)

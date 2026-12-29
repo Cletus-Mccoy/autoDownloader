@@ -84,6 +84,12 @@ def test_the_incoming_drop_should_land_on_the_one(monkeypatch):
 def test_a_hole_and_no_groove_after_the_mix():
     out, inc = _track(1, _techno_out()), _track(2, _with_intro(32))
     score, notes = critic.critique(out, inc, "blend", 16, 136 * BAR, 0.0)   # into the breakdown, quiet intro
+    assert score <= -0.5 and any("hole" in n for n in notes) and any("still quiet" in n for n in notes)
+
+
+def test_a_hole_and_no_groove_after_the_mix_in_a_clean_set(clean_set):
+    out, inc = _track(1, _techno_out()), _track(2, _with_intro(32))
+    score, notes = critic.critique(out, inc, "blend", 16, 136 * BAR, 0.0)   # into the breakdown, quiet intro
     assert score <= -0.5 and any("still quiet" in n for n in notes)
     # v8 techswap: as lagscope's mix_holes, the outgoing's own breakdown excuses the quiet there (the DJ follows it);
     # a full outgoing left for the same quiet intro is a hole
@@ -101,6 +107,17 @@ def test_a_blend_that_takes_the_outgoing_away_at_full_energy_is_heard():
 
 
 def test_vocal_over_vocal_in_hip_hop():
+    out = _track(1, [1.0] * 120, bpm=90.0, playlist="Hiphop", intro_end=0.0, outro_start=110 * 240 / 90)
+    inc = _track(2, [1.0] * 120, bpm=90.0, playlist="Hiphop", intro_end=0.0)
+    long, notes = critic.critique(out, inc, "blend", 8, 60 * 240 / 90, 0.0, style="hiphop")
+    assert any("vocal over vocal" in n for n in notes)
+    cut, _ = critic.critique(out, inc, "cut", 1, 60 * 240 / 90, 0.0, style="hiphop")
+    assert cut > long
+    house, _ = critic.critique(out, inc, "blend", 8, 60 * 240 / 90, 0.0, style="house")
+    assert house > long
+
+
+def test_vocal_over_vocal_in_hip_hop_in_a_clean_set(clean_set):
     out = _track(1, [1.0] * 120, bpm=90.0, playlist="Hiphop", intro_end=0.0, outro_start=110 * 240 / 90)
     inc = _track(2, [1.0] * 120, bpm=90.0, playlist="Hiphop", intro_end=0.0)
     long, notes = critic.critique(out, inc, "blend", 8, 60 * 240 / 90, 0.0, style="hiphop")
@@ -300,7 +317,7 @@ def test_the_loop_model_plays_the_bars_the_engine_loops():
         assert m[k + 4:k + 8].min() > m[k:k + 4].max() + 1.0      # and the bar after it is the groove again
 
 
-def test_a_loop_is_judged_on_what_it_replays_not_on_the_track_played_on():
+def test_a_loop_is_judged_on_what_it_replays_not_on_the_track_played_on(clean_set):
     """lagscope counts a step as the mix's when the outgoing played on would not make it: a loop's own short
     stop is heard again out of place (tier 1 hardtechno-s2:17, goloco-s2:1: -3 and -6 dB, the model's
     steady levels called them the music). A bassline on every other beat stays the music in a loop too."""
@@ -370,7 +387,7 @@ def _measured(energy_bars, k_db=-9.0, low_db=-12.0):
     return t
 
 
-def test_a_chop_stay_on_the_decks_own_one_beat_stop_is_a_dip():
+def test_a_chop_stay_on_the_decks_own_one_beat_stop_is_a_dip(clean_set):
     # v6 run, chop 1834 -> 1348: the outgoing's last one-beat stay fell on its own stop
     out, inc = _measured([1.0] * 200), _measured([1.0] * 200)
     start = 150 * BAR
@@ -388,7 +405,7 @@ def test_a_chop_stay_on_the_decks_own_one_beat_stop_is_a_dip():
     assert "dip" not in levels.checks(out, inc, "chop", 8, start, 16 * BAR, chop="quick")["faults"]
 
 
-def test_a_drop_in_one_beat_before_the_incoming_drop_is_a_dip():
+def test_a_drop_in_one_beat_before_the_incoming_drop_is_a_dip(clean_set):
     # v6 run, drop_in 1804 -> 1313: the outgoing full, the incoming entered on its quiet beat before the drop
     out, inc = _measured([1.0] * 200), _measured([1.0] * 200)
     for k in range(64 - 8, 64):                           # the incoming's build, quiet, then its drop on beat 64
@@ -421,7 +438,7 @@ def test_an_fx_exit_hears_the_incoming_from_its_entry_on_the_drop():
     assert "hole" not in levels.checks(out, inc, "blend", 8, 150 * BAR, 16 * BAR)["faults"]
 
 
-def test_an_fx_exit_onto_a_quiet_first_beat_is_a_bass_fault():
+def test_an_fx_exit_onto_a_quiet_first_beat_is_a_bass_fault(clean_set):
     # hip hop 1584 -> 2453: a spinback onto a record whose first beat has no bass; steady() smooths one beat away,
     # the switch (lagscope's mix-made rule on the measured beats) does not
     out, inc = _measured([1.0] * 200), _measured([1.0] * 200)
@@ -430,7 +447,7 @@ def test_an_fx_exit_onto_a_quiet_first_beat_is_a_bass_fault():
     assert res["switch"][1] < -levels.BASS_STEP_DB and "bass" in res["faults"]
 
 
-def test_an_fx_exit_lands_on_the_incomings_full_level():
+def test_an_fx_exit_lands_on_the_incomings_full_level(clean_set):
     # v8 exits, hip hop 1627 -> 1661: the incoming's bass came in one beat after its entry and the outgoing's last
     # beat was its own bass dip, so beat against beat made no step; on the drop the bass fell 11.6 dB (lagscope)
     out, inc = _measured([1.0] * 200), _measured([1.0] * 200)
@@ -445,7 +462,7 @@ def test_an_fx_exit_lands_on_the_incomings_full_level():
     assert "bass" not in res["faults"]
 
 
-def test_an_fx_exit_may_rise_onto_the_drop():
+def test_an_fx_exit_may_rise_onto_the_drop(clean_set):
     # the incoming hits fuller than the thrown-out outgoing: the drop, not a fault (lagscope FX_EXITS); a fall is
     out, inc = _measured([1.0] * 200, low_db=-24.0), _measured([1.0] * 200, low_db=-6.0)
     res = levels.checks(out, inc, "echo_throw", 2, 150 * BAR, 16 * BAR)
@@ -454,7 +471,7 @@ def test_an_fx_exit_may_rise_onto_the_drop():
     assert "bass" in res["faults"]
 
 
-def test_the_groove_starts_where_the_bassline_does():
+def test_the_groove_starts_where_the_bassline_does(clean_set):
     # v8 exits, hip hop 1616: an intro as loud as the verse but without its bass was taken for the groove, and an FX
     # exit dropped onto it (-11.5 dB bass on the one); the groove entry is the first bar with the bassline
     t = _measured([1.0] * 200)
@@ -472,7 +489,7 @@ def test_a_hot_master_is_trimmed_down_to_the_target():
     assert levels.trim_db({"energy": 40.0}) == levels.TRIM_LO == -20.0
 
 
-def test_the_incomings_own_stop_after_the_outgoing_left_is_a_hole():
+def test_the_incomings_own_stop_after_the_outgoing_left_is_a_hole(clean_set):
     """v8 techswap, go loco 1325 -> 1321 (16-bar bass swap): the incoming's own 3-beat stop, 9 dB under its level,
     came as the outgoing faded out; lagscope measured a hole, the model's old compressor curve shrank the dip to
     -6.5 dB. Holes are measured as the limiter master plays them, and the outgoing's own break still excuses one."""
@@ -490,7 +507,7 @@ def test_the_incomings_own_stop_after_the_outgoing_left_is_a_hole():
     assert "hole" not in levels.checks(out, inc, "bass_swap", 16, start, 16 * BAR)["faults"]
 
 
-def test_a_track_is_not_taken_away_mid_groove():
+def test_a_track_is_not_taken_away_mid_groove(clean_set):
     # v9 structure (the listener 2026-12-24): groove until bar 96, breakdown 96-112, groove again
     e = [0.4] * 8 + [1.0] * 88 + [0.2] * 16 + [1.0] * 48
     out = _track(1, e)
@@ -516,7 +533,7 @@ def test_a_track_is_not_taken_away_mid_groove():
     assert not any(n.startswith(critic.MID_GROOVE_NOTE) for n in notes)    # vocal styles: the line rules instead
 
 
-def test_the_planner_ends_a_blend_where_the_outgoing_breaks_down():
+def test_the_planner_ends_a_blend_where_the_outgoing_breaks_down(clean_set):
     e = [0.4] * 8 + [1.0] * 88 + [0.2] * 16 + [1.0] * 48 + [0.3] * 16
     out = _track(1, e)
     inc = _track(2, _with_intro(16), camelot="9A")

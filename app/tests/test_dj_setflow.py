@@ -535,7 +535,7 @@ def _head_then_full(text, lib, store, seed):
 @pytest.mark.parametrize("text,style,crate", [("techno set 1h go loco", "techno", "Techno"),
                                               ("hard techno set 1h go loco", "hard_techno", "Hard Techno"),
                                               ("hardcore set 1h go loco", "hardcore", "Hardcore")])
-def test_a_go_loco_hour_fills_the_hour_with_real_plays(tmp_path, text, style, crate):
+def test_a_go_loco_hour_fills_the_hour_with_real_plays(tmp_path, text, style, crate, clean_set):
     lib, store = _hot_library(tmp_path, {crate: HOT_CRATES[crate]})
     pool = {t["track_id"]: t for t in planner.load_pool(lib, store)}
     counts = []
@@ -560,7 +560,7 @@ def test_a_go_loco_hour_fills_the_hour_with_real_plays(tmp_path, text, style, cr
     assert min(counts) >= 0.65 * max(counts), counts
 
 
-def test_a_replan_starts_from_the_request_not_the_cut_moments(tmp_path):
+def test_a_replan_starts_from_the_request_not_the_cut_moments(tmp_path, clean_set):
     lib, store = _hot_library(tmp_path)
     head = planner.plan("techno set 1h go loco", lib, store, llm=False, seed=2, head=3)
     asked = planner.as_asked(head["event"])
@@ -571,7 +571,7 @@ def test_a_replan_starts_from_the_request_not_the_cut_moments(tmp_path):
     assert planner.as_asked(old) is None
 
 
-def test_pool_can_keep_vocal_styles_to_measured_tracks(tmp_path, monkeypatch):
+def test_pool_can_keep_vocal_styles_to_measured_tracks(tmp_path, monkeypatch, clean_set):
     # DJ_POOL_VOCALS_MEASURED: a hip hop record only with its whole-track vocal curve; techno is never asked
     lib, store = _hot_library(tmp_path, {"Hiphop_and_Rap": (10, 88, 98), "Techno": (6, 134, 152)})
     every = planner.load_pool(lib, store)

@@ -62,7 +62,7 @@ def test_a_drop_in_lands_only_out_of_the_outgoings_breakdown():
     assert critic.switch_lands(out, inc, "drop_in", 140 * BAR, 16 * BAR) == (False, "the outgoing is not in its breakdown")
 
 
-def test_the_critic_faults_a_switch_that_does_not_land_in_the_blend_styles_only():
+def test_the_critic_faults_a_switch_that_does_not_land_in_the_blend_styles_only(clean_set):
     out, inc = _track(1, _out()), _track(2, _in(16))
     bad, notes = critic.critique(out, inc, "cut", 1, 100 * BAR, 16 * BAR, style="techno")
     good, _ = critic.critique(out, inc, "cut", 1, 144 * BAR, 16 * BAR, style="techno")
@@ -71,9 +71,10 @@ def test_the_critic_faults_a_switch_that_does_not_land_in_the_blend_styles_only(
     assert not any("does not land" in n for n in hiphop)       # a cut on the one is the hip hop move itself
 
 
-def test_no_dry_switch_that_does_not_land_in_hard_techno_or_techno():
-    """The old 30% cut accent and the cut in hard techno's own order are gone: over many rolls of the
-    dice a pair that cannot land a cut never gets one; where nothing beat-matched fits, an effect exit."""
+def test_no_dry_switch_that_does_not_land_in_hard_techno_or_techno(clean_set):
+    """A clean set has no 30% cut accent and no cut in hard techno's own order: over many rolls of the dice a
+    pair that cannot land a cut never gets one; where nothing beat-matched fits, an effect exit, or the
+    breakdown swap the record's next phrases offer (planner._clean_transition): never a dry switch."""
     out, inc = _track(1, _out(), playlist="Techno"), _track(2, _in(16), playlist="Techno")
     for seed in range(20):
         for hard in (False, True):
@@ -84,10 +85,10 @@ def test_no_dry_switch_that_does_not_land_in_hard_techno_or_techno():
     far = _track(2, _in(16), bpm=150.0, playlist="Techno")        # 17%: nothing can be beat-matched
     t = planner.choose_transition(out, far, rng=random.Random(1), explore_allowed=False, phase_energy=0.9,
                                   mix_out=100 * BAR)
-    assert t["technique"] in rulebook.EXITS, t
+    assert t["technique"] in rulebook.EXITS + ("breakdown_swap",), t
 
 
-def test_hard_switches_are_rationed_per_hour_and_spaced():
+def test_hard_switches_are_rationed_per_hour_and_spaced(clean_set):
     out, inc = _track(1, _out(), playlist="Techno"), _track(2, _in(16), playlist="Techno")
     lands = dict(rng=random.Random(3), explore_allowed=False, phase_energy=0.9, mix_out=160 * BAR)
     full = ("cut",) * rulebook.HARD_SWITCH_HOUR_MAX
@@ -97,7 +98,7 @@ def test_hard_switches_are_rationed_per_hour_and_spaced():
     assert rulebook.HARD_SWITCH_HOUR_MAX <= 2 and rulebook.HARD_SWITCH_GAP_S >= 20 * 60
 
 
-def test_chops_only_in_hard_techno_and_rationed():
+def test_chops_only_in_hard_techno_and_rationed(clean_set):
     assert rulebook.CHOP_STYLES == ("hard_techno",)
     for style in rulebook.STYLES:
         if style not in rulebook.CHOP_STYLES:
@@ -109,9 +110,10 @@ def test_chops_only_in_hard_techno_and_rationed():
 
 
 def test_the_measured_cut_share_is_no_longer_a_target():
-    # changed on purpose (v8): the 1-bar bucket was the pros' cut share (0.47-0.6)
-    for name, shares in planner.LENGTH_SHARES.items():
+    # a clean set, on purpose (v8): the 1-bar bucket was the pros' cut share (0.47-0.6); the default style keeps it
+    for name, shares in planner.CLEAN_LENGTH_SHARES.items():
         assert shares[1] <= 0.15 and abs(sum(shares.values()) - 1.0) < 0.01, name
+    assert planner.LENGTH_SHARES["techno"][1] == 0.47
     assert rulebook.pro_reference("techno")["cut"] == 0.47         # the measurement itself stays as data
 
 

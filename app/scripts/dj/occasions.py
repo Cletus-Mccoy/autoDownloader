@@ -15,6 +15,8 @@ the wider listening styles (jazz, classical, country, ...) and maps onto them.
 
 import re
 
+from . import rulebook
+
 # ── styles: how a playlist name tells its style ──────────────────────────
 # Checked in order, the first match wins: specific before general ("Zware
 # Techno House" is hard techno, "Disco funky jazzy groove house" is disco,
@@ -269,10 +271,12 @@ TABLE = (
      (0.4, 0.75), "more", None),
     (A, ("colleagues", "collega", "collegas", "team"), ("pop", "disco", "house"), (0.35, 0.7), "more", None),
 )
-# "a bit of everything": a set in chapters, one genre after the other (chapters() below)
+# "a bit of everything": no genre limit at all (the set is still a mixable path)
 MIXED_WORDS = ("mixed", "mixed genre", "mixed genres", "variety", "everything", "all genres", "any genre", "eclectic",
-               "gemengd", "van alles", "alles", "allerlei", "mix van alles", "open format", "surprise me", "verras me",
-               "all kinds of music", "all sorts of music")
+               "gemengd", "van alles", "alles", "allerlei", "mix van alles")
+# The clean style (DJ_SET_STYLE=clean) plays such a request in chapters, one genre after the other (chapters() below),
+# and reads more words as one ...
+CLEAN_MIXED_WORDS = MIXED_WORDS + ("open format", "surprise me", "verras me", "all kinds of music", "all sorts of music")
 # ... and what no list of phrases catches: the plural "genres" however the words around it are spelled ("do a random
 # mix diffrent genres 1h", the listener 2026-12-26: read as no genre at all, 19 house and techno records), a random mix
 _MIXED_RE = re.compile(r"\b(?:genres|styles|stijlen)\b|\b(?:random|willekeurige?)\s+(?:mix|set|music|muziek|songs|tracks|playlist)\b")
@@ -318,9 +322,12 @@ def infer(text):
 
 
 def says_mixed(text):
-    """True when the text asks for a bit of everything (several genres, a random mix)."""
+    """True when the text asks for a bit of everything; in a clean set also several genres, a random mix."""
+    if not rulebook.clean_set():
+        low = _norm(text)
+        return any(_matches(low, w) for w in MIXED_WORDS)
     low = _MIXED_NOT.sub(" ", _norm(text))
-    return any(_matches(low, w) for w in MIXED_WORDS) or bool(_MIXED_RE.search(low))
+    return any(_matches(low, w) for w in CLEAN_MIXED_WORDS) or bool(_MIXED_RE.search(low))
 
 
 # ── a set of different genres: chapters ───────────────────────────────────

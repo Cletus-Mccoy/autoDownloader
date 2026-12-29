@@ -62,7 +62,7 @@ def test_vocal_in_outside_the_measured_windows_is_unknown():
 
 
 # ── the critic ──────────────────────────────────────────────────────────
-def test_two_rappers_in_a_blend_are_a_clash_in_every_genre():
+def test_two_rappers_in_a_blend_are_a_clash_in_every_genre(clean_set):
     out, inc = _track(1, ALL), _track(2, ALL)
     for style in ("hiphop", "house", "techno", "trance"):
         score, notes = critic.critique(out, inc, "blend", 4, 64 * BAR, 0.0, style=style)
@@ -74,7 +74,7 @@ def test_two_rappers_in_a_blend_are_a_clash_in_every_genre():
     assert known == total == 16 and clash == 12
 
 
-def test_no_clash_when_the_incoming_raps_after_the_switch():
+def test_no_clash_when_the_incoming_raps_after_the_switch(clean_set):
     out = _track(1, set(ALL) - set(range(64, 72)))          # 8 bars of beat after the hook
     inc = _track(2, set(range(4, N)))                         # 4 bars of beat before the verse
     score, notes = critic.critique(out, inc, "blend", 4, 64 * BAR, 0.0, style="hiphop")
@@ -82,7 +82,7 @@ def test_no_clash_when_the_incoming_raps_after_the_switch():
     assert critic.vocal_overlap(out, inc, "blend", 4, 64 * BAR, 0.0)[0] == 0
 
 
-def test_a_cut_mid_line_costs_and_a_cut_after_the_line_is_a_hand_off():
+def test_a_cut_mid_line_costs_and_a_cut_after_the_line_is_a_hand_off(clean_set):
     rap = _track(1, set(ALL) - set(range(64, 66)))          # a line ends at bar 64, two bars of beat
     inc = _track(2, set(range(0, N)))
     mid, notes_mid = critic.critique(rap, inc, "cut", 1, 60 * BAR + BAR / 2 * 0, 0.0, style="hiphop")
@@ -103,7 +103,7 @@ def test_without_curves_the_old_guess_stays():
     assert not any(n.startswith("vocal over vocal") for n in notes)
 
 
-def test_a_clash_on_the_measured_hook_beats_counts_without_a_whole_curve():
+def test_a_clash_on_the_measured_hook_beats_counts_without_a_whole_curve(clean_set):
     # v8 exits, hip hop 1673 -> 1674: the outgoing has only hook windows (no whole-track curve), 11 of its 16 known
     # mix beats sung over the incoming's rap: a measured clash, not only the old guess's price
     out, inc = _track(1, ALL), _track(2, ALL)
@@ -133,7 +133,7 @@ def _heard_clash(out, inc, tr):
                                 (tr.get("fx") or {}).get("swap_at", 0.5))[0]
 
 
-def test_planner_never_blends_two_rappers():
+def test_planner_never_blends_two_rappers(clean_set):
     for seed in range(6):
         out, inc = _track(1, ALL), _track(2, ALL)
         tr = _plan_pair(out, inc, seed)
@@ -141,7 +141,7 @@ def test_planner_never_blends_two_rappers():
         assert not planner.vocal_clashed((tr.get("critic") or {}).get("notes")), tr
 
 
-def test_planner_finds_the_vocal_gap_for_a_blend():
+def test_planner_finds_the_vocal_gap_for_a_blend(clean_set):
     # the outgoing has 8 bars of beat from bar 96 (after a hook), the incoming a 4-bar intro: a 4-bar mix fits there
     out = _track(1, set(ALL) - set(range(96, 104)), mix_out=104 * BAR)
     inc = _track(2, set(range(4, N)))
@@ -176,7 +176,7 @@ def test_vocal_rule_keeps_the_clean_moves_and_adds_ways_out():
     assert kept and ("blend", 4) not in kept and all(k[0] in planner.NO_GRID for k in kept)
 
 
-def test_an_echo_of_the_last_word_over_the_next_rap_costs():
+def test_an_echo_of_the_last_word_over_the_next_rap_costs(clean_set):
     out = _track(1, set(range(0, 64)))                       # the rap ends at bar 64
     sings, waits = _track(2, ALL), _track(3, set(range(2, N)))
     over, notes = critic.critique(out, sings, "echo_throw", 2, 64 * BAR - BAR / 4, 0.0, style="hiphop")
