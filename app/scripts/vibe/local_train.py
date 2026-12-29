@@ -29,6 +29,8 @@ import datetime
 import hashlib
 import json
 import os
+import threading
+import time
 
 import numpy as np
 
@@ -66,16 +68,61 @@ def scan(base, folders):
     return out
 
 
+class FileFinder:
+    """The file behind a local track's key (file_key), for the player.
+
+    The key holds no path. The index knows the file's name, so a lookup reads the
+    folders' names once and then the details of one file: on a network share,
+    reading the details of a whole library takes many times longer. The names are
+    read again when a file is not where it was, at most once per min_age seconds.
+    """
+
+    def __init__(self, base, folders, min_age=60):
+        self.base, self.folders, self.min_age = base, folders, min_age
+        self.names, self.read_at = {}, None
+        self.lock = threading.Lock()
+
+    def _match(self, key, name):
+        for path in self.names.get(name, []):
+            try:
+                if file_key(path) == key:
+                    return path
+            except OSError:
+                pass
+        return None
+
+    def find(self, key):
+        entry = load_index().get(key)
+        if not entry or not entry.get("name"):
+            return None
+        with self.lock:
+            path = self._match(key, entry["name"])
+            if path or (self.read_at is not None and time.monotonic() - self.read_at < self.min_age):
+                return path
+            names = {}
+            for paths in scan(self.base, self.folders).values():
+                for p in paths:
+                    names.setdefault(os.path.basename(p), []).append(p)
+            self.names, self.read_at = names, time.monotonic()
+            return self._match(key, entry["name"])
+
+
+def load_index():
+    """{file key: {name, first_folder, at}} of the files that have a vector."""
+    path = os.path.join(local_dir(), "index.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
 def load_cache():
-    vec_path, idx_path = os.path.join(local_dir(), "vectors.npz"), os.path.join(local_dir(), "index.json")
-    vectors, index = {}, {}
+    vec_path = os.path.join(local_dir(), "vectors.npz")
+    vectors = {}
     if os.path.exists(vec_path):
         data = np.load(vec_path, allow_pickle=False)
         vectors = {k: data[k] for k in data.files}
-    if os.path.exists(idx_path):
-        with open(idx_path, encoding="utf-8") as f:
-            index = json.load(f)
-    return vectors, index
+    return vectors, load_index()
 
 
 def save_cache(vectors, index):

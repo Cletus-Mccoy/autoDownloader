@@ -205,6 +205,8 @@ their group; a playlist the run has not checked shows a quick two-way cut instea
   other groups for contrast, and every name to stay away from: offered before
   (`names_offered` in groups.json), used by another group, or kept in another
   playlist. Earlier suggestions stay one click away under the field.
+- Local files among the typical tracks play in full like downloaded songs: the
+  preview finds the file behind its key by the name in the local-folder index.
 - Confirmed groups can be renamed or removed, and **Show tracks** lists each
   group's members.
 

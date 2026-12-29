@@ -140,3 +140,58 @@ def test_the_bigger_of_two_copies_plays(tmp_path):
     lib = Library(str(tmp_path / "library.db"), [(str(tmp_path / "dl"), "ytmusic")])
     lib.scan()
     assert lib.path_for_video(VID).endswith(os.path.join("B", "Song.wav"))
+
+
+# ── the owner's own files (local library) ────────────────────────────────────
+
+@pytest.fixture
+def own_file(client, tmp_path, monkeypatch):
+    """One own file with a vector, in a mapped folder; returns (app module, path, key)."""
+    import app as m
+    from scripts.vibe import config, local_import, local_train
+    base = tmp_path / "own"
+    path = str(base / "Techno" / "sub" / "A - Mine.wav")
+    _wav(path, 2)
+    (tmp_path / "map.json").write_text(json.dumps({"— Techno —": "Techno"}))
+    monkeypatch.setattr(config, "DATA_DIR", str(tmp_path / "vibe"))
+    monkeypatch.setattr(local_import, "LIBRARY_DIR", str(base))
+    monkeypatch.setattr(local_import, "FOLDER_MAP", str(tmp_path / "map.json"))
+    monkeypatch.setattr(m, "_local_finder", {"key": None, "finder": None})
+    key = local_train.file_key(path)
+    local_train.save_cache({}, {key: {"name": "A - Mine.wav", "first_folder": "Techno"}})
+    return m, path, key
+
+
+def test_an_own_file_plays_with_seeking(client, own_file):
+    _, path, key = own_file
+    size = os.path.getsize(path)
+    r = client.get(f"/api/sort/preview/{key}")
+    assert r.status_code == 200 and len(r.data) == size
+    part = client.get(f"/api/sort/preview/{key}", headers={"Range": "bytes=0-9"})
+    assert part.status_code == 206 and len(part.data) == 10
+
+
+def test_an_own_file_is_found_again_after_a_move_and_never_mixed_up(client, own_file):
+    m, path, key = own_file
+    assert client.get(f"/api/sort/preview/{key}").status_code == 200
+    moved = os.path.join(os.path.dirname(os.path.dirname(path)), os.path.basename(path))
+    os.rename(path, moved)
+    assert client.get(f"/api/sort/preview/{key}").status_code == 404      # names were read a moment ago
+    m._local_finder["finder"].min_age = 0
+    assert client.get(f"/api/sort/preview/{key}").status_code == 200
+    _wav(moved, 3)                                                        # same name, another song
+    assert client.get(f"/api/sort/preview/{key}").status_code == 404
+    assert client.get("/api/sort/preview/lf-0000000000000000").status_code == 404
+
+
+def test_own_files_are_marked_playable_only_with_a_library(client, own_file, monkeypatch):
+    m, _, key = own_file
+    from scripts.vibe import local_import
+
+    def flags():
+        t = m._mark_playable([{"videoId": key, "source": "local"}])[0]
+        return t["full_song"], t["has_preview"]
+    assert flags() == (True, True)
+    monkeypatch.setattr(local_import, "LIBRARY_DIR", "")
+    assert flags() == (False, False)
+    assert client.get(f"/api/sort/preview/{key}").status_code == 404

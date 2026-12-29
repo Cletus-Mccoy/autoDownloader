@@ -1000,9 +1000,30 @@ def sort_typical():
     return jsonify({"backend": backend, "playlists": _typical_cache["value"]})
 
 
+_local_finder = {"key": None, "finder": None}
+
+
+def _local_files():
+    """Finds the owner's own files by key (local_train.FileFinder), or None when no
+    local library and folder map are set."""
+    from scripts.vibe import local_import, local_train
+    base = local_import.LIBRARY_DIR
+    try:
+        folder_map = local_import.load_folder_map(local_import.FOLDER_MAP) if base else {}
+    except (OSError, ValueError, SystemExit):   # the nightly import reports a bad map
+        return None
+    if not folder_map or not os.path.isdir(base):
+        return None
+    key = (base, tuple(sorted(set(folder_map.values()))))
+    if _local_finder["key"] != key:
+        _local_finder.update(key=key, finder=local_train.FileFinder(base, list(key[1])))
+    return _local_finder["finder"]
+
+
 def _mark_playable(tracks):
     """Set on each track what /api/sort/preview can play for it: `full_song` when the
-    song is downloaded, `has_preview` when there is that or a snippet. Returns the list.
+    song is downloaded or one of the owner's own files, `has_preview` when there is
+    that or a snippet. Returns the list.
 
     Looked up per request, never cached with an analysis: a song can be
     downloaded, or a snippet fetched, after the analysis was made."""
@@ -1014,15 +1035,18 @@ def _mark_playable(tracks):
                     if name.endswith((".m4a", ".wav"))}
     except OSError:
         snippets = set()
+    # Own files are only looked up when played: that reads the network share.
+    local = any(t.get("source") == "local" for t in tracks) and _local_files() is not None
     for t in tracks:
-        t["full_song"] = t.get("videoId") in songs
+        t["full_song"] = t.get("videoId") in songs or (local and t.get("source") == "local")
         t["has_preview"] = t["full_song"] or t.get("videoId") in snippets
     return tracks
 
 
 @app.route("/api/sort/preview/<video_id>")
 def sort_preview(video_id):
-    """Play a track on the sorter pages: the whole downloaded song, else the snippet.
+    """Play a track on the sorter pages: the whole downloaded song, the owner's own
+    file for a local track's key (lf-...), else the snippet.
 
     The 60s snippet from the middle is what the embedding was computed from.
     It is the fallback for tracks that are not downloaded, such as new likes
@@ -1034,7 +1058,11 @@ def sort_preview(video_id):
     """
     if not re.fullmatch(r"[A-Za-z0-9_-]{5,20}", video_id or ""):
         return jsonify({"error": "bad id"}), 400
-    song = get_library().path_for_video(video_id)
+    if video_id.startswith("lf-"):
+        finder = _local_files()
+        song = finder.find(video_id) if finder else None
+    else:
+        song = get_library().path_for_video(video_id)
     if song:
         return send_file(song, conditional=True,
                          mimetype=mimetypes.guess_type(song)[0] or "application/octet-stream")
