@@ -1169,6 +1169,7 @@ GROUP_NAME_MAX = 60
 _groups_job = {"state": "idle", "steps": [], "started": None, "finished": None,
                "error": None}
 _groups_job_lock = threading.Lock()
+_groups_name_lock = threading.Lock()
 _groups_thread = None
 
 
@@ -1352,6 +1353,54 @@ def sort_groups_remove():
             confirmed.pop(title)
     _save_confirmed(confirmed)
     return jsonify({"playlist": title, "groups": [g["name"] for g in confirmed.get(title, [])]})
+
+
+@app.route("/api/sort/groups/another-name", methods=["POST"])
+def sort_groups_another_name():
+    """Ask the model for another name for one proposed group.
+
+    {playlist, number, avoid: [name]}: avoid is what the page shows for the
+    other groups. The new name is stored as the group's proposal; nothing is
+    kept until the owner confirms.
+    """
+    from scripts.vibe import groups
+    body = request.get_json(silent=True) or {}
+    title, number, avoid = body.get("playlist") or "", body.get("number"), body.get("avoid") or []
+    if not str(number).isdigit() or not isinstance(avoid, list):
+        return jsonify({"error": "expected {playlist, number, avoid: [name]}"}), 400
+    if not _groups_llm_configured():
+        return jsonify({"error": "naming needs VIBE_LLM_URL and VIBE_LLM_MODEL"}), 400
+    proposals_file, confirmed_file = _groups_files()
+    # One at a time, and never while a run rewrites the same file.
+    with _groups_name_lock:
+        with _groups_job_lock:
+            if _groups_job["state"] == "running":
+                return jsonify({"error": "a run is already going"}), 409
+        proposals = groups.load(proposals_file, {})
+        kept = [g["name"] for t, gs in groups.load(confirmed_file, {}).items() if t != title for g in gs]
+        try:
+            llm = groups.llm_config()
+            name = groups.another_name(
+                proposals.get("playlists") or {}, title, int(number),
+                lambda prompt: groups.ask_llm(prompt, *llm, timeout=45, temperature=0.9),
+                avoid=[*(str(a)[:GROUP_NAME_MAX] for a in avoid[:20]), *kept])
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:  # gateway down, timeout, unreadable key file
+            app.logger.warning("another group name failed: %s", type(exc).__name__)
+            return jsonify({"error": "the model did not answer, try again in a moment"}), 502
+        if not name:
+            return jsonify({"error": "the model had no new name, type your own"}), 502
+        # A run may have rewritten the file while the model was thinking: store the
+        # name only on the same proposal, and leave the file to a run still going.
+        with _groups_job_lock:
+            fresh = groups.load(proposals_file, {})
+            if _groups_job["state"] != "running" and fresh.get("at") == proposals.get("at"):
+                for g in fresh["playlists"][title]["groups"]:
+                    if g["number"] == int(number):
+                        groups.offer_name(g, name)
+                groups.save(proposals_file, fresh)
+    return jsonify({"playlist": title, "number": int(number), "name": name})
 
 
 @app.route("/api/sort/groups/discover", methods=["POST"])

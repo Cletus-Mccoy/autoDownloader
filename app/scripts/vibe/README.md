@@ -188,7 +188,8 @@ local-folder model): one library, one set of groups, and local files pass the
 same cutoff and margin rule. On one library this took the playlists with
 stable groups from 1 to 8.
 
-The owner works with them on the **Sorter page, Groups tab**:
+The owner works with them on the **Sorter page**, in the Groups tab or under the
+plot in the Splits tab (the same cards):
 
 - **Look for groups** runs `vibe_groups.py discover` in the background at idle
   priority (and `name` after it when `VIBE_LLM_URL` and `VIBE_LLM_MODEL` are
@@ -198,11 +199,16 @@ The owner works with them on the **Sorter page, Groups tab**:
   suggested names prefilled in editable fields, and a tick per group. **Keep
   the ticked groups** confirms them under the typed names; **Not now** hides the
   proposal in that browser until the next run.
+- **Other name** next to a group's name field (when a model is set) asks for one
+  new name for that group. It gets the group's typical tracks, those of the
+  other groups for contrast, and every name to stay away from: offered before
+  (`names_offered` in groups.json), used by another group, or kept in another
+  playlist. Earlier suggestions stay one click away under the field.
 - Confirmed groups can be renamed or removed, and **Show tracks** lists each
   group's members.
 
 The endpoints are `/api/sort/groups` (GET) and `/api/sort/groups/confirm`,
-`rename`, `remove`, `discover` (POST) plus `/api/sort/groups/members`. Nothing
+`rename`, `remove`, `another-name`, `discover` (POST) plus `/api/sort/groups/members`. Nothing
 there touches YouTube, files or the sorter model.
 
 **Nightly, after the downloads**, `vibe_groups.py nightly` computes the members

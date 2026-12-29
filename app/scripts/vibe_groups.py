@@ -121,26 +121,22 @@ def main():
         _print(proposals, confirmed)
 
     elif args.cmd == "name":
-        url, model = os.getenv("VIBE_LLM_URL"), os.getenv("VIBE_LLM_MODEL")
-        if not url or not model:
+        llm = groups.llm_config()
+        if llm is None:
             sys.exit("set VIBE_LLM_URL (OpenAI-compatible base, ending in /v1) and VIBE_LLM_MODEL")
-        key = None
-        key_file = os.getenv("VIBE_LLM_KEY_FILE")
-        if key_file:
-            with open(key_file, encoding="utf-8") as fh:
-                key = fh.read().strip()
         for title, prop in proposals.get("playlists", {}).items():
             gs = prop.get("groups") or []
             if not gs or title in confirmed:
                 continue
             try:
-                reply = groups.ask_llm(groups.name_prompt(title, gs), url, model, key)
+                reply = groups.ask_llm(groups.name_prompt(title, gs), *llm)
             except Exception as exc:  # one bad answer must not stop the rest
                 print(f"{title}: no names ({type(exc).__name__})")
                 continue
             names = groups.parse_name_reply(reply, {g["number"] for g in gs})
             for g in gs:
-                g["proposed_name"] = names.get(g["number"], g.get("proposed_name"))
+                if names.get(g["number"]):
+                    groups.offer_name(g, names[g["number"]])
         groups.save(groups.GROUPS_FILE, proposals)
         _print(proposals, confirmed)
 

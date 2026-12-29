@@ -1,4 +1,5 @@
 """The Sorter page's Groups tab: the endpoints over vibe/groups.py."""
+import io
 import json
 import pathlib
 import subprocess
@@ -141,3 +142,112 @@ def test_one_run_at_a_time(client, vibe, monkeypatch):
     flask_module._groups_job["state"] = "running"
     r = client.post("/api/sort/groups/discover", json={})
     assert r.status_code == 409
+
+
+# ── another name for one group ────────────────────────────────────────
+
+@pytest.fixture
+def model(monkeypatch, tmp_path):
+    """A model that answers from a list; returns (answers, prompts, requests)."""
+    key = tmp_path / "key"
+    key.write_text("sk-test\n")
+    monkeypatch.setenv("VIBE_LLM_URL", "http://llm/v1")
+    monkeypatch.setenv("VIBE_LLM_MODEL", "m")
+    monkeypatch.setenv("VIBE_LLM_KEY_FILE", str(key))
+    answers, prompts, requests = [], [], []
+
+    def urlopen(req, timeout=None):
+        prompts.append(json.loads(req.data)["messages"][0]["content"])
+        requests.append(req)
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        if callable(answer):
+            answer = answer()
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": answer}}]}).encode())
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    return answers, prompts, requests
+
+
+def _group(vibe, number=1):
+    return next(g for g in json.load(open(vibe / "groups.json"))["playlists"]["H"]["groups"] if g["number"] == number)
+
+
+def test_another_name_never_repeats_an_offer(client, vibe, model):
+    answers, prompts, requests = model
+    answers += ['{"names": ["Jazz hop", "Soul Grit", "Unused"]}', '```json\n{"names": ["SOUL GRIT"]}\n```',
+                '{"names": ["soul grit", " Dusty Loops "]}']
+    url = "/api/sort/groups/another-name"
+    r = client.post(url, json={"playlist": "H", "number": 1, "avoid": ["Jazz Hop"]})
+    assert r.status_code == 200 and r.get_json()["name"] == "Soul Grit"
+    assert "Jazz Hop" in prompts[0] and requests[0].full_url == "http://llm/v1/chat/completions"
+    assert requests[0].get_header("Authorization") == "Bearer sk-test"
+    # The second click: the model repeats itself once, the page never sees it.
+    assert client.post(url, json={"playlist": "H", "number": 1}).get_json()["name"] == "Dusty Loops"
+    assert len(prompts) == 3 and "Soul Grit" in prompts[1]
+    g = _group(vibe)
+    assert g["proposed_name"] == "Dusty Loops" and g["names_offered"] == ["Soul Grit", "Dusty Loops"]
+    assert "proposed_name" in _group(vibe, 2) and _group(vibe, 2)["proposed_name"] is None
+    assert not (vibe / "groups_confirmed.json").exists()
+
+
+def test_another_name_differs_from_the_other_groups(client, vibe, model):
+    answers, _, _ = model
+    answers += ['{"names": ["Peak Time"]}', '{"names": ["peak time", "Warehouse"]}']
+    url = "/api/sort/groups/another-name"
+    assert client.post(url, json={"playlist": "H", "number": 1}).get_json()["name"] == "Peak Time"
+    assert client.post(url, json={"playlist": "H", "number": 2}).get_json()["name"] == "Warehouse"
+
+
+def test_another_name_avoids_names_kept_in_other_playlists(client, vibe, model):
+    answers, prompts, _ = model
+    json.dump({"Other": [{"name": "Taken Name"}]}, open(vibe / "groups_confirmed.json", "w"))
+    answers += ['{"names": ["taken name", "Free Name"]}']
+    r = client.post("/api/sort/groups/another-name", json={"playlist": "H", "number": 2})
+    assert r.get_json()["name"] == "Free Name" and "Taken Name" in prompts[0]
+
+
+@pytest.mark.parametrize("body, needle", [
+    ({"playlist": "H"}, "expected"),
+    ({"playlist": "H", "number": "x"}, "expected"),
+    ({"playlist": "H", "number": 1, "avoid": "x"}, "expected"),
+    ({"playlist": "H", "number": 9}, "no group 9"),
+    ({"playlist": "O", "number": 1}, "no group 1"),
+])
+def test_another_name_refuses_bad_input(client, vibe, model, body, needle):
+    r = client.post("/api/sort/groups/another-name", json=body)
+    assert r.status_code == 400 and needle in r.get_json()["error"]
+
+
+def test_another_name_when_the_model_fails_or_repeats(client, vibe, model):
+    answers, _, _ = model
+    before = (vibe / "groups.json").read_text()
+    answers += [OSError("refused http://secret-host"), "no json", '{"names": "x"}', '{"names": [5, "  "]}']
+    r = client.post("/api/sort/groups/another-name", json={"playlist": "H", "number": 1})
+    assert r.status_code == 502 and "secret-host" not in r.get_json()["error"]
+    r = client.post("/api/sort/groups/another-name", json={"playlist": "H", "number": 1})
+    assert r.status_code == 502 and "type your own" in r.get_json()["error"]
+    assert (vibe / "groups.json").read_text() == before
+
+
+def test_another_name_leaves_the_file_to_a_run(client, vibe, model):
+    import app as flask_module
+    answers, _, _ = model
+    flask_module._groups_job["state"] = "running"
+    assert client.post("/api/sort/groups/another-name", json={"playlist": "H", "number": 1}).status_code == 409
+    flask_module._groups_job["state"] = "idle"
+
+    # A run finishes while the model is thinking: its new proposals stay as they are.
+    new = {"backend": "effnet", "at": "2026-12-29T09:00:00", "playlists": {}}
+
+    def slow():
+        groups.save(str(vibe / "groups.json"), new)
+        return '{"names": ["Late Name"]}'
+    answers.append(slow)
+    assert client.post("/api/sort/groups/another-name", json={"playlist": "H", "number": 1}).get_json()["name"] == "Late Name"
+    assert json.load(open(vibe / "groups.json")) == new
+
+
+def test_another_name_needs_a_model(client, vibe):
+    r = client.post("/api/sort/groups/another-name", json={"playlist": "H", "number": 1})
+    assert r.status_code == 400 and "VIBE_LLM_URL" in r.get_json()["error"]

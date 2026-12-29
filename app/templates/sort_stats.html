@@ -140,6 +140,7 @@ const S = {
     playing: null,            // videoId in the player (card 18)
     splitSel: null, splitDetail: {},
     groups: null, groupSel: null, groupEdit: {}, groupMembers: {},
+    groupAsking: {},          // proposalKey|number -> true while the model thinks of a name
     soundQ: '',
 };
 
@@ -594,6 +595,12 @@ function topSplit() {
     const e = Object.entries(S.overlap.splits).sort((a, b) => b[1].score - a[1].score)[0];
     return e && splitVerdict(e[1])[1] === 'Likely two' ? e : null;
 }
+// The groups run is the stricter check, and it hears local files too: once it
+// has looked at a playlist, its answer is the label.
+function splitChip(name, s) {
+    const g = S.groups;
+    return g && (g.playlists[name] || g.confirmed[name]) ? groupChip(name) : splitVerdict(s);
+}
 const CLUSTER_COLORS = ['#818cf8', '#f59e0b'];
 
 function renderSplits() {
@@ -605,7 +612,7 @@ function renderSplits() {
     const maxScore = Math.max(...entries.map(e => e[1].score), 0.001);
 
     const list = entries.map(([name, s]) => {
-        const [cls, label] = splitVerdict(s), on = name === S.splitSel;
+        const [cls, label] = splitChip(name, s), on = name === S.splitSel;
         return `<button data-act="split" data-name="${esc(name)}" class="w-full text-left p-3 rounded-xl border ${on ? 'border-indigo-500/70 bg-indigo-500/5' : 'border-gray-800 hover:bg-gray-800/40'} transition-colors">
             <div class="flex items-center gap-2"><span class="text-[13px] text-gray-100 font-medium truncate">${esc(parts(name).label)}</span><span class="chip ${cls} ml-auto">${label}</span></div>
             <div class="flex items-center gap-2 mt-2"><div class="bar flex-1"><i style="width:${s.score / maxScore * 100}%;background:#818cf8"></i></div>
@@ -618,7 +625,7 @@ function renderSplits() {
             <div class="text-[11px] text-gray-500 mb-3">Two-means clustering inside each playlist.</div>
             <div class="space-y-2">${list}</div></div>
         <div id="split-detail" class="min-w-0">${skeleton()}</div></div>
-        ${help('Strength is how far apart the two clusters are, weighted by how even they are: a 98/2 split is outliers, not a second playlist. Labels compare each playlist with your other playlists, not with a fixed bar, so some libraries have none flagged. Look at the plot and listen to both sides before deciding.')}`;
+        ${help('Strength is how far apart the two clusters are, weighted by how even they are: a 98/2 split is outliers, not a second playlist. The label is the result of Look for groups; a playlist it has not checked is compared with your other playlists instead (Likely two, Maybe two). Listen to the groups before you keep them.')}`;
 }
 
 async function loadSplitDetail() {
@@ -629,25 +636,40 @@ async function loadSplitDetail() {
         catch (e) { el.innerHTML = empty('Could not load', 'Try again in a moment.'); return; }
     }
     if (S.splitSel !== name || !$('split-detail')) return;
-    const d = S.splitDetail[name], s = S.overlap.splits[name], [cls, label] = splitVerdict(s);
+    const d = S.splitDetail[name], s = S.overlap.splits[name], [cls, label] = splitChip(name, s);
     if (d.error) { el.innerHTML = empty('Could not load', esc(d.error)); return; }
+    const found = S.groups && S.groups.playlists[name], hasGroups = !!(found && found.groups.length);
     el.innerHTML = `<div class="card p-5">
         <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(name)}</h2><span class="chip ${cls}">${label}</span>
-            <button class="btn ml-auto" data-act="to-groups" data-name="${esc(name)}" title="See how many sounds it holds and name them">Name its groups →</button></div>
+</div>
         <div class="text-[12px] text-gray-500 mb-3">${s.tracks} tracks · clusters ${s.separation.toFixed(2)} apart · smaller side holds ${pct(s.balance)}</div>
         <canvas id="scatter" class="w-full rounded-xl" style="height:320px;background:#0b1220;border:1px solid #1f2937" role="img"
             aria-label="Scatter plot of the playlist's tracks in two clusters"></canvas>
         <div class="text-[11px] text-gray-600 mt-1.5">Each dot is a track, placed by the two directions this playlist varies most in. Hover to identify, click to play.</div>
-        <div class="grid sm:grid-cols-2 gap-4 mt-4">${d.clusters.map(c => `
+        <details class="mt-4" ${hasGroups ? '' : 'open'}><summary class="text-[12px] text-gray-400"><span class="caret">▸</span> The two halves of the plot</summary>
+        <div class="grid sm:grid-cols-2 gap-4 mt-3">${d.clusters.map(c => `
             <div class="rounded-xl border border-gray-800 p-3.5">
                 <div class="flex items-center gap-2 mb-2"><i class="w-2.5 h-2.5 rounded-full" style="background:${CLUSTER_COLORS[c.id]}"></i>
                     <span class="text-xs font-semibold text-gray-200">Cluster ${c.id ? 'B' : 'A'}</span>
                     <span class="text-[11px] text-gray-500 ml-auto num">${c.size} tracks · cohesion ${c.cohesion.toFixed(2)}</span></div>
                 <div class="eyebrow mb-1">Most typical</div>
                 ${c.examples.map(t => `<div class="flex items-center gap-2 py-1">${playBtn(t)}<span class="text-xs text-gray-300 truncate" title="${esc((t.artist || '?') + ' — ' + (t.title || '?'))}">${esc(t.artist || '?')} — ${esc(t.title || '?')}</span></div>`).join('')}
-            </div>`).join('')}</div>
-    </div>`;
+            </div>`).join('')}</div></details>
+    </div><div class="mt-5">${splitGroups(name)}</div>`;
     drawScatter(d.points);
+}
+
+// The plot always cuts in two; the groups run finds how many sounds there really
+// are. Naming and keeping them happens here too, with the Groups tab's own cards.
+function splitGroups(name) {
+    const g = S.groups;
+    if (!g) return '';
+    const known = g.playlists[name] || g.confirmed[name];
+    const running = g.job && g.job.state === 'running';
+    return `<div class="flex flex-wrap items-center gap-2 mb-3"><h3 class="text-sm font-semibold text-white">The groups in this playlist</h3>
+        ${known ? '' : `<span class="chip chip-mute">Not checked yet</span>
+            <button class="btn btn-primary ml-auto" data-act="grp-discover" ${running ? 'disabled' : ''}>${running ? 'Looking…' : 'Look for groups'}</button>`}</div>
+        ${known ? groupDetail(name) : '<div class="card p-5 text-[12px] text-gray-400">Look for groups checks every playlist with 30 or more tracks. With many local files that can take a quarter of an hour.</div>'}`;
 }
 
 function drawScatter(points) {
@@ -768,6 +790,19 @@ function groupDetail(name) {
     return html;
 }
 
+function otherNameLabel(name, x) {
+    return S.groupAsking[proposalKey(name) + '|' + x.number] ? 'Thinking…' : x.proposed_name ? 'Other name' : 'Suggest name';
+}
+
+// Every name offered so far, so an earlier one is one click away again.
+function offeredNames(name, x, e) {
+    const all = x.names_offered && x.names_offered.length ? x.names_offered : x.proposed_name ? [x.proposed_name] : [];
+    const rest = all.filter(n => n !== e.name);
+    if (!rest.length) return '';
+    return `<div class="flex flex-wrap items-center gap-1.5 mb-2"><span class="text-[11px] text-gray-500">Suggested:</span>${rest.map(n =>
+        `<button class="chip chip-mute" data-act="grp-use" data-k="${esc(proposalKey(name))}" data-n="${x.number}" data-value="${esc(n)}" title="Use this name">${esc(n)}</button>`).join('')}</div>`;
+}
+
 function proposalCard(name, p, hasConfirmed) {
     const edit = S.groupEdit[proposalKey(name)] || (S.groupEdit[proposalKey(name)] = Object.fromEntries(
         p.groups.map(x => [x.number, {keep: true, name: x.proposed_name || ''}])));
@@ -779,8 +814,11 @@ function proposalCard(name, p, hasConfirmed) {
                 <input type="checkbox" class="accent-indigo-500" data-act="grp-keep" data-k="${esc(proposalKey(name))}" data-n="${x.number}" ${e.keep ? 'checked' : ''} aria-label="Keep group ${x.number}">
                 <input class="field flex-1 min-w-0" maxlength="60" data-act="grp-label" data-k="${esc(proposalKey(name))}" data-n="${x.number}"
                     value="${esc(e.name)}" placeholder="Name for group ${x.number}" aria-label="Name for group ${x.number}">
+                ${S.groups.llm ? `<button class="btn flex-none" data-act="grp-other" data-name="${esc(name)}" data-n="${x.number}" ${S.groupAsking[proposalKey(name) + '|' + x.number] ? 'disabled' : ''}
+                    title="Ask the local model for ${x.proposed_name ? 'another' : 'a'} name">${otherNameLabel(name, x)}</button>` : ''}
             </div>
-            <div class="text-[11px] text-gray-500 num mb-2">${x.size} tracks · cohesion ${x.cohesion.toFixed(2)}${x.proposed_name ? ` · suggested: ${esc(x.proposed_name)}` : ''}</div>
+            <div class="text-[11px] text-gray-500 num mb-2">${x.size} tracks · cohesion ${x.cohesion.toFixed(2)}</div>
+            ${offeredNames(name, x, e)}
             <div class="eyebrow mb-1">Most typical</div>${exampleRows(x.examples.slice(0, 5))}
             ${x.examples.length > 5 ? `<details><summary class="text-[11px] text-indigo-300 mt-1"><span class="caret">▸</span> ${x.examples.length - 5} more</summary>${exampleRows(x.examples.slice(5))}</details>` : ''}</div>`;
     }).join('');
@@ -830,7 +868,7 @@ async function loadGroups() {
     // between, so a name being typed is not wiped by the poll.
     if (before !== now || before === null) {
         if (before === 'running' && now !== 'running') { S.groupEdit = {}; S.groupMembers = {}; toast(now === 'done' ? 'Done looking for groups.' : 'The run failed.'); }
-        if (S.tab === 'groups' || S.tab === 'overview') render(); else renderTabs();
+        if (['groups', 'overview', 'splits'].includes(S.tab)) render(); else renderTabs();
     }
 }
 
@@ -839,6 +877,35 @@ async function groupsPost(path, body) {
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { toast(esc(d.error || ('Failed: ' + r.status))); return null; }
     return d;
+}
+
+async function otherName(name, number) {
+    const key = proposalKey(name), ask = key + '|' + number, edit = S.groupEdit[key];
+    if (!edit || S.groupAsking[ask]) return;
+    const before = edit[number].name;
+    const avoid = Object.values(edit).map(e => e.name.trim()).filter(Boolean);
+    S.groupAsking[ask] = true; renderKeepingFocus();
+    let r = null;
+    try { r = await groupsPost('another-name', {playlist: name, number, avoid}); }
+    catch (e) { toast('Could not reach the server.'); }
+    delete S.groupAsking[ask];
+    if (r && proposalKey(name) === key) {
+        const x = S.groups.playlists[name].groups.find(g => g.number === number);
+        x.names_offered = [...new Set([...(x.names_offered || (x.proposed_name ? [x.proposed_name] : [])), r.name])];
+        x.proposed_name = r.name;
+        // Typed something in the meantime? Then that stays, the new name is offered below it.
+        if (edit[number].name === before) edit[number].name = r.name;
+    }
+    renderKeepingFocus();
+}
+
+// Re-render without taking the cursor out of a name that is being typed.
+function renderKeepingFocus() {
+    const a = document.activeElement, d = a && a.dataset && a.dataset.act === 'grp-label' ? {k: a.dataset.k, n: a.dataset.n, pos: a.selectionStart} : null;
+    render();
+    if (!d) return;
+    const n = [...document.querySelectorAll('[data-act="grp-label"]')].find(i => i.dataset.k === d.k && i.dataset.n === d.n);
+    if (n) { n.focus(); n.setSelectionRange(d.pos, d.pos); }
 }
 
 async function groupsAction(act, d, el) {
@@ -861,6 +928,8 @@ async function groupsAction(act, d, el) {
             el.disabled = false;
             if (r) { delete S.groupMembers[d.name]; await loadGroupsNow(); toast(`Kept ${plural(r.groups.length, 'group')} for <b>${esc(parts(d.name).label)}</b>`); }
             break; }
+        case 'grp-use': { const e = (S.groupEdit[d.k] || {})[d.n]; if (e) { e.name = d.value; e.keep = true; render(); } break; }
+        case 'grp-other': await otherName(d.name, +d.n); break;
         case 'grp-dismiss': groupsDismissed.add(proposalKey(d.name)); store.set('groupsDismissed', [...groupsDismissed]); render(); break;
         case 'grp-undismiss': groupsDismissed.delete(proposalKey(d.name)); store.set('groupsDismissed', [...groupsDismissed]); render(); break;
         case 'grp-rename': {
@@ -882,7 +951,6 @@ async function groupsAction(act, d, el) {
             try { S.groupMembers[d.name] = await (await fetch('/api/sort/groups/members?playlist=' + encodeURIComponent(d.name))).json(); }
             catch (e) { S.groupMembers[d.name] = {error: 'Could not load the tracks.'}; }
             render(); break; }
-        case 'to-groups': S.groupSel = d.name; go('groups'); break;
     }
 }
 async function loadGroupsNow() {
@@ -1018,7 +1086,7 @@ document.addEventListener('click', async e => {
         case 'undo': { const f = $('toast')._undo; $('toast').style.display = 'none'; if (f) f(); break; }
         case 'refresh': S.movesMade = 0; S.overlap = null; render(); loadOverlap(); break;
         case 'split': S.splitSel = d.name; render(); break;
-        default: if (act.startsWith('grp-') || act === 'to-groups') await groupsAction(act, d, el);
+        default: if (act.startsWith('grp-')) await groupsAction(act, d, el);
     }
 });
 document.addEventListener('input', e => {

@@ -30,7 +30,8 @@ Steps, each its own command in vibe_groups.py:
               (MIN_STABILITY), else it is reported "unstable", not proposed.
               Writes groups.json, a proposal only.
 2. name       optional: an OpenAI-compatible LLM proposes a short name per
-              group from its most typical tracks.
+              group from its most typical tracks. The page can ask for another
+              name for one group (another_name): never one offered before.
 3. confirm    the owner keeps groups under names of their choice. A confirmed
               group stores its centroid and cutoff, so it stays the same group
               when the library grows: later runs never re-cluster it.
@@ -522,16 +523,83 @@ def write_playlists(groups, files, out_dir):
 
 # -------------------------------------------------------------------- name ---
 
+def _songs(group, count=None):
+    return "; ".join(f"{e.get('artist') or '?'} - {e.get('title') or '?'}"
+                     for e in group["examples"][:count])
+
+
 def name_prompt(title, groups):
     lines = [f'A music playlist called "{title}" splits by sound into these groups. '
              "For each group give a short English name (2 to 4 words) for its sub-genre "
              "or vibe, different from the others. Answer with JSON only, like "
              '{"1": "name", "2": "name"}.', ""]
     for g in groups:
-        songs = "; ".join(f"{e.get('artist') or '?'} - {e.get('title') or '?'}"
-                          for e in g["examples"])
-        lines.append(f"Group {g['number']} ({g['size']} songs): {songs}")
+        lines.append(f"Group {g['number']} ({g['size']} songs): {_songs(g)}")
     return "\n".join(lines)
+
+
+NAME_CANDIDATES = 5
+
+
+def parse_candidates(text):
+    """The names of a {"names": [...]} reply; an unusable reply gives none."""
+    match = re.search(r"\{.*\}", text or "", re.S)
+    try:
+        names = json.loads(match.group(0)).get("names") if match else None
+    except ValueError:
+        return []
+    if not isinstance(names, list):
+        return []
+    return [n.strip()[:60] for n in names if isinstance(n, str) and n.strip()]
+
+
+def another_name_prompt(title, groups, number, avoid):
+    others = [g for g in groups if g["number"] != number]
+    group = next(g for g in groups if g["number"] == number)
+    lines = [f'One group of songs inside the music playlist "{title}" needs a new name. '
+             f"Give {NAME_CANDIDATES} different short English names (2 to 4 words) for its sub-genre "
+             'or vibe, best first. Answer with JSON only, like {"names": ["name", "name"]}.', "",
+             f"The group ({group['size']} songs): {_songs(group)}"]
+    if others:
+        lines += ["", "The other groups of the playlist, only for contrast:"]
+        lines += [f"- {_songs(g, 4)}" for g in others]
+    if avoid:
+        lines += ["", "Do not use these names or a small variation of them; take another angle "
+                  "(era, mood, instrument, scene, place): " + "; ".join(avoid)]
+    return "\n".join(lines)
+
+
+def offer_name(group, name):
+    """Make name the group's proposal and remember every name offered so far."""
+    offered = list(group.get("names_offered") or [])
+    for n in (group.get("proposed_name"), name):
+        if n and n not in offered:
+            offered.append(n)
+    group["proposed_name"], group["names_offered"] = name, offered
+
+
+def another_name(proposals, title, number, ask, avoid=(), tries=3):
+    """A name for one proposed group that was not offered before.
+
+    ask(prompt) returns the model's text. avoid holds names in use elsewhere;
+    the proposals of the playlist's other groups are avoided too. What was offered is kept on the group itself (names_offered), so a
+    rejected name does not come back after a reload either. Returns the name
+    without storing it (offer_name does), or None when the model gave nothing new.
+    """
+    gs = (proposals.get(title) or {}).get("groups") or []
+    group = next((g for g in gs if g["number"] == number), None)
+    if group is None:
+        raise ValueError(f"{title!r} has no group {number}")
+    seen, names = set(), []
+    for name in [*(group.get("names_offered") or []), *(g.get("proposed_name") for g in gs), *avoid]:
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    for _ in range(tries):
+        for name in parse_candidates(ask(another_name_prompt(title, gs, number, names))):
+            if name.lower() not in seen:
+                return name
+    return None
 
 
 def parse_name_reply(text, numbers):
@@ -552,10 +620,22 @@ def parse_name_reply(text, numbers):
     return out
 
 
-def ask_llm(prompt, url, model, key=None, timeout=120):
+def llm_config():
+    """(url, model, key) from VIBE_LLM_URL, VIBE_LLM_MODEL and VIBE_LLM_KEY_FILE, or None."""
+    url, model = os.getenv("VIBE_LLM_URL"), os.getenv("VIBE_LLM_MODEL")
+    if not url or not model:
+        return None
+    key_file = os.getenv("VIBE_LLM_KEY_FILE")
+    if not key_file:
+        return url, model, None
+    with open(key_file, encoding="utf-8") as fh:
+        return url, model, fh.read().strip()
+
+
+def ask_llm(prompt, url, model, key=None, timeout=120, temperature=0.2):
     """One chat completion from an OpenAI-compatible endpoint; returns the text."""
     import urllib.request
-    body = json.dumps({"model": model, "temperature": 0.2,
+    body = json.dumps({"model": model, "temperature": temperature,
                        "messages": [{"role": "user", "content": prompt}]}).encode()
     req = urllib.request.Request(url.rstrip("/") + "/chat/completions", data=body,
                                  headers={"Content-Type": "application/json"})
