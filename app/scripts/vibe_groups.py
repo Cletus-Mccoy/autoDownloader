@@ -43,14 +43,22 @@ def _inputs(backend):
     return lib, groups.track_vectors(raw)
 
 
-def _local_inputs():
-    """(local_tracks, local vectors) when the local library and folder map are set, else ({}, {})."""
+def _local_inputs(backend, downloads):
+    """(local_tracks, local vectors) when the local library and folder map are set, else ({}, {}).
+
+    Also ({}, {}) when the local vectors come from another embedding backend
+    than the YouTube ones: the two cannot be compared, or even stacked.
+    """
     from vibe import local_import, local_train
     folder_map = local_import.load_folder_map(local_import.FOLDER_MAP)
     if not (local_import.LIBRARY_DIR and folder_map):
         return {}, {}
+    local_backend = local_train.cache_backend()
+    if local_backend != backend:
+        print(f"Local files left out: their vectors are {local_backend}, the YouTube ones {backend}")
+        return {}, {}
     local_vectors = groups.track_vectors(local_train.load_cache()[0])
-    return groups.local_tracks(local_import.LIBRARY_DIR, folder_map, local_vectors), local_vectors
+    return groups.local_tracks(local_import.LIBRARY_DIR, folder_map, local_vectors, downloads), local_vectors
 
 
 def _print(proposals, confirmed):
@@ -106,9 +114,10 @@ def main():
     confirmed = groups.load(groups.CONFIRMED_FILE, {})
 
     if args.cmd == "discover":
+        import download
         backend = _backend(args.backend)
         lib, vectors = _inputs(backend)
-        local, local_vectors = _local_inputs()
+        local, local_vectors = _local_inputs(backend, download.BASE_DIR)
         skip = () if args.redo else tuple(confirmed)
         found = groups.discover(lib, vectors, exclude=args.exclude, skip=skip,
                                 local=local, local_vectors=local_vectors)
@@ -181,8 +190,9 @@ def nightly(confirmed, args):
     downloads = args.downloads or download.BASE_DIR
     roots = {"youtube": downloads, "local": local_import.LIBRARY_DIR or None}
     if confirmed:
-        lib, vectors = _inputs(_backend(args.backend))
-        local, local_vectors = _local_inputs()
+        backend = _backend(args.backend)
+        lib, vectors = _inputs(backend)
+        local, local_vectors = _local_inputs(backend, downloads)
         doc = groups.group_playlists(lib, vectors, confirmed, pieces.downloaded_files(downloads),
                                      roots, local=local, local_vectors=local_vectors,
                                      exclude=args.exclude)

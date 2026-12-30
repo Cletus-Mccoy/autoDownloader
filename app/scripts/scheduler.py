@@ -98,6 +98,11 @@ def local_import_argv():
     return argv + ["--execute"] if LOCAL_IMPORT_NIGHTLY == "execute" else argv
 
 
+# Far above a normal night (it reads the tags of every download, about a third
+# of a second per file on a NAS), so only a hung read ever reaches it.
+GROUP_PLAYLISTS_TIMEOUT = 2 * 3600
+
+
 def group_playlists_argv():
     """The nightly group membership command (writes data/vibe/group_playlists.json,
     and the .m3u export when GROUP_PLAYLISTS_M3U_DIR is set)."""
@@ -174,7 +179,8 @@ def run_downloader():
             # membership of the kept groups; it never splits again. A failure
             # keeps yesterday's group_playlists.json and does not fail the
             # download run: it shows in the log and in the run's failed_steps.
-            if not _step("Updating group playlists", group_playlists_argv(), f):
+            # A hung NAS read must not hold up the rest of the night.
+            if not _step("Updating group playlists", group_playlists_argv(), f, timeout=GROUP_PLAYLISTS_TIMEOUT):
                 failed.append("group playlists")
 
     log_run("success" if ok else "failed", log_file, failed_steps=failed)
