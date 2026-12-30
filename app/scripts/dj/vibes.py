@@ -20,6 +20,7 @@ once both are merged the two should share that lookup.
 
 import json
 import os
+import sys
 
 from . import rulebook, skills
 
@@ -114,20 +115,82 @@ def enabled():
     return os.getenv("DJ_SKILLS", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def attach(pool, table=None, groups=None):
-    """Hand every record of the pool its genre ("_genre", where the planner finds it): from the
-    kept group it is in (`groups`: {track id: group name}), else from its playlist. `table`
-    False takes the genres away again."""
+def load_fine(path):
+    """{vibe name (lower case): {"mixed": bool, "fallback": genre or None, "tracks": {track id as text: genre},
+    "artists": {artist (lower case): genre}}} for the entries of a vibes file that say more than
+    one genre. A mixed vibe holds several genres: its own genre is not handed to its tracks, each
+    track is placed by itself (an entry of "tracks", a kept group, an entry of "artists") or stays
+    unplaced, or takes the vibe's "fallback" genre when it names one (what the vibe mostly holds)."""
+    out = {}
+    for name, value in _read(path).items():
+        if not isinstance(value, dict):
+            continue
+        tracks = value.get("tracks") if isinstance(value.get("tracks"), dict) else {}
+        artists = value.get("artists") if isinstance(value.get("artists"), dict) else {}
+        if value.get("mixed") or tracks or artists:
+            out[str(name).strip().lower()] = {
+                "mixed": bool(value.get("mixed")),
+                "fallback": str(value.get("fallback") or "").strip() or None,
+                "tracks": {str(k).strip(): str(g).strip() for k, g in tracks.items() if g},
+                "artists": {str(k).strip().lower(): str(g).strip() for k, g in artists.items() if g}}
+    return out
+
+
+_ARTIST_SPLIT = (" feat. ", " feat ", " ft. ", " ft ", " featuring ", " vs. ", " vs ", " x ", " & ", " and ", ",", ";")
+
+
+def artist_names(text):
+    """The artists a credit line names, lower case ("A & B feat. C" is three)."""
+    parts = [f" {str(text or '').lower()} "]
+    for sep in _ARTIST_SPLIT:
+        parts = [piece for part in parts for piece in part.split(sep)]
+    return [part.strip() for part in parts if part.strip()]
+
+
+def fine_genre(track, fine):
+    """(the track's own genre, its artists' genre, True when its vibe is mixed, the vibe's fallback) from the finer
+    entries of the vibes file. The artists count only when they all point to one genre."""
+    entry = (fine or {}).get(str(track.get("playlist") or "").strip().lower())
+    if not entry:
+        return None, None, False, None
+    found = {entry["artists"][a] for a in artist_names(track.get("artist")) if a in entry["artists"]}
+    return (entry["tracks"].get(str(track.get("track_id"))), found.pop() if len(found) == 1 else None, entry["mixed"],
+            entry.get("fallback"))
+
+
+def attach(pool, table=None, groups=None, fine=None):
+    """Hand every record of the pool its genre ("_genre", where the planner finds it): its own
+    entry in the vibes file (`fine`: load_fine), else the kept group it is in (`groups`:
+    {track id: group name}), else its artist's entry, else its playlist. A track of a mixed
+    vibe never takes the playlist's genre: it takes the vibe's fallback genre when one is named,
+    else none. `table` False takes the genres away again."""
     for t in pool:
         genre = None
         if table is not False:
+            own, by_artist, mixed, fallback = fine_genre(t, fine)
             group = (groups or {}).get(t["track_id"])
-            genre = track_genre(t.get("playlist"), [group] if group else (), table)
+            genre = (own or (track_genre(None, [group], table) if group else None) or by_artist
+                     or (fallback if mixed else track_genre(t.get("playlist"), (), table)))
         if genre:
             t["_genre"] = genre
         else:
             t.pop("_genre", None)
     return pool
+
+
+def attach_pool(pool, store_path, library_db):
+    """The planner's one call: with DJ_SKILLS on, every record of the pool gets its genre from
+    the vibes file next to the store and the sorter's kept groups. Off, or on any failure: no
+    record carries a genre and the plan is the rulebook's own."""
+    if not enabled():
+        return pool
+    try:
+        from . import sound                      # the one lookup of a record's kept group
+        path = os.path.join(os.path.dirname(store_path), VIBES_FILE)
+        return attach(pool, load_file(path), sound.track_groups(pool, library_db), load_fine(path))
+    except Exception as e:                       # never costs a set
+        print(f"DJ planner: skills not used ({type(e).__name__})", file=sys.stderr)
+        return attach(pool, False)
 
 
 def genre_of(name, table=None):

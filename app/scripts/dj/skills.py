@@ -205,6 +205,39 @@ def profile(genre_a, genre_b=None):
     return {"style": style, "fx_profile": fx, "skills": known, "lead": lead}
 
 
+_WHEN_TAGS = {"peak": "peak", "calm": "calm", "build": "energy_up"}
+
+
+def lead_first(base, genre_a, genre_b, style, tags=()):
+    """`base` (rulebook.moves for the pair, best first) with the proven skills of the two
+    genres in front. A skill leads only with MIN_LEAD transitions behind it, when the rulebook
+    allows its technique in this situation at all (it is in `base`), and when the phase is not
+    one it does not belong to (`tags`: the Situation's). Its length is the skill's usual one,
+    kept inside the style's range. Anything else: `base` as it is."""
+    allowed = {tech for tech, _ in base}
+    tags = set(tags or ())
+    front = []
+    for skill, evidence in shared(genre_a, genre_b):
+        if evidence.transitions < MIN_LEAD or skill.engine == "no" or skill.technique not in allowed:
+            continue
+        fits = {_WHEN_TAGS[w] for w in skill.when if w in _WHEN_TAGS}
+        if fits and tags & {"peak", "calm"} and not (tags & fits):
+            continue
+        bars = min((8, 16, 32, 64), key=lambda b: abs(b - skill.bars[1]))
+        move = (skill.technique, rulebook.clamp_length(style, bars))
+        if move not in front:
+            front.append(move)
+    return front + [m for m in base if m not in front]
+
+
+def lead(base, out, inc, style, tags=()):
+    """The planner's one call: lead_first for two records, by the genres their vibes gave them
+    ("_genre", dj/vibes.py). `base` as it is when either has none (DJ_SKILLS off, or unplaced)."""
+    if not (out.get("_genre") and inc.get("_genre")):
+        return base
+    return lead_first(base, out["_genre"], inc["_genre"], style, tags)
+
+
 def moves(genre_a, genre_b, sit):
     """rulebook.moves for the pair, the evidenced skills first. With little evidence (today)
     this is the rulebook's own order: skills are described, not yet proven."""
@@ -212,3 +245,11 @@ def moves(genre_a, genre_b, sit):
     base = rulebook.moves(p["style"], sit)
     front = [m for m in p["lead"] if m in base]
     return front + [m for m in base if m not in front]
+
+
+def lead(base, out, inc, style, tags=()):
+    """The planner's one call: lead_first for two records, by the genres their vibes gave them
+    ("_genre", dj/vibes.py). `base` as it is when either has none (DJ_SKILLS off, or unplaced)."""
+    if not (out.get("_genre") and inc.get("_genre")):
+        return base
+    return lead_first(base, out["_genre"], inc["_genre"], style, tags)

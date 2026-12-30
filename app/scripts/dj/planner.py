@@ -59,6 +59,7 @@ from . import occasions
 from . import rulebook
 from . import setflow
 from . import sound
+from . import skills, vibes
 from . import taste
 from . import perform
 from . import tricks as dj_tricks
@@ -2257,7 +2258,7 @@ def choose_transition(out, inc, learner=None, rng=None, explore_allowed=True, ph
         gap=gap, direct=direct, key=rulebook.key_class(out.get("camelot"), inc.get("camelot")), conf=conf_mix,
         tags=rulebook.tags_for(phase_energy, step, room_from(entries[0]), (intro_end - entries[0]) / in_bar,
                                gap, direct, from_club=not out_full, same_style=out_style == in_style))
-    allowed = rulebook.moves(style, sit)
+    allowed = skills.lead(rulebook.moves(style, sit), out, inc, style, sit.tags)    # DJ_SKILLS: off = the rulebook's own
     place = min(rulebook.BREAKDOWN_PLACE, len(allowed))
     allowed[place:place] = rulebook.breakdown_moves(style, sit)
     # a grid that is only fairly regular gets medium-length blends, never the long ones
@@ -3119,6 +3120,7 @@ def plan(text, library_db, store_path, minutes=None, played=None, nudge=None, pr
         except Exception as e:                   # an experiment never costs a set
             print(f"DJ planner: sound vectors not used ({type(e).__name__})", file=sys.stderr)
             sound.attach(pool, None)
+    vibes.attach_pool(pool, store_path, library_db)    # DJ_SKILLS: a genre per record, off by default
     playlists = sorted({t["playlist"] for t in pool if t["playlist"]})
     rng = random.Random(seed)
     event = parse_event(text, playlists, minutes, previous, nudge, llm=llm, ask=ask, bpms=library_bpms(pool))

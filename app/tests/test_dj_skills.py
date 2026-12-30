@@ -133,3 +133,37 @@ def test_hard_trance_is_its_own_genre_with_its_own_skills():
     assert skills.skills("bounce") == [] and skills.skills("trance") == []           # nothing is borrowed either way
     assert skills.shared("hard_trance", "bounce") == [] and skills.shared("hard_trance", "trance") == []
     assert skills.profile("hard_trance")["style"] == "trance"
+
+
+def test_a_mixed_vibe_places_each_track_by_itself(tmp_path):
+    path = tmp_path / "vibes.json"
+    path.write_text(json.dumps({
+        "Mixed Bag": {"genre": "house", "mixed": True, "tracks": {"4": "techno"},
+                      "artists": {"Ann": "tech_house", "Bo": "techno"}},
+        "Plain": "house"}))
+    table, fine = vibes.load_file(str(path)), vibes.load_fine(str(path))
+    assert fine == {"mixed bag": {"mixed": True, "fallback": None, "tracks": {"4": "techno"}, "artists": {"ann": "tech_house", "bo": "techno"}}}
+    pool = [{"track_id": 1, "playlist": "Mixed Bag", "artist": "Nobody"},            # mixed: not the playlist's genre
+            {"track_id": 2, "playlist": "Mixed Bag", "artist": "Ann feat. Cy"},      # by its artist
+            {"track_id": 3, "playlist": "Mixed Bag", "artist": "Ann & Bo"},          # two genres: unplaced
+            {"track_id": 4, "playlist": "Mixed Bag", "artist": "Ann"},               # its own entry goes first
+            {"track_id": 5, "playlist": "Mixed Bag", "artist": "Ann"},               # a kept group before the artist
+            {"track_id": 6, "playlist": "Plain", "artist": "Ann"}]                   # artists count inside their vibe only
+    vibes.attach(pool, table, {5: "deep house cuts"}, fine)
+    assert [t.get("_genre") for t in pool] == [None, "tech_house", None, "techno", "house", "house"]
+    assert vibes.artist_names("A & B feat. C, D x E") == ["a", "b", "c", "d", "e"]
+    fine["mixed bag"]["fallback"] = "house"                                          # what the vibe mostly holds
+    vibes.attach(pool, table, {5: "deep house cuts"}, fine)                          # only for the tracks nothing else places
+    assert [t.get("_genre") for t in pool] == ["house", "tech_house", "house", "techno", "house", "house"]
+    path.write_text(json.dumps({"Mixed Bag": {"mixed": True, "fallback": "techno"}}))
+    assert vibes.load_fine(str(path))["mixed bag"]["fallback"] == "techno"
+    vibes.attach(pool, table, {}, None)                                              # without the finer entries: as before
+    assert [t.get("_genre") for t in pool] == ["house"] * 6
+
+
+def test_the_planner_hooks_do_nothing_when_off(monkeypatch):
+    monkeypatch.delenv("DJ_SKILLS", raising=False)
+    pool = [{"track_id": 1, "playlist": "House"}]
+    assert vibes.attach_pool(pool, "/nowhere/dj.db", "/nowhere/library.db") is pool and "_genre" not in pool[0]
+    base = [("blend", 16)]
+    assert skills.lead(base, {}, {"_genre": "house"}, "house") is base

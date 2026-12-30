@@ -341,15 +341,12 @@ class Sound:
         return [self.similarity(a, b) for a, b in zip(ids, ids[1:])]
 
 
-def build(pool, library_db, path=None, weight=None, shape=None):
-    """A Sound for this pool, or None when the term is off or no record of the pool has a vector."""
-    weight, shape = settings(weight, shape)
-    if not weight:
-        return None
+def pool_vectors(pool, library_db, path=None):
+    """{track id: (space, unit vector)} for the records of the pool the sorter has a vector for."""
     keys = track_keys(library_db)
     wanted = {k for t in pool for k in keys.get(t["track_id"], ())}
     if not wanted:
-        return None
+        return {}
     found = load_vectors(wanted, path)
     vectors = {}
     for t in pool:
@@ -357,6 +354,22 @@ def build(pool, library_db, path=None, weight=None, shape=None):
             if k in found:
                 vectors[t["track_id"]] = found[k]
                 break
+    return vectors
+
+
+def track_groups(pool, library_db, path=None):
+    """{track id: name of the kept group it is in}: the one lookup of a record's kept group, for
+    the drift shape here and for the genre of a record (dj/vibes.py). {} when nothing is kept."""
+    vectors = pool_vectors(pool, library_db, path)
+    return load_groups(pool, vectors, path)[0] if vectors else {}
+
+
+def build(pool, library_db, path=None, weight=None, shape=None):
+    """A Sound for this pool, or None when the term is off or no record of the pool has a vector."""
+    weight, shape = settings(weight, shape)
+    if not weight:
+        return None
+    vectors = pool_vectors(pool, library_db, path)
     if not vectors:
         return None
     groups, centres = load_groups(pool, vectors, path) if shape == "drift" else ({}, {})

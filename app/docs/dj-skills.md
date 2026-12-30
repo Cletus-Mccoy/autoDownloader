@@ -261,6 +261,16 @@ rulebook style, the taste row, the skills).
   its genre (worth splitting into kept groups in the sorter), `"assumed": true` for a placement
   the owner has not confirmed. `placement` lists both.
 - **A kept group decides before its playlist**: the group is the finer vibe.
+- **A mixed vibe is split per track**: with `"mixed": true` the vibe's own genre is not handed
+  to its tracks. Each track is placed by itself, in this order: its own entry
+  (`"tracks": {"<track id>": "genre"}`), the kept group of the sorter it is in, its artist
+  (`"artists": {"name": "genre"}`, only when all the artists of the credit point to one
+  genre). A track none of these place takes the vibe's `"fallback"` genre when one is named
+  (what the vibe mostly holds), and otherwise stays unplaced and is mixed as before. This is the DJ's
+  view only: no file or playlist is moved.
+- **Hard trance** (`hard_trance`, about 150 BPM) is a genre of its own, apart from trance and
+  from bounce: it has its own skill and its own measured sets, borrows nothing from either,
+  and plays by the rulebook's trance rows where its skill says nothing.
 - **Between two different genres** only the skills both know are used, at the shorter usual
   length; nothing genre-specific crosses over, and `rulebook.pair_style` still decides the
   style of the pair (the more cut-minded side). This is the careful choice: a genre's signature
@@ -268,13 +278,32 @@ rulebook style, the taste row, the skills).
   style's rulebook anyway. A table of cross-genre moves can replace it once mixes that cross
   genres have been measured.
 
-## What is not wired
+## In the planner: `DJ_SKILLS` (off by default)
 
-- The planner (`planner.py`) still takes a track's style from `rulebook.track_style`. The
-  smallest wiring is one call: where it asks `rulebook.moves(style, sit)` for a pair, ask
-  `skills.moves(genre_out, genre_in, sit)` with the genres from `vibes.track_genre`; with
-  today's evidence that returns the rulebook's own order, so nothing changes until a skill has
-  `MIN_LEAD` transitions behind it. It was left out here because the planner is being changed
-  elsewhere at the same time.
-- `dj/sound.py` (the planner's sound score) looks up a track's kept groups too; the two should
-  share that lookup.
+With `DJ_SKILLS=1` the planner uses the vibes and the skills; without it nothing here is read
+and a plan is the plan of before, track for track.
+
+- **Genre per record** (`vibes.attach_pool`, the planner's one call): from the kept group it is
+  in (the one lookup of `dj/sound.py`, `sound.track_groups`), else from its playlist, a mixed
+  vibe per track as above; the vibes file is `vibes.json` next to the DJ's store. A record
+  without a genre is mixed as before.
+- **Moves of a transition**: the rulebook's moves for the pair, with the proven skills of the
+  two genres in front (`skills.lead`, the planner's other call). A skill is proven with `MIN_LEAD` (5) transitions
+  behind it; it leads only where the rulebook allows its technique in that situation (key,
+  tempo gap, grid), not in a phase it does not belong to, and at its usual length kept inside
+  the style's range. Between two genres only what both know is used, at the shorter length.
+  The room on the two records still decides the final length, as for every move.
+- **Never costs a set**: a broken vibes file or sorter folder is reported on stderr and the
+  plan is made without the skills.
+- **See what it does**: `python -m dj.tools.skills_compare --library ... --store ... --seed 3
+  "house night 90 min"` plans one event with the setting off and on and lists the transitions
+  that change technique or length, with the genres of the two records.
+
+The planner holds no more than those two calls, and the rulebook, the set flow and the levels
+are not touched: the skills are data beside the rulebook, and what they measure (usual overlap
+in bars, how often the bass is swapped, where the swap sits in the phrase) is meant to end up
+as numbers in the rulebook's own rows per style, not as a second set of rules.
+
+Not done here: the effects, loops and EQ shapes a skill describes are not yet handed to the
+performer; only the technique and the length lead. The four proposals above have no
+counterpart in the engine.
