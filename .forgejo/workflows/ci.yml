@@ -61,11 +61,7 @@ jobs:
   # the push step says so and skips, so a missing secret never fails CI. Tags: latest and the short sha, as make push.
   image:
     needs: test
-    runs-on: homelab-ci
-    container:
-      image: docker:29.10.1-cli
-    env:
-      DOCKER_HOST: tcp://172.17.0.1:2375
+    runs-on: build
     steps:
       - name: Fetch the source archive
         run: |
