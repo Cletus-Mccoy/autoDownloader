@@ -5,6 +5,7 @@ import datetime
 import json
 import mimetypes
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -609,8 +610,8 @@ def _groups_job_start(steps):
 
 @bp.route("/api/sort/groups")
 def sort_groups():
-    """The proposed groups per playlist, the confirmed ones, and the background run."""
-    from scripts.vibe import groups
+    """The proposed groups per playlist, the confirmed ones, the background run and the splits."""
+    from scripts.vibe import groups, split_apply
     proposals_file, confirmed_file = _groups_files()
     proposals = groups.load(proposals_file, {})
     confirmed = groups.load(confirmed_file, {})
@@ -630,6 +631,7 @@ def sort_groups():
         "confirmed": {t: [{"name": g["name"], "confirmed_at": g.get("confirmed_at")} for g in gs]
                       for t, gs in confirmed.items()},
         "job": job,
+        "splits": {t: split_apply.summary(j) for t, j in _split_jobs().items()},
         "llm": _groups_llm_configured(),
     }))
 
@@ -654,6 +656,21 @@ def sort_groups_members():
     return jsonify({"playlist": title, "groups": members})
 
 
+def _confirmed_from(body, title):
+    """The confirmed groups with body's names kept for title; ValueError when they cannot be."""
+    from scripts.vibe import groups
+    names = {}
+    for num, name in (body.get("names") or {}).items():
+        if not str(num).isdigit():
+            raise ValueError(f"group number expected, got {num!r}")
+        names[int(num)] = _clean_group_name(name)
+    if not names:
+        raise ValueError("keep at least one group, or reject the proposal")
+    proposals_file, confirmed_file = _groups_files()
+    return groups.confirm((groups.load(proposals_file, {}).get("playlists") or {}),
+                          groups.load(confirmed_file, {}), title, names)
+
+
 @bp.route("/api/sort/groups/confirm", methods=["POST"])
 def sort_groups_confirm():
     """Keep the named groups of one playlist: {playlist, names: {number: name}}.
@@ -661,20 +678,12 @@ def sort_groups_confirm():
     Groups left out are not kept. Replaces earlier confirmed groups of that
     playlist, as the command line does.
     """
-    from scripts.vibe import groups
     body = request.get_json(silent=True) or {}
     title = body.get("playlist") or ""
+    if _split_guard(title):
+        return jsonify({"error": _split_guard(title)}), 409
     try:
-        names = {}
-        for num, name in (body.get("names") or {}).items():
-            if not str(num).isdigit():
-                raise ValueError(f"group number expected, got {num!r}")
-            names[int(num)] = _clean_group_name(name)
-        if not names:
-            raise ValueError("keep at least one group, or reject the proposal")
-        proposals_file, confirmed_file = _groups_files()
-        confirmed = groups.confirm((groups.load(proposals_file, {}).get("playlists") or {}),
-                                   groups.load(confirmed_file, {}), title, names)
+        confirmed = _confirmed_from(body, title)
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     _save_confirmed(confirmed)
@@ -687,6 +696,8 @@ def sort_groups_rename():
     from scripts.vibe import groups
     body = request.get_json(silent=True) or {}
     title, old = body.get("playlist") or "", body.get("name") or ""
+    if _split_guard(title):
+        return jsonify({"error": _split_guard(title)}), 409
     confirmed = groups.load(_groups_files()[1], {})
     group = next((g for g in confirmed.get(title, []) if g["name"] == old), None)
     if group is None:
@@ -709,6 +720,8 @@ def sort_groups_remove():
     from scripts.vibe import groups
     body = request.get_json(silent=True) or {}
     title, name = body.get("playlist") or "", body.get("name")
+    if _split_guard(title):
+        return jsonify({"error": _split_guard(title)}), 409
     confirmed = groups.load(_groups_files()[1], {})
     if title not in confirmed:
         return jsonify({"error": f"no confirmed groups for {title!r}"}), 404
@@ -794,6 +807,273 @@ def sort_groups_discover():
     if not _groups_job_start(steps):
         return jsonify({"error": "a run is already going"}), 409
     return jsonify({"started": steps}), 202
+
+
+# ── Splits that take effect ────────────────────────────────────────────────
+# A kept group is a layer on top; this makes it real: a private playlist per
+# group, its songs moved out of the source with the same move the review pages
+# use, and the owner's own files into a folder per group. Slowly, in the
+# background: YouTube watches for bursts of edits. vibe/split_apply.py holds
+# the planning and the job file; a job survives a restart (resume_splits).
+
+SPLIT_PAUSE = (float(os.getenv("SPLIT_PAUSE_MIN", "45")), float(os.getenv("SPLIT_PAUSE_MAX", "90")))
+SPLIT_MAX_ERRORS = 3
+SPLIT_NEW_PLAYLIST_WAIT = 90   # a playlist made a moment ago cannot be read for about a minute
+_split_lock = threading.RLock()
+_split_stop = threading.Event()
+_split_thread = None
+
+
+def _split_jobs():
+    from scripts.vibe import split_apply
+    return _read_json(f"{_paths().VIBE_DIR}/{split_apply.JOBS_FILE}", {})
+
+
+def _split_save(title, job):
+    from scripts.vibe import groups, split_apply
+    with _split_lock:
+        jobs = _split_jobs()
+        jobs[title] = job
+        groups.save(f"{_paths().VIBE_DIR}/{split_apply.JOBS_FILE}", jobs)
+
+
+def _split_running():
+    return _split_thread is not None and _split_thread.is_alive()
+
+
+def _split_guard(title):
+    """The error for a change to groups that already are playlists, or None."""
+    from scripts.vibe import split_apply
+    if split_apply.holds(_split_jobs().get(title)):
+        return (f"{title!r} is split on YouTube Music under these names; undo the split first")
+    return None
+
+
+def _split_local():
+    """(library dir, folder map) of the owner's own files, or (None, {})."""
+    from scripts.vibe import local_import
+    try:
+        folder_map = local_import.load_folder_map(local_import.FOLDER_MAP) if local_import.LIBRARY_DIR else {}
+    except (OSError, ValueError, SystemExit):
+        folder_map = {}
+    if not folder_map or not os.path.isdir(local_import.LIBRARY_DIR):
+        return None, {}
+    return local_import.LIBRARY_DIR, folder_map
+
+
+def _split_ytmusic():
+    from scripts.vibe import library
+    from scripts.ytmusic_auth import headers_to_ytmusic
+    ytmusic = headers_to_ytmusic()
+    library.check_auth(ytmusic)
+    return ytmusic
+
+
+def _split_pause(seconds=None):
+    """Wait between two edits; True when the owner pressed Stop."""
+    return _split_stop.wait(random.uniform(*SPLIT_PAUSE) if seconds is None else seconds)
+
+
+def _split_plan_files(title, job):
+    """Add the own files to a new job. Reads the network share, so in the worker."""
+    from scripts.vibe import groups, local_train, split_apply
+    library_dir, folder_map = _split_local()
+    meta = _read_json(f"{_paths().VIBE_DIR}/thresholds.json", {})
+    backend = meta.get("vectors_backend") or meta.get("backend") or "effnet"
+    # vectors of another embedding backend cannot be compared with the groups
+    if library_dir and folder_map.get(title) and local_train.cache_backend() == backend:
+        vectors = groups.track_vectors(local_train.load_cache()[0])
+        gs = groups.load(_groups_files()[1], {}).get(title) or []
+        files = split_apply.plan_files(library_dir, folder_map[title], title, gs, vectors,
+                                       _paths().DOWNLOAD_DIR)
+        known = {f["to"] for f in job["files"]}
+        job["files"] += [f for f in files if f["to"] not in known]
+    job["files_planned"] = True
+
+
+def _split_make_playlists(title, job):
+    """The private playlists the job still needs, also added to the cached library."""
+    from scripts.vibe import split_apply
+    names = [n for n in dict.fromkeys(m["target"] for m in split_apply.todo(job, "moves"))
+             if n not in job["playlists"]]
+    if not names:
+        return
+    ytmusic = _split_ytmusic()
+    for name in names:
+        made = ytmusic.create_playlist(name, f"Split by sound from {title}", privacy_status="PRIVATE")
+        if not isinstance(made, str):
+            raise RuntimeError(f"YouTube Music did not make the playlist {name!r}")
+        job["playlists"][name] = made
+        _split_save(title, job)
+    _split_pause(SPLIT_NEW_PLAYLIST_WAIT)
+
+
+def _split_know_playlists(job):
+    """The nightly refresh may have read YouTube before a new playlist was listed."""
+    lib = _read_json(_paths().VIBE_LIBRARY_FILE, {"playlists": []})
+    have = {p["title"] for p in lib["playlists"]}
+    missing = [(n, i) for n, i in job["playlists"].items() if n not in have]
+    if missing:
+        lib["playlists"] += [{"id": i, "title": n, "tracks": []} for n, i in missing]
+        _save_library(lib)
+
+
+def _split_work(title, job):
+    from scripts.vibe import split_apply
+    undo = job["direction"] == "undo"
+    if not undo and not job.get("files_planned"):
+        _split_plan_files(title, job)
+        _split_save(title, job)
+    if not undo:
+        _split_make_playlists(title, job)
+    library_dir = _split_local()[0]
+    for item in split_apply.todo(job, "files") if library_dir else []:
+        if split_apply.move_file(library_dir, item, undo):
+            item["done"] = not undo
+        else:
+            item["gone"] = True
+        _split_save(title, job)
+    errors, first = 0, True
+    for item in split_apply.todo(job, "moves"):
+        if (_split_stop.is_set() if first else _split_pause()):
+            return "stopped", None
+        first = False
+        _split_know_playlists(job)
+        current, target = (item["target"], title) if undo else (title, item["target"])
+        error = _move_between_playlists(item["videoId"], current, target, item["title"], item["artist"])
+        if error and error[0].startswith("the track is not in"):
+            item["gone"] = True    # the owner moved it meanwhile: leave it there
+        elif error:
+            errors += 1
+            current_app.logger.warning("split %s: %s not moved: %s", title, item["videoId"], error[0])
+            if errors >= SPLIT_MAX_ERRORS:
+                return "stopped", f"YouTube Music refused {errors} songs in a row: {error[0]}"
+            continue
+        else:
+            errors = 0
+            item["done"] = not undo
+            _relocate_download(item["videoId"], current, target)
+        _split_save(title, job)
+    left = len(split_apply.todo(job, "moves"))
+    if left:
+        return "stopped", f"{left} songs could not be moved; Continue tries them again"
+    return ("undone" if undo else "done"), None
+
+
+def _split_run(app, title):
+    from scripts.vibe import split_apply
+    with app.app_context():
+        job = _split_jobs()[title]
+        try:
+            state, error = _split_work(title, job)
+        except Exception as exc:
+            app.logger.exception("split %s failed", title)
+            state, error = "stopped", str(exc).splitlines()[0][:300] if str(exc) else type(exc).__name__
+        job.update(state=state, error=error, finished=split_apply.now())
+        _split_save(title, job)
+
+
+def _split_start(title, job):
+    """Save the job and start its worker; False when another split is running."""
+    global _split_thread
+    with _split_lock:
+        if _split_running():
+            return False
+        job.update(state="running", error=None, finished=None)
+        _split_save(title, job)
+        _split_stop.clear()
+        _split_thread = threading.Thread(target=_split_run, daemon=True,
+                                         args=(current_app._get_current_object(), title))
+        _split_thread.start()
+    return True
+
+
+def resume_splits(app):
+    """After a restart: go on with the split that was running."""
+    with app.app_context():
+        for title, job in _split_jobs().items():
+            if job["state"] == "running":
+                return _split_start(title, job)
+    return False
+
+
+@bp.route("/api/sort/groups/apply", methods=["POST"])
+def sort_groups_apply():
+    """Make the groups of one playlist real: {playlist, names: {number: name}}.
+
+    With names it keeps those groups first, as confirm does; without, it uses the
+    kept ones (a next pass, for songs analysed or added since). {dry_run: true}
+    only counts and changes nothing.
+    """
+    from scripts.download import folder_name
+    from scripts.vibe import groups, split_apply
+    body = request.get_json(silent=True) or {}
+    title = body.get("playlist") or ""
+    if _split_running():
+        return jsonify({"error": "another split is still running"}), 409
+    state = _overlap_state()
+    if state is None:
+        return jsonify({"error": "nothing embedded yet"}), 404
+    lib, raw, exclude = state["vectors"]
+    job = _split_jobs().get(title)
+    if body.get("names") and split_apply.holds(job):
+        return jsonify({"error": _split_guard(title)}), 409
+    try:
+        confirmed = _confirmed_from(body, title) if body.get("names") else groups.load(_groups_files()[1], {})
+        gs = confirmed.get(title)
+        if not gs:
+            raise ValueError(f"no kept groups for {title!r}")
+        # A playlist the owner deleted since the last split is made again.
+        titles = {p["title"] for p in lib["playlists"]}
+        made = {n: i for n, i in ((job or {}).get("playlists") or {}).items() if n in titles}
+        if job:
+            job["playlists"] = made
+        split_apply.check_names(lib, title, [g["name"] for g in gs], folder_name, own=made)
+        hidden = [g["name"] for g in gs if any(p in g["name"].lower() for p in exclude)]
+        if hidden:
+            raise ValueError(f"the sorter leaves playlists named like {hidden[0]!r} alone; give the group another name")
+        moves, waiting = split_apply.plan_moves(lib, groups.track_vectors(raw), title, gs, exclude)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    counts = {g["name"]: sum(m["target"] == g["name"] for m in moves) for g in gs}
+    library_dir, folder_map = _split_local()
+    report = {"playlist": title, "songs": counts, "waiting": waiting,
+              "minutes": round(len(moves) * sum(SPLIT_PAUSE) / 120),
+              "own_files": bool(library_dir and folder_map.get(title))}
+    if body.get("dry_run"):
+        return jsonify(report)
+    try:
+        # YouTube refuses to take songs out of someone else's playlist, after
+        # they were added to the new one: ask before anything is made.
+        source = next(p for p in lib["playlists"] if p["title"] == title)
+        if moves and not _split_ytmusic().get_playlist(source["id"], limit=1).get("owned", True):
+            return jsonify({"error": f"{title!r} is someone else's playlist, its songs cannot be moved"}), 400
+    except Exception as exc:
+        return jsonify({"error": f"YouTube Music: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"}), 502
+    _save_confirmed(confirmed)
+    if not _split_start(title, split_apply.merged(job, moves, [], waiting)):
+        return jsonify({"error": "another split is still running"}), 409
+    return jsonify(report), 202
+
+
+@bp.route("/api/sort/groups/apply/<action>", methods=["POST"])
+def sort_groups_apply_action(action):
+    """stop, continue or undo the split of one playlist: {playlist}."""
+    title = (request.get_json(silent=True) or {}).get("playlist") or ""
+    job = _split_jobs().get(title)
+    if action not in ("stop", "continue", "undo"):
+        return jsonify({"error": f"unknown action {action!r}"}), 404
+    if not job:
+        return jsonify({"error": f"{title!r} was not split"}), 404
+    if action == "stop":
+        if job["state"] == "running":
+            _split_stop.set()
+        return jsonify({"ok": True})
+    if action == "undo":
+        job["direction"] = "undo"
+    if not _split_start(title, job):
+        return jsonify({"error": "another split is still running"}), 409
+    return jsonify({"ok": True}), 202
 
 
 def _remodel_rows():

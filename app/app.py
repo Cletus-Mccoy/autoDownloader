@@ -816,4 +816,9 @@ if __name__ == "__main__":
         get_library().scan_async()
     except Exception as e:
         print(f"[library] startup scan failed: {e}")
+    try:
+        if sort_api.resume_splits(app):
+            print("[sorter] going on with the split that was running")
+    except Exception as e:
+        print(f"[sorter] split not resumed: {e}")
     app.run(host="0.0.0.0", port=8080)

@@ -227,8 +227,9 @@ their group; a playlist the run has not checked shows a quick two-way cut instea
   set). **Look again everywhere** adds `--redo` for playlists that already have
   groups; their confirmed groups stay until new ones are kept.
 - Each proposal shows its groups with their most typical tracks to play, the
-  suggested names prefilled in editable fields, and a tick per group. **Keep
-  the ticked groups** confirms them under the typed names; **Not now** hides the
+  suggested names prefilled in editable fields, and a tick per group. **Only
+  keep as groups** confirms them under the typed names, **Split the playlist**
+  also makes them real (below); **Not now** hides the
   proposal in that browser until the next run.
 - **Other name** next to a group's name field (when a model is set) asks for one
   new name for that group. It gets the group's typical tracks, those of the
@@ -242,7 +243,32 @@ their group; a playlist the run has not checked shows a quick two-way cut instea
 
 The endpoints are `/api/sort/groups` (GET) and `/api/sort/groups/confirm`,
 `rename`, `remove`, `another-name`, `discover` (POST) plus `/api/sort/groups/members`. Nothing
-there touches YouTube, files or the sorter model.
+there touches YouTube, files or the sorter model; splitting does (next part).
+
+### Splits that take effect
+
+**Split the playlist** on a proposal (or on groups kept earlier) makes the split
+real. `split_apply.py` plans it, `sort_api.py` runs it in the background:
+
+- a **private playlist per group** on YouTube Music, under the group's name. A
+  group without songs there gets none until a later pass finds one;
+- the group's songs **move** out of the source, by the same rule that decides
+  membership (cutoff and margin) and with the same move as the review pages, so
+  the ledger, the cached library and the downloaded file follow at once. Songs
+  between two sounds, and songs without a sound analysis, stay;
+- with a local library and folder map, the owner's **own files** directly in the
+  playlist's folder go to `<folder>/<group>/`. Their analysis stays valid, and
+  the local-folder model still counts them to the genre folder.
+
+One song every 45 to 90 seconds (`SPLIT_PAUSE_MIN`, `SPLIT_PAUSE_MAX`), one
+split at a time. Three refusals in a row stop it. The job is in
+`data/vibe/split_jobs.json`: a restart goes on where it was, **Stop**,
+**Continue** and **Undo the split** work at any point, and **Move new songs** runs
+another pass for songs added or analysed since. Undo leaves the new playlists on
+YouTube, empty. While a playlist is split its groups cannot be renamed or
+removed: their names are playlists now. Only the owner's own playlists can be
+split. Endpoints: `/api/sort/groups/apply` (`dry_run` counts only) and
+`/api/sort/groups/apply/stop|continue|undo`.
 
 **Nightly, after the downloads**, `vibe_groups.py nightly` computes the members
 of every kept group and writes `data/vibe/group_playlists.json` in one piece

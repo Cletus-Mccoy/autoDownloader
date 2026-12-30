@@ -8,7 +8,8 @@ groups, and turns every confirmed group into a playlist file.
 The groups are a layer on top of the sorter, never part of it:
 
 - The sorter still files every track into exactly one playlist. Nothing here
-  changes a YouTube playlist, a file on disk or the model.
+  changes a YouTube playlist, a file on disk or the model (split_apply.py
+  does, when the owner asks for it).
 - A track joins a group only when it is clearly nearer that group than any
   other kept group of its playlist (MARGIN_PERCENTILE). Tracks between two
   sounds join none and stay only in their playlist: precision over coverage.

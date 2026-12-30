@@ -758,7 +758,7 @@ function jobLine() {
 }
 
 function groupsHelp() {
-    return 'A split is only proposed when every group has at least 10 tracks, the groups are clearly more apart than one shapeless cloud of the same spread would be, and they come back the same on random samples. Keep the groups you hear, give them your own names, and leave out the rest. A track between two sounds joins neither group. Groups are a layer on top of your playlists: the sorter, YouTube and your files stay as they are.';
+    return 'A split is only proposed when every group has at least 10 tracks, the groups are clearly more apart than one shapeless cloud of the same spread would be, and they come back the same on random samples. Tick the groups you hear, give them your own names, and leave out the rest. A track between two sounds joins neither group and stays where it is. <b>Split the playlist</b> makes a private playlist per group on YouTube Music and moves its songs there, about one a minute; the downloaded files follow, and your own files go into a folder per group. You can undo it. <b>Only keep as groups</b> changes nothing outside this page.';
 }
 
 function exampleRows(examples) {
@@ -772,6 +772,8 @@ function groupDetail(name) {
     const g = S.groups, p = g.playlists[name], conf = g.confirmed[name];
     let html = '';
     if (conf) html += confirmedCard(name, conf);
+    // Split for real: the old proposal cannot be kept any more, so it is not offered.
+    if (p && p.groups.length && splitHolds(name)) return html;
     if (p && p.groups.length) html += conf
         ? `<details class="card px-5 py-3 mb-5"><summary class="text-[12px] text-gray-400"><span class="caret">▸</span> The last run proposed ${esc(p.verdict)} here: open to keep a different set (it replaces the groups above)</summary>
             <div class="-mx-5 -mb-3 mt-3">${proposalCard(name, p, true)}</div></details>`
@@ -822,7 +824,8 @@ function proposalCard(name, p, hasConfirmed) {
         <div class="flex flex-wrap items-center gap-2 mb-1"><h2 class="text-sm font-semibold text-white">${esc(groupsTitle(name))}</h2>
             <span class="chip chip-info">${esc(p.verdict)}</span>${dismissed ? '<span class="chip chip-mute">Set aside</span>' : ''}
             <div class="ml-auto flex items-center gap-2">
-            <button class="btn btn-primary" data-act="grp-confirm" data-name="${esc(name)}">Keep the ticked groups</button>
+            ${splitHolds(name) ? '' : `<button class="btn btn-primary" data-act="grp-split" data-name="${esc(name)}">Split the playlist</button>
+            <button class="btn" data-act="grp-confirm" data-name="${esc(name)}" title="Remember these groups here; YouTube and your files stay as they are">Only keep as groups</button>`}
             ${dismissed ? `<button class="btn btn-ghost" data-act="grp-undismiss" data-name="${esc(name)}">Show as waiting again</button>`
                         : `<button class="btn btn-ghost" data-act="grp-dismiss" data-name="${esc(name)}" title="Hide until the next run finds groups again">Not now</button>`}
             </div></div>
@@ -831,23 +834,73 @@ function proposalCard(name, p, hasConfirmed) {
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">${cards}</div></div>`;
 }
 
+// ── A split that takes effect: playlists on YouTube Music, songs and files moved ──
+const splitOf = name => (S.groups && S.groups.splits || {})[name];
+const splitHolds = name => !!(splitOf(name) || {}).holds;
+const splitActive = () => S.groups ? Object.values(S.groups.splits || {}).some(x => x.state === 'running') : false;
+
+function splitProgress(x) {
+    const undo = x.direction === 'undo', n = undo ? x.songs - x.songs_moved : x.songs_moved;
+    return `${n} of ${plural(x.songs, 'song')} moved${undo ? ' back' : ''}${x.files ? ` · ${undo ? x.files - x.files_moved : x.files_moved} of ${plural(x.files, 'own file')}` : ''}`;
+}
+function splitLine(name) {
+    const x = splitOf(name);
+    const act = (a, label, cls) => `<button class="btn ${cls || ''}" data-act="grp-split-${a}" data-name="${esc(name)}">${label}</button>`;
+    let chip, text, buttons;
+    if (!x || (x.state === 'undone' && !x.holds)) {
+        chip = '<span class="chip chip-mute">Only here</span>';
+        text = 'These groups are not on YouTube Music yet.';
+        buttons = act('kept', 'Split the playlist', 'btn-primary');
+    } else if (x.state === 'running') {
+        chip = `<span class="chip chip-info">${x.direction === 'undo' ? 'Undoing' : 'Splitting'}</span>`;
+        text = `<span data-split-progress="${esc(name)}">${splitProgress(x)}</span>. About one song a minute; you can close this page.`;
+        buttons = act('stop', 'Stop');
+    } else if (x.state === 'done') {
+        chip = '<span class="chip chip-ok">Split on YouTube Music</span>';
+        text = splitProgress(x) + (x.waiting ? `. ${plural(x.waiting, 'song')} had no sound analysis yet and stayed; the nightly run does them, then press Move new songs.` : '.');
+        buttons = act('kept', 'Move new songs') + act('undo', 'Undo the split', 'btn-ghost');
+    } else {
+        chip = '<span class="chip chip-warn">Stopped</span>';
+        text = splitProgress(x) + (x.error ? '. ' + esc(x.error) : '.');
+        buttons = act('continue', 'Continue', 'btn-primary') + (x.direction === 'undo' ? '' : act('undo', 'Undo the split', 'btn-ghost'));
+    }
+    return `<div class="flex flex-wrap items-center gap-2 mb-3 text-[12px] text-gray-400">${chip}<span>${text}</span><div class="ml-auto flex gap-2">${buttons}</div></div>`;
+}
+
+async function startSplit(name, names) {
+    const body = names ? {playlist: name, names} : {playlist: name};
+    const plan = await groupsPost('apply', {...body, dry_run: true});
+    if (!plan) return;
+    const filled = Object.entries(plan.songs).filter(([, n]) => n), total = filled.reduce((a, [, n]) => a + n, 0);
+    if (!total && !plan.own_files) { toast('No songs to move: none of them clearly belongs to one group.'); return; }
+    const lines = [total ? `Move ${plural(total, 'song')} out of ${name} on YouTube Music?` : `No songs to move on YouTube Music.`, '',
+        ...Object.entries(plan.songs).map(([g, n]) => `${g}: ${n ? plural(n, 'song') : 'no songs, so no playlist yet'}`), ''];
+    if (plan.own_files) lines.push('Your own files go into a folder per group too.');
+    if (plan.waiting) lines.push(`${plural(plan.waiting, 'song')} without a sound analysis stay for now.`);
+    if (total) lines.push(`This takes about ${plural(Math.max(1, plan.minutes), 'minute')} in the background. You can undo it.`);
+    if (!confirm(lines.join('\n'))) return;
+    if (await groupsPost('apply', body)) { delete S.groupMembers[name]; await loadGroupsNow(); loadGroups(); toast('Splitting. You can close this page.'); }
+}
+
 function confirmedCard(name, conf) {
+    const held = splitHolds(name);
     const members = S.groupMembers[name];
     const rows = conf.map((x, i) => {
         const tracks = members && members.groups ? members.groups[x.name] : null;
         return `<div class="rounded-xl border border-gray-800 p-3.5">
             <div class="flex items-center gap-2">${groupDot(i)}
-                <input class="field flex-1 min-w-0" maxlength="60" value="${esc(x.name)}" data-act="grp-rename-in" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Group name">
-                <button class="btn" data-act="grp-rename" data-name="${esc(name)}" data-old="${esc(x.name)}">Rename</button>
-                <button class="btn btn-ghost" data-act="grp-remove" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Remove group">✕</button></div>
-            <div class="text-[11px] text-gray-500 mt-1.5 num">${tracks ? plural(tracks.length, 'track') : ''}${x.confirmed_at ? (tracks ? ' · ' : '') + 'kept ' + esc(x.confirmed_at) : ''}</div>
+                <input class="field flex-1 min-w-0" maxlength="60" value="${esc(x.name)}" ${held ? 'disabled title="The name of the playlist on YouTube Music"' : ''} data-act="grp-rename-in" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Group name">
+                ${held ? `<span class="text-[11px] text-gray-500 num flex-none">${plural(splitOf(name).per_group[x.name] || 0, 'song')} moved</span>` : `<button class="btn" data-act="grp-rename" data-name="${esc(name)}" data-old="${esc(x.name)}">Rename</button>
+                <button class="btn btn-ghost" data-act="grp-remove" data-name="${esc(name)}" data-old="${esc(x.name)}" aria-label="Remove group">✕</button>`}</div>
+            <div class="text-[11px] text-gray-500 mt-1.5 num">${tracks ? plural(tracks.length, 'track') + (held ? ' still in this playlist' : '') : ''}${x.confirmed_at ? (tracks ? ' · ' : '') + 'kept ' + esc(x.confirmed_at) : ''}</div>
             ${tracks ? `<details class="mt-1"><summary class="text-[11px] text-indigo-300"><span class="caret">▸</span> Tracks</summary>
                 <div class="max-h-72 overflow-y-auto mt-1">${exampleRows(tracks)}</div></details>` : ''}</div>`;
     }).join('');
     return `<div class="card p-5 mb-5">
         <div class="flex flex-wrap items-center gap-2 mb-3"><h2 class="text-sm font-semibold text-white">${esc(groupsTitle(name))}</h2><span class="chip chip-ok">${plural(conf.length, 'confirmed group')}</span>
             <div class="ml-auto flex gap-2">${members ? '' : `<button class="btn" data-act="grp-members" data-name="${esc(name)}">Show tracks</button>`}
-            <button class="btn btn-ghost" data-act="grp-forget" data-name="${esc(name)}">Remove all groups</button></div></div>
+            ${held ? '' : `<button class="btn btn-ghost" data-act="grp-forget" data-name="${esc(name)}">Remove all groups</button>`}</div></div>
+        ${splitLine(name)}
         ${members && members.error ? `<div class="text-[12px] text-amber-300 mb-2">${esc(members.error)}</div>` : ''}
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">${rows}</div></div>`;
 }
@@ -855,14 +908,20 @@ function confirmedCard(name, conf) {
 let groupsPoll;
 async function loadGroups() {
     clearTimeout(groupsPoll);
-    const before = S.groups && S.groups.job ? S.groups.job.state : null;
+    const before = S.groups && S.groups.job ? S.groups.job.state : null, wasSplitting = splitActive();
     try { S.groups = await (await fetch('/api/sort/groups')).json(); }
     catch (e) { S.groups = S.groups || {playlists: {}, confirmed: {}, job: {state: 'failed', error: 'could not load'}}; }
     const now = S.groups.job ? S.groups.job.state : null;
-    if (now === 'running') groupsPoll = setTimeout(loadGroups, 4000);
+    const splitting = splitActive();
+    if (now === 'running' || splitting) groupsPoll = setTimeout(loadGroups, now === 'running' ? 4000 : 10000);
+    for (const el of document.querySelectorAll('[data-split-progress]')) {
+        const x = splitOf(el.dataset.splitProgress);
+        if (x) el.textContent = splitProgress(x);
+    }
     // Re-render on the first load and when a run starts or ends, never in
     // between, so a name being typed is not wiped by the poll.
-    if (before !== now || before === null) {
+    if (before !== now || before === null || splitting !== wasSplitting) {
+        if (wasSplitting && !splitting) { S.groupMembers = {}; S.splitDetail = {}; toast('The split has ended.'); }
         if (before === 'running' && now !== 'running') { S.groupEdit = {}; S.groupMembers = {}; S.splitDetail = {}; toast(now === 'done' ? 'Done looking for groups.' : 'The run failed.'); }
         if (['overview', 'splits'].includes(S.tab)) render(); else renderTabs();
     }
@@ -922,6 +981,26 @@ async function groupsAction(act, d, el) {
             const r = await groupsPost('confirm', {playlist: d.name, names});
             el.disabled = false;
             if (r) { delete S.groupMembers[d.name]; await loadGroupsNow(); toast(`Kept ${plural(r.groups.length, 'group')} for <b>${esc(parts(d.name).label)}</b>`); }
+            break; }
+        case 'grp-split': {
+            const edit = S.groupEdit[proposalKey(d.name)] || {}, names = {};
+            for (const [n, e] of Object.entries(edit)) if (e.keep) {
+                if (!e.name.trim()) { toast(`Group ${n} needs a name, or untick it.`); return; }
+                names[n] = e.name.trim();
+            }
+            if (!Object.keys(names).length) { toast('Tick at least one group, or press Not now.'); return; }
+            el.disabled = true;
+            await startSplit(d.name, names);
+            el.disabled = false;
+            break; }
+        case 'grp-split-kept': el.disabled = true; await startSplit(d.name); el.disabled = false; break;
+        case 'grp-split-stop': case 'grp-split-continue': case 'grp-split-undo': {
+            const what = act.slice('grp-split-'.length);
+            if (what === 'undo' && !confirm(`Move the songs and files back into ${d.name}? The new playlists stay on YouTube Music, empty; delete them there if you like.`)) break;
+            if (await groupsPost('apply/' + what, {playlist: d.name})) {
+                await loadGroupsNow(); loadGroups();
+                if (what === 'stop') toast('Stopping after the current song.');
+            }
             break; }
         case 'grp-use': { const e = (S.groupEdit[d.k] || {})[d.n]; if (e) { e.name = d.value; e.keep = true; render(); } break; }
         case 'grp-other': await otherName(d.name, +d.n); break;
