@@ -4,7 +4,7 @@ import mimetypes
 import os
 import subprocess
 from collections import OrderedDict
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from flask import Blueprint, Response, abort, current_app, jsonify, request, send_file
 
 from scripts.musiclib import download_name, extract_art
@@ -178,6 +178,26 @@ def download(track_id):
 _THUMBS = OrderedDict()
 _THUMBS_LOCK = Lock()
 _THUMBS_MAX = 4000
+_THUMBS_MAX_BYTES = 64 * 1024 * 1024    # all kept covers together
+_THUMBS_AT_ONCE = BoundedSemaphore(2)   # a page of new tiles asks for dozens at once: two ffmpegs, the rest wait
+_thumbs_bytes = 0
+
+
+def _kept_thumb(key):
+    with _THUMBS_LOCK:
+        if key in _THUMBS:
+            _THUMBS.move_to_end(key)
+            return _THUMBS[key]    # b"" = no smaller version
+    return None
+
+
+def _keep_thumb(key, out):
+    global _thumbs_bytes
+    with _THUMBS_LOCK:
+        _thumbs_bytes += len(out) - len(_THUMBS.pop(key, b""))
+        _THUMBS[key] = out
+        while len(_THUMBS) > _THUMBS_MAX or _thumbs_bytes > _THUMBS_MAX_BYTES:
+            _thumbs_bytes -= len(_THUMBS.popitem(last=False)[1])
 
 
 def _thumb(path, data, size):
@@ -185,24 +205,24 @@ def _thumb(path, data, size):
         key = (path, os.path.getmtime(path), size)
     except OSError:
         return None
-    with _THUMBS_LOCK:
-        if key in _THUMBS:
-            _THUMBS.move_to_end(key)
-            return _THUMBS[key]    # b"" = no smaller version
-    try:
-        out = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
-             "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
-             "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "pipe:1"],
-            input=data, capture_output=True, timeout=15).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if not out or len(out) >= len(data):
-        out = b""                  # the cover is small already: send it as it is
-    with _THUMBS_LOCK:
-        _THUMBS[key] = out
-        while len(_THUMBS) > _THUMBS_MAX:
-            _THUMBS.popitem(last=False)
+    kept = _kept_thumb(key)
+    if kept is not None:
+        return kept
+    with _THUMBS_AT_ONCE:
+        kept = _kept_thumb(key)    # made by another request while this one waited
+        if kept is not None:
+            return kept
+        try:
+            out = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
+                 "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+                 "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "pipe:1"],
+                input=data, capture_output=True, timeout=15).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not out or len(out) >= len(data):
+            out = b""              # the cover is small already: send it as it is
+        _keep_thumb(key, out)
     return out
 
 

@@ -713,8 +713,8 @@ def test_a_clean_blend_that_faults_plays_on_before_it_goes_early(monkeypatch):
 
     def chooser(good):
         def choose(o, i, *a, mix_out=None, **k):
-            calls.append((mix_out, planner._FLOOR_OFF[0]))
-            ok = good(mix_out, planner._FLOOR_OFF[0])
+            calls.append((mix_out, planner._floor_off()))
+            ok = good(mix_out, planner._floor_off())
             return {"technique": "bass_swap" if ok else "echo_throw", "start": mix_out,
                     "critic": {"score": 0.5, "notes": [] if ok else list(fault)}}
         return choose
@@ -729,7 +729,7 @@ def test_a_clean_blend_that_faults_plays_on_before_it_goes_early(monkeypatch):
     monkeypatch.setattr(planner, "_choose_transition", chooser(lambda m, off: off))
     early = planner.choose_transition(out, inc, mix_out=200.0)
     assert early["early"] is True and early["technique"] == "bass_swap"
-    assert len(calls) == 2 + planner.CLEAN_LATER_PHRASES and planner._FLOOR_OFF[0] is False
+    assert len(calls) == 2 + planner.CLEAN_LATER_PHRASES and planner._floor_off() is False
     calls.clear()
     monkeypatch.setattr(planner, "_choose_transition", chooser(lambda m, off: False))
     kept = planner.choose_transition(out, inc, mix_out=200.0)

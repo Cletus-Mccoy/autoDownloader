@@ -4,7 +4,8 @@
         --out /app/data/dj/timbre.json [--styles techno,hard_techno] [--limit 200] [--track-id 12]
 
 One process, one file at a time (ffmpeg at 22.05 kHz mono, a feature set per 30 s; a few seconds a
-track). Done tracks are skipped (same timbre.VERSION, same file size), the file is rewritten
+track). Done tracks are skipped (same timbre.VERSION, same file size), files that failed rest
+for a month (tools/failures.py), the file is rewritten
 every --every tracks (atomic), so it is safe to stop and start again: a nightly run with
 --limit measures the library in small portions. Pauses between minute :50 and :00 of every
 hour (--no-cooldown runs through). Reads the stores read-only; writes only --out.
@@ -17,6 +18,7 @@ import sys
 import time
 
 from dj import planner, timbre
+from dj.tools import failures
 from dj.tools.bands_fill import cooldown
 
 
@@ -53,33 +55,45 @@ def main(argv=None):
     wanted = [t for t in pool if (not styles or planner.track_style(t) in styles)
               and (not args.track_id or t["track_id"] in args.track_id)]
     doc = read(args.out)
+    bad = doc.setdefault("failed", {})
     con = sqlite3.connect(f"file:{args.store}?mode=ro", uri=True)
-    done = failed = 0
+    done = failed = absent = 0
     started = time.time()
     for t in sorted(wanted, key=lambda t: t["track_id"]):
         key = str(t["track_id"])
-        root, relpath, size = con.execute("SELECT root, relpath, size FROM analysis WHERE track_id=?", (t["track_id"],)).fetchone()
+        row = con.execute("SELECT root, relpath, size FROM analysis WHERE track_id=?", (t["track_id"],)).fetchone()
+        if not row:
+            continue
+        root, relpath, size = row
         if key in doc["tracks"] and doc["tracks"][key].get("size") == size:
+            continue
+        if failures.resting(bad, key, size):
+            continue
+        path = os.path.join(args.music or root, relpath)
+        if not os.path.isfile(path):
+            absent += 1
             continue
         if args.limit and done + failed >= args.limit:
             break
         cooldown(not args.no_cooldown)
         try:
-            f = timbre.measure(os.path.join(args.music or root, relpath), t.get("bpm"))
+            f = timbre.measure(path, t.get("bpm"))
         except Exception as e:          # one bad file must not stop the batch
             f = None
             print(f"timbre: {t['track_id']} failed: {type(e).__name__}: {str(e)[:200]}", flush=True)
         if f is None:
             failed += 1
-            continue
-        f["size"] = size
-        doc["tracks"][key] = f
-        done += 1
-        if done % args.every == 0:
+            failures.record(bad, key, size)
+        else:
+            f["size"] = size
+            doc["tracks"][key] = f
+            bad.pop(key, None)
+            done += 1
+        if (done + failed) % args.every == 0:
             write(args.out, doc)
             print(f"timbre: {done} done, {failed} failed, {time.time() - started:.0f} s", flush=True)
     write(args.out, doc)
-    print(f"timbre: finished, {done} measured, {failed} failed, {len(doc['tracks'])} in {args.out}, "
+    print(f"timbre: finished, {done} measured, {failed} failed, {absent} not there, {len(doc['tracks'])} in {args.out}, "
           f"{time.time() - started:.0f} s", flush=True)
     return 0
 

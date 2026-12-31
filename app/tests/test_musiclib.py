@@ -61,6 +61,38 @@ def test_a_file_moved_to_another_folder_keeps_its_track_id(lib):
     assert (r["added"], r["removed"], r["total"]) == (2, 1, 3)
 
 
+def test_a_song_in_two_playlists_keeps_both_ids_when_both_folders_are_renamed(lib):
+    """Two copies of one song, written at two moments: the modification time tells which copy went where."""
+    library, root = lib
+    for folder, stamp in (("First", 1_700_000_000), ("Second", 1_700_000_029)):
+        _wav(root / folder / "Shared Artist - Shared Song.wav")
+        os.utime(root / folder / "Shared Artist - Shared Song.wav", (stamp, stamp))
+    library.scan()
+    before = {t["relpath"].split("/")[0]: t["id"] for t in library.list_tracks(q="shared song")["tracks"]}
+    os.rename(root / "First", root / "First renamed")
+    os.rename(root / "Second", root / "Second renamed")
+    r = library.scan()
+    assert (r["added"], r["updated"], r["removed"]) == (0, 2, 0)
+    after = {t["relpath"].split("/")[0]: t["id"] for t in library.list_tracks(q="shared song")["tracks"]}
+    assert len(before) == 2 and after == {f"{folder} renamed": track_id for folder, track_id in before.items()}
+
+
+def test_another_file_with_the_name_and_size_of_a_deleted_one_is_a_new_song(lib):
+    """Same name, same size, another modification time: not a move, so nothing of the old row is inherited."""
+    library, root = lib
+    library.scan()
+    old = next(t for t in library.list_tracks()["tracks"] if t["title"] == "Around the World")
+    gone, new = root / "PL" / "Daft Punk - Around the World.wav", root / "Other" / "Daft Punk - Around the World.wav"
+    st = gone.stat()
+    new.parent.mkdir()
+    new.write_bytes(gone.read_bytes())
+    os.utime(new, (st.st_atime, st.st_mtime + 60))
+    gone.unlink()
+    r = library.scan()
+    assert (r["added"], r["updated"], r["removed"]) == (1, 0, 1)
+    assert old["id"] not in {t["id"] for t in library.list_tracks()["tracks"]}
+
+
 def test_search_and_sort(lib):
     library, _ = lib
     library.scan()
@@ -187,6 +219,49 @@ def test_art_thumbnail_is_small_and_kept(lib_client, data_dir, monkeypatch):
     assert r.status_code == 200 and r.mimetype == "image/jpeg"
     assert r.data[:2] == b"\xff\xd8" and len(r.data) < len(big) / 5
     assert lib_client.get(f"/api/art/{tid}?s=96").data == r.data and len(calls) == 1   # made once
+
+
+def test_thumbnails_run_two_at_a_time_and_stay_within_their_bytes(monkeypatch, tmp_path):
+    import threading
+    import time
+    from collections import OrderedDict
+    from types import SimpleNamespace
+    import musiclib_api as api
+    monkeypatch.setattr(api, "_THUMBS", OrderedDict())
+    monkeypatch.setattr(api, "_thumbs_bytes", 0)
+    monkeypatch.setattr(api, "_THUMBS_MAX_BYTES", 1000)
+    lock, running, most, made = threading.Lock(), [0], [0], []
+
+    def ffmpeg(*a, **k):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+            made.append(1)
+        time.sleep(0.03)
+        with lock:
+            running[0] -= 1
+        return SimpleNamespace(stdout=b"x" * 300)
+    monkeypatch.setattr(api.subprocess, "run", ffmpeg)
+    files = [tmp_path / f"{k}.mp3" for k in range(8)]
+    for f in files:
+        f.write_bytes(b"")
+
+    def ask(paths):
+        got = []
+        threads = [threading.Thread(target=lambda p=p: got.append(api._thumb(str(p), b"y" * 5000, 96))) for p in paths]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert got == [b"x" * 300] * len(paths)
+    ask(files)
+    assert most[0] == 2 and len(made) == 8
+    assert len(api._THUMBS) == 3 and api._thumbs_bytes == 900        # the oldest went first
+    made.clear()
+    new = tmp_path / "new.mp3"
+    new.write_bytes(b"")
+    ask([new] * 6)
+    assert len(made) <= 2        # one cover asked six times at once: those that waited take the one that was made
 
 
 def test_rescan_and_status(lib_client):

@@ -222,27 +222,41 @@ def test_the_fill_measures_in_portions_and_skips_what_is_done(tmp_path, monkeypa
     store = tmp_path / "dj.db"
     con = sqlite3.connect(store)
     con.execute("CREATE TABLE analysis (track_id INTEGER PRIMARY KEY, root TEXT, relpath TEXT, size INTEGER)")
-    con.executemany("INSERT INTO analysis VALUES (?, '/music', ?, ?)", [(t["track_id"], f"{t['track_id']}.mp3", 100) for t in pool])
+    con.executemany("INSERT INTO analysis VALUES (?, ?, ?, ?)", [(t["track_id"], str(tmp_path), f"{t['track_id']}.mp3", 100) for t in pool])
     con.commit()
     con.close()
+    for t in pool:
+        (tmp_path / f"{t['track_id']}.mp3").write_bytes(b"")
     asked = []
 
     def measure(path, bpm=None):
         asked.append(path)
         if path.endswith("/3.mp3"):
-            raise OSError("no such file")
+            raise ValueError("not audio")
         return {"slices": [{"t": 0.0, **_sound(0.5)}]}
     monkeypatch.setattr(timbre_fill.planner, "load_pool", lambda *a, **k: pool)
     monkeypatch.setattr(timbre_fill.timbre, "measure", measure)
     out = tmp_path / "timbre.json"
     args = ["--library", "x", "--store", str(store), "--out", str(out), "--no-cooldown"]
     assert timbre_fill.main(args + ["--limit", "4"]) == 0
-    assert len(asked) == 4 and sorted(timbre.load(str(out))) == [1, 2, 4]           # 3 failed: not stored, tried again later
+    assert len(asked) == 4 and sorted(timbre.load(str(out))) == [1, 2, 4]           # 3 failed: no measurement stored
     assert timbre_fill.main(args) == 0
-    assert sorted(timbre.load(str(out))) == [1, 2, 4, 5, 6, 7] and len(asked) == 8  # only 3 (again) and the rest
+    assert sorted(timbre.load(str(out))) == [1, 2, 4, 5, 6, 7] and len(asked) == 7  # the rest, and not 3 again
     con = sqlite3.connect(store)
     con.execute("UPDATE analysis SET size = 200 WHERE track_id = 5")                # the file changed: measured again
     con.commit()
     con.close()
     asked.clear()
-    assert timbre_fill.main(args) == 0 and sorted(a[-5:] for a in asked) == ["3.mp3", "5.mp3"]
+    assert timbre_fill.main(args) == 0 and sorted(a[-5:] for a in asked) == ["5.mp3"]
+    # a failure rests until the file changes or a month has passed; a file that is not there is not a failure
+    later = timbre_fill.failures.time.time() + 31 * 86400
+    (tmp_path / "6.mp3").unlink()
+    con = sqlite3.connect(store)
+    con.execute("UPDATE analysis SET size = 300 WHERE track_id = 6")
+    con.execute("DELETE FROM analysis WHERE track_id = 7")                          # gone from the store since the pool was read
+    con.commit()
+    con.close()
+    asked.clear()
+    monkeypatch.setattr(timbre_fill.failures.time, "time", lambda: later)
+    assert timbre_fill.main(args) == 0 and [a[-5:] for a in asked] == ["3.mp3"]
+    assert set(timbre_fill.read(str(out))["failed"]) == {"3"}

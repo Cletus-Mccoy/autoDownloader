@@ -49,6 +49,7 @@ import random
 import re
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 
@@ -2361,14 +2362,19 @@ CLEAN_PLAY_FAST = ("hardcore",)   # the fastest style keeps its quick mixing
 
 
 CLEAN_LATER_PHRASES = 4    # a blend that faults at the planned mix-out is tried at this many later phrases of the record
-_FLOOR_OFF = [False]       # choose_transition's second try: an early blend is better than an exit
+_FLOOR = threading.local()  # .off: choose_transition's second try, an early blend is better than an exit
+#                            (per thread: two plans may run at once)
+
+
+def _floor_off():
+    return getattr(_FLOOR, "off", False)
 
 
 def play_floor(track):
     """Seconds a record plays before a mix out of it may start: MIN_MIX_SECONDS, in a clean set half of
     the record (the listener 2026-12-24: 9-minute songs got 3 minutes; an earlier start to find a clean blend
     left 5-minute records 2 minutes). Just under _mix_points' LONG_PLAY_SHARE, so the phrase it picks stays allowed."""
-    if _FLOOR_OFF[0] or not clean_set():
+    if _floor_off() or not clean_set():
         return MIN_MIX_SECONDS
     style = track_style(track)
     whole = float(track.get("mix_out") or track.get("duration") or 0.0) - float(track.get("mix_in") or 0.0)
@@ -4559,7 +4565,7 @@ def _clean_transition(out, inc, *args, **kwargs):
     and blends there, else it blends earlier than the floor (an exit is the worse fault: the listener hears
     it as a dry cut)."""
     transition = _choose_transition(out, inc, *args, **kwargs)
-    if _FLOOR_OFF[0] or not _clean_exit(transition) or play_floor(out) <= MIN_MIX_SECONDS:
+    if _floor_off() or not _clean_exit(transition) or play_floor(out) <= MIN_MIX_SECONDS:
         return transition
     planned, last = kwargs.get("mix_out"), float(out.get("mix_out") or out.get("duration") or 0.0)
     if planned is not None:
@@ -4568,11 +4574,11 @@ def _clean_transition(out, inc, *args, **kwargs):
             longer = _choose_transition(out, inc, *args, **dict(kwargs, mix_out=p))
             if not _clean_exit(longer):
                 return longer
-    _FLOOR_OFF[0] = True
+    _FLOOR.off = True
     try:
         early = _choose_transition(out, inc, *args, **kwargs)
     finally:
-        _FLOOR_OFF[0] = False
+        _FLOOR.off = False
     if _clean_exit(early):
         return transition
     early["early"] = True          # told apart in the plan: the record leaves before play_floor

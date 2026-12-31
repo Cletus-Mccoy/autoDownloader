@@ -46,3 +46,31 @@ def test_the_planner_reads_the_tool_file(tmp_path):
     assert rulebook.natural_ending(track) == (143.0, 152.0, "fade")
     assert rulebook.segue_point(track, "rock") == (143.0, 8.0, 0.0)    # from the 6 dB point, over 8 s of the fall at most
     assert planner.song_points(track, "full") == (1.75, 143.0)        # from its first sound to the crossfade start
+
+
+def test_unreadable_files_do_not_stall_a_limited_run(tmp_path, monkeypatch):
+    import sqlite3
+    store, out = tmp_path / "dj.db", tmp_path / "endings.json"
+    con = sqlite3.connect(store)
+    con.execute("CREATE TABLE analysis (track_id INTEGER PRIMARY KEY, root TEXT, relpath TEXT, size INTEGER)")
+    con.executemany("INSERT INTO analysis VALUES (?, ?, ?, 100)", [(k, str(tmp_path), f"{k}.mp3") for k in range(1, 7)])
+    con.commit()
+    for k in range(1, 6):                                                   # 6 is not there
+        (tmp_path / f"{k}.mp3").write_bytes(b"")
+    pool = [{"track_id": k, "playlist": "Rock", "duration": 200.0} for k in range(1, 7)]
+    monkeypatch.setattr(ef.planner, "load_pool", lambda *a, **k: pool)
+    bad = {"1.mp3", "2.mp3"}
+    monkeypatch.setattr(ef, "measure", lambda path, d: None if path[-5:] in bad else {"kind": "hard", "sound_end": d})
+    args = ["--library", "x", "--store", str(store), "--out", str(out), "--no-cooldown", "--limit", "2", "--styles", "rock"]
+    nights = []
+    for _ in range(4):
+        assert ef.main(args) == 0
+        nights.append(sorted(k for k in ef.read(str(out)) if not k.startswith("_")))
+    assert nights == [[], ["3", "4"], ["3", "4", "5"], ["3", "4", "5"]]
+    assert set(ef.read(str(out))["_failed"]) == {"1", "2"}
+    assert planner.attach_endings([dict(pool[2])], str(store)) == 1             # the planner reads past the failures
+    bad.clear()
+    con.execute("UPDATE analysis SET size = 101 WHERE track_id = 1")            # replaced: tried again
+    con.commit()
+    con.close()
+    assert ef.main(args) == 0 and "1" in ef.read(str(out)) and set(ef.read(str(out))["_failed"]) == {"2"}

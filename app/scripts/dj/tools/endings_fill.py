@@ -22,7 +22,8 @@ songs, world, ambient; ffmpeg at 11.025 kHz mono, RMS per 0.25 s) and writes, pe
                 end detection; fade_start and down6 then equal sound_end)
 
 planner.attach_endings reads the file from next to the DJ store (or DJ_ENDINGS_FILE) at pool load.
-Done tracks are skipped (same file size and VERSION), the file is rewritten every --every tracks (atomic), so
+Done tracks are skipped (same file size and VERSION), files that failed rest for a month
+(tools/failures.py), the file is rewritten every --every tracks (atomic), so
 it is safe to stop and start again. Pauses between minute :50 and :00 of every hour
 (--no-cooldown runs through). Reads the stores read-only; writes only --out.
 """
@@ -37,6 +38,7 @@ import time
 import numpy as np
 
 from dj import planner, rulebook
+from dj.tools import failures
 from dj.tools.bands_fill import cooldown
 
 VERSION = 2            # 2: sound_start
@@ -139,9 +141,12 @@ def main(argv=None):
     wanted = [t for t in pool if (planner.track_style(t) in styles if styles else rulebook.play_rule(planner.track_style(t)) == "full")
               and (not args.track_id or t["track_id"] in args.track_id)]
     doc = read(args.out)
+    if doc.get("_version") != VERSION:
+        doc.pop("_failed", None)          # another way to measure: they get another try
     doc["_version"] = VERSION
+    bad = doc.setdefault("_failed", {})
     con = sqlite3.connect(f"file:{args.store}?mode=ro", uri=True)
-    done = failed = 0
+    done = failed = absent = 0
     started = time.time()
     for t in sorted(wanted, key=lambda t: t["track_id"]):
         key = str(t["track_id"])
@@ -151,21 +156,29 @@ def main(argv=None):
         root, relpath, size = row
         if isinstance(doc.get(key), dict) and doc[key].get("size") == size and doc[key].get("v") == VERSION:
             continue
+        if failures.resting(bad, key, size):
+            continue
+        path = os.path.join(args.music or root, relpath)
+        if not os.path.isfile(path):
+            absent += 1
+            continue
         if args.limit and done + failed >= args.limit:
             break
         cooldown(not args.no_cooldown)
         try:
-            e = measure(os.path.join(args.music or root, relpath), float(t.get("duration") or 0.0))
+            e = measure(path, float(t.get("duration") or 0.0))
         except Exception as ex:          # one bad file must not stop the batch
             e = None
             print(f"endings: {t['track_id']} failed: {type(ex).__name__}: {str(ex)[:200]}", flush=True)
         if e is None:
             failed += 1
-            continue
-        e["size"], e["v"] = size, VERSION
-        doc[key] = e
-        done += 1
-        if done % args.every == 0:
+            failures.record(bad, key, size)
+        else:
+            e["size"], e["v"] = size, VERSION
+            doc[key] = e
+            bad.pop(key, None)
+            done += 1
+        if (done + failed) % args.every == 0:
             write(args.out, doc)
             print(f"endings: {done} done, {failed} failed, {time.time() - started:.0f} s", flush=True)
     write(args.out, doc)
@@ -173,7 +186,7 @@ def main(argv=None):
     for k, v in doc.items():
         if isinstance(v, dict) and v.get("kind"):
             kinds[v["kind"]] = kinds.get(v["kind"], 0) + 1
-    print(f"endings: finished, {done} measured, {failed} failed, {kinds} in {args.out}, {time.time() - started:.0f} s", flush=True)
+    print(f"endings: finished, {done} measured, {failed} failed, {absent} not there, {kinds} in {args.out}, {time.time() - started:.0f} s", flush=True)
     return 0
 
 

@@ -331,16 +331,17 @@ class Library:
                 kept = {rel for rel in missing if any(rel.startswith(folder) for folder in unread)}
                 why = "it could not be read" if kept else ""
                 missing -= kept
-                # a moved file is a gone path and a new one with the same name and size: its row follows it, so
-                # playlists, history and the DJ analysis (all by track id) stay with the song. Two candidates on
+                # a moved file is a gone path and a new one with the same name, size and modification time (a move
+                # keeps all three): its row follows it, so playlists, history and the DJ analysis (all by track id)
+                # stay with the song. Another file under the same name is a new song. Two candidates on
                 # either side: not guessed, scanned as a new file. A song in a folder that could not be read is not
                 # gone, so the same file elsewhere is a copy of it
                 gone, new = {}, {}
                 for rel in missing:
-                    gone.setdefault((os.path.basename(rel), existing[rel][0]), []).append(rel)
+                    gone.setdefault((os.path.basename(rel), *existing[rel]), []).append(rel)
                 for _, rel, st in fresh:
                     if rel not in existing:
-                        new.setdefault((os.path.basename(rel), st.st_size), []).append(rel)
+                        new.setdefault((os.path.basename(rel), st.st_size, st.st_mtime), []).append(rel)
                 moved = {new[k][0]: rels[0] for k, rels in gone.items() if len(rels) == 1 and len(new.get(k, ())) == 1}
                 for full, rel, st in fresh:
                     t = read_tags(full)
