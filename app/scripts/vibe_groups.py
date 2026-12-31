@@ -23,7 +23,7 @@ import sys
 
 import numpy as np
 
-from vibe import config, groups
+from vibe import config, groups, review
 
 
 def _backend(arg):
@@ -40,7 +40,7 @@ def _inputs(backend):
         sys.exit(f"nothing to work on: need {config.LIBRARY_FILE} and {path}")
     with np.load(path) as data:
         raw = {k: data[k] for k in data.files}
-    return lib, groups.track_vectors(raw)
+    return review.without(lib, review.load()), groups.track_vectors(raw)
 
 
 def _local_inputs(backend, downloads):

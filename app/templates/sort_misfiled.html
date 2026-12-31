@@ -53,6 +53,19 @@
         </a>
     </div>
 
+    <details id="sort-out" class="mt-6 text-xs text-gray-500">
+        <summary class="cursor-pointer select-none hover:text-gray-300">Playlists to sort out<span id="sort-out-count"></span></summary>
+        <div class="mt-2 leading-relaxed">
+            Do you keep a playlist where songs wait until you give them a real one? Add it
+            here: all its songs are listed on this page, and the sorter stops learning from it.
+            Nothing changes on YouTube Music until you move a song.
+        </div>
+        <div id="sort-out-list" class="flex flex-wrap gap-2 mt-3"></div>
+        <select id="sort-out-select" onchange="if(this.value) setSortOut(this.value, true)"
+                class="mt-3 w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-gray-300"></select>
+        <div id="sort-out-msg" class="mt-2 h-4"></div>
+    </details>
+
     <div class="mt-6 text-xs text-gray-600 leading-relaxed">
         These are hypotheses from audio alone. A track filed for who sent it, or when,
         will be called a mistake with total confidence — <em>Keep</em> is a real answer,
@@ -81,7 +94,7 @@ if (new URLSearchParams(location.search).has('embed')) {
     document.querySelector('.flex.items-center.justify-between.mb-6')?.classList.add('hidden');
     document.addEventListener('keydown', e => { if (e.key === 'Escape') parent.postMessage('tool-modal-close', '*'); });
 }
-let tracks = [], playlists = [], index = 0, decided = 0, total = 0;
+let tracks = [], playlists = [], sortOut = [], index = 0, decided = 0, total = 0;
 // Opening the page never starts playback; autoplay applies from the first
 // decision or step onwards.
 let started = false;
@@ -90,8 +103,35 @@ async function load() {
     const data = await (await fetch('/api/sort/remodel')).json();
     tracks = data.tracks || [];
     playlists = data.playlists || [];
+    sortOut = data.to_sort_out || [];
+    index = decided = 0;
     total = tracks.length;
+    showSortOut();
     show();
+}
+
+// The playlists whose songs all belong on this page (sort_api: "to sort out").
+function showSortOut() {
+    document.getElementById('sort-out-count').textContent = sortOut.length ? `: ${sortOut.join(', ')}` : '';
+    document.getElementById('sort-out-list').innerHTML = sortOut.map(p => `
+        <button type="button" onclick="setSortOut(${JSON.stringify(p).replace(/"/g, '&quot;')}, false)" title="Stop listing this playlist"
+                class="px-3 py-1.5 rounded-lg border border-gray-700 bg-gray-800 hover:bg-gray-700 text-gray-200">${escapeHtml(p)} ✕</button>`).join('');
+    document.getElementById('sort-out-select').innerHTML = '<option value="">Add a playlist…</option>' +
+        playlists.filter(p => !sortOut.includes(p)).map(p => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join('');
+}
+
+async function setSortOut(playlist, on) {
+    const msg = document.getElementById('sort-out-msg');
+    let error = 'Failed';
+    try {
+        const res = await fetch('/api/sort/remodel/playlist', {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({playlist, on})});
+        const data = await res.json();
+        error = data.ok ? '' : data.error || error;
+    } catch (e) { /* offline: the message below says it failed */ }
+    msg.className = 'mt-2 h-4 ' + (error ? 'text-red-400' : 'text-gray-400');
+    msg.textContent = error || (on ? 'Added. Suggestions for its songs come with the next nightly run.' : 'Removed.');
+    if (!error) await load();
 }
 
 function pct(x) { return Math.round((x || 0) * 100) + '%'; }
@@ -137,7 +177,8 @@ function show() {
     document.getElementById('session-text').textContent = decided ? `${decided} decided this session` : '';
     document.getElementById('progress-bar').style.width = total ? `${(decided / total) * 100}%` : '0%';
 
-    let options = optionButton(1, t.suggested, t.p_suggested);
+    let options = t.suggested ? optionButton(1, t.suggested, t.p_suggested)
+        : '<div class="text-xs text-gray-500">No suggestion yet: the sorter listens to this song on a next nightly run. You can already pick a playlist below.</div>';
     if (t.runner_up && t.runner_up !== t.current) options += optionButton(2, t.runner_up, t.p_runner_up);
 
     const others = playlists
@@ -152,7 +193,7 @@ function show() {
         </div>
         <div class="text-xs text-gray-500 mb-4">
             currently in <span class="text-gray-300">${escapeHtml(t.current)}</span>
-            <span class="tabular-nums text-gray-600">(${pct(t.p_current)} fit)</span>
+            <span class="tabular-nums text-gray-600">${t.waiting ? '(to sort out)' : `(${pct(t.p_current)} fit)`}</span>
         </div>
 
         <audio id="player" class="w-full mb-1" controls preload="auto"

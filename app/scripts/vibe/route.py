@@ -69,6 +69,32 @@ def unsorted_liked(lib, exclude):
     return [t for t in lib["liked"] if t["videoId"] not in filed]
 
 
+def vectors_for(tracks, bundle, workers=3, max_new=None, prune_audio=False):
+    """The vectors the trained model reads, for these tracks. What is missing is
+    fetched and embedded first, at most max_new tracks."""
+    # Only tracks without a vector need audio. Fetching for every pending
+    # track re-downloaded snippets the embedder would never open — with a
+    # nightly cap of 50 that was weeks of downloads before anything new got
+    # scored — and made the audio cache a hard dependency it isn't.
+    # The snippet and its one-vector embedding are always made: the review
+    # pages play the snippet, and the stats views read the one-vector cache,
+    # whichever model routes.
+    snippet_backend = bundle.get("vectors_backend") or bundle["backend"]
+    embedded = embed.cached_ids(snippet_backend)
+    need_audio = [t for t in tracks if t["videoId"] not in embedded]
+    print(f"{len(tracks) - len(need_audio)} already embedded, "
+          f"{len(need_audio)} need audio")
+    paths = {t["videoId"]: None for t in tracks if t["videoId"] in embedded}
+    if need_audio:
+        paths.update(audio.fetch_many(need_audio, workers=workers, max_new=max_new))
+    vectors = embed.embed_tracks(paths, backend=snippet_backend,
+                                 prune_audio=prune_audio)
+    if bundle["backend"] == PIECES_BACKEND:
+        from . import pieces
+        vectors = pieces.ensure(tracks, max_new=max_new)
+    return vectors
+
+
 def load_dedupe_blocks():
     """(dropped videoIds, blocked (playlist, videoId) pairs) — see
     removals.dedupe_blocks."""
@@ -208,28 +234,8 @@ def main():
         print("Nothing to sort.")
         return
 
-    # Only tracks without a vector need audio. Fetching for every pending
-    # track re-downloaded snippets the embedder would never open — with a
-    # nightly cap of 50 that was weeks of downloads before anything new got
-    # scored — and made the audio cache a hard dependency it isn't.
-    # The snippet and its one-vector embedding are always made: the review
-    # pages play the snippet, and the stats views read the one-vector cache,
-    # whichever model routes.
-    snippet_backend = bundle.get("vectors_backend") or bundle["backend"]
-    embedded = embed.cached_ids(snippet_backend)
-    need_audio = [t for t in pending if t["videoId"] not in embedded]
-    print(f"{len(pending) - len(need_audio)} already embedded, "
-          f"{len(need_audio)} need audio")
-    paths = {t["videoId"]: None for t in pending if t["videoId"] in embedded}
-    if need_audio:
-        paths.update(audio.fetch_many(need_audio, workers=args.workers,
-                                      max_new=args.max_new_audio))
-    vectors = embed.embed_tracks(paths, backend=snippet_backend,
-                                 prune_audio=args.prune_audio)
-    if bundle["backend"] == PIECES_BACKEND:
-        from . import pieces
-        cap = int(args.max_new_audio) if args.max_new_audio is not None else None
-        vectors = pieces.ensure(pending, max_new=cap)
+    vectors = vectors_for(pending, bundle, workers=args.workers,
+                          max_new=args.max_new_audio, prune_audio=args.prune_audio)
     placements, queued = decide(vectors, pending, bundle, thresholds,
                                 args.shortlist, blocked)
 

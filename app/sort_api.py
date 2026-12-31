@@ -100,6 +100,12 @@ def _playlist_ids():
         return {}
 
 
+def _marked_ids():
+    """The playlists the owner marked as "to sort out" (vibe/review.py)."""
+    from scripts.vibe import review
+    return review.load(_paths().VIBE_DIR)
+
+
 def _log_decision(record):
     os.makedirs(os.path.dirname(_paths().DECISIONS_FILE), exist_ok=True)
     with open(_paths().DECISIONS_FILE, "a", encoding="utf-8") as f:
@@ -304,11 +310,12 @@ def sort_typical():
         return jsonify({"backend": backend, "playlists": {}})
 
     key = (os.path.getmtime(npz), os.path.getmtime(_paths().VIBE_LIBRARY_FILE),
-           tuple(_sorter_excludes()))
+           tuple(_sorter_excludes()), tuple(sorted(_marked_ids())))
     if _typical_cache["key"] != key:
         import numpy as np
+        from scripts.vibe import review
         from scripts.vibe.typical import typical_tracks
-        lib = _read_json(_paths().VIBE_LIBRARY_FILE, {})
+        lib = review.without(_read_json(_paths().VIBE_LIBRARY_FILE, {}), _marked_ids())
         with np.load(npz) as data:
             vectors = {k: data[k] for k in data.files}
         result = typical_tracks(lib, vectors, exclude=_sorter_excludes())
@@ -441,6 +448,10 @@ def sort_skip():
 # they are served minus the ones already decided, and a decision either moves
 # the track (add to target, then remove from source) or keeps it, which hides
 # it while it stays in that playlist.
+#
+# A playlist the owner marked as "to sort out" is a pile, not a sound: all its
+# songs are listed here, straight from the cached library, with the plan's
+# best guesses where it has them.
 
 def _overlap_inputs():
     """(library, vectors, exclude, cache key), or None before anything is embedded."""
@@ -450,7 +461,7 @@ def _overlap_inputs():
     if not os.path.exists(npz) or not os.path.exists(_paths().VIBE_LIBRARY_FILE):
         return None
     key = (os.path.getmtime(npz), os.path.getmtime(_paths().VIBE_LIBRARY_FILE),
-           tuple(_sorter_excludes()))
+           tuple(_sorter_excludes()), tuple(sorted(_marked_ids())))
     return npz, key
 
 
@@ -463,8 +474,8 @@ def _overlap_state():
     npz, key = inputs
     if _overlap_cache["key"] != key:
         import numpy as np
-        from scripts.vibe import overlap
-        lib = _read_json(_paths().VIBE_LIBRARY_FILE, {})
+        from scripts.vibe import overlap, review
+        lib = review.without(_read_json(_paths().VIBE_LIBRARY_FILE, {}), _marked_ids())
         with np.load(npz) as data:
             vectors = {k: data[k] for k in data.files}
         exclude = _sorter_excludes()
@@ -808,34 +819,72 @@ def _record_remodel_decision(video_id, **fields):
     os.replace(tmp, _paths().REMODEL_DECISIONS_FILE)
 
 
+def _remodel_entry(row, waiting=False):
+    return {
+        "videoId": row.get("videoId"),
+        "artist": row.get("artist"),
+        "title": row.get("title"),
+        "current": row.get("current"),
+        "p_current": float(row.get("p_current") or 0),
+        "suggested": row.get("suggested") or None,
+        "p_suggested": float(row.get("p_suggested") or 0),
+        "runner_up": row.get("runner_up") or None,
+        "p_runner_up": float(row.get("p_runner_up") or 0),
+        "waiting": waiting,
+    }
+
+
 @bp.route("/api/sort/remodel")
 def sort_remodel():
+    from scripts.vibe import review
     decided = _remodel_decisions()
-    tracks = []
-    for row in _remodel_rows():
+    lib = _read_json(_paths().VIBE_LIBRARY_FILE, None) or {}
+    marked = _marked_ids()
+    marked_titles = sorted(p["title"] for p in lib.get("playlists", []) if p["id"] in marked)
+    rows = _remodel_rows()
+    guesses = {r.get("videoId"): r for r in rows if r.get("waiting")}
+
+    # Only "keep" hides a waiting song. One that was moved out and is back in
+    # the pile was put there again to be sorted again.
+    waiting = [{**guesses.get(t["videoId"], {}), "videoId": t["videoId"], "artist": t.get("artist"),
+                "title": t.get("title"), "current": t["current"]}
+               for t in review.waiting(lib, marked)
+               if (decided.get(t["videoId"], {}).get("action"), decided.get(t["videoId"], {}).get("from"))
+               != ("keep", t["current"])]
+    waiting.sort(key=lambda r: -float(r.get("p_suggested") or 0))
+    tracks = [_remodel_entry(row, waiting=True) for row in waiting]
+    for row in rows:
         video_id, current = row.get("videoId"), row.get("current")
+        if row.get("waiting") or current in marked_titles:
+            continue
         # A kept track stays hidden while it sits in that playlist; a moved
         # one reappears only if the next plan flags it in its new home.
         if decided.get(video_id, {}).get("from") == current:
             continue
-        tracks.append({
-            "videoId": video_id,
-            "artist": row.get("artist"),
-            "title": row.get("title"),
-            "current": current,
-            "p_current": float(row.get("p_current") or 0),
-            "suggested": row.get("suggested"),
-            "p_suggested": float(row.get("p_suggested") or 0),
-            "runner_up": row.get("runner_up") or None,
-            "p_runner_up": float(row.get("p_runner_up") or 0),
-        })
+        tracks.append(_remodel_entry(row))
     _mark_playable(tracks)
     generated_at = None
     if os.path.exists(_paths().REMODEL_REVIEW_FILE):
         generated_at = datetime.datetime.utcfromtimestamp(
             os.path.getmtime(_paths().REMODEL_REVIEW_FILE)).isoformat()
     return jsonify({"generated_at": generated_at, "tracks": tracks,
-                    "playlists": sorted(_playlist_ids().keys())})
+                    "playlists": sorted(_playlist_ids().keys()),
+                    "to_sort_out": marked_titles})
+
+
+@bp.route("/api/sort/remodel/playlist", methods=["POST"])
+def sort_remodel_playlist():
+    """Mark a playlist as "to sort out", or stop that: {playlist, on}. Changes
+    nothing on YouTube Music; the sorter follows on the next nightly run."""
+    from scripts.vibe import review
+    body = request.get_json(silent=True) or {}
+    playlist_id = _playlist_ids().get(body.get("playlist"))
+    if not playlist_id or not isinstance(body.get("on"), bool):
+        return jsonify({"error": "a known playlist and on (true or false) are required"}), 400
+    ids = _marked_ids()
+    (ids.add if body["on"] else ids.discard)(playlist_id)
+    review.save(ids, _paths().VIBE_DIR)
+    return jsonify({"ok": True})
 
 
 @bp.route("/api/sort/remodel/move", methods=["POST"])

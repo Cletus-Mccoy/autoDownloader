@@ -23,6 +23,10 @@ rejection, blank leaves the track alone. Marking `k` rather than leaving blank
 is worth the keystroke — the accept/reject ratio is what tells you whether the
 model reads your taste or misreads it.
 
+Playlists the owner marked as "to sort out" (review.py) are the exception: the
+model never learned them, and every song in them is written to the file with
+the model's best guesses (`waiting` = 1), however unsure it is.
+
     plan    writes remodel_review.csv, and a summary of where churn would land
     apply   executes it — dry run unless --execute
 
@@ -39,13 +43,13 @@ import numpy as np
 
 from ytmusic_auth import headers_to_ytmusic
 
-from . import config, library, model, sweep
+from . import config, library, model, review, route, sweep
 from .moves import move_track
 
 REVIEW_FILE = "remodel_review.csv"
 LEDGER_FILE = "moves.jsonl"
 FIELDS = ["videoId", "artist", "title", "current", "p_current",
-          "suggested", "p_suggested", "runner_up", "p_runner_up", "action"]
+          "suggested", "p_suggested", "runner_up", "p_runner_up", "action", "waiting"]
 YES = {"m", "move", "y", "yes", "1", "x"}
 RUNNER = {"r", "runner", "2"}
 NO = {"k", "keep", "n", "no", "0"}
@@ -87,6 +91,41 @@ def find_candidates(X, y, rows, max_current, min_target):
 
     candidates.sort(key=lambda c: (-c["p_suggested"], c["p_current"]))
     return candidates
+
+
+def waiting_candidates(lib, ids, max_new=None):
+    """A row for every song in a playlist marked "to sort out", with the two
+    playlists the trained model likes best. Songs without a vector are left
+    out: the page lists them without a suggestion."""
+    songs = {t["videoId"]: t for t in review.waiting(lib, ids)}
+    if not songs:
+        return []
+    songs = list(songs.values())
+    print(f"\n{len(songs)} song(s) in playlists marked to sort out")
+    bundle, thresholds = route.load_bundle()
+    vectors = route.vectors_for(songs, bundle, max_new=max_new)
+    _dropped, blocked = route.load_dedupe_blocks()
+    # A model from before the playlist was marked still knows it as a class.
+    marked = {p["title"] for p in lib["playlists"] if p["id"] in ids}
+    placed, unsure = route.decide(vectors, songs, bundle, thresholds,
+                                  2 + len(marked), blocked)
+    rows = []
+    for song in placed + unsure:
+        options = [o for o in song["options"] if o["playlist"] not in marked]
+        if not options:
+            continue
+        first, second = (options + [{"playlist": "", "confidence": 0.0}])[:2]
+        rows.append({
+            "videoId": song["videoId"],
+            "artist": song.get("artist") or "",
+            "title": song.get("title") or "",
+            "current": song["current"], "p_current": 0.0,
+            "suggested": first["playlist"], "p_suggested": first["confidence"],
+            "runner_up": second["playlist"], "p_runner_up": second["confidence"],
+            "action": "", "waiting": 1,
+        })
+    rows.sort(key=lambda r: -r["p_suggested"])
+    return rows
 
 
 def churn_summary(candidates):
@@ -193,6 +232,9 @@ def main():
                         metavar="P",
                         help="plan only: pre-fill `action` for suggestions at "
                              "or above this confidence. Still review them")
+    parser.add_argument("--max-new-audio", type=int, default=None, metavar="N",
+                        help="plan only: cap the downloads for songs in "
+                             "playlists marked to sort out")
     parser.add_argument("--sensitivity", action="store_true",
                         help="plan only: show how many candidates each "
                              "threshold pair produces, and stop")
@@ -258,6 +300,12 @@ def main():
               "  k = reject,  blank = leave alone")
         print("Marking rejections with 'k' is worth it: the accept/reject "
               "ratio is the diagnostic.")
+        # Last, and after the file is written: fetching a waiting song or a
+        # missing model must not cost tonight's other proposals.
+        waiting = waiting_candidates(lib, review.load(), args.max_new_audio)
+        if waiting:
+            write_review(review_path, waiting + candidates)
+            print(f"{len(waiting)} of them have a suggestion")
         print("Then: python app/scripts/vibe_remodel.py apply")
         return
 

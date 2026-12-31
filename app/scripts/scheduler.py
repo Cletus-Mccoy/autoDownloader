@@ -162,7 +162,8 @@ def run_downloader():
             # Proposals for tracks already filed somewhere the model
             # disagrees with. Nothing moves here; the review page does that.
             _step("Finding misfiled tracks",
-                  [sys.executable, "/app/scripts/vibe_remodel.py", "plan"], f)
+                  [sys.executable, "/app/scripts/vibe_remodel.py", "plan",
+                   "--max-new-audio", SORTER_MAX_NEW_AUDIO], f)
             argv = local_train_argv()
             if argv:
                 _step("Learning from local folders", argv, f)

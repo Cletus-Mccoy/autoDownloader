@@ -11,7 +11,7 @@ import time
 
 from ytmusic_auth import headers_to_ytmusic
 
-from . import config
+from . import config, review
 
 
 def _track(item):
@@ -120,6 +120,7 @@ def labelled_tracks(library, min_tracks=None, exclude=None):
     Tracks that sit in more than one playlist have an ambiguous label under a
     single-label model, so they're dropped and counted. Playlists below the
     minimum size are dropped too — they can't support a threshold you'd trust.
+    Playlists the owner marked as "to sort out" (review.py) are never a class.
 
     Exclusions are applied here rather than at fetch time so library.json stays
     a complete snapshot and changing them costs nothing.
@@ -128,6 +129,7 @@ def labelled_tracks(library, min_tracks=None, exclude=None):
     """
     if min_tracks is None:
         min_tracks = config.MIN_TRACKS_PER_PLAYLIST
+    library = review.without(library, review.load())
     patterns = [p.lower() for p in
                 (config.DEFAULT_EXCLUDE_PATTERNS if exclude is None else exclude)]
 

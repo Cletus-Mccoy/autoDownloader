@@ -99,6 +99,22 @@ Order matters: sorting after downloading would leave every newly filed track
 waiting a full day. Sorter failures are logged and stepped over — a stale model
 or expired auth must never stop the downloader collecting what's already filed.
 
+### A playlist to sort out
+
+A playlist where songs wait until they get a real one is a pile, not a sound.
+Mark it on the Misfiled page (*Playlists to sort out*; nothing is marked by
+default and a name is never taken as a hint). From then on:
+
+- all its songs are listed on the Misfiled page, with the model's two best
+  guesses, however unsure. A song that is not embedded yet is listed without;
+- the sorter does not learn it as a class, never files into it, and leaves it
+  out of the overlap, typical-track and groups views;
+- a liked song in it does not also show up under New likes.
+
+Nothing moves until you move it. A song you put in the playlist shows up after
+the next nightly run, which is when the library is read. The choice is stored
+as playlist ids in `data/vibe/review_playlists.json`.
+
 Env knobs: `VIBE_SORTER=false` disables steps 1-2; `VIBE_MAX_NEW_AUDIO` changes
 the nightly fetch cap.
 
@@ -113,6 +129,8 @@ the nightly fetch cap.
 | `probe.py` | sample -> fetch -> embed -> cross-validate -> report |
 | `train.py` | fetch/embed missing labelled tracks, fit, persist per-playlist thresholds |
 | `route.py` | apply the model: place confident tracks, queue the rest |
+| `remodel.py` | propose moves for misfiled tracks, and guesses for playlists to sort out |
+| `review.py` | which playlists the owner marked as "to sort out" |
 | `recall.py` | take back automatic placements by playlists that lost their threshold |
 
 ## Design rules for the eventual router
