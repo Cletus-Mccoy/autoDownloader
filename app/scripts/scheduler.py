@@ -136,7 +136,19 @@ def _step(name, argv, log, timeout=None):
     return proc.returncode == 0
 
 
+def _night_lock():
+    """Keeps a split of a playlist from moving songs while this run reads and sorts
+    them (vibe/nightlock.py). The run goes on without it when it cannot be had."""
+    try:
+        from vibe import nightlock
+        return nightlock.for_the_run()
+    except Exception as e:
+        print(f"no lock for the nightly run: {e}")
+        return None
+
+
 def run_downloader():
+    lock = _night_lock()
     ts = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     log_file = f"{LOG_DIR}/run_{ts}.log"
 
@@ -184,6 +196,8 @@ def run_downloader():
             if not _step("Updating group playlists", group_playlists_argv(), f, timeout=GROUP_PLAYLISTS_TIMEOUT):
                 failed.append("group playlists")
 
+    if lock:
+        lock.close()    # the DJ steps below can take hours and read no playlists
     log_run("success" if ok else "failed", log_file, failed_steps=failed)
     try:
         from musiclib import default_library

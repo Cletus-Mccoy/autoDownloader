@@ -186,12 +186,14 @@ def nightly(confirmed, args):
     one piece, so a failure anywhere leaves the previous file as it was.
     """
     import download
-    from vibe import local_import, pieces
+    from vibe import local_import, pieces, split_apply
     downloads = args.downloads or download.BASE_DIR
     roots = {"youtube": downloads, "local": local_import.LIBRARY_DIR or None}
     if confirmed:
         backend = _backend(args.backend)
         lib, vectors = _inputs(backend)
+        # songs a split moved out still belong to their group
+        lib = split_apply.joined(lib, groups.load(os.path.join(config.DATA_DIR, split_apply.JOBS_FILE), {}), confirmed)
         local, local_vectors = _local_inputs(backend, downloads)
         doc = groups.group_playlists(lib, vectors, confirmed, pieces.downloaded_files(downloads),
                                      roots, local=local, local_vectors=local_vectors,

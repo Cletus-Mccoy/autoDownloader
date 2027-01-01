@@ -18,7 +18,11 @@ Job (split_jobs.json, one per source playlist):
 
 "done" is where the item is now, so apply works on the items that are not done
 and undo on the ones that are: a job can stop anywhere and be continued or
-turned round.
+turned round. "moving" is saved before an item moves and taken off after it: an
+item that still has it was cut off, or failed halfway, and can be in either
+place or in both. Both directions handle it, and look where it is first. "gone"
+is an item that is not ours to move any more: the owner took the song out, or
+the file's old place is taken.
 """
 
 import datetime
@@ -79,11 +83,14 @@ def plan_files(library_dir, folder, title, gs, local_vectors, downloads_dir=None
 
 def check_names(lib, title, names, folder_name, own=()):
     """ValueError when a group cannot become a playlist: YouTube allows two
-    playlists with one title, but here a title is also the download folder."""
+    playlists with one title, but here a title is also the download folder.
+    own holds the ids of the playlists an earlier pass made."""
     taken = {folder_name(p["title"]).lower(): p["title"] for p in lib.get("playlists", [])
-             if p["title"] not in own}
+             if p.get("id") not in own}
     seen = {}
     for name in names:
+        if "<" in name or ">" in name:
+            raise ValueError(f"YouTube Music does not take < or > in a playlist name: {name!r}")
         folder = folder_name(name).lower()
         if not folder:
             raise ValueError(f"{name!r} needs letters or numbers to be a playlist name")
@@ -97,8 +104,13 @@ def check_names(lib, title, names, folder_name, own=()):
 def merged(old, moves, files, waiting):
     """The job for a new pass: what an earlier pass did stays known, for undo."""
     old = old or {}
-    moves_done = [m for m in old.get("moves", []) if m["done"]]
-    files_done = [f for f in old.get("files", []) if f["done"]]
+    moves_done = [m for m in old.get("moves", []) if active(m)]
+    files_done = [f for f in old.get("files", []) if active(f)]
+    # one that was cut off keeps its old target: it may be there already
+    cut = {m["videoId"] for m in moves_done if m.get("moving")}
+    moves = [m for m in moves if m["videoId"] not in cut]
+    cut = {f["to"] for f in files_done if f.get("moving")}
+    files = [f for f in files if f["to"] not in cut]
     ids = {m["videoId"] for m in moves}
     paths = {f["to"] for f in files}
     return {"state": "running", "direction": "apply", "playlists": dict(old.get("playlists") or {}),
@@ -107,23 +119,57 @@ def merged(old, moves, files, waiting):
             "waiting": waiting, "error": None, "started": now(), "finished": None}
 
 
+def active(item):
+    """Whether the item is at its group, or may be."""
+    return bool(item["done"] or item.get("moving")) and not item.get("gone")
+
+
 def todo(job, kind):
     """The items of "moves" or "files" the job still has to handle."""
     want = job["direction"] == "undo"
-    return [i for i in job[kind] if i["done"] == want and not i.get("gone")]
+    return [i for i in job[kind] if (i["done"] == want or i.get("moving")) and not i.get("gone")]
 
 
 def holds(job):
     """Whether songs or files are at their group now, or on their way."""
-    return bool(job) and (job["state"] == "running" or any(i["done"] for i in job["moves"] + job["files"]))
+    return bool(job) and (job["state"] == "running" or any(active(i) for i in job["moves"] + job["files"]))
+
+
+def joined(lib, jobs, confirmed=()):
+    """The library as if the songs of a split were still in their source, so the
+    nightly group lists keep them: a song counts for the playlist it is in, and the
+    kept groups belong to the source. A group's playlist that has kept groups
+    of its own (confirmed) stays what it is. The given library is not changed."""
+    source_of = {pid: title for title, job in (jobs or {}).items() if holds(job)
+                 for name, pid in job["playlists"].items() if name not in confirmed}
+    titles = {p["title"] for p in lib.get("playlists", [])}
+    back, rest = {}, []
+    for p in lib.get("playlists", []):
+        title = source_of.get(p.get("id"))
+        if title in titles:
+            back.setdefault(title, []).extend(p.get("tracks", []))
+        else:
+            rest.append(p)
+    if not back:
+        return lib
+    out = []
+    for p in rest:
+        here = {t["videoId"] for t in p.get("tracks", [])}
+        more = {t["videoId"]: t for t in back.get(p["title"], []) if t["videoId"] not in here}
+        out.append({**p, "tracks": p.get("tracks", []) + list(more.values())} if more else p)
+    return {**lib, "playlists": out}
 
 
 def summary(job):
     """What the page shows."""
     moves = [m for m in job["moves"] if not m.get("gone")]
+    files = [f for f in job["files"] if not f.get("gone")]
     return {**{k: job.get(k) for k in ("state", "direction", "waiting", "error", "started", "finished")},
             "songs": len(moves), "songs_moved": sum(m["done"] for m in moves),
-            "files": len(job["files"]), "files_moved": sum(f["done"] for f in job["files"]),
+            "files": len(files), "files_moved": sum(f["done"] for f in files),
+            "songs_kept_out": sum(m["done"] for m in job["moves"] if m.get("gone")),
+            "files_kept_out": sum(f["done"] for f in job["files"] if f.get("gone")),
+            "paused": bool(job.get("paused")),
             "per_group": {n: sum(m["done"] and m["target"] == n for m in moves)
                           for n in sorted({m["target"] for m in moves})},
             "holds": holds(job)}
@@ -134,6 +180,8 @@ def move_file(library_dir, item, undo=False):
     when the file is not there or the other place is taken."""
     src, dst = (item["to"], item["from"]) if undo else (item["from"], item["to"])
     src, dst = os.path.join(library_dir, src), os.path.join(library_dir, dst)
+    if item.get("moving") and not os.path.exists(src) and os.path.isfile(dst):
+        return True     # cut off right after the move
     if not os.path.isfile(src) or os.path.exists(dst):
         return False
     os.makedirs(os.path.dirname(dst), exist_ok=True)

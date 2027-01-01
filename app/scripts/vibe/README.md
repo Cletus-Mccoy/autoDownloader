@@ -140,6 +140,8 @@ times as much.
 | `route.py` | apply the model: place confident tracks, queue the rest |
 | `remodel.py` | propose moves for misfiled tracks, and guesses for playlists to sort out |
 | `review.py` | which playlists the owner marked as "to sort out" |
+| `split_apply.py` | plan a split that takes effect, and its job file |
+| `nightlock.py` | the nightly run and a split take turns |
 | `recall.py` | take back automatic placements by playlists that lost their threshold |
 
 ## Design rules for the eventual router
@@ -227,9 +229,8 @@ their group; a playlist the run has not checked shows a quick two-way cut instea
   set). **Look again everywhere** adds `--redo` for playlists that already have
   groups; their confirmed groups stay until new ones are kept.
 - Each proposal shows its groups with their most typical tracks to play, the
-  suggested names prefilled in editable fields, and a tick per group. **Only
-  keep as groups** confirms them under the typed names, **Split the playlist**
-  also makes them real (below); **Not now** hides the
+  suggested names prefilled in editable fields, and a tick per group. **Keep
+  the ticked groups** confirms them under the typed names; **Not now** hides the
   proposal in that browser until the next run.
 - **Other name** next to a group's name field (when a model is set) asks for one
   new name for that group. It gets the group's typical tracks, those of the
@@ -247,8 +248,7 @@ there touches YouTube, files or the sorter model; splitting does (next part).
 
 ### Splits that take effect
 
-**Split the playlist** on a proposal (or on groups kept earlier) makes the split
-real. `split_apply.py` plans it, `sort_api.py` runs it in the background:
+**Split the playlist** on groups that are already kept makes the split real. `split_apply.py` plans it, `sort_api.py` runs it in the background:
 
 - a **private playlist per group** on YouTube Music, under the group's name. A
   group without songs there gets none until a later pass finds one;
@@ -267,7 +267,22 @@ split at a time. Three refusals in a row stop it. The job is in
 another pass for songs added or analysed since. Undo leaves the new playlists on
 YouTube, empty. While a playlist is split its groups cannot be renamed or
 removed: their names are playlists now. Only the owner's own playlists can be
-split. Endpoints: `/api/sort/groups/apply` (`dry_run` counts only) and
+split.
+
+- **Cut off halfway** (a restart, or an add that worked with a remove that
+  failed): the job notes an item before it moves. Continue and undo first look
+  on YouTube, or on disk, where such an item really is.
+- **Undo always ends.** What cannot go back (taken out of the group meanwhile, its
+  old place taken, a playlist deleted) stays where it is, is counted on the page,
+  and does not hold the groups.
+- **The nightly run** and a split take turns (`nightlock.py`): the run waits for
+  the one edit that is going on, the split until the run has read, sorted and
+  downloaded.
+- **Kept groups** go on holding the songs that moved, in `group_playlists.json` and
+  the `.m3u` files. **Show tracks** on the page lists what is still in the source.
+- A playlist made earlier is only made again when YouTube Music says it is gone.
+
+Endpoints: `/api/sort/groups/apply` (`dry_run` counts only) and
 `/api/sort/groups/apply/stop|continue|undo`.
 
 **Nightly, after the downloads**, `vibe_groups.py nightly` computes the members
