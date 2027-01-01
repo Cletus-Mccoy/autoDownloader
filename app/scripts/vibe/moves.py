@@ -34,6 +34,15 @@ def live_set_video_id(ytmusic, playlist_id, video_id):
     return None
 
 
+def add_tracks(ytmusic, playlist_id, video_ids):
+    """Add to a playlist, and raise when YouTube did not do it: ytmusicapi
+    returns a refusal inside an HTTP 200 reply instead of raising."""
+    reply = ytmusic.add_playlist_items(playlist_id, video_ids, duplicates=False)
+    status = reply.get("status") if isinstance(reply, dict) else reply
+    if "SUCCEEDED" not in str(status):
+        raise RuntimeError(f"YouTube Music did not add the track ({status or 'no status'})")
+
+
 def move_track(ytmusic, lib, video_id, source, target):
     """Raises ValueError when an id it needs can't be found, and passes
     through whatever ytmusicapi raises."""
@@ -53,7 +62,7 @@ def move_track(ytmusic, lib, video_id, source, target):
     # YouTube, not the cache, whether the target has it: trusting a stale cache
     # would remove the source placement of a track that is nowhere else.
     try:
-        ytmusic.add_playlist_items(target_id, [video_id], duplicates=False)
+        add_tracks(ytmusic, target_id, [video_id])
     except Exception:
         if not live_set_video_id(ytmusic, target_id, video_id):
             raise

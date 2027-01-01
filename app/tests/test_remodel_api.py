@@ -14,8 +14,8 @@ class PreconditionFailed(Exception):
 
 
 class FakeYT:
-    def __init__(self, fail=False, live=None):
-        self.calls, self.fail = [], fail
+    def __init__(self, fail=False, live=None, add_status="STATUS_SUCCEEDED"):
+        self.calls, self.fail, self.add_status = [], fail, add_status
         self.live = live or {}  # playlistId -> tracks as YouTube lists them now
 
     def get_playlist(self, pid, limit=None):
@@ -29,6 +29,7 @@ class FakeYT:
         live_ids = {t["videoId"] for t in self.live.get(pid, [])}
         if not duplicates and live_ids & set(ids):
             raise PreconditionFailed("Server returned HTTP 400: Bad Request. Precondition check failed.")
+        return {"status": self.add_status}
 
     def remove_playlist_items(self, pid, items):
         self.calls.append(("remove", pid, tuple((i["videoId"], i["setVideoId"]) for i in items)))
@@ -80,6 +81,20 @@ def test_move_track_keeps_the_source_when_the_add_fails_for_another_reason():
     with pytest.raises(RuntimeError):
         moves.move_track(yt, _lib(), "v1", "28. 240 SOUND", "28. BOUNCE")
     assert not [c for c in yt.calls if c[0] == "remove"]
+
+
+def test_move_track_keeps_the_source_when_youtube_refuses_without_an_error():
+    yt = FakeYT(add_status="STATUS_FAILED")
+    with pytest.raises(RuntimeError):
+        moves.move_track(yt, _lib(), "v1", "28. 240 SOUND", "28. BOUNCE")
+    assert yt.calls == [("add", "pb", ("v1",)), ("get", "pb")]
+
+
+def test_add_tracks_wants_a_success_in_the_reply():
+    for reply in (None, {}, {"status": "STATUS_FAILED"}, "STATUS_FAILED"):
+        yt = type("YT", (), {"add_playlist_items": lambda self, pid, ids, duplicates, r=reply: r})()
+        with pytest.raises(RuntimeError):
+            moves.add_tracks(yt, "pb", ["v1"])
 
 
 def test_move_track_retries_the_removal_with_the_live_placement():

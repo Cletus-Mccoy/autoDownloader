@@ -409,8 +409,8 @@ def sort_assign():
 
     try:
         from scripts.ytmusic_auth import headers_to_ytmusic
-        headers_to_ytmusic().add_playlist_items(
-            playlist_id, [video_id], duplicates=False)
+        from scripts.vibe import moves
+        moves.add_tracks(headers_to_ytmusic(), playlist_id, [video_id])
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 

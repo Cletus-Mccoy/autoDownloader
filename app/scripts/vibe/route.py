@@ -32,7 +32,7 @@ import numpy as np
 
 from ytmusic_auth import headers_to_ytmusic
 
-from . import audio, config, embed, library, model
+from . import audio, config, embed, library, model, moves
 from .removals import dedupe_blocks
 
 PIECES_BACKEND = "effnet-loud9"   # pieces.BACKEND, without importing essentia here
@@ -153,8 +153,7 @@ def place(placements, lib):
             failed += len(items)
             continue
         try:
-            ytmusic.add_playlist_items(
-                playlist_id, [i["videoId"] for i in items], duplicates=False)
+            moves.add_tracks(ytmusic, playlist_id, [i["videoId"] for i in items])
         except Exception as e:
             print(f"  ✗ {title}: {e}")
             failed += len(items)
