@@ -5,7 +5,7 @@
 Reads the phases' lagscope report.json files (<phase>.json), phases.txt
 (name, start, end), host.txt (perf_sampler.sh) and requests.txt (the
 player's request log over the run). Writes Markdown to stdout: a short table
-in plain words for Rainer, then the details per phase and for the host.
+in plain words for the listener, then the details per phase and for the host.
 """
 
 import argparse
@@ -190,7 +190,7 @@ def main():
 
     L = ["# Resident DJ: how good, and what it costs", "",
          f"Run mode {a.mode}; phases: {', '.join(n for n, _, _ in phases)}.", "",
-         "## For Rainer", "",
+         "## For the listener", "",
          "| What | Result | Goal |", "|---|---|---|"]
     L.append(f"| Kicks together in a mix (half the beats are closer than this) | "
              f"{fmt(round(st.median(meds), 1) if meds else None, ' ms')} typical, worst mix {fmt(max(meds) if meds else None, ' ms')} | under 5 ms |")
@@ -208,7 +208,7 @@ def main():
                  f"peak {round(max(s['cpu_max'] for s in allsrv))}%, memory {max(s['mem_max_mb'] for s in allsrv)} MB | small |")
     hs = [h for h in hst.values() if h]
     if hs:
-        L.append(f"| The ThinkCentre as a whole meanwhile | load {round(st.mean(h['load_avg'] for h in hs), 1)} (4 cores), CPU busy "
+        L.append(f"| The test host as a whole meanwhile | load {round(st.mean(h['load_avg'] for h in hs), 1)} (4 cores), CPU busy "
                  f"{round(st.mean(h['cpu_busy_pct'] for h in hs))}%, free memory at least {min(h['mem_free_min_gb'] for h in hs)} GB | room to spare |")
     mbt = [r["run"]["perf"].get("stream_mb_per_track") for r in reps.values() if r["run"].get("perf", {}).get("stream_mb_per_track")]
     L.append(f"| Music sent to the browser | {fmt(round(st.median(mbt), 1) if mbt else None, ' MB per track')} (whole file per track; "

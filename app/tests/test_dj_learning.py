@@ -795,3 +795,21 @@ def test_transition_lengths_back_off(tmp_path):
     assert learner.transition_lengths(bpm=125)["level"] == "bpm"
     assert learning.bpm_band(124) == "120-130" and learning.bpm_band(None) == "?"
     assert learning.bar_bucket(0.4) == 0 and learning.bar_bucket(5.8) == 8
+
+
+def test_sound_health_events_are_stored_never_scored(tmp_path):
+    """starve / gap (the view's sound watch): valid events with a text value, and a set that
+    has them scores exactly as one without them."""
+    path, plain = _setup(tmp_path / "a")
+    plain.add_events(_set_events())
+    _, noisy = _setup(tmp_path / "b")
+    events = _set_events()
+    events.insert(2, _ev(plan_id="p-1", at=NOW - 3590, type="starve", track_id=1, next_track_id=2, position=265.0,
+                         value="420 ms (3x), decks A+B, next track loading"))
+    events.insert(4, _ev(plan_id="p-1", at=NOW - 3580, type="gap", track_id=1, position=270.0, value="650 ms, decks A"))
+    noisy.add_events(events)
+    for a, b in ((1, 2), (2, 3)):
+        assert noisy.pair_score(a, b) == plain.pair_score(a, b)
+    for t in (1, 2, 3, 4):
+        assert noisy.track_score(t) == plain.track_score(t)
+    assert validate_event({"type": "starve", "value": "1 ms"})[1]          # needs the track that played

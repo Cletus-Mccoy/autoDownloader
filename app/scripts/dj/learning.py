@@ -107,9 +107,12 @@ CREATE INDEX IF NOT EXISTS idx_dj_external_source ON dj_external (source);
 # counts, never scored: it says nothing about the listener's taste.
 # "trick", "beat_jump", "fx", "layer": what the DJ performed (the perform push). Stored
 # for the record and the notes view, never scored.
+# "starve", "gap": the player's sound health (dj_view.js watchSound): the audio clock fell
+# behind the wall clock while a set played (the output went silent that long), or the page's
+# main thread was held up. Value "<ms> ms, ..." in words. Stored for diagnosis, never scored.
 EVENT_TYPES = ("track_start", "track_end", "skip", "transition_start", "transition_end",
                "feedback", "volume", "replay", "nudge", "replan", "error", "note",
-               "trick", "beat_jump", "fx", "layer")
+               "trick", "beat_jump", "fx", "layer", "starve", "gap")
 TECHNIQUES = ("blend", "bass_swap", "filter", "echo_out", "cut", "loop_blend", "loop_bass", "chop",
               "spinback", "brake", "echo_throw", "scratch_in", "reverb_wash", "segue", "breakdown_swap", "drop_in")
 # a loop technique is judged as the mix it is built on

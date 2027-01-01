@@ -183,6 +183,11 @@ industrial). The numbers, the method and what is still apart are in
 Skills per genre (house, tech house, UK garage and the others the rulebook has no reference
 for), learned from mixes with or without cues, are in [dj-skills.md](dj-skills.md). What changed:
 
+- **v8 (2026-12-23): hard switches only where they land.** The pro cut shares below were heard by the
+  owner as the music being cut off. Since v8 a cut or drop-in needs the outgoing at a phrase end (or in
+  its breakdown, for a drop-in), the incoming on its drop on the downbeat, matching energy and level, an
+  effect leading in, and at most two an hour; otherwise the style's effect exits (echo throw, reverb wash,
+  echo out, spinback) take its place. See `rulebook.HARD_SWITCHES` and `critic.switch_lands`.
 - **Pros cut or blend long, rarely in between.** About half the transitions in all three sets
   are cuts on the one (into the incoming's groove, the downbeat kept); a quarter to a third
   are 17-32 bar blends or bass swaps, mostly over a breakdown; 8-bar mixes are rare (5%).

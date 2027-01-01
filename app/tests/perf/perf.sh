@@ -3,7 +3,9 @@
 #
 #   bash app/tests/perf/perf.sh [full|quick|perform|perform-quick]   (quick = a short dry run of every phase kind;
 #        perform = B9's run: 6 styles x 8 transitions + the rated 7 + a stripped 2-deck baseline)
-#   env: PERF_HOST (ssh target), BASE (player url seen from the host, default http://100.84.185.87:8099),
+#   env (required, no defaults): PERF_HOST (ssh target user@host; AUDIT_HOST is used when unset),
+#        BASE (player url seen from the host, e.g. http://<host address>:8099),
+#   env (optional):
 #        THROTTLE=1 (analysis containers djpro-full-* to 0.2 CPU during the run, back to 1 after),
 #        KICKTIME_DIR (a local app/ holding scripts/dj/kicktime.py: the grid agent's template detector;
 #        default ~/platform-work/autoDownloader-dj-grid/app when it exists), OUT (local report dir),
@@ -11,21 +13,25 @@
 #        PLAYER (the player's container name for its request log and CPU, default djviz-test), BASE_REF (perform mode),
 #        EXTRA_PHASE ("name|args;..." run first), BUILD (label of the player's build in builds.txt)
 #
-# Phases (full): quality = the 7 mixes Rainer rated (replayed exactly) + 4 fresh sets planned by the
+# Phases (full): quality = the 7 mixes the listener rated (replayed exactly) + 4 fresh sets planned by the
 # current planner; load = 20-transition sets (Skip) with visuals off / Auto / Studio / the decks view,
-# and Rainer's own path (plain http: buffer decks) with visuals and decks view. While it runs, the host
+# and the listener's own path (plain http: buffer decks) with visuals and decks view. While it runs, the host
 # is sampled every 5 s (docker stats of every container, load, CPU, memory); afterwards the player's
-# request log is counted. perf_report.py turns it all into perf-report.md (a plain table for Rainer and
+# request log is counted. perf_report.py turns it all into perf-report.md (a plain table for the listener and
 # the details). Everything heavy runs in containers on the host; the PC only drives.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 ls_sh="$here/../lagscope/lagscope.sh"
 mode=${1:-full}
-H=${PERF_HOST:-thinkcenteradmin@100.84.185.87}
+H=${PERF_HOST:-${AUDIT_HOST:-}}
+if [ -z "$H" ] || [ -z "${BASE:-}" ]; then
+  echo "usage: PERF_HOST=<user@test-host> BASE=<player url seen from the host> bash $0 [full|quick|perform|perform-quick]" >&2
+  echo "  PERF_HOST (or AUDIT_HOST) and BASE are required, there are no defaults" >&2; exit 2
+fi
 export LAGSCOPE_HOST=$H
 id="djpro-perf-$(date +%m%d%H%M%S)"
 R=/tmp/$id
-out=${OUT:-/tmp/claude-1000/s/231332898058/scratchpad/perf/$id}
+out=${OUT:-${TMPDIR:-/tmp}/djpro-perf/$id}
 mkdir -p "$out"
 kt=${KICKTIME_DIR:-$HOME/platform-work/autoDownloader-dj-grid/app}
 P7=1860-1915,1915-1783,1783-1910,1910-1940,1940-1331,1282-1344,1344-1756
@@ -134,8 +140,8 @@ while [ $i -lt ${#phases[@]} ]; do
   fi
   echo "== $name: $args"
   t0=$(date +%s)
-  base=${BASE:-http://100.84.185.87:8099}; [[ $name == r-ref-* ]] && base=$BASE_REF
-  br=chromium; [[ $name == f-* ]] && br=firefox      # f-<name>: the same phase in Firefox (Rainer's browser)
+  base=$BASE; [[ $name == r-ref-* ]] && base=$BASE_REF
+  br=chromium; [[ $name == f-* ]] && br=firefox      # f-<name>: the same phase in Firefox (the listener's browser)
   BROWSER=$br BASE="$base" OUT="$out/$name" DATA_DIR=/tmp/djpro-lagscope-cal KICKTIME_HOST_DIR="$kt_env" IGNORE_COOLDOWN=1 LAGSCOPE_TIMEOUT=3600 \
     bash "$ls_sh" $args --label "$name" > "$out/$name.log" 2>&1 || echo "  $name: lagscope exit $? (see $out/$name.log)"
   # stopped for the cool-down: the rest of its transitions after the hour, as <name>-2

@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ track loader test</title>
+<!-- The track loader (dj_engine.js TrackLoader, v8 STREAM): one decode at a time, priority order, a more
+     urgent download never waits behind a less urgent one, cancelled jobs stop their download and are never
+     decoded, a layer's decode waits while a mix runs; then the real engine on a head plan (plan.partial):
+     it waits for the full plan before it loads a next track, so the head plan's next track is never
+     downloaded or decoded for nothing. About 20 s. Run with run_page.py (test_dj_view.py does). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+function wav(seconds, sr = 22050) {
+    const n = Math.floor(seconds * sr), buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    const d = new Int16Array(buf, 44);
+    for (let k = 0; k < n; k++) d[k] = Math.round(8000 * Math.sin(k / sr * 2 * Math.PI * 220));
+    return buf;
+}
+
+/** A fetch the test lets through by hand: fake.release(url) answers it, an abort rejects it. */
+function fakeFetch() {
+    const f = { calls: [], aborted: [], open: new Map() };
+    f.fetch = (url, init) => new Promise((ok2, bad) => {
+        f.calls.push(url);
+        f.open.set(url, { ok: () => ok2(new Response(wav(1))), bad: () => bad(new TypeError('NetworkError')) });
+        if (init && init.signal) init.signal.addEventListener('abort', () => { f.aborted.push(url); f.open.delete(url); bad(new DOMException('aborted', 'AbortError')); });
+    });
+    f.release = url => { const r = f.open.get(url); if (r) { f.open.delete(url); r.ok(); } return !!r; };
+    f.fail = url => { const r = f.open.get(url); if (r) { f.open.delete(url); r.bad(); } return !!r; };
+    return f;
+}
+
+async function loaderUnit() {
+    const L = window.DJEngine.TrackLoader;
+    ok(!!L, 'the engine exports its TrackLoader');
+    const ctx = new AudioContext();
+    const loader = new L(ctx);
+    let inFlight = 0, maxInFlight = 0;
+    const od = ctx.decodeAudioData.bind(ctx);
+    ctx.decodeAudioData = (data, a, b) => {           // a slow decode (300 ms), counted
+        inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+        return od(data).then(buf => sleep(300).then(() => { inFlight--; if (a) a(buf); return buf; }), e => { inFlight--; if (b) b(e); throw e; });
+    };
+    const fake = fakeFetch(), realFetch = window.fetch;
+    window.fetch = fake.fetch;
+    try {
+        // downloads: one at a time, except that a more urgent one starts at once
+        const order = [];
+        const d = loader.load('d', { prio: 1 }), lay = loader.load('layer', { prio: 2 });
+        for (const [name, j] of [['d', d], ['layer', lay]]) j.promise.then(() => order.push(name));
+        await sleep(20);
+        ok(fake.calls.join() === 'd', `one download at a time (${fake.calls.join()})`);
+        fake.release('d');
+        await sleep(60);
+        ok(fake.calls.join() === 'd,layer', `the next download starts when one is done (${fake.calls.join()})`);
+        const now = loader.load('now', { prio: 0 });
+        now.promise.then(() => order.push('now'));
+        await sleep(20);
+        ok(fake.calls.join() === 'd,layer,now', `a more urgent download does not wait (${fake.calls.join()})`);
+        // while d decodes, the layer arrives before the urgent one: the urgent one is decoded first all the same
+        fake.release('layer'); await sleep(20); fake.release('now');
+        await Promise.all([d.promise, lay.promise, now.promise]);
+        ok(maxInFlight === 1, `one decode at a time (${maxInFlight} at once)`);
+        ok(order.join() === 'd,now,layer', `the most urgent waiting job is decoded first (${order.join()})`);
+        log(`order of decodes: ${order.join(', ')}; at most ${maxInFlight} at once`);
+
+        // cancel: a running download stops, a queued job is never fetched, neither is decoded
+        const before = loader.stats.decodes;
+        const a = loader.load('a', { prio: 1 }), b = loader.load('b', { prio: 1 });
+        await sleep(20);
+        b.cancel(); a.cancel();
+        await sleep(30);
+        ok(fake.aborted.indexOf('a') >= 0, 'a cancelled download is aborted');
+        ok(fake.calls.indexOf('b') < 0, 'a cancelled queued job is never fetched');
+        ok(loader.stats.decodes === before, 'nothing cancelled is decoded');
+        let rejected = false;
+        await a.promise.catch(() => { rejected = true; });
+        ok(rejected, 'a cancelled job rejects');
+
+        // hold: while a mix runs, a layer's decode waits (unless it is due soon); a deck's does not
+        const eng = { inTransition: true };
+        loader.engine = eng;
+        const lay2 = loader.load('lay', { prio: 2, deadline: ctx.currentTime + 60 }), soon = loader.load('soon', { prio: 2, deadline: ctx.currentTime + 5 });
+        let layDone = false, soonDone = false;
+        lay2.promise.then(() => { layDone = true; }); soon.promise.then(() => { soonDone = true; });
+        await sleep(20); fake.release('lay');
+        await sleep(40); fake.release('soon');
+        await sleep(700);
+        ok(!layDone, 'a layer due in a minute is not decoded during a mix');
+        ok(soonDone, 'a layer due within 20 s is decoded during a mix');
+        eng.inTransition = false;
+        await sleep(1500);
+        ok(layDone, 'the held layer is decoded once the mix is over');
+        ok(loader.stats.decodedInMix === 1, `only the urgent layer was decoded in the mix (${loader.stats.decodedInMix})`);
+
+        // the same file twice while it loads: one download, one decode; one owner letting go does not stop it for the other
+        const calls0 = fake.calls.length, dec0 = loader.stats.decodes;
+        const s1 = loader.load('same', { prio: 2 }), s2 = loader.load('same', { prio: 1 });
+        await sleep(20);
+        s1.cancel();
+        ok(fake.calls.length === calls0 + 1, `one download for two owners (${fake.calls.length - calls0})`);
+        fake.release('same');
+        let got = null; await s2.promise.then(b => { got = b; });
+        ok(!!got && loader.stats.decodes === dec0 + 1, 'one decode, the other owner gets it');
+        const s3 = loader.load('same2', { prio: 1 }), s4 = loader.load('same2', { prio: 1 });
+        await sleep(20);
+        s3.cancel(); s4.cancel();
+        await sleep(20);
+        ok(fake.aborted.indexOf('same2') >= 0, 'when every owner lets go, the download stops');
+
+        // a failed download is an error for its owner and does not hold up the queue
+        const bad = loader.load('bad', { prio: 1 }), after = loader.load('after', { prio: 1 });
+        await sleep(20);
+        fake.fail('bad');
+        let failed = false;
+        await bad.promise.catch(() => { failed = true; });
+        await sleep(20);
+        ok(failed, 'a failed job rejects');
+        ok(fake.calls.indexOf('after') >= 0, 'the queue goes on after a failure');
+        fake.release('after');
+        await after.promise;
+    } finally {
+        window.fetch = realFetch;
+        await ctx.close();
+    }
+}
+
+/** The real engine on a head plan: no next-track load for PARTIAL_WAIT, then only the full plan's next track. */
+async function headPlan() {
+    const urls = {};
+    for (const id of [1, 2, 3, 4]) urls[id] = URL.createObjectURL(new Blob([wav(40)], { type: 'audio/wav' }));
+    const fetched = [];
+    const realFetch = window.fetch;
+    window.fetch = (u, init) => { const id = Object.keys(urls).find(k => urls[k] === u); if (id) fetched.push([+id, performance.now()]); return realFetch(u, init); };
+    const beats = []; for (let b = 0.5; b < 40; b += 0.5) beats.push(b);
+    const grid = { version: 4, grid_confidence: 0.8, grid_error_ms: 0.1, bpm: 120, beats, downbeats: beats.filter((_, i) => i % 4 === 0), bar_seconds: 2, duration: 40, replay_gain: -3 };
+    const e = new window.DJEngine({ emit: () => {}, onState: () => {}, loadGrid: () => Promise.resolve(grid), decks: 'buffer', streamUrl: x => urls[x.track_id] });
+    const tr = id => ({ track_id: id, title: `T${id}`, bpm: 120, energy: 0.5, play_from: 0.5, mix_out: 30.5, transition: { technique: 'blend', bars: 4 } });
+    try {
+        e.unlock();
+        const t0 = performance.now();
+        await e.start({ plan_id: 'p', partial: true, event: { title: 't' }, tracks: [tr(1), tr(2)] });
+        await sleep(5000);
+        ok(!fetched.some(f => f[0] === 2), `a head plan's next track waits for the full plan (${JSON.stringify(fetched.map(f => f[0]))})`);
+        e.applyPlan({ plan_id: 'p', event: { title: 't' }, tracks: [tr(1), tr(3), tr(4)] });
+        await sleep(1500);
+        ok(fetched.some(f => f[0] === 3), 'the full plan\'s next track loads at once');
+        ok(!fetched.some(f => f[0] === 2), 'the head plan\'s next track is never downloaded');
+        ok(e.nxt.entry && e.nxt.entry.track_id === 3, 'the next deck holds the full plan\'s next track');
+        // a head plan with no full plan in time loads its next track after PARTIAL_WAIT
+        e.stop(true);
+        fetched.length = 0;
+        await e.start({ plan_id: 'q', partial: true, event: { title: 't' }, tracks: [tr(1), tr(2)] });
+        const t1 = performance.now();
+        await sleep(14000);
+        const f2 = fetched.find(f => f[0] === 2);
+        ok(!!f2 && f2[1] - t1 > 9000, `without a full plan the next track loads after the wait (${f2 ? Math.round(f2[1] - t1) : 'never'} ms)`);
+        log(`head plan: next track fetched ${f2 ? Math.round(f2[1] - t1) : 'never'} ms after the start; loader ${JSON.stringify({ fetches: e.loader.stats.fetches, decodes: e.loader.stats.decodes, aborted: e.loader.stats.aborted })}`);
+        e.stop(true);
+    } finally {
+        window.fetch = realFetch;
+        if (e.ctx) await e.ctx.close();
+    }
+}
+
+(async () => {
+    await loaderUnit();
+    await headPlan();
+    document.getElementById('log').textContent = logs.join('\n');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join('; ')}` : `PASS ${checks} checks`) + ' | ' + logs.join(' | ');
+})().catch(err => { document.getElementById('result').textContent = `FAIL error: ${err && err.stack || err}`; });
+</script>
+</body>
+</html>

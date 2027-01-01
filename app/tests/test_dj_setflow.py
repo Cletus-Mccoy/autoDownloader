@@ -1,9 +1,10 @@
 """Set flow (dj/setflow.py): one song once, a shaped peak, the tempo line, long enough plays, the ending."""
 import random
+import sqlite3
 
 import pytest
 
-from dj import planner, setflow
+from dj import critic, planner, setflow
 from tests.test_dj_planner import _real_pool
 
 
@@ -471,3 +472,278 @@ def test_a_level_fault_is_read_from_the_critic_notes():
     from dj import critic
     assert critic.level_noted(["level step +4.9 dB in one beat"]) and critic.level_noted(["hole of 2 beat(s)"])
     assert not critic.level_noted(["mix ends where the outgoing's section ends"]) and not critic.level_noted(None)
+
+
+# ── a hot hour fills the hour with real plays (no record stretched past its outro) ──
+HOT_CRATES = {"Techno": (70, 134, 152), "Hard Techno": (70, 148, 162), "Hardcore": (37, 150, 200)}   # hardcore: the real 37
+
+
+def _hot_library(tmp_path, crates=HOT_CRATES):
+    """library.db and dj.db with hot crates whose records have phrases every 8 bars and
+    4-6.5 minute lengths (so a play target cuts them, as the real analysis does)."""
+    from dj.store import Store
+    rng = random.Random(11)
+    lib = tmp_path / "library.db"
+    conn = sqlite3.connect(lib)
+    conn.executescript("""
+        CREATE TABLE tracks (id INTEGER PRIMARY KEY, root TEXT, relpath TEXT, title TEXT, artist TEXT,
+                             duration INTEGER, size INTEGER, mtime REAL);
+        CREATE TABLE playlists (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, folder TEXT);
+        CREATE TABLE playlist_tracks (playlist_id INTEGER, track_id INTEGER, position INTEGER);
+    """)
+    store = Store(str(tmp_path / "dj" / "dj.db"))
+    tid = 0
+    for pid, (name, (n, lo, hi)) in enumerate(crates.items(), 1):
+        conn.execute("INSERT INTO playlists VALUES (?, ?, 'folder', ?)", (pid, name, name))
+        for i in range(n):
+            tid += 1
+            bpm = round(lo + (hi - lo) * (i + rng.random()) / n, 2)
+            bar = 240.0 / bpm
+            duration = rng.uniform(240, 390)
+            phrases = [round(0.5 + k * 8 * bar, 3) for k in range(int((duration - 1) / bar) // 8 + 1)]
+            mix_out = [p for p in phrases if p <= duration - 8 * bar][-1]
+            conn.execute("INSERT INTO tracks VALUES (?, '/r', ?, ?, ?, ?, 10, 1.0)",
+                         (tid, f"{name}/{i}.mp3", f"{name} record {i}", f"{name[:4]} act {i}", int(duration)))
+            conn.execute("INSERT INTO playlist_tracks VALUES (?, ?, ?)", (pid, tid, i))
+            store.save({"id": tid, "root": "/r", "relpath": f"{name}/{i}.mp3", "size": 10, "mtime": 1.0}, {
+                "version": 1, "duration": round(duration, 2), "bpm": bpm, "camelot": rng.choice(["8A", "9A", "8B", "7A", "10A"]),
+                "key": "A", "scale": "minor", "energy": round(-8 + rng.uniform(-3, 3), 2),
+                "danceability": rng.uniform(1.0, 1.8), "replay_gain": -6.0, "mix_in": 0.5, "mix_out": mix_out,
+                "intro_end": round(0.5 + 16 * bar, 3), "outro_start": mix_out, "bar_seconds": round(bar, 3),
+                "phrases": phrases, "downbeat_confidence": 0.9, "beats": [], "downbeats": [],
+                "grid_lock": "beat", "grid_error_ms": 1.0})
+    conn.commit()
+    conn.close()
+    return str(lib), store.path
+
+
+def _set_seconds(tracks):
+    last = tracks[-1]
+    return float(last["set_time"]) + float(last["mix_out"]) - float(last["play_from"])
+
+
+def _head_then_full(text, lib, store, seed):
+    """What the player asks: a 3-record head plan first, then the whole set with the head's
+    event as `previous` and its first record playing."""
+    import json
+    head = planner.plan(text, lib, store, llm=False, seed=seed, head=3)
+    previous = json.loads(json.dumps(head["event"]))          # as it comes back from dj_plans
+    return planner.plan(text, lib, store, llm=False, seed=seed, previous=previous,
+                        played=[head["tracks"][0]["track_id"]])
+
+
+@pytest.mark.parametrize("text,style,crate", [("techno set 1h go loco", "techno", "Techno"),
+                                              ("hard techno set 1h go loco", "hard_techno", "Hard Techno"),
+                                              ("hardcore set 1h go loco", "hardcore", "Hardcore")])
+def test_a_go_loco_hour_fills_the_hour_with_real_plays(tmp_path, text, style, crate, clean_set):
+    lib, store = _hot_library(tmp_path, {crate: HOT_CRATES[crate]})
+    pool = {t["track_id"]: t for t in planner.load_pool(lib, store)}
+    counts = []
+    for seed in (1, 2, 3):
+        res = _head_then_full(text, lib, store, seed)
+        tracks = res["tracks"]
+        assert all("slot" in t for t in tracks)
+        assert setflow.style_of(max(res["event"]["phases"], key=lambda p: p["energy"])) == style
+        # every record plays inside itself: never past its analysed outro, nothing looped on
+        for t in tracks:
+            assert float(t["mix_out"]) <= float(pool[t["track_id"]]["mix_out"]) + 1e-6
+        counts.append(len(tracks))
+        got = _set_seconds(tracks) / 60
+        if style == "hardcore":
+            # 37 records: the set may end short (setflow.SHORT_OK and the small-crate note), never on repeats
+            assert len({t["track_id"] for t in tracks}) == len(tracks)
+            assert got >= 40, got
+        else:
+            assert 54 <= got <= 66, (seed, got, len(tracks))
+    # the same words, another night's luck: about the same set (a re-plan that read one cut moment as the
+    # whole peak swung a techno hour between 5 and 21 records)
+    assert min(counts) >= 0.65 * max(counts), counts
+
+
+def test_a_replan_starts_from_the_request_not_the_cut_moments(tmp_path, clean_set):
+    lib, store = _hot_library(tmp_path)
+    head = planner.plan("techno set 1h go loco", lib, store, llm=False, seed=2, head=3)
+    asked = planner.as_asked(head["event"])
+    assert [p.get("moment") for p in asked["phases"]] == [p.get("moment") for p in head["event"]["_base"]["phases"]]
+    assert not any(k in asked for k in planner.PLANNED_KEYS)
+    assert all(not p.get("moment") for p in asked["phases"])            # the parsed phases, no slot moments
+    old = {k: v for k, v in head["event"].items() if k != "_base"}      # a plan saved before "_base" existed
+    assert planner.as_asked(old) is None
+
+
+def test_pool_can_keep_vocal_styles_to_measured_tracks(tmp_path, monkeypatch, clean_set):
+    # DJ_POOL_VOCALS_MEASURED: a hip hop record only with its whole-track vocal curve; techno is never asked
+    lib, store = _hot_library(tmp_path, {"Hiphop_and_Rap": (10, 88, 98), "Techno": (6, 134, 152)})
+    every = planner.load_pool(lib, store)
+    hh = [t["track_id"] for t in every if planner.track_style(t) in critic.VOCAL_GENRES]
+    assert len(hh) == 10
+    sung = set(hh[:4])
+    monkeypatch.setattr(planner.vocal, "load_curves",
+                        lambda path: {i: [{"whole": True, "beats": [0.0, 1.0], "vocal": [1, 0]}] for i in sung})
+    assert len(planner.load_pool(lib, store)) == len(every)                 # off by default
+    kept = planner.load_pool(lib, store, vocals_measured=True)
+    assert {t["track_id"] for t in kept if planner.track_style(t) in critic.VOCAL_GENRES} == sung
+    assert len(kept) == len(every) - 6
+    monkeypatch.setenv("DJ_POOL_VOCALS_MEASURED", "on")
+    assert len(planner.load_pool(lib, store)) == len(kept)
+
+
+def test_a_clean_set_is_blends_only_with_nothing_performed_on_top(tmp_path, monkeypatch):
+    # DJ_SET_STYLE=clean (the listener 2026-12-24): no layers, tricks, effects or jumps; smooth moves wherever one fits
+    lib, store = _hot_library(tmp_path, {"Techno": HOT_CRATES["Techno"]})
+    show = planner.plan("techno set 1h", lib, store, llm=False, seed=3)
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    clean = planner.plan("techno set 1h", lib, store, llm=False, seed=3)
+    assert "perform" not in clean
+    smooth = set(planner.BEAT_MATCHED) - {"chop"} | set(critic.BREAKDOWN_MOVES)
+    techs = [t["transition"]["technique"] for t in clean["tracks"][:-1]]
+    for t in clean["tracks"]:
+        assert not t.get("jumps") and not t.get("tricks")
+        tr = t.get("transition") or {}
+        assert not tr.get("layers") and not tr.get("effects") and not tr.get("explore")
+    assert sum(t in smooth for t in techs) >= 0.8 * len(techs), techs
+    assert len(clean["tracks"]) >= 0.7 * len(show["tracks"])
+    assert 50 <= _set_seconds(clean["tracks"]) / 60 <= 70
+
+
+def test_a_clean_set_blends_only_club_tracks_with_a_locked_grid(tmp_path, monkeypatch):
+    # v9: a clean set beat-matches every pair, so a club track without a grid locked onto its kicks stays out
+    # (2568 -> 2553 flammed by 53 ms on 2026-12-24; disco, pop and hip hop records flammed 9-16 ms on 2026-12-26, so
+    # every beat-matched style is under the rule, TIGHT_GRID_STYLES); the show sets and the full-song styles keep theirs
+    lib, store = _hot_library(tmp_path, {"Techno": (8, 134, 152), "Jazz": (4, 88, 98)})
+    every = planner.load_pool(lib, store)
+    club = [t["track_id"] for t in every if planner.track_style(t) in planner.TIGHT_GRID_STYLES]
+    song = [t["track_id"] for t in every if planner.track_style(t) not in planner.TIGHT_GRID_STYLES]
+    assert "hiphop" in planner.TIGHT_GRID_STYLES and "disco" in planner.TIGHT_GRID_STYLES and "jazz" not in planner.TIGHT_GRID_STYLES
+    assert len(club) == 8 and len(song) == 4
+    conn = sqlite3.connect(store)
+    for tid in (club[0], song[0]):
+        conn.execute("UPDATE analysis SET data = json_set(data, '$.grid_lock', NULL) WHERE track_id = ?", (tid,))
+    conn.execute("UPDATE analysis SET data = json_set(data, '$.grid_error_ms', 8.2) WHERE track_id = ?", (club[1],))
+    conn.execute("UPDATE analysis SET data = json_set(data, '$.grid_error_ms', ?) WHERE track_id = ?",
+                 (planner.CLEAN_GRID_MS, club[2]))
+    conn.commit()
+    conn.close()
+    assert len(planner.load_pool(lib, store)) == len(every)
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    assert {t["track_id"] for t in planner.load_pool(lib, store)} == set(club[2:]) | set(song)
+
+
+
+def test_a_fresh_pool_rests_what_was_heard_and_listed(tmp_path, monkeypatch):
+    # DJ_POOL_FRESH (the listener 2026-12-24: "it always makes the same playlist"): heard and listed records rest,
+    # the rest is drawn at random, a style never drops under FRESH_MIN_POOL, this set's own records stay
+    import json as _json, time as _time
+    lib, store = _hot_library(tmp_path, {"Techno": (140, 132, 140), "House": (20, 120, 128)})
+    pool = planner.load_pool(lib, store)
+    techno = [t["track_id"] for t in pool if planner.track_style(t) == "techno"]
+    house = [t["track_id"] for t in pool if planner.track_style(t) == "house"]
+    assert len(techno) == 140 and len(house) == 20
+    now = _time.time()
+    conn = sqlite3.connect(store)
+    conn.execute("CREATE TABLE IF NOT EXISTS dj_events (id INTEGER PRIMARY KEY, received_at REAL, plan_id TEXT, type TEXT, "
+                 "track_id INTEGER, next_track_id INTEGER, position REAL, value TEXT, technique TEXT, bars INTEGER, at REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS dj_plans (plan_id TEXT, created_at REAL, request TEXT, plan TEXT)")
+    for k, tid in enumerate(techno[:10]):                       # heard yesterday
+        conn.execute("INSERT INTO dj_events (received_at, type, track_id) VALUES (?, 'track_start', ?)", (now - 86400 - k, tid))
+    conn.execute("INSERT INTO dj_events (received_at, type, track_id) VALUES (?, 'track_start', ?)", (now - 30 * 86400, techno[10]))
+    for at, ids in ((now - 3600, techno[20:30]), (now - 20, techno[30:35]), (now - 3 * 86400, techno[35:40]),
+                    (now - 1800, [techno[139]] + techno[40:45])):
+        conn.execute("INSERT INTO dj_plans VALUES (?, ?, '{}', ?)", (f"p{at}", at, _json.dumps({"tracks": [{"track_id": i} for i in ids]})))
+    conn.commit()
+    conn.close()
+    recent = planner.recent_tracks(store, now)
+    assert set(recent) == set(techno[:10]) | set(techno[20:30]) | {techno[139]} | set(techno[40:45])   # month-old, a moment ago, 3 days: no
+    assert set(planner.recent_tracks(store, now, own={techno[139]})) == set(techno[:10]) | set(techno[20:30])   # this set's own plan
+    assert recent[techno[20]] > recent[techno[29]]                            # a listed set's opener counts as the latest
+    floor = round(140 * planner.FRESH_MIN_SHARE)                              # 119: a style keeps 85 % of itself
+    fresh = planner.freshen(pool, recent, {techno[0]}, random.Random(4))
+    ids = [t["track_id"] for t in fresh]
+    assert ids == sorted(ids, key=[t["track_id"] for t in pool].index)
+    got = set(ids)
+    # 114 rested: the 5 longest rested of the heard ones come back, the later heard and all listed ones rest
+    assert len(got & set(techno)) == 1 + floor and set(techno[5:10]) <= got and techno[0] in got
+    assert not got & (set(techno[1:5]) | set(techno[20:30]) | set(techno[40:45]) | {techno[139]})
+    assert set(house) <= got                                                  # a small crate is left whole
+    a, b = ({t["track_id"] for t in planner.freshen(pool, {}, set(), random.Random(k))} for k in (4, 5))
+    assert len(a & set(techno)) == floor and a != b                           # nothing to rest: a random 119 of the 140
+    few = planner.freshen(pool, {i: now - k for k, i in enumerate(techno[:100])}, set(), random.Random(1))
+    back = {t["track_id"] for t in few} & set(techno[:100])
+    assert len(back) == floor - 40 and back == set(techno[21:100])            # 40 rested: the longest rested come back
+    assert planner.plan("techno set 30 min", lib, store, llm=False, seed=2)["tracks"] == planner.plan("techno set 30 min", lib, store, llm=False, seed=2)["tracks"]
+    monkeypatch.setenv("DJ_POOL_FRESH", "on")
+    a = [t["track_id"] for t in planner.plan("techno set 30 min", lib, store, llm=False)["tracks"]]
+    assert not set(a) & (set(techno[1:5]) | set(techno[20:30]) | set(techno[40:45]))
+
+
+def test_a_clean_set_plays_half_of_a_long_record_before_it_mixes_out(tmp_path, monkeypatch):
+    # The listener 2026-12-24: "some songs are like 9 min in total, so 3 min for some of these songs": in a clean set a
+    # club record plays CLEAN_PLAY_SHARE of itself (CLEAN_PLAY_MAX at most) before a mix out of it may start, and
+    # LONG_PLAY_SHARE of itself (LONG_PLAY_MAX at most) by default (v10: 0.55 / 300 s and 0.6 / 330 s, the
+    # set-programming research); the show sets and the fastest style keep MIN_MIX_SECONDS
+    lib, store = _hot_library(tmp_path, {"Techno": (4, 134, 136)})
+    track = dict(planner.load_pool(lib, store)[0])
+    bar = float(track["bar_seconds"])
+    whole = 600.0
+    track.update(mix_in=0.0, mix_out=whole, duration=whole + 20, intro_end=16 * bar, _mix_points={},
+                 phrases=[round(k * 16 * bar, 3) for k in range(1, int(whole / (16 * bar)))])
+    phase = {"name": "peak", "energy": 0.8}
+    assert planner.play_floor(track) == planner.MIN_MIX_SECONDS
+    show = planner._mix_points(dict(track, _mix_points={}), phase)
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    assert planner.play_floor(track) == pytest.approx(planner.CLEAN_PLAY_MAX)
+    assert planner.play_floor(dict(track, mix_out=300.0)) == pytest.approx(planner.CLEAN_PLAY_SHARE * 300.0)
+    clean = planner._mix_points(dict(track, _mix_points={}), phase)
+    assert clean[1] - clean[0] >= min(planner.LONG_PLAY_MAX, planner.LONG_PLAY_SHARE * whole) - 16 * bar > show[1] - show[0]
+    starts = planner.mix_starts(track, clean[1], bar, play_from=0.0)
+    assert starts[0] == clean[1] and min(starts) >= planner.CLEAN_PLAY_MAX
+    monkeypatch.setattr(planner, "track_style", lambda t: "hardcore")
+    assert planner.play_floor(track) == planner.MIN_MIX_SECONDS
+
+
+def test_a_clean_blend_that_faults_plays_on_before_it_goes_early(monkeypatch):
+    # a fault at the planned mix-out: the record's next phrases are tried first, then a start before play_floor
+    # (marked "early"); when nothing blends the first answer stands
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    out = {"track_id": 1, "playlist": "Techno", "bpm": 135.0, "mix_in": 0.0, "mix_out": 400.0, "duration": 420.0,
+           "phrases": [100.0, 200.0, 228.0, 256.0, 284.0, 312.0, 340.0]}
+    inc = {"track_id": 2, "playlist": "Techno", "bpm": 135.0}
+    fault = [critic.CLEAN_EXIT_NOTE]
+    calls = []
+
+    def chooser(good):
+        def choose(o, i, *a, mix_out=None, **k):
+            calls.append((mix_out, planner._floor_off()))
+            ok = good(mix_out, planner._floor_off())
+            return {"technique": "bass_swap" if ok else "echo_throw", "start": mix_out,
+                    "critic": {"score": 0.5, "notes": [] if ok else list(fault)}}
+        return choose
+
+    monkeypatch.setattr(planner, "_choose_transition", chooser(lambda m, off: True))
+    assert planner.choose_transition(out, inc, mix_out=200.0)["start"] == 200.0 and len(calls) == 1
+    calls.clear()
+    monkeypatch.setattr(planner, "_choose_transition", chooser(lambda m, off: m == 256.0))
+    later = planner.choose_transition(out, inc, mix_out=200.0)
+    assert later["start"] == 256.0 and "early" not in later and [c[0] for c in calls] == [200.0, 228.0, 256.0]
+    calls.clear()
+    monkeypatch.setattr(planner, "_choose_transition", chooser(lambda m, off: off))
+    early = planner.choose_transition(out, inc, mix_out=200.0)
+    assert early["early"] is True and early["technique"] == "bass_swap"
+    assert len(calls) == 2 + planner.CLEAN_LATER_PHRASES and planner._floor_off() is False
+    calls.clear()
+    monkeypatch.setattr(planner, "_choose_transition", chooser(lambda m, off: False))
+    kept = planner.choose_transition(out, inc, mix_out=200.0)
+    assert kept["technique"] == "echo_throw" and kept["start"] == 200.0 and "early" not in kept
+
+
+def test_fits_borrowed_is_fitting_s_rule_for_one_record():
+    bpm = lambda t: t["bpm"]
+    seq = [{"bpm": 196}, {"bpm": 200}, {"bpm": 198}]
+    assert setflow.fits_borrowed(seq, {"bpm": 197}, bpm)            # within BORROW_SAG under the 200 reached
+    assert setflow.fits_borrowed(seq, {"bpm": 203}, bpm)            # within BLOCK_STEP over the last (198)
+    assert not setflow.fits_borrowed(seq, {"bpm": 190}, bpm)        # sags under the tempo reached
+    assert not setflow.fits_borrowed(seq, {"bpm": 230}, bpm)        # a jump
+    assert not setflow.fits_borrowed(seq, {"bpm": 133}, bpm)        # read as a drain, not as a 266 a third up
+    assert setflow.fits_borrowed([], {"bpm": 133}, bpm)             # nothing to keep the tempo of
+    # the same verdicts fitting() gives record by record
+    assert [t["bpm"] for t in setflow.fitting(seq, [{"bpm": 197}, {"bpm": 203}, {"bpm": 190}], bpm)] == [197, 203]

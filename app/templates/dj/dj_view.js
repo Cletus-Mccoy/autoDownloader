@@ -20,6 +20,58 @@ function sendEvent(type, fields) {
     } catch (e) { /* the learner is optional */ }
 }
 
+// ── sound health: tell the event log when the sound stopped (never scored) ──
+// The audio clock (ctx.currentTime) is driven by the sound card: when the audio thread was held
+// up, the clock falls behind the wall clock by about the time the output went silent ("starve").
+// A main-thread gap (the page busy) is not silence by itself, but says what went on ("gap").
+// At most one of each per WATCH_EVERY_MS, WATCH_MAX per set; slips and gaps in between add up.
+const WATCH_MS = 100, SLIP_MS = 50, GAP_MS = 250, WATCH_EVERY_MS = 5000, WATCH_MAX = 60;
+const watch = { last: 0, drift: null, plan: null, sent: 0, starve: null, gap: null, pending: null };
+function watchSound() {
+    const now = performance.now(), dt = now - watch.last, ctx = engine.ctx;
+    watch.last = now;
+    const cur = engine.cur, nxt = engine.nxt;
+    const playing = engine.mode === 'playing' && !engine.paused && ctx && ctx.state === 'running' && cur && cur.entry && cur.started;
+    if (!playing) { watch.drift = null; watch.pending = null; return; }
+    if (watch.plan !== planId) { watch.plan = planId; watch.sent = 0; watch.starve = watch.gap = null; }
+    const drift = now / 1000 - ctx.currentTime, slip = watch.drift == null ? 0 : (drift - watch.drift) * 1000;
+    watch.drift = drift;
+    const what = () => {
+        const decks = (engine.decks || []).filter(d => d.started && d.el && !d.el.paused).map(d => d.name).join('+') || cur.name;
+        const loading = nxt && nxt.entry && !nxt.started && !engine.nxtReady ? ', next track loading' : '';
+        return { decks, loading, track_id: cur.entry.track_id, next_track_id: nxt && nxt.started && nxt.entry ? nxt.entry.track_id : undefined,
+                 position: cur.el.currentTime };
+    };
+    // A slip counts only once the next tick confirms it. While the page itself is busy (a main-thread gap)
+    // Firefox hands out a stale ctx.currentTime: the first tick after the gap reads a slip as long as the gap,
+    // the next one reads it back (a negative slip). The sound never stopped (the listener's listen 2026-12-24 20:18:
+    // "starve 317 ms" and "gap 318 ms" in one tick). A real dropout stays behind for good.
+    if (watch.pending) {
+        const p = watch.pending, real = p.slip + Math.min(0, slip);
+        watch.pending = null;
+        if (real > SLIP_MS) {
+            const w = watch.starve || (watch.starve = Object.assign({ ms: 0, n: 0, since: now }, p.what));
+            w.ms += real; w.n++;
+        }
+    }
+    if (slip > SLIP_MS) watch.pending = { slip, what: what() };
+    if (dt > GAP_MS + WATCH_MS && document.visibilityState === 'visible') {      // hidden tabs run timers once a second
+        const w = watch.gap || (watch.gap = Object.assign({ ms: 0, n: 0, since: now }, what()));
+        w.ms = Math.max(w.ms, dt - WATCH_MS); w.n++;
+    }
+    for (const type of ['starve', 'gap']) {
+        const w = watch[type];
+        if (!w || now - w.since < WATCH_EVERY_MS && watch.sent) continue;
+        watch[type] = null;
+        if (watch.sent >= WATCH_MAX) continue;
+        watch.sent++;
+        const n = w.n > 1 ? ` (${w.n}x)` : '';
+        sendEvent(type, { track_id: w.track_id, next_track_id: w.next_track_id, position: w.position,
+                          value: `${Math.round(w.ms)} ms${n}, decks ${w.decks}${w.loading}` });
+    }
+}
+setInterval(watchSound, WATCH_MS);
+
 async function loadGrid(entry) {
     if (grids.has(entry.track_id)) return grids.get(entry.track_id);
     const r = await fetch(`/api/dj/tracks/${entry.track_id}`);
@@ -178,6 +230,9 @@ el('dj-nudge-form').addEventListener('submit', async e => {
 
 // The main player bar starting a song ends the set: one sound at a time.
 document.addEventListener('DOMContentLoaded', () => {
+    // Without a secure context the engine falls back silently (dj_engine.js unlock): say so before the first
+    // listen, not in the status line (the listener listened five days to the fallback on http://<address>:8099)
+    if (window.isSecureContext === false || typeof AudioWorkletNode === 'undefined') el('dj-reduced').classList.remove('hidden');
     const main = document.getElementById('audio');
     if (main) main.addEventListener('play', () => { if (engine.mode === 'playing') { engine.stop(); msg('Stopped: the player started a song.'); } });
     showLearned();
@@ -241,7 +296,7 @@ function render(s) {
             img.classList.add('hidden');
             img.onload = () => img.classList.remove('hidden');
             img.onerror = () => img.classList.add('hidden');
-            img.src = `/api/art/${t.track_id}`;
+            img.src = `/api/art/${t.track_id}?s=256`;
         }
         const end = (s.window && s.window.startOut) || t.mix_out || (g.duration || 1);
         const from = t.play_from || 0;

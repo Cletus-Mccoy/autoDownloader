@@ -33,7 +33,7 @@ import json
 import os
 from dataclasses import dataclass
 
-from . import critic, rulebook
+from . import critic, rulebook, vocal
 from . import scratch  # HOOK(B7): the turntablism step (scratch.py)
 
 TRICKS = ("scratch", "loop_roll", "vocal_chop", "acapella")
@@ -295,9 +295,17 @@ def vocal_in(track, t0, t1, hooks=None, vocals=None):
     """True when `track` is known to sing between file seconds t0 and t1, False when it
     is known not to, None when nobody knows (no vocal spans and no hooks for it)."""
     tid = track.get("track_id")
+    hook_spans = [(h["start"], h["end"]) for h in (hooks or {}).get(tid, [])]
+    if vocal.windows(track):
+        # v8 vocals: the measured curve where it reaches; outside the stems pass' windows nobody knows
+        # (before: a track with three measured windows read as instrumental everywhere else)
+        share = vocal.sung_share(track, t0, t1)
+        if share is not None:
+            return share > 0 or any(a < t1 and b > t0 for a, b in hook_spans)
+        return True if any(a < t1 and b > t0 for a, b in hook_spans) else None
     spans = (vocals or {}).get(tid, track.get("vocals"))
     known = spans is not None
-    spans = list(spans or []) + [(h["start"], h["end"]) for h in (hooks or {}).get(tid, [])]
+    spans = list(spans or []) + hook_spans
     if not spans:
         return None if not known else False
     return any(a < t1 and b > t0 for a, b in spans)
@@ -406,9 +414,12 @@ def _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals):
             if any(own_build(out, r) for r in critic.sections(out)["rises"] if abs(r - k) <= 1):
                 return None
         hard = style_is_fast(out) and "peak" in tags
+        # a bass swap: the incoming has no lows until the drop, so the roll keeps
+        # its own (a highpass there leaves a bass hole of the last beats)
+        hp_to = 0 if tech == "bass_swap" else 2000
         return {"name": "loop_roll", "at_beat": at, "beats": 4 * roll_bars, "drop_beat": d, "deck": "out",
                 "bpm": round(float(out["bpm"]), 2), "src_at": round(src_at, 3), "src_beat": round(beat, 5),
-                "sizes": roll_sizes(4 * roll_bars, hard), "hp_to": 2000,
+                "sizes": roll_sizes(4 * roll_bars, hard), "hp_to": hp_to,
                 "level": round(level, 2), "why": f"{roll_bars}-bar loop roll of the outgoing into the drop, halving "
                                                  f"{'-'.join(_frac(x) for x in roll_sizes(4 * roll_bars, hard))}"}
 
@@ -430,7 +441,9 @@ def _place(rule, out, inc, transition, tags, calm, rng, hooks, vocals):
                 other_sings = vocal_in(inc, play_from + (land - beats) * in_beat, play_from + land * in_beat, hooks, vocals)
             else:
                 other_sings = out_sings(land - beats, land)
-            if other_sings:
+            # v8 vocals: nor the hook's own deck where it plays in the mix (the chop is a third voice)
+            in_sings = vocal_in(inc, play_from + (land - beats) * in_beat, play_from + land * in_beat, hooks, vocals)
+            if other_sings or (in_sings if deck == "in" else out_sings(land - beats, land)):
                 continue
             return {"name": "vocal_chop", "at_beat": land - beats, "beats": beats, "drop_beat": land, "deck": deck,
                     "bpm": round(float(out["bpm"]), 2), "pattern": pat, "level": round(level, 2), "hook": hook,

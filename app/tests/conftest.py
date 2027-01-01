@@ -10,6 +10,18 @@ for _p in (_APP_DIR, _SCRIPTS_DIR):
         sys.path.insert(0, _p)
 
 
+@pytest.fixture(autouse=True)
+def _default_set_style(monkeypatch):
+    """Every test starts in the DJ's default set style (show), whatever the shell or the container sets."""
+    monkeypatch.delenv("DJ_SET_STYLE", raising=False)
+
+
+@pytest.fixture
+def clean_set(monkeypatch):
+    """The test is about a clean DJ set (DJ_SET_STYLE=clean). Without it a test runs in the default style."""
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+
+
 @pytest.fixture(scope="session")
 def data_dir(tmp_path_factory):
     base = tmp_path_factory.mktemp("data")

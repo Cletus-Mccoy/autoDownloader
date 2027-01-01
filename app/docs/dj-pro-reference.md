@@ -111,6 +111,16 @@ and the same counts per transition), before the changes:
 
 ## What changed in the rulebook
 
+**v8 (2026-12-23), replaces the cut shares below.** The owner heard a drop-in and a cut in a go loco
+techno set as "the music cut away" and stopped the test. The measured shares stay here as data, but they
+are no longer a target: `HARD_CUT_SHARE` and `TECHNO_PEAK_CUT_SHARE` are 0, the 1-bar bucket of
+`planner.LENGTH_SHARES` is 0.10-0.12 (was the cut share), and a cut or drop-in is played only where it
+lands (`critic.switch_lands`: the outgoing ends a phrase or plays its breakdown, the incoming starts on
+its drop on the downbeat, energies and level match), at most `rulebook.HARD_SWITCH_HOUR_MAX` (2) an hour,
+25 minutes apart, each with an effect leading in (`fx` lead-ins). Where no beat-matched mix fits, the way
+out is an echo throw, reverb wash, echo out or spinback (`rulebook.EXITS`). Chops: hard techno only, last
+in its order, at most `CHOP_HOUR_MAX` (3) an hour; techno has none.
+
 - **Techno**: at the peak a cut on the phrase leads in 25% of the transitions
   (`TECHNO_PEAK_CUT_SHARE`); outside the peak techno keeps its long blends and no accents.
 - **Hard techno / hardcore**: a cut on the phrase leads in 30% of the

@@ -2,7 +2,9 @@
 
 import mimetypes
 import os
-
+import subprocess
+from collections import OrderedDict
+from threading import BoundedSemaphore, Lock
 from flask import Blueprint, Response, abort, current_app, jsonify, request, send_file
 
 from scripts import group_playlists
@@ -183,6 +185,62 @@ def download(track_id):
                      download_name=download_name(row))
 
 
+# Embedded covers are often full size (up to ~1 MB). A list of tiles asks for
+# ?s=<px>: a small JPEG made once by ffmpeg and kept in memory, so a page of
+# covers does not fill a slow link the music streams also need.
+_THUMBS = OrderedDict()
+_THUMBS_LOCK = Lock()
+_THUMBS_MAX = 4000
+_THUMBS_MAX_BYTES = 64 * 1024 * 1024    # all kept covers together
+_THUMBS_AT_ONCE = BoundedSemaphore(2)   # a page of new tiles asks for dozens at once: two ffmpegs, the rest wait
+_thumbs_bytes = 0
+
+
+def _kept_thumb(key):
+    with _THUMBS_LOCK:
+        if key in _THUMBS:
+            _THUMBS.move_to_end(key)
+            return _THUMBS[key]    # b"" = no smaller version
+    return None
+
+
+def _keep_thumb(key, out):
+    global _thumbs_bytes
+    with _THUMBS_LOCK:
+        _thumbs_bytes += len(out) - len(_THUMBS.pop(key, b""))
+        _THUMBS[key] = out
+        while len(_THUMBS) > _THUMBS_MAX or _thumbs_bytes > _THUMBS_MAX_BYTES:
+            _thumbs_bytes -= len(_THUMBS.popitem(last=False)[1])
+
+
+def _thumb(path, data, size):
+    try:
+        key = (path, os.path.getmtime(path), size)
+    except OSError:
+        return None
+    kept = _kept_thumb(key)
+    if kept is not None:
+        return kept
+    with _THUMBS_AT_ONCE:
+        kept = _kept_thumb(key)    # made by another request while this one waited
+        if kept is not None:
+            return kept
+        try:
+            out = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", "pipe:0", "-frames:v", "1",
+                 "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
+                 "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "pipe:1"],
+                input=data, capture_output=True, timeout=15).stdout
+        except subprocess.TimeoutExpired:
+            out = b""              # not tried again on every page load: it would hold one of the two places each time
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not out or len(out) >= len(data):
+            out = b""              # the cover is small already: send it as it is
+        _keep_thumb(key, out)
+    return out
+
+
 @bp.route("/api/art/<int:track_id>")
 def art(track_id):
     lib = _lib()
@@ -194,6 +252,11 @@ def art(track_id):
     if not found:
         abort(404)
     data, mime = found
+    size = _int("s", 0)
+    if size:
+        thumb = _thumb(path, data, max(32, min(size, 640)))
+        if thumb:
+            data, mime = thumb, "image/jpeg"
     resp = Response(data, mimetype=mime)
     resp.headers["Cache-Control"] = "public, max-age=86400"
     return resp

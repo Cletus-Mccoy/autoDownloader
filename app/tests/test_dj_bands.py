@@ -1,4 +1,5 @@
 """Per-beat band loudness (dj/bands.py) and the engine curves port (dj/levels.py)."""
+import math
 import numpy as np
 
 from dj import bands, levels
@@ -35,9 +36,24 @@ def test_add_bands_keeps_the_analysis():
 
 def test_the_curves_port_matches_the_engine_shapes():
     out, inn = levels.curves("bass_swap", 16, 0.25)
+    # v10 (eqBlend): the lows step on the swap downbeat (sw = 4; the engine ramps the step over 25 ms ending 5 ms before it)
     assert levels.value_at(inn["low"], 3.99, 0) == levels.KILL_DB and levels.value_at(inn["low"], 4, 0) == 0
+    assert levels.value_at(out["low"], 3.99, 0) == 0 and levels.value_at(out["low"], 4, 0) == levels.KILL_DB
     assert levels.value_at(inn["fader"], 4, 1) == 1 and levels.value_at(out["fader"], 4, 1) == 1
-    assert 0.69 < levels.value_at(out["fader"], 10, 1) < 0.72
+    assert abs(levels.value_at(inn["fader"], 1, 1) - 0.2) < 1e-9 and abs(levels.value_at(inn["fader"], 2, 1) - 0.8) < 1e-9   # heard from bar 1, 0.8 for the phrase before
+    assert levels.value_at(out["fader"], 6, 1) == 1 and 0.80 < levels.value_at(out["fader"], 10, 1) < 0.82   # closes after the EQ swapped
+    assert levels.value_at(inn["high"], 2, 0) == -9 and levels.value_at(inn["high"], 4, 0) == -3 and levels.value_at(inn["high"], 6, 0) == 0
+    assert levels.value_at(inn["mid"], 2, 0) == -4 and levels.value_at(inn["mid"], 4, 0) == 0
+    assert levels.value_at(out["high"], 2, 0) == 0 and levels.value_at(out["high"], 4, 0) == -6 and levels.value_at(out["high"], 6, 0) == -9
+    assert levels.value_at(out["mid"], 4, 0) == -4 and levels.value_at(inn["fader"], 3, 1) == 1        # tops traded before the swap, equal power
+    assert abs(levels.value_at(out["high"], 14, 0) - levels.TOP_OUT_HIGH_DB) < 1e-9 and levels.value_at(out["mid"], 8, 0) == -6
+    assert levels.value_at(inn["hp"], 2, levels.HP_OFF) == levels.ISOLATE_HZ and levels.value_at(inn["hp"], 4, levels.HP_OFF) == levels.HP_OFF
+    assert levels.value_at(out["hp"], 4, levels.HP_OFF) == levels.HP_OFF and abs(levels.value_at(out["hp"], 4.25, levels.HP_OFF) - 220) < 1e-6
+    assert abs(levels.value_at(out["hp"], 8, levels.HP_OFF) - 400) < 1e-6 and abs(levels.value_at(out["hp"], 16, levels.HP_OFF) - 1200) < 1e-6
+    assert "lp" not in out                                              # v10: no 700 Hz lowpass exit
+    o8, i8 = levels.curves("bass_swap", 8, 0.5)                          # up to 8 bars: a fader blend, lows and highs in one beat
+    assert "mid" not in i8 and levels.value_at(i8["high"], 3.74, 0) == -6 and levels.value_at(i8["high"], 4, 0) == 0
+    assert levels.value_at(o8["high"], 4, 0) == -9 and levels.value_at(o8["fader"], 4, 1) == 1 and levels.value_at(i8["fader"], 4, 1) == 1
     o, i = levels.curves("chop", 8)
     assert levels.value_at(i["fader"], 0.5, 1) == 1 and levels.value_at(i["fader"], 1.5, 1) == 0
     assert levels.value_at(i["fader"], 4.25, 1) == 1 and levels.value_at(i["fader"], 4.75, 1) == 0
@@ -45,6 +61,24 @@ def test_the_curves_port_matches_the_engine_shapes():
     assert levels.value_at(i["fader"], 0.75, 1) == 0
     o, i = levels.curves("cut", 1)
     assert levels.mix_beats("cut", 1) == 0 and levels.value_at(i["fader"], 0, 0) == 1
+
+
+def test_a_hotter_incoming_bass_is_trimmed_on_the_swap():
+    # v10 (fx.low_trim_db, levels.low_trim): the incoming's lows come in under full and open over the last eighth
+    out, inn = levels.curves("bass_swap", 16, 0.25, trim=3.0)
+    assert levels.value_at(inn["low"], 3.99, 0) == levels.KILL_DB and levels.value_at(inn["low"], 4, 0) == -3.0
+    assert levels.value_at(inn["low"], 13.99, 0) == -3.0 and abs(levels.value_at(inn["low"], 15, 0) + 1.5) < 1e-6
+    assert abs(levels.value_at(inn["low"], 16, 0)) < 1e-9
+    assert levels.value_at(levels.curves("bass_swap", 16, 0.25)[1]["low"], 4, 0) == 0       # no trim: full on the swap
+    assert levels.value_at(levels.curves("blend", 16, trim=2.0)[1]["low"], 8, 0) == -2.0    # a blend: on its middle swap
+
+    # the trim itself: two records at one loudness (K) whose basslines (L) sit apart
+    def track(low_db, n=200):
+        return {"beats": [i * 0.5 for i in range(n)], "beat_k_db": [-15.0] * n, "beat_low_db": [low_db] * n, "bar_seconds": 2.0}
+    assert levels.low_trim(track(-20.0), track(-15.0), 8, 20.0, 20.0, 0.25) == 4.0      # 5 dB hotter: capped at 4
+    assert levels.low_trim(track(-20.0), track(-17.5), 8, 20.0, 20.0, 0.25) == 2.5
+    assert levels.low_trim(track(-20.0), track(-19.0), 8, 20.0, 20.0, 0.25) == 0.0      # 1 dB: left alone
+    assert levels.low_trim(track(-20.0), track(-24.0), 8, 20.0, 20.0, 0.25) == 0.0      # quieter: never boosted
 
 
 def test_the_knob_table_has_a_value_per_beat():
@@ -99,3 +133,15 @@ def test_the_fill_waits_out_the_cooldown():
     assert not bands_fill.cooldown(True, waited.append, at(49))
     assert bands_fill.cooldown(True, waited.append, at(55)) and 300 <= waited[0] <= 310
     assert not bands_fill.cooldown(False, waited.append, at(55))
+
+
+def test_blend_lows_hand_over_at_a_constant_sum():
+    """levels.curves mirrors dj_core.js: a blend's low gains add to one (-6 dB each halfway)."""
+    for B in (4, 8, 16, 32):
+        out, inn = levels.curves("blend", B)
+        for b in [x / 4 for x in range(1, 4 * B)]:
+            g = 10 ** (levels.value_at(inn["low"], b, 0) / 20) + 10 ** (levels.value_at(out["low"], b, 0) / 20)
+            assert abs(g - 1) < 0.06, (B, b, g)       # the KILL_DB floor at the ends adds up to 0.05
+        # v10: the lows step on the swap downbeat (one bass at a time; the engine's 25 ms edge takes the click)
+        assert levels.value_at(inn["low"], B / 2 - 0.01, 0) == levels.KILL_DB and levels.value_at(inn["low"], B / 2, 0) == 0
+        assert levels.value_at(out["low"], B / 2 - 0.01, 0) == 0 and levels.value_at(out["low"], B / 2, 0) == levels.KILL_DB

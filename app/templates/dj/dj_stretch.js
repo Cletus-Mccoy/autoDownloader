@@ -94,10 +94,18 @@ function DJStretchTimeline() {
     };
 }
 
+// Free a typed array's memory now: detach its buffer (ArrayBuffer.prototype.transfer(0)), so the
+// bytes go at once instead of at the next GC. Shared by the page and the worklet (its source is
+// copied in). A buffer that cannot be detached (an AudioBuffer's in some browsers) waits for the GC.
+function dropArray(a) {
+    try { if (a && a.buffer && a.buffer.byteLength && typeof a.buffer.transfer === 'function') a.buffer.transfer(0); } catch (e) { /* not detachable */ }
+}
+
 // The AudioWorklet side. Never called on the page: its source text is put in
 // a Blob and loaded with audioWorklet.addModule (no extra file to serve).
 function djStretchProcessor() {
     const RING = 16384;            // output ring (samples), a power of two
+    const drop = dropArray;
 
     class DJStretchProcessor extends AudioWorkletProcessor {
         constructor(options) {
@@ -135,16 +143,23 @@ function djStretchProcessor() {
         }
 
         onMessage(d) {
-            const reply = (extra) => this.port.postMessage(Object.assign({ type: 'ack', id: d.id }, extra || {}));
+            const reply = (extra, transfer) => this.port.postMessage(Object.assign({ type: 'ack', id: d.id }, extra || {}), transfer || []);
             if (d.type === 'load') {
                 this.reset();
-                this.src = d.channels; this.L = d.channels[0].length; this.anchors = null;
+                this.free();                             // the last track goes now, not at the worklet's next GC
+                // d.n: the track comes in pieces ('chunk', see loadChannels); the arrays are made here (cheap)
+                this.src = d.channels || Array.from({ length: d.nch || 2 }, () => new Float32Array(d.n));
+                this.L = this.src[0].length; this.anchors = null; this.loadK = d.k;
                 const nb = Math.ceil(this.L / 64) + 8;
                 this.ef = new Float32Array(nb).fill(-1); this.eh = new Float32Array(nb); this.el = new Float32Array(nb);
                 this.riseC = new Float32Array(nb).fill(-1);
                 this.onPos = new Int32Array(nb).fill(-2); this.onStr = new Float32Array(nb);
                 this.d4 = new Float32Array(nb * 16);       // mono, averaged over 4 samples (filled with the energies)
                 reply({ type: 'loaded' });
+            } else if (d.type === 'chunk') {        // a piece of the track being loaded (an older load's pieces are dropped)
+                if (d.k === this.loadK && this.src) for (let c = 0; c < this.src.length; c++) this.src[c].set(d.ch[Math.min(c, d.ch.length - 1)], d.at);
+                for (const a of d.ch) drop(a);           // copied: freed now (a track's pieces would wait for a GC)
+                reply();
             } else if (d.type === 'start' && !this.playing) {
                 let at = d.at, offset = d.offset;
                 const shifted = at < this.qNext;
@@ -176,7 +191,8 @@ function djStretchProcessor() {
                 reply();
             } else if (d.type === 'read') {        // a copy of part of the track (tricks: scratches, chops)
                 const a = Math.max(0, Math.floor(d.from)), b = Math.min(this.L, a + Math.max(0, Math.floor(d.n)));
-                reply({ channels: this.src && b > a ? this.src.map(c => c.slice(a, b)) : [], from: a });
+                const channels = this.src && b > a ? this.src.map(c => c.slice(a, b)) : [];
+                reply({ channels, from: a }, channels.map(c => c.buffer));     // moved to the page: no copy left here
             } else if (d.type === 'anchors') {
                 this.anchors = d.list && d.list.length ? d.list : null;
                 reply();
@@ -190,9 +206,16 @@ function djStretchProcessor() {
                 reply({ stats: this.stats, trace: this.trace });
             } else if (d.type === 'unload') {
                 this.f = 1; this.kern = null; this.pq = []; this.prevF = 1; this.prevFrac = false; this.glide = null;
-                this.reset(); this.src = null; this.L = 0; this.anchors = null; this.ef = this.eh = this.el = this.riseC = this.d4 = this.onPos = this.onStr = null;
+                this.reset(); this.free(); this.L = 0; this.anchors = null; this.loadK = null;
                 reply();
             }
+        }
+
+        // let go of the track and its analysis at once (detached: freed now, not at the worklet's next GC)
+        free() {
+            for (const a of this.src || []) drop(a);
+            for (const a of [this.ef, this.eh, this.el, this.riseC, this.d4, this.onPos, this.onStr]) drop(a);
+            this.src = null; this.ef = this.eh = this.el = this.riseC = this.d4 = this.onPos = this.onStr = null;
         }
 
         m(i) {          // mono sample of the file (0 outside)
@@ -541,7 +564,11 @@ function pitchKernel(f, taps = PITCH_TAPS) {
     return K;
 }
 
-const SOURCE = `${DJStretchTimeline.toString()}\n(${djStretchProcessor.toString()})();\n`;
+// A track goes to the worklet in pieces (see StretchDeck.loadChannels).
+const LOAD_CHUNK = 0.5;          // seconds of audio per message (~190 KB stereo at 48 kHz)
+const LOAD_IN_FLIGHT = 4;        // messages on the way at once
+
+const SOURCE = `${DJStretchTimeline.toString()}\n${dropArray.toString()}\n(${djStretchProcessor.toString()})();\n`;
 const modules = new WeakMap();
 
 // Register the worklet once per AudioContext (or OfflineAudioContext).
@@ -573,11 +600,12 @@ class StretchDeck {
         this.length = 0; this.duration = 0;
         this.playing = false; this.startAt = Infinity; this.stopAt = Infinity;
         this.onended = null; this.onshift = null;
-        this._id = 0; this._wait = new Map(); this._pending = new Set();
+        this._id = 0; this._wait = new Map(); this._pending = new Set(); this._loadK = 0;
         this.node.port.onmessage = e => this._message(e.data);
     }
 
     _post(m, transfer) {
+        if (m.type === 'unload') this._loadK++;        // a load still sending its pieces stops
         if (m.id == null) m.id = ++this._id;
         const p = new Promise(res => this._wait.set(m.id, res));
         try { this.node.port.postMessage(m, transfer || []); }
@@ -606,18 +634,75 @@ class StretchDeck {
     _sample(when) { return Math.round(when * this.sampleRate); }
 
     // Give the deck a decoded track (same sample rate as the context). Resolves when the worklet has it.
+    // Read piece by piece with copyFromChannel: getChannelData on a freshly decoded buffer makes Firefox build
+    // the whole track as JS arrays first (~140 MB, 160-270 ms of main thread, measured 2026-12-23); a piece costs a few ms.
     load(buffer) {
         if (buffer.sampleRate !== this.sampleRate) throw new Error(`buffer at ${buffer.sampleRate} Hz, context at ${this.sampleRate} Hz`);
-        const chans = [];
-        for (let c = 0; c < Math.min(buffer.numberOfChannels, this.channels); c++) chans.push(buffer.getChannelData(c).slice());
-        return this.loadChannels(chans);
+        return this.loadChannels(buffer, true);
     }
 
-    // Same with plain Float32Arrays; they are transferred (the caller must not use them after).
-    loadChannels(chans) {
-        this.length = chans[0].length; this.duration = this.length / this.sampleRate;
+    // Same with plain Float32Arrays (copied in pieces; the caller keeps them). Resolves when the
+    // worklet has all of it (null when a newer load or an unload came first).
+    // The track goes over in LOAD_CHUNK-second pieces, at most LOAD_IN_FLIGHT on the way at once:
+    // one message with a whole track (~90 MB) holds the audio thread for 0.4-0.7 s in Firefox
+    // (every deck of the context goes silent: the "music stops for half a second" at each track
+    // load); a piece costs it about a millisecond.
+    // `chans` may also be an AudioBuffer: then each piece is copied out of it (copyFromChannel), never all of it at once.
+    loadChannels(chans, keep = false) {
+        const buf = chans && typeof chans.copyFromChannel === 'function' && !Array.isArray(chans) ? chans : null;
+        const n = buf ? buf.length : chans[0].length;
+        const nch = Math.min(buf ? buf.numberOfChannels : chans.length, this.channels);
+        const w = this.loadStream(n, nch), step = w.step;
+        const run = async () => {
+            for (let at = 0; at < n; at += step) {
+                const ch = [];
+                for (let c = 0; c < nch; c++) {
+                    if (!buf) { ch.push(chans[c].slice(at, Math.min(n, at + step))); continue; }
+                    const x = new Float32Array(Math.min(n, at + step) - at);
+                    buf.copyFromChannel(x, c, at);
+                    ch.push(x);
+                }
+                if (!await w.put(ch)) return null;
+            }
+            return w.end();
+        };
+        // the caller's arrays (a decoded track, ~130 MB) go as soon as the pieces are out: detached,
+        // so freed at once rather than at a GC (keep: load(buffer) leaves the caller's AudioBuffer alone)
+        const release = () => { if (!keep && !buf) for (const a of chans) dropArray(a); };
+        return run().then(r => { release(); return r; }, e => { release(); throw e; });
+    }
+
+    // A track of n samples (nch channels) that the caller hands over piece by piece, in order (v8 STREAM2:
+    // a streaming decoder, so no decoded copy of the whole track ever sits on the page). Returns a writer:
+    // put(channels) sends the next piece (its arrays are moved, not copied; resolves true when the next piece
+    // may go: at most LOAD_IN_FLIGHT on the way; false once a newer load or an unload came first);
+    // end() resolves { type: 'loaded' } when the worklet has all n samples, null when superseded or short.
+    // step: the piece length loadChannels uses (any length works).
+    loadStream(n, nch) {
+        const k = ++this._loadK;
+        this.length = n; this.duration = n / this.sampleRate;
         this.tl.reset(); this.playing = false; this.startAt = this.stopAt = Infinity;
-        return this._post({ type: 'load', channels: chans }, chans.map(a => a.buffer));
+        nch = Math.max(1, Math.min(nch, this.channels));
+        const sent = [this._post({ type: 'load', k, n, nch })];
+        let at = 0;
+        const live = () => k === this._loadK;
+        return {
+            step: Math.max(128, Math.round(this.sampleRate * LOAD_CHUNK)),
+            get live() { return live(); },
+            get at() { return at; },
+            put: async ch => {
+                if (!live()) { for (const a of ch) dropArray(a); return false; }
+                while (sent.length >= LOAD_IN_FLIGHT) await sent.shift();
+                if (!live()) { for (const a of ch) dropArray(a); return false; }
+                const m = Math.min(ch[0].length, n - at);
+                if (m <= 0) { for (const a of ch) dropArray(a); return true; }
+                const part = ch.slice(0, nch).map(a => (a.length > m ? a.subarray(0, m) : a));
+                sent.push(this._post({ type: 'chunk', k, at, ch: part }, [...new Set(part.map(a => a.buffer))]));
+                at += m;
+                return true;
+            },
+            end: async () => { await Promise.all(sent); return live() && at >= n ? { type: 'loaded' } : null; },
+        };
     }
 
     // Start playing at context time `when`, file second `offset` heard at exactly that time.

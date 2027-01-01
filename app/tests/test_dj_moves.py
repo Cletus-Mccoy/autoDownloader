@@ -240,6 +240,7 @@ def test_double_drop_aligned():
             assert sw in (N, N + (tr["bars"] - N) // 2)
             o, n_ = levels.curves("bass_swap", tr["bars"], tr["fx"]["swap_at"])
             assert levels.value_at(n_["low"], N - 0.01, 0) == levels.KILL_DB
+            assert levels.value_at(n_["low"], N, 0) == 0 and levels.value_at(o["low"], N, 0) == levels.KILL_DB
             res = levels.checks(out, inc, "bass_swap", tr["bars"], e["mix_out"], nxt["play_from"], tr["fx"]["swap_at"])
             assert res["hole"] == 0 and res["silence"] == 0 and res["clash"] == 0, res
             assert res["step_min"] >= -levels.STEP_DB                      # the drop may rise, never dip

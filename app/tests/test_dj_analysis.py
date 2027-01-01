@@ -273,6 +273,21 @@ def test_lock_grid_on_a_distorted_sidechained_kick_with_the_tempo_off():
     assert analysis.tempo_from_beats(grid) == pytest.approx(145.0, abs=0.01)
 
 
+def test_a_lock_that_does_not_settle_is_marked_ambiguous(monkeypatch):
+    """The lock is a fixed point: fitted again beat by beat it stays (grid_ambiguous_ms None). A grid
+    that moves ~87 ms on the next fit (two hits a beat, the fit taking one, then the other) is kept
+    but marked: no confidence, its error at least the move."""
+    true = 0.4 + np.arange(200) * 60 / 150.0
+    audio = _kick_track(true, true[-1] + 1.0)
+    grid, info = analysis.lock_grid(_tracker_beats(true), audio)
+    assert info["grid_ambiguous_ms"] is None and info["grid_confidence"] > 0.9
+    assert analysis.settle_ms(grid, audio) < 0.5
+    monkeypatch.setattr(analysis, "settle_ms", lambda *a, **k: 86.9)
+    flipped, info = analysis.lock_grid(_tracker_beats(true), audio)
+    assert np.allclose(flipped, grid)
+    assert info["grid_ambiguous_ms"] == 86.9 and info["grid_confidence"] == 0.0 and info["grid_error_ms"] >= 86.9
+
+
 def test_a_layered_kick_is_placed_on_its_click():
     # a click, and the sub body 12 ms later: the beat is the click
     true = 0.4 + np.arange(200) * 60 / 130.0
@@ -954,6 +969,20 @@ def test_nightly_dj_analysis_off_by_default_and_capped_when_on(monkeypatch):
     argv = _scheduler(monkeypatch, "On", "30").dj_analyze_argv()
     assert argv == [sys.executable, "/app/scripts/dj_analyze.py", "--limit", "30"]
     assert _scheduler(monkeypatch, "on").dj_analyze_argv()[-1] == "100"
+
+
+def test_nightly_measuring_only_for_clean_sets_with_the_analysis_on(monkeypatch):
+    monkeypatch.delenv("DJ_SET_STYLE", raising=False)
+    assert _scheduler(monkeypatch, "on").dj_measure_argv() is None
+    monkeypatch.setenv("DJ_SET_STYLE", "clean")
+    assert _scheduler(monkeypatch).dj_measure_argv() is None
+    assert _scheduler(monkeypatch, "on").dj_measure_argv()[1:] == ["/app/scripts/dj_measure.py", "--limit", "1000"]
+
+
+def test_measuring_without_an_analysis_says_so(tmp_path, capsys):
+    import dj_measure
+    assert dj_measure.main(["--data-dir", str(tmp_path)]) == 1
+    assert "dj_analyze.py first" in capsys.readouterr().out
 
 
 # ── API ──────────────────────────────────────────────────────────────────

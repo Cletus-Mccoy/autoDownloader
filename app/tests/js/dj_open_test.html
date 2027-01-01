@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Resident DJ: a set opens on its first record's start (real time)</title>
+<!-- The listener 12-23: "you are also starting your dj set half way a song". The engine opens a set on
+     the planner's play_from 0 (never snapped to a downbeat before the file start), and starts a record
+     that follows one that ran out (no mix into it) from the record's own start: its planned entry in
+     the body is not used, a short lead is kept as it is. The full plan that replaces the quick head plan
+     keeps the playing record where it is (no seek, no restart) and never queues a record that already
+     played. About fifteen seconds. Run with run_page.py (test_dj_view.py does). -->
+<script>window.onerror = (m, s, line) => { const r = document.getElementById('result'); if (r) r.textContent = `FAIL error: ${m} (line ${line})`; };</script>
+<script src="../../templates/dj/dj_core.js"></script>
+<script src="../../templates/dj/dj_stretch.js"></script>
+<script src="../../templates/dj/dj_tricks.js"></script>
+<script src="../../templates/dj/dj_engine.js"></script>
+</head>
+<body>
+<pre id="log"></pre>
+<div id="result">RUNNING</div>
+<script>
+'use strict';
+const C = window.DJCore;
+const fails = [], logs = [];
+let checks = 0;
+const ok = (cond, name) => { checks++; if (!cond) fails.push(name); };
+const log = s => logs.push(s);
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+function clickTrack(bpm, firstBeat, seconds, sr = 22050) {
+    const n = Math.floor(seconds * sr), data = new Int16Array(n), beats = [];
+    for (let b = firstBeat, i = 0; b < seconds - 0.1; b += 60 / bpm, i++) {
+        beats.push(b);
+        const s0 = Math.round(b * sr), amp = i % 4 === 0 ? 30000 : 18000;
+        for (let k = 0; k < sr * 0.08 && s0 + k < n; k++) data[s0 + k] += Math.round(amp * Math.sin(k / sr * 2 * Math.PI * 110) * Math.exp(-k / (sr * 0.02)));
+    }
+    const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVE'); str(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, sr, true);
+    v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+    new Int16Array(buf, 44).set(data);
+    return { url: URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })), beats };
+}
+const gridOf = (t, bpm, d) => ({ bpm, beats: t.beats, downbeats: t.beats.filter((_, i) => i % 4 === 0), bar_seconds: 240 / bpm, duration: d, replay_gain: -3 });
+
+function makeEngine(files, events) {
+    const engine = new window.DJEngine({
+        emit: (type, f) => events.push(Object.assign({ type, t: engine.ctx ? engine.ctx.currentTime : 0 }, f)),
+        onState: () => {}, keyLock: false,
+        loadGrid: e => Promise.resolve(files[e.track_id].grid),
+        streamUrl: e => files[e.track_id].url,
+    });
+    engine.unlock();
+    return engine;
+}
+
+function openingPointMaths() {
+    ok(C.openingPoint({ play_from: 0 }) === 0, 'play_from 0 opens at 0');
+    ok(C.openingPoint({ play_from: 0.4 }) === 0.4, 'a short lead (0.4 s) is kept as it is');
+    ok(C.openingPoint({ play_from: 47.217 }) === 0, 'a play_from in the body (47.2 s) opens at 0');
+    ok(C.openingPoint({ play_from: 98.433 }) === 0, 'a play_from in the body (98.4 s) opens at 0');
+    ok(C.openingPoint({}) === 0 && C.openingPoint({ play_from: -1 }) === 0 && C.openingPoint(null) === 0, 'no or a bad play_from opens at 0');
+}
+
+/** The planner's opener (play_from 0, the first downbeat at 1.2 s) starts at the file start, not
+ *  snapped to a position before it; a short lead (0.9 s) is kept as it is. */
+async function opensFromTheStart(playFrom, want) {
+    const A = clickTrack(124, 1.2, 30), B = clickTrack(124, 0.3, 30);
+    const files = { 1: { url: A.url, grid: gridOf(A, 124, 30) }, 2: { url: B.url, grid: gridOf(B, 124, 30) } };
+    const events = [], engine = makeEngine(files, events);
+    await engine.start({ plan_id: 'open', tracks: [
+        { track_id: 1, bpm: 124, set_time: 0, play_from: playFrom, mix_out: 25, transition: { bars: 4, technique: 'blend', tempo: 124 } },
+        { track_id: 2, bpm: 124, set_time: 25, play_from: 0.3, mix_out: 28, transition: null }] });
+    const ts = events.find(e => e.type === 'track_start');
+    await wait(1000);
+    const pos = engine.cur.el.currentTime;
+    log(`open at play_from ${playFrom}: track_start position ${ts && ts.position.toFixed(3)}, after 1 s ${pos.toFixed(2)}`);
+    ok(ts && Math.abs(ts.position - want) < 0.15, `play_from ${playFrom}: the set opens at ${want} s (${ts && ts.position.toFixed(3)})`);
+    ok(pos > want + 0.6 && pos < want + 1.6, `play_from ${playFrom}: and plays on from there (${pos.toFixed(2)})`);
+    engine.stop(); await engine.ctx.close();
+}
+
+/** The full plan replaces the quick head: the opener plays on (no seek), keeps its real start,
+ *  and the queue after it is the full plan's. A full plan that comes in after the opener has gone
+ *  (planned from it) never queues it again. */
+async function headToFullSwap() {
+    const A = clickTrack(124, 0.3, 40), B = clickTrack(124, 0.3, 40), D = clickTrack(124, 0.3, 40);
+    const files = {}; [1, 2, 3, 4, 5].forEach(id => { const f = id === 1 ? A : id === 4 ? D : B; files[id] = { url: f.url, grid: gridOf(f, 124, 40) }; });
+    const events = [], engine = makeEngine(files, events);
+    const tr = (id, set, pf, mo, next) => ({ track_id: id, bpm: 124, set_time: set, play_from: pf, mix_out: mo, transition: next ? { bars: 4, technique: 'blend', tempo: 124 } : null });
+    await engine.start({ plan_id: 'head', partial: true, tracks: [tr(1, 0, 0, 30, 1), tr(2, 30, 0.3, 35, 1), tr(3, 60, 0.3, 35, 0)] });
+    await wait(1500);
+    const p0 = engine.cur.el.currentTime, c0 = engine.ctx.currentTime;
+    engine.applyPlan({ plan_id: 'full', tracks: [tr(1, 0, 0, 32, 1), tr(4, 32, 0.3, 35, 1), tr(5, 62, 0.3, 35, 0)] });
+    await wait(1000);
+    const p1 = engine.cur.el.currentTime, dc = engine.ctx.currentTime - c0;
+    log(`swap: position ${p0.toFixed(2)} -> ${p1.toFixed(2)} over ${dc.toFixed(2)} s, queue ${engine.queue.map(t => t.track_id).join(',')}`);
+    ok(engine.cur.entry.track_id === 1 && Math.abs((p1 - p0) - dc) < 0.25, `the swap leaves the opener playing on (moved ${(p1 - p0).toFixed(2)} s in ${dc.toFixed(2)} s)`);
+    ok(engine.cur.entry.play_from === 0 && engine.cur.entry.mix_out === 32, 'the opener keeps its start and takes the new mix-out');
+    ok(engine.queue.map(t => t.track_id).join(',') === '1,4,5', `the queue is the full plan's (${engine.queue.map(t => t.track_id).join(',')})`);
+    ok(events.filter(e => e.type === 'track_start' && e.track_id === 1).length === 1, 'the opener is not started again');
+    // a full plan that arrives while the second record plays (planned from the opener): 1 played, 2 plays now
+    engine.played = [1, 2]; engine.cur.entry = Object.assign({}, engine.cur.entry, { track_id: 2 });
+    engine.applyPlan({ plan_id: 'late', tracks: [tr(1, 0, 0, 32, 1), tr(4, 32, 0.3, 35, 1), tr(5, 62, 0.3, 35, 0)] });
+    const after = engine.queue.slice(engine.idx + 1).map(t => t.track_id);
+    ok(!after.includes(1) && after.join(',') === '4,5', `a late full plan does not queue the opener again (${after.join(',')})`);
+    engine.stop(); await engine.ctx.close();
+}
+
+/** A record that ran out before its mix: the next one starts without a mix, so from its start,
+ *  not from its planned entry (8 s, where it would have been mixed into). */
+async function runOutStartsTheNextAtItsStart() {
+    const A = clickTrack(124, 0.3, 4), B = clickTrack(124, 0.3, 30);
+    const files = { 1: { url: A.url, grid: gridOf(A, 124, 4) }, 2: { url: B.url, grid: gridOf(B, 124, 30) } };
+    const events = [], engine = makeEngine(files, events);
+    await engine.start({ plan_id: 'runout', tracks: [
+        { track_id: 1, bpm: 124, set_time: 0, play_from: 0.3, mix_out: 40, transition: { bars: 4, technique: 'blend', tempo: 124 } },
+        { track_id: 2, bpm: 124, set_time: 40, play_from: 8.05, mix_out: 28, transition: null }] });
+    const t0 = performance.now();
+    while (!events.some(e => e.type === 'track_start' && e.track_id === 2) && performance.now() - t0 < 10000) await wait(50);
+    const ts = events.find(e => e.type === 'track_start' && e.track_id === 2);
+    log(`run-out: next record starts at ${ts && ts.position.toFixed(3)}`);
+    ok(ts && ts.position < 0.2, `after a run-out the next record starts at its start (${ts && ts.position.toFixed(3)})`);
+    engine.stop(); await engine.ctx.close();
+}
+
+async function main() {
+    openingPointMaths();
+    await opensFromTheStart(0, 0);          // the planner's opener (first downbeat at 1.2 s): from 0, not snapped before it
+    await opensFromTheStart(0.9, 0.9);      // a short lead kept as it is
+    await headToFullSwap();
+    await runOutStartsTheNextAtItsStart();
+}
+
+main().catch(e => fails.push('error: ' + (e && e.stack || e))).finally(() => {
+    document.getElementById('log').textContent = logs.join('\n') + (fails.length ? '\n' + fails.join('\n') : '');
+    document.getElementById('result').textContent = (fails.length ? `FAIL ${fails.length}/${checks}: ${fails.join(' | ')}` : `PASS ${checks}`) + ' || ' + logs.join(' | ');
+});
+</script>
+</body>
+</html>

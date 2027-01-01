@@ -291,7 +291,8 @@ class Library:
         """Incremental scan of all roots. Returns {added, updated, removed, total}, and "kept" when songs that are
         gone stayed in the index: they are under a folder the scan could not read ("unread" counts those), or they
         are most of a root (MASS_REMOVAL_SHARE). `force` accepts such a mass removal; a folder that cannot be read
-        never loses rows."""
+        never loses rows. A file someone moved to another folder (a song moved to another YouTube playlist) keeps
+        its track id and counts as updated."""
         stats = {"added": 0, "updated": 0, "removed": 0}
         now = time.time()
         with self._conn() as c:
@@ -305,7 +306,7 @@ class Library:
                     r["relpath"]: (r["size"], r["mtime"])
                     for r in c.execute("SELECT relpath,size,mtime FROM tracks WHERE root=?", (root,))
                 }
-                seen, unread = set(), []
+                seen, fresh, unread = set(), [], []
 
                 def not_read(err, root=root, unread=unread):
                     # os.walk skips a folder it cannot list without a word: remember it ("" = the root itself)
@@ -324,34 +325,52 @@ class Library:
                             st = os.stat(full)
                         except OSError:
                             continue
-                        if existing.get(rel) == (st.st_size, st.st_mtime):
-                            continue
-                        t = read_tags(full)
-                        vals = dict(t, source=source, size=st.st_size, mtime=st.st_mtime,
-                                    search=" ".join((t["title"], t["artist"], t["album"], rel)).lower())
-                        if rel in existing:
-                            # a changed file may be another song: its id is read again below
-                            sets = ",".join(f"{k}=?" for k in vals) + ",ext_provider=NULL,ext_id=NULL"
-                            c.execute(f"UPDATE tracks SET {sets} WHERE root=? AND relpath=?",
-                                      [*vals.values(), root, rel])
-                            stats["updated"] += 1
-                        else:
-                            cols = ["root", "relpath", "added_at", *vals]
-                            c.execute(f"INSERT INTO tracks ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
-                                      [root, rel, now, *vals.values()])
-                            stats["added"] += 1
-                gone = set(existing) - seen
-                kept = {rel for rel in gone if any(rel.startswith(folder) for folder in unread)}
+                        if existing.get(rel) != (st.st_size, st.st_mtime):
+                            fresh.append((full, rel, st))
+                missing = set(existing) - seen
+                kept = {rel for rel in missing if any(rel.startswith(folder) for folder in unread)}
                 why = "it could not be read" if kept else ""
-                gone -= kept
+                missing -= kept
+                # a moved file is a gone path and a new one with the same name, size and modification time (a move
+                # keeps all three): its row follows it, so playlists, history and the DJ analysis (all by track id)
+                # stay with the song. Another file under the same name is a new song. Two candidates on
+                # either side: not guessed, scanned as a new file. A song in a folder that could not be read is not
+                # gone, so the same file elsewhere is a copy of it
+                gone, new = {}, {}
+                for rel in missing:
+                    gone.setdefault((os.path.basename(rel), *existing[rel]), []).append(rel)
+                for _, rel, st in fresh:
+                    if rel not in existing:
+                        new.setdefault((os.path.basename(rel), st.st_size, st.st_mtime), []).append(rel)
+                moved = {new[k][0]: rels[0] for k, rels in gone.items() if len(rels) == 1 and len(new.get(k, ())) == 1}
+                for full, rel, st in fresh:
+                    t = read_tags(full)
+                    vals = dict(t, relpath=rel, source=source, size=st.st_size, mtime=st.st_mtime,
+                                search=" ".join((t["title"], t["artist"], t["album"], rel)).lower())
+                    old = moved.get(rel, rel)
+                    if old in existing:
+                        sets = ",".join(f"{k}=?" for k in vals)
+                        if old == rel:
+                            # a file that changed in place may be another song: its id is read again below.
+                            # A moved file is the same song and keeps its id
+                            sets += ",ext_provider=NULL,ext_id=NULL"
+                        c.execute(f"UPDATE tracks SET {sets} WHERE root=? AND relpath=?",
+                                  [*vals.values(), root, old])
+                        stats["updated"] += 1
+                    else:
+                        cols = ["root", "added_at", *vals]
+                        c.execute(f"INSERT INTO tracks ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                                  [root, now, *vals.values()])
+                        stats["added"] += 1
+                missing -= set(moved.values())
                 if kept:
                     stats["unread"] = stats.get("unread", 0) + len(kept)
-                if not force and len(gone) >= MASS_REMOVAL_MIN and len(gone) > MASS_REMOVAL_SHARE * len(existing):
-                    kept, gone, why = kept | gone, set(), why or "most of its songs are missing"
+                if not force and len(missing) >= MASS_REMOVAL_MIN and len(missing) > MASS_REMOVAL_SHARE * len(existing):
+                    kept, missing, why = kept | missing, set(), why or "most of its songs are missing"
                 if kept:
                     stats["kept"] = stats.get("kept", 0) + len(kept)
                     print(f"[library] {root}: {why}, {len(kept)} of {len(existing)} songs stay in the index", flush=True)
-                for rel in gone:
+                for rel in missing:
                     c.execute("DELETE FROM tracks WHERE root=? AND relpath=?", (root, rel))
                     stats["removed"] += 1
             self._sync_folder_playlists(c)

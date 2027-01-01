@@ -33,8 +33,8 @@ planner and engine under test come from `<worktree>`. So the same judge can
 measure any branch.
 
 Environment: `PARALLEL` (transitions at once, default 3), `OUT` (local report
-directory, default the session scratchpad `audit/<run id>/`), `PLAN_FILES`,
-`KEEP=1` (keep the recordings on the host for `--analyze-only`), `AUDIT_HOST`,
+directory, default `${TMPDIR:-/tmp}/djpro-audit/<run id>/`), `PLAN_FILES`,
+`KEEP=1` (keep the recordings on the host for `--analyze-only`), `AUDIT_HOST` (required, the ssh target `user@host`, no default),
 `LABEL`, `SRC_DATA` (default `/tmp/djviz-test/data`), `IMAGE_APP`.
 
 What `audit.sh` does on the host (`/tmp/djpro-audit-<name>-<time>/`):

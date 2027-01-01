@@ -7,7 +7,9 @@
 #   bash app/tests/lagscope/lagscope.sh [lagscope.py args...]
 #   e.g. bash app/tests/lagscope/lagscope.sh --transitions 8
 #        bash app/tests/lagscope/lagscope.sh --transitions 4 --throttle 20,30 --label tailscale-like
-#   env: LAGSCOPE_HOST (ssh target), BASE (player url as seen from the host, default http://100.84.185.87:8099, the port is bound to the tailnet address),
+#   env (required, no defaults): LAGSCOPE_HOST (ssh target user@host; AUDIT_HOST is used when unset),
+#        BASE (player url as seen from the host, e.g. http://<host address>:8099),
+#   env (optional):
 #        OUT (local report dir), KEEP=1 (keep raw recordings on the host), BROWSER=firefox (image djpro-lagscope-ff),
 #        KICKTIME_DIR (local app/ with scripts/dj/kicktime.py, copied along) or KICKTIME_HOST_DIR (host dir holding scripts/dj/kicktime.py: kick offsets by the template detector),
 #        DATA_DIR (a directory on the host, mounted read-only at /data: replay plans, listener notes)
@@ -18,11 +20,14 @@
 # harness) on the host; the learning posts of the page are blocked, the player is not touched.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-H=${LAGSCOPE_HOST:-thinkcenteradmin@100.84.185.87}
-BASE=${BASE:-http://100.84.185.87:8099}
+H=${LAGSCOPE_HOST:-${AUDIT_HOST:-}}
+if [ -z "$H" ] || [ -z "${BASE:-}" ]; then
+  echo "usage: LAGSCOPE_HOST=<user@test-host> BASE=<player url seen from the host> bash $0 [lagscope.py args...]" >&2
+  echo "  LAGSCOPE_HOST (or AUDIT_HOST) and BASE are required, there are no defaults" >&2; exit 2
+fi
 id="djpro-lagscope-$(date +%m%d%H%M%S)"
 R=/tmp/$id
-out=${OUT:-/tmp/claude-1000/s/231332898058/scratchpad/lagscope/$id}
+out=${OUT:-${TMPDIR:-/tmp}/djpro-lagscope/$id}
 mkdir -p "$out"
 min=$(date +%M)
 if [ "${IGNORE_COOLDOWN:-0}" != 1 ] && [ "$min" -ge 50 ]; then

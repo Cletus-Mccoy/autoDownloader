@@ -148,7 +148,7 @@ async def play(a):
             a.base = await forward_local(a.base)
             acc["notes"].append("secure via local forward " + a.base)
         ff = a.browser == "firefox"
-        if ff:      # Rainer's browser: autoplay on, output muted; no CDP (network, heap and process data come from elsewhere)
+        if ff:      # the listener's browser: autoplay on, output muted; no CDP (network, heap and process data come from elsewhere)
             browser = await p.firefox.launch(firefox_user_prefs={"media.autoplay.default": 0, "media.autoplay.blocking_policy": 0,
                                                                  "media.volume_scale": "0.0", "dom.timeout.enable_budget_timer_throttling": False})
         else:
@@ -451,6 +451,24 @@ async def play(a):
     return acc, taps
 
 
+LOOP_LEAD_SPARE_BARS = 6     # a loop's bars end 1 bar before the mix, the tempo glide ends 4 bars before them, 1 bar spare
+
+
+def replay_start(A, lead):
+    """Where track A starts in a replay: `lead` seconds before its planned mix_out (never before its play_from),
+    and for a loop technique (loop_blend, loop_bass) early enough that the engine has recorded the loop's bars
+    at one tempo (dj_engine.js armLoop: the bars ending one bar before the mix, the glide ending before them).
+    With 10 s the bars were never recorded, the loop was given up and the mix ran over the outgoing's own
+    next bars (tier 1 goloco:8 loop_bass 1328 -> 1759, 2026-12-23: its outro, -7 dB, read as the mix's hole and step)."""
+    mix_out = float(A["mix_out"])
+    tr = A.get("transition") or {}
+    lb = int(round(float(tr.get("loop_bars") or 0)))
+    if tr.get("technique") in ("loop_blend", "loop_bass") and lb:
+        bar = 240.0 / float(A.get("bpm") or tr.get("tempo") or 120)
+        lead = max(lead, (lb + LOOP_LEAD_SPARE_BARS) * bar)
+    return round(max(float(A.get("play_from") or 0), mix_out - lead), 3)
+
+
 def load_replay(a):
     """Pairs from a stored plan: --replay plan.json --pairs 1860-1915,1915-1783 (default: every pair).
     Track A starts `lead` seconds before its planned mix_out; B as planned."""
@@ -463,7 +481,7 @@ def load_replay(a):
         A, Bt = dict(tracks[i]), dict(tracks[i + 1])
         if not A.get("transition") or (want and (A["track_id"], Bt["track_id"]) not in want):
             continue
-        A["play_from"] = round(max(float(A.get("play_from") or 0), float(A["mix_out"]) - a.lead), 3)
+        A["play_from"] = replay_start(A, a.lead)
         out.append({"plan_id": "lagscope-replay", "tracks": [A, Bt]})
     return out
 
@@ -681,6 +699,10 @@ def level_checks(B, view, od, idk, T0, T1, beat_wall, t, fader, technique, w=Non
     return out
 
 
+FX_EXITS = ("spinback", "brake", "echo_throw", "scratch_in", "reverb_wash")   # dj_core.js FX_TECHNIQUES
+BASS_FLOOR_DB = 26.0     # mix_made: the low band this far under its full level is a killed bass (the engine's KILL_DB)
+
+
 def mix_made(B, view, od, idk, T0, T1, bw, t, w, edges, tt, L, LB, ref, ok, okb):
     """The level faults the MIX makes, not the tracks' own dynamics. Per beat: the master's step,
     each deck's own level after its fader (postA/postB), and the step the solo track would make at
@@ -711,16 +733,52 @@ def mix_made(B, view, od, idk, T0, T1, bw, t, w, edges, tt, L, LB, ref, ok, okb)
         pos = B.series("pos" + d)
         sel = np.isfinite(pos) & (t >= T0 - 14 * bw) & (t <= T1 + 10 * bw)
         S[d], SB[d], typ[d] = solo_beats(tid[d], t[sel], pos[sel], edges, bw)
+        if d == od:
+            # v8 exits: the outgoing's positions end a few ms before an FX drop (its fader shuts FX_EDGE_LEAD early),
+            # so its last whole beat had no solo and the whole master step there counted as the mix's: hip hop
+            # 1618 -> 2451, the record's own every-4th-beat bass dip (-6.5 dB, excused on beats -1 and 3) failed on
+            # beat 7. The beats it played up to the mix end take the solo of the track played on at its last speed.
+            Se, SBe, _ = solo_beats(tid[d], t[sel], pos[sel], edges, bw, extend=True)
+            fill = ~np.isfinite(S[d]) & (edges + bw <= T1 + 0.02)
+            S[d], SB[d] = np.where(fill, Se, S[d]), np.where(fill, SBe, SB[d])
     # the dominant deck: the louder after its fader over both beats of a step (K for loudness, low band for bass)
     def dom(Pw):
         a, b = np.nan_to_num(Pw[od][:-1] + Pw[od][1:]), np.nan_to_num(Pw[idk][:-1] + Pw[idk][1:])
         return np.where(a >= b, od, idk)
     dk, db = dom(P), dom(PB)
     solo_st = np.array([S[d][j + 1] - S[d][j] for j, d in enumerate(dk)])
-    solo_sb = np.array([SB[d][j + 1] - SB[d][j] for j, d in enumerate(db)])
+    # v8 exits: a low band BASS_FLOOR_DB under its own full level is as gone as the engine's own bass kill (KILL_DB,
+    # -26 dB): a step between two such beats is no bass step anyone hears. The outgoing's own two-beat stop went 54 dB
+    # down in the master, 41 dB in its solo (trance 1025 -> 939, before the mix began, no knob moved) and the 11 dB
+    # between two silences counted as a mix-made bass step; a bass the mix takes away from a playing track still
+    # counts in full (the solo stays up, the master floors 26 dB under it)
+    SBf = {d: np.maximum(SB[d], np.nanpercentile(SB[d], 75) - BASS_FLOOR_DB) if np.isfinite(SB[d]).any() else SB[d] for d in SB}
+    solo_sb = np.array([SBf[d][j + 1] - SBf[d][j] for j, d in enumerate(db)])
+    # v8 tier 2 (2026-12-24): both decks' own steps, each weighed by its share of the heard level on the beat
+    # before (its post power), where both are known: hip hop 1652 -> 1621 mid-blend had the two basses within
+    # 1 dB, the incoming's own every-4th-beat bass gap (-16 dB in its file) pulled the master bass 6 dB down, and
+    # the louder-deck rule took only the outgoing's own step (-3.6 dB) off: -6.3 dB 'mix-made'. The solo levels
+    # are the files' own at each deck's position, so a loop or a knob that changes the sound still counts in full.
+    def weighed(Pw, Sw, fallback):
+        out = fallback.copy()
+        for j in range(len(out)):
+            pw = np.array([Pw[d][j] for d in (od, idk)], dtype=float)
+            dS = np.array([Sw[d][j + 1] - Sw[d][j] for d in (od, idk)], dtype=float)
+            if not np.isfinite(pw).all() or pw.sum() <= 0:
+                continue
+            share = pw / pw.sum()
+            use = np.isfinite(dS)              # a deck whose own level is unknown may be left out only while it is faint
+            if not use.any() or share[~use].sum() >= 0.1:
+                continue
+            out[j] = 10 * np.log10(np.sum(share[use] * 10 ** (dS[use] / 10)) / np.sum(share[use]))
+        return out
+    solo_st = weighed(P, S, solo_st)
+    solo_sb = weighed(PB, SB, solo_sb)     # the files' own lows unfloored: the weights are the measured powers (a bass entering from near silence)
     known = np.isfinite(solo_st)
     res["mix_solo_known_share"] = round(float(np.mean(known[ok])) if ok.any() else 0.0, 2)
-    st_m, sb_m = np.diff(L), np.diff(LB)
+    LBv = np.asarray(LB, dtype=float)
+    ref_b = np.nanmedian(LBv[:8]) if np.isfinite(LBv[:8]).any() else np.nanmedian(LBv)
+    st_m, sb_m = np.diff(L), np.diff(np.maximum(LBv, ref_b - BASS_FLOOR_DB))
     bus = 10 * np.log10(np.nan_to_num(P[od]) + np.nan_to_num(P[idk]) + 1e-12)
     busb = 10 * np.log10(np.nan_to_num(PB[od]) + np.nan_to_num(PB[idk]) + 1e-12)
     def made(step, solo):
@@ -903,19 +961,32 @@ def solo_beats(tid, pos_t, pos_p, edges, bw, extend=False):
     return solo_span(tid, p0, p1, valid, bw)
 
 
-def deck_kicks(view, tm, w, beats_out, beats_in, rates, t0, t1, beat_wall):
+def deck_kicks(view, tm, w, beats_out, beats_in, rates, t0, t1, beat_wall, pos_out=None, pos_in=None):
     """Per channel kind (post = after each deck's EQ and fader, raw = before
     the EQ): each deck's hits found in its own channel with its own track's
     template, paired across decks. {kind: {pairs, so, si, found}}; so/si are
-    (believed hit, found hit) like kick_offsets gives."""
+    (believed hit, found hit) like kick_offsets gives. pos_out / pos_in: each
+    beat's place in its track; a beat whose hit the track's own file puts off its
+    usual place on the grid is not one of its kicks and is left out
+    (deckkicks.on_grid)."""
     tO, tI = tm.tpl.get(w["outTrack"]), tm.tpl.get(w["inTrack"])
     if tO is None or tI is None:
         return {}
-    eo = np.array([b for b in beats_out if t0 <= b <= t1])
-    ei = np.array([b for b in beats_in if t0 <= b <= t1])
+    own = getattr(tm, "own", {})
+
+    def kicks(beats, pos, tid):
+        b = np.asarray(beats, dtype=float)
+        keep = (b >= t0) & (b <= t1)
+        if pos is not None and len(pos) == len(b):
+            keep &= deckkicks.on_grid(own.get(tid), pos)
+        return b[keep]
+    if not any(t0 <= b <= t1 for b in beats_out) or not any(t0 <= b <= t1 for b in beats_in):
+        return {}
+    eo = kicks(beats_out, pos_out, w["outTrack"])
+    ei = kicks(beats_in, pos_in, w["inTrack"])     # may be empty: no kick of that track there (judged below as none heard together)
     res = {}
     for kind in ("post", "raw"):
-        if kind + "A" not in view.taps or not len(eo) or not len(ei):
+        if kind + "A" not in view.taps:
             continue
         xa, sra, sta = view.tap(kind + "A", t0 - 1, t1 + 1)
         xb, srb, stb = view.tap(kind + "B", t0 - 1, t1 + 1)
@@ -1073,8 +1144,10 @@ def analyze_run(out):
         bars = int(w["bars"])
         bar_wall = (T1 - T0) / max(1, bars)
         beat_wall = bar_wall / 4
-        beatsO = [v for v in (tO(b) for b in gO["beats"] if w["startOut"] - 20 <= b <= w["endOut"] + 1) if v is not None]
-        beatsI = [v for v in (tI(b) for b in gI["beats"] if w["startIn"] - 20 <= b <= w["endIn"] + 20) if v is not None]
+        pbO = [(v, b) for v, b in ((tO(b), b) for b in gO["beats"] if w["startOut"] - 20 <= b <= w["endOut"] + 1) if v is not None]
+        pbI = [(v, b) for v, b in ((tI(b), b) for b in gI["beats"] if w["startIn"] - 20 <= b <= w["endIn"] + 20) if v is not None]
+        beatsO, beatsI = [v for v, _ in pbO], [v for v, _ in pbI]
+        posO, posI = [b for _, b in pbO], [b for _, b in pbI]       # each beat's place in its track
         offs, so, si = kick_offsets(view, beatsO, beatsI, T0 - 2 * bar_wall, T1, beat_wall)
         kick_method = "lagscope onsets"
         dk_res = {}
@@ -1092,8 +1165,12 @@ def analyze_run(out):
                 sel_w = (t >= T0) & (t <= T1)
                 rates = [r0 * (float(np.nanmedian(B.series("rate" + dk)[sel_w])) if np.isfinite(B.series("rate" + dk)[sel_w]).any() else 1.0)
                          for r0, dk in zip(rates, (od, idk))]
+            # an incoming that starts on the drop from its file's first beat (an FX throw onto a record with no
+            # lead-in: 1306 -> 2553 at 4 Mbit, v8) has no beat before T1: its first two bars after the drop are
+            # paired with the outgoing deck running on muted (raw channels), so the lock is still measured
+            t1k = T1 if any(T0 - 2 * bar_wall <= b < T1 - beat_wall / 2 for b in beatsI) else T1 + 2 * bar_wall   # its first beat may sit on the drop itself
             try:
-                dk_res = deck_kicks(view, TM, w, beatsO, beatsI, rates, T0 - 2 * bar_wall, T1, beat_wall)
+                dk_res = deck_kicks(view, TM, w, beatsO, beatsI, rates, T0 - 2 * bar_wall, t1k, beat_wall, posO, posI)
             except Exception as ex:
                 kick_method = f"lagscope onsets (deck channels failed: {str(ex)[:60]})"
             for kind in ("post", "raw"):
@@ -1137,7 +1214,8 @@ def analyze_run(out):
                                             "all_in_minus_out": deckkicks.stat_ms([d for _, d in got["pairs"]]),
                                             "out_vs_belief": deckkicks.stat_ms([v - g for g, v in got["so"]]),
                                             "in_vs_belief": deckkicks.stat_ms([v - g for g, v in got["si"]])}
-        if dk_res and (len(heard) < 3 or kick_method.startswith("lagscope onsets")):
+        alone = w["technique"] in FX_EXITS and not heard      # the outgoing left alone, no tempo shared (84 -> 174 bpm)
+        if alone or dk_res and (len(heard) < 3 or kick_method.startswith("lagscope onsets")):
             # nothing heard together on the deck channels (a cut, a chop): no flam to measure, and the onset
             # detector's guess is not trusted; each deck against its own believed beats is judged instead
             use = []
@@ -1211,13 +1289,16 @@ def analyze_run(out):
                 if st.get("n", 0) >= 3 and (abs(st["median_ms"]) >= 5 or st["p95_abs_ms"] >= 10):
                     reasons.append(f"{side} deck {st['median_ms']:+.0f} ms off its own beats (p95 {st['p95_abs_ms']:.0f})")
         elif km is None:
-            reasons.append("kick offset not measurable")
+            if r.get("technique") != "segue" and not alone:     # a segue shares no beat grid: nothing to measure there
+                reasons.append("kick offset not measurable")
+        elif r.get("technique") == "segue":
+            pass    # a crossfade over a song's fade-out: both songs at their own tempo, no beats to line up (rock:8, 2026-12-25)
         else:
             if km >= 5:
                 reasons.append(f"kicks off by {km:.0f} ms median (flam)")
             if kx >= 10:
                 reasons.append(f"worst beat {kx:.0f} ms off")
-        if abs(r.get("drift_ms") or 0) > 10:
+        if abs(r.get("drift_ms") or 0) > 10 and r.get("technique") != "segue":     # a segue matches no beats: no drift to hold
             reasons.append(f"drift {r['drift_ms']:+.0f} ms over the mix")
         if r["stalls_heard"]:
             reasons.append(f"{len(r['stalls_heard'])} stall(s) while heard")
@@ -1251,6 +1332,23 @@ def analyze_run(out):
         if r.get("mix_step_db_max") is not None and (r.get("mix_solo_known_share") or 0) >= 0.5:
             r["level_rule"] = "mix-made (the part of each master step the dominant track's solo step does not explain)"
             mf = []
+            if r["technique"] in FX_EXITS or r["technique"] == "segue":
+                # v8 exits: an FX exit (echo throw, spinback, scratch-in ...) drops the incoming on the downbeat that ends
+                # the mix, as a drop-in does: there it may step UP (its record hits fuller than the thrown-out outgoing,
+                # hip hop 1605 -> 1624: bass +6.6 dB on the one); every fall, and a rise anywhere else, still counts.
+                # A segue (full songs: the outgoing fades or plays to its ending, a breath, the next song starts) has
+                # no beat-level step of its own to judge: the rises are the next song starting (rock, 2026-12-25:
+                # +30..+47 dB "steps"), the falls its fade (-5 dB in the last beat of a 3 s fade). Its join is judged
+                # on holes, master gaps and clicks alone
+                at_drop = (lambda x, v: True) if r["technique"] == "segue" else \
+                    (lambda x, v: v > 0 and abs(x - r["dur_s"]) <= 0.5 * beat_wall)
+                for key in ("mix_step", "mix_bass_step"):
+                    per = r.get(key + "_per_beat") or []
+                    keep = [(x, v) for x, v in per if not at_drop(x, v)]
+                    if len(keep) < len(per):
+                        r[key + "_drop_rise"] = [v for x, v in per if at_drop(x, v)]
+                        x, v = max(keep, key=lambda q: abs(q[1])) if keep else (None, 0.0)
+                        r[key + "_db_max"], r[key + "_at"] = v, x
             if _level_fault(r.get("mix_step_db_max"), 2.5, r.get("mix_step_db_min")):
                 v = r["mix_step_db_min"] if rise_ok else r["mix_step_db_max"]
                 mf.append(f"mix-made loudness step {v:+.1f} dB in one beat" + ("" if rise_ok else f" at {r['mix_step_at']:+.1f} s") + f" (raw {r.get('step_db_max'):+.1f})")
@@ -1520,7 +1618,7 @@ async def synthetic(a):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://100.84.185.87:8099")
+    ap.add_argument("--base", required=True, help="player url as seen from the browser")
     ap.add_argument("--out", required=True)
     ap.add_argument("--plan", default="techno warehouse 1 hour")
     ap.add_argument("--minutes", type=int, default=60)

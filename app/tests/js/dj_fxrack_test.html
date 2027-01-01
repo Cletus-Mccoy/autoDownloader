@@ -126,6 +126,35 @@ async function offlineTests() {
     const T0 = 1.0;
     const allTicks = [];
 
+    // a re-aim before a lane's first point takes it back to the value the param still holds (it once kept the
+    // point's value, so the re-put point was skipped and an echo's send never opened: no echo at all)
+    {
+        const calls = [], param = { value: 0, setValueAtTime: (v, t) => calls.push(['set', v, t]), linearRampToValueAtTime: (v, t) => calls.push(['lin', v, t]),
+                                    cancelAndHoldAtTime: t => calls.push(['hold', t]) };
+        const l = new F.Lane(param, 0);
+        l.add(0, 1, 'end', { dt: -0.025 }).add(1, 0, 'end');
+        const clock = F.gridClock(2.0, 0.5);
+        l.run(clock, 2.2, 1.0);                 // the open point goes on the clock
+        l.reaim(1.5);                           // the tempo moved before it is due
+        const back = l.v;
+        l.run(clock, 2.2, 1.6);
+        const reput = calls.filter(c => c[0] === 'lin' && c[1] === 1).length;
+        log(`lane re-aim before its first point: value ${back}, open ramps put ${reput}`);
+        ok(back === 0 && reput === 2, 'fx_lane_reaim_before_first_point (the send still opens)');
+    }
+    // a high-pass ride into a bass swap rides after it (the incoming's lows are killed before the swap)
+    {
+        const C = window.DJCore, tw = { bars: 16, curves: C.techniqueCurves('bass_swap', 16, 144, {}) };
+        const ride = { type: 'filter', deck: 'out', at_beat: 0, beats: 32, params: { mode: 'hp', from: 100, to: 1000 } };
+        const moved = F.rideAfterSwap(ride, tw), blendTw = { bars: 16, curves: C.techniqueCurves('cut', 16, 144, {}) };
+        ok(moved && moved.at_beat === 32 && moved.beats === 32 && ride.at_beat === 0, 'fx_swap_ride_after_the_swap');
+        ok(F.rideAfterSwap({ ...ride, at_beat: 32 }, tw).at_beat === 32 && F.rideAfterSwap(ride, blendTw) === ride
+           && F.rideAfterSwap({ ...ride, params: { mode: 'lp' } }, tw).at_beat === 0, 'fx_swap_ride: others untouched');
+        // a loop_bass: the outgoing loop is the only bass until the swap and it is gone after it, so the ride goes
+        // (it once filtered the loop away under the held incoming bass: -15 dB of lows, then +15 dB at the swap)
+        const loopTw = { bars: 16, curves: C.techniqueCurves('loop_bass', 16, 142, {}) };
+        ok(F.rideAfterSwap({ ...ride, beats: 64 }, loopTw) === null, 'fx_loop_bass_ride_dropped');
+    }
     // echo: repeats on the beat value (first through the plain delay, the rest round the cycle)
     {
         const beat = 0.75, d = beat * BS;
@@ -142,6 +171,63 @@ async function offlineTests() {
         ok(after < 1e-3, `fx_tail_end_beat (after the tail ${db(after).toFixed(1)} dB)`);
         ok(e.unit.liveGraphs() === 0, 'fx_echo_freed_after_tail');
         allTicks.push(...e.ticks);
+    }
+    // a deck still gliding (the drift after a mix) under a ringing echo: the delays follow its beat through
+    // the tail, not only to the end of the throw (an echo once kept the throw's beat over 9 tail beats: +13 ms)
+    {
+        let h = null;
+        const sec = b => BS * (b < 2 ? 1 : 0.97);              // the beat 3 % shorter from beat 2, inside the tail
+        const e = await render(T0 + 8 * BS, async ctx => {
+            const u = new F.FxUnit(ctx, { name: 'A', kind: 'beat' }), src = impulse(ctx, [T0]);
+            src.connect(u.input); u.output.connect(ctx.destination);
+            h = u.arm({ type: 'echo', beats: 1, tail_beats: 6, params: { beat: 1, feedback: 0.5, wet: 1 } }, F.makeClock(b => T0 + b * BS, sec));
+            src.start(0);
+            return { units: [u] };
+        });
+        const got = h.delays.map(d => d.param.value), want = [BS * 0.97, BS * 0.97 - 128 / SR];
+        log(`echo tail on a gliding deck: delays ${got.map(v => (v * 1000).toFixed(2)).join(', ')} ms, want ${want.map(v => (v * 1000).toFixed(2)).join(', ')}`);
+        ok(got.every((v, i) => Math.abs(v - want[i]) < 2e-4) && e.buf, 'fx_echo_tail_follows_the_deck_tempo');
+    }
+    // the deck plays at a rate (1.035, 0.97): a beat lasts the grid's beat over the rate. The heard-time map
+    // (like a stretch deck's contextTimeAt) is exact only as far as it is scheduled (1.2 s here); past that it
+    // runs at the file's own tempo, so a beat taken as the difference of two heard times is wrong. The clock's
+    // beatSec (grid beat / deck rate) must win: repeats within 0.5 ms, LFOs at the deck's tempo
+    for (const rate of [1.035, 0.97]) {
+        const BSd = BS / rate, res = {};
+        for (const withSec of [true, false]) {
+            let hE = null, hP = null, hF = null;
+            const e = await render(T0 + 8 * BSd, async ctx => {
+                // exact on whole beats (transients); between them up to 9 ms off, a different way each beat (a
+                // stretch deck's map between transients); past the scheduled 1.2 s at the file's own tempo
+                const heard = b => {
+                    const fr = b - Math.floor(b), jit = 0.009 * Math.sin(Math.PI * fr) * (Math.floor(b) % 2 ? -1 : 1);
+                    const t = T0 + b * BSd + jit, lim = ctx.currentTime + 1.2;
+                    return t <= lim ? t : lim + (t - lim) * rate;
+                };
+                const mk = () => F.makeClock(heard, withSec ? (() => BS / rate) : undefined);
+                const uE = new F.FxUnit(ctx, { name: 'A', kind: 'beat' }), uP = new F.FxUnit(ctx, { name: 'B', kind: 'beat' }), uF = new F.FxUnit(ctx, { name: 'C', kind: 'beat' });
+                const m = ctx.createChannelMerger(2), src = impulse(ctx, [T0]);
+                src.connect(uE.input); src.connect(uP.input);
+                uE.output.connect(m, 0, 0);
+                const pm = ctx.createChannelSplitter(2); uP.output.connect(pm); pm.connect(m, 0, 1);   // ping pong: L side
+                m.connect(ctx.destination);
+                hE = uE.arm({ type: 'echo', beats: 4, tail_beats: 2, params: { beat: 0.5, feedback: 0.6, wet: 1 } }, mk());
+                hP = uP.arm({ type: 'ping_pong', beats: 4, tail_beats: 2, params: { beat: 0.5, feedback: 0.6, wet: 1 } }, mk());
+                hF = uF.arm({ type: 'flanger', beats: 8, params: { cycle: 8 } }, mk());
+                src.start(0);
+                return { units: [uE, uP, uF] };
+            });
+            const E = e.ch(0), P = e.ch(1), errs = [];
+            for (let k = 1; k <= 9; k++) errs.push(onsetNear(E, T0 + k * 0.5 * BSd).t - (T0 + k * 0.5 * BSd));
+            for (const k of [1, 3, 5, 7]) errs.push(onsetNear(P, T0 + k * 0.5 * BSd).t - (T0 + k * 0.5 * BSd));
+            const lfo = hF && hF.lfo ? 1 / hF.lfo.frequency.value / 8 : NaN;
+            res[withSec] = { errs, worst: Math.max(...errs.map(x => (Number.isFinite(x) ? Math.abs(x) : 1))), lfoBeat: lfo };
+        }
+        const r1 = res[true], r0 = res[false];
+        log(`rate ${rate}: echo + ping-pong repeat errors ${r1.errs.map(ms).join(' ')} ms (worst ${ms(r1.worst)}); flanger beat ${(r1.lfoBeat * 1000).toFixed(2)} ms vs deck beat ${(BSd * 1000).toFixed(2)} ms; ` +
+            `without the rate (beat from heard times) worst ${ms(r0.worst)} ms`);
+        ok(r1.worst <= 0.0005, `fx_rate_repeats_${rate} (worst ${ms(r1.worst)} ms)`);
+        ok(Math.abs(r1.lfoBeat - BSd) <= 0.0002, `fx_rate_lfo_${rate}`);
     }
     // echo with a beat value change on a beat (auto) and a re-aim when the tempo moves
     {
@@ -245,6 +331,15 @@ async function offlineTests() {
         // LFO filter, cycle 2 beats: the LFO itself, tapped
         e = await unitRun(4, 'color', null, [[{ type: 'filter', beats: 8, params: { mode: 'lp', from: 300, to: 3000, cycle: 2 } }, T0]], {});
         ok(e.handles[0] && e.handles[0].lfo, 'fx_filter_lfo_built');
+        // a ride opening away from its neutral end enters from it (v8: a 100 Hz high-pass switched in cut a techno kick ~6 dB)
+        e = await unitRun(4, 'color', null, [[{ type: 'filter', beats: 8, params: { mode: 'hp', from: 100, to: 1000 } }, T0]], {});
+        const fl = e.handles[0] && e.handles[0].auto.freq && e.handles[0].auto.freq.lane, fp = fl ? fl.pts.slice().sort((a, b) => a.b - b.b) : [];
+        const fAt = b => { let v = fp.length ? fp[0].v : NaN; for (const q of fp) if (q.b <= b + 1e-9) v = q.v; return v; };
+        log(`filter ride entry: ${[0, 1, 2, 8].map(b => `beat ${b}: ${fAt(b).toFixed(0)} Hz`).join(', ')}`);
+        ok(Math.abs(fAt(0) - 20) < 1 && fAt(1) > 30 && fAt(1) < 70 && Math.abs(fAt(2) - 100) < 1 && Math.abs(fAt(8) - 1000) < 1, 'fx_filter_ride_enters_from_neutral');
+        e = await unitRun(4, 'color', null, [[{ type: 'filter', beats: 8, params: { mode: 'lp', from: 250, to: 16000 } }, T0]], {});
+        const fl2 = e.handles[0].auto.freq.lane, f2 = fl2.pts.slice().sort((a, b) => a.b - b.b);
+        ok(Math.abs(f2[0].v - 250) < 1, 'fx_filter_closed_start_kept (an opening lp starts where told)');
     }
     // flanger and phaser: the LFO period is `cycle` beats
     for (const [type, cycle] of [['flanger', 8], ['phaser', 16]]) {
@@ -298,6 +393,13 @@ async function offlineTests() {
         const x = e.ch(0), te = T0 + 6 * BS, dryEnd = 0, before = rmsIn(x, te - 1.5 * BS, te - 1.2 * BS), after = peakIn(x, te + 0.0005, te + 0.4);
         log(`reverb tail: ${db(before).toFixed(1)} dB 1.5 beats before tailEnd, ${db(after).toFixed(1)} dB after`);
         ok(before > 1e-4 && after < 1e-3, 'fx_reverb_tail_end');
+        // an automated wet (reverb_impact: 0 -> 1 over the wash): the dry gives way only as far as the wet has come
+        const ea = await unitRun(T0 + 4 * BS, 'beat', ctx => kicks(ctx, 0.05, 0.5), [[{ type: 'reverb', beats: 2, tail_beats: 1, params: { room: 'plate', decay: 2, wet: 1 },
+                                 auto: [[0, 'wet', 0, 'step'], [2, 'wet', 1, 'lin']] }, T0]]);
+        const dlane = ea.handles[0] && ea.handles[0].lanes.find(l => l.dry), dp = dlane ? dlane.pts.slice().sort((a, b) => a.b - b.b) : [];
+        const dAt = b => { let v = 1; for (const q of dp) if (q.b <= b + 1e-9) v = q.v; return v; };
+        log(`reverb auto wet: dry at beats 0.5 / 1 / 1.75 / 2: ${[0.5, 1, 1.75, 2].map(b => dAt(b).toFixed(3)).join(' / ')}`);
+        ok(dAt(0.5) > 0.95 && dAt(1) > 0.8 && dAt(1.75) < 0.6 && Math.abs(dAt(2) - 1) < 1e-6, 'fx_reverb_dry_follows_auto_wet');
     }
     // shimmer: the reverb tail gains its octave (880 Hz from a 440 Hz burst)
     {
@@ -709,6 +811,50 @@ async function engineRun(withRack) {
 }
 
 async function main() {
+    // what this browser adds to a delay cycle (cycleLate) is what a real cycle adds here: the echo's
+    // cycle delay is shortened by it, so every repeat lands k beats on (Firefox adds nothing, Chrome a quantum)
+    for (const sr of [44100, 48000]) {
+        const late = await window.DJFx.probeCycle({ sampleRate: sr });
+        const n = sr, d = Math.round(0.2 * sr), o = new OfflineAudioContext(1, n, sr), imp = o.createBuffer(1, n, sr);
+        imp.getChannelData(0)[100] = 1;
+        const src = o.createBufferSource(), sum = o.createGain(), fb = o.createGain(), loop = o.createDelay(4);
+        src.buffer = imp; fb.gain.value = 0.7; loop.delayTime.value = d / sr - late;
+        src.connect(sum); sum.connect(o.destination); sum.connect(fb).connect(loop).connect(sum); src.start();
+        const x = (await o.startRendering()).getChannelData(0), at = [];
+        for (let i = 101; i < n && at.length < 4; i++) if (x[i] > 0.05) { at.push(i - 100); i += 50; }
+        log(`delay cycle at ${sr} Hz: the browser adds ${Math.round(late * sr)} samples; repeats at ${at.join(', ')} (beat ${d})`);
+        ok(at.length === 4 && at.every((v, k) => v === (k + 1) * d), `delay cycle at ${sr}: repeats on k beats (${at.join(', ')})`);
+    }
+    // the other echo loops shorten their cycle delays by the same cycleLate: the engine's own echo-out
+    // (Deck.delay <-> feedback, every repeat goes round the cycle), and the tricks' delay lines (plain, ping-pong)
+    for (const sr of [44100, 48000]) {
+        await window.DJFx.probeCycle({ sampleRate: sr });
+        const n = sr, d = Math.round(0.2 * sr);
+        const repeats = async build => {
+            const o = new OfflineAudioContext(1, n, sr), imp = o.createBuffer(1, n, sr);
+            imp.getChannelData(0)[100] = 1;
+            const src = o.createBufferSource(); src.buffer = imp;
+            build(o, src); src.start();
+            const x = (await o.startRendering()).getChannelData(0), at = [];
+            for (let i = 101; i < n && at.length < 4; i++) if (Math.abs(x[i]) > 0.05) { at.push(i - 100); i += 50; }
+            return at;
+        };
+        const E = window.DJEngine, T = window.DJTricks, kind = E.Deck.kind;
+        const deckAt = await repeats((o, src) => {
+            E.Deck.kind = 'buffer';
+            const deck = new E.Deck(o, o.destination, 'T', false);
+            E.Deck.kind = kind;
+            deck.feedback.gain.value = 0.7; deck.setEcho(d / sr, 0);
+            src.connect(deck.delay);
+        });
+        const lineAt = await repeats((o, src) => { const l = T.delayLine(o, src, o.destination, d / sr, 0.7, 20, false); l.send.gain.value = 1; });
+        const pingAt = await repeats((o, src) => { const l = T.delayLine(o, src, o.destination, d / sr, 0.7, 20, true); l.send.gain.value = 1; });
+        const onBeats = at => at.length === 4 && at.every((v, k) => Math.abs(v - (k + 1) * d) <= 1);
+        log(`echo loops at ${sr} Hz (beat ${d}): deck ${deckAt.join(', ')}; trick ${lineAt.join(', ')}; ping-pong ${pingAt.join(', ')}`);
+        ok(onBeats(deckAt), `engine echo-out at ${sr}: repeats on k beats (${deckAt.join(', ')})`);
+        ok(onBeats(lineAt) && onBeats(pingAt), `trick delay lines at ${sr}: repeats on k beats (${lineAt.join(', ')} / ${pingAt.join(', ')})`);
+        ok(Math.abs(E.cycleSec({ sampleRate: sr }, 0.5) - (0.5 - window.DJFx.cycleLate({ sampleRate: sr }))) < 1e-12, `engine echo throw cycle at ${sr}: shorter by cycleLate`);
+    }
     await offlineTests();
     const a = await engineRun(false);
     const b = await engineRun(true);

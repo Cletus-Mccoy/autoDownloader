@@ -25,7 +25,7 @@ deck.setPitch(0, t4);                          // back to the own key at t4 (a 9
 | Member | Meaning |
 |---|---|
 | `createStretchNode(ctx, {channels, frame, tolerance})` | async; loads the worklet once per context. `frame` 2048 (4096 above 64 kHz), `tolerance` frame/4. Leave both. |
-| `load(audioBuffer)` / `loadChannels([Float32Array...])` | Promise, resolves when the worklet has the track. `load` copies; `loadChannels` transfers the arrays (cheaper, caller loses them). |
+| `load(audioBuffer)` / `loadChannels([Float32Array...])` | Promise, resolves when the worklet has the track. Both copy the track over in half-second pieces, a few on the way at once (one message with a whole track holds the audio thread for 0.4-0.7 s in Firefox: every deck of the context goes silent). Resolves null when a newer load or `dispose` came first. `loadChannels` lets go of the caller's arrays once sent (detached, so the memory goes at once, not at a GC); `load` leaves the AudioBuffer as it was. The worklet frees each piece after copying it and the last track on the next load or `dispose`, and `read` moves its copy to the page. |
 | `start(when, offset = 0)` | file second `offset` is heard at context time `when` (rounded to the nearest sample). If already playing it is a `seek`. |
 | `seek(when, offset)` | jump. The jump is a crossfade one frame long (46 ms at 44.1 kHz) centred on `when`; the timeline jumps exactly at `when`. A beat-exact loop (seek back by whole bars on the bar line) sounds seamless: both sides put their downbeat on the same sample. |
 | `setRate(ratio, when?)` / `setRatio` | tempo ratio (new bpm / file bpm), 0.5..2, from `when` on. Without `when`: as soon as safely possible (`currentTime + minLeadSeconds + 20 ms`). |
@@ -82,7 +82,7 @@ heard-lag measurement is needed for a stretch deck.
 - Analysis (energies, transients, a 4x-averaged copy for the search) is done
   lazily, 2048 samples at a time, only where the deck plays: no decode-time pass.
 
-## Measured (dj_stretch_test.html, headless Chromium, ThinkCentre)
+## Measured (dj_stretch_test.html, headless Chromium, test host)
 
 See the commit message / the agent report for the latest numbers. In short:
 click onsets land within 0.011 ms of the timeline (60 s, 128 -> 130/124 bpm,
@@ -93,7 +93,7 @@ On a real techno track kicks land within 0.4 ms at 1.6% stretch and 1.2 ms at
 4.7% (a track's transients can be closer together than one frame; only one per
 frame sits exactly, the next is off by its distance * (1 - 1/rate)).
 
-Key shift (dj_pitch_test.html, headless Chromium on the GX10, 2026-12-21): pitch 0 renders the
+Key shift (dj_pitch_test.html, headless Chromium on the second host, 2026-12-21): pitch 0 renders the
 same samples as 5ca0153 in 4 scenarios (0 of 6.9 M samples differ); a sine shifted +-1, +-2 and
 0.5 st at rate 1/1.03/0.97 is within 0.01 cents, spurious energy -54 dB or lower (the unshifted
 WSOLA at 1.03: -46 dB), level ripple 0.27 dB; techno kicks at +-1/+-2 st on the beat grid sit at
@@ -106,11 +106,10 @@ techno loop (a pad without transients searches every frame: more, about the cost
 
 - Memory: the worklet holds a Float32 copy of the track (about 21 MB per
   stereo minute at 44.1 kHz, ~150 MB for a 7-minute track) plus about 17% for
-  its analysis (filled only where it played). `load` copies the
-  AudioBuffer; use `loadChannels` with transferred arrays, or drop the
-  AudioBuffer after `load`, to avoid holding it twice. The engine's
-  StretchPlayer moves the decoded channels into the worklet (no copy where
-  the browser allows it) and keeps nothing of the file in the page but
+  its analysis (filled only where it played). `loadChannels` frees
+  the caller's arrays once the pieces are out; after `load`, drop the
+  AudioBuffer to avoid holding the track twice. The engine's StretchPlayer lets go of the decoded
+  file after the load and keeps nothing of it in the page but
   the part a planned trick reads (`want`, read back a second at a time
   15 s ahead) and the scratch-in sample.
   A finished deck unloads at the end of its mix.

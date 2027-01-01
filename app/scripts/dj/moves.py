@@ -372,9 +372,12 @@ def double_drop_score(out, inc, bars, start, entry, swap_at, style, N):
         ends = set(critic.sections(out)["rises"]) | set(critic.sections(out)["falls"])
         ko = rulebook.bar_index(out, start)
         score += critic.CUTAWAY_PHRASE if any(abs(ko + bars - e) <= 1 for e in ends) else critic.CUTAWAY
+    if any(n.startswith(critic.MID_GROOVE_NOTE) for n in notes):
+        score += critic.LEVEL_STEP      # v9: the same, as the structure rule says it (critic.mid_groove)
     # the notes keep what is still a fault: a step up on the drop and the outgoing back on the drop bar are the move
     meant = set(res["faults"]) - rise_only(res)
     notes = [n for n in notes if n != f"outgoing drops back in at bar {N} of the mix"
+             and not n.startswith(critic.MID_GROOVE_NOTE)
              and not ("step" in meant and n.startswith("level step +"))
              and not ("bass" in meant and n.startswith("bass step +"))]
     return round(score, 3), notes
@@ -471,7 +474,7 @@ def _quick_cut(ctx, i, rng):
         pat = rng.choice(("double", "quick")) if bars >= 2 else "double"
     if out.get("bar_energy") and inc.get("bar_energy"):
         res = levels.checks(out, inc, "chop", bars, start, entry_t, chop=pat)
-        if set(res["faults"]) & {"hole", "silence", "clash"}:
+        if set(res["faults"]) & {"hole", "silence", "clash", "dip"}:
             return None
     return {"bars": bars, "start": start, "entry": entry_t, "chop": pat, "from": tech}
 

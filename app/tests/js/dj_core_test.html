@@ -52,6 +52,25 @@ function grid(bpm, start, n, phase = 0, extra = {}) {
     ok(C.normalizeGrid({ bpm: 120, beats: [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4] }, null).downbeats.length >= 2, 'downbeats made from beats');
 })();
 
+// ── a track that leaves alone keeps its tempo ─────────────────────────────
+(() => {
+    // Hip hop at 84 into rock at 174 with an echo throw: the song ran up to 1.12 over its last bars (2026-12-26).
+    const leave = (a, b, technique) => {
+        const A = grid(a, 0.42, 800), B = grid(b, 0.2, 800);
+        return C.transitionWindow({ track_id: 1, mix_out: A.downbeats[60], transition: { technique, bars: 2, tempo: b } }, A,
+                                  { track_id: 2, play_from: B.downbeats[8] }, B);
+    };
+    near(leave(84, 173.69, 'echo_throw').rateOut, 173.69 / 168, 1e-6, 'echo throw at half the tempo: a nudge onto it, the echo falls on the beat');
+    near(leave(124, 146, 'echo_throw').rateOut, 1, 1e-9, 'echo throw onto a tempo out of reach: the song keeps its own');
+    near(leave(121, 100.88, 'reverb_wash').rateOut, 1, 1e-9, 'reverb wash onto a slower genre: the song keeps its own');
+    near(leave(124, 146, 'cut').rateOut, 1, 1e-9, 'cut: the same');
+    near(leave(124, 127, 'echo_throw').rateOut, 127 / 124, 1e-6, 'a tempo within reach is still met');
+    const w = leave(124, 146, 'echo_throw');
+    near(w.rateIn, 1, 1e-9, 'the incoming plays at its own tempo');
+    near(w.durationWall, 8 * 60 / 124, 1e-6, 'two bars at the leaving song\'s own tempo');
+    near(w.endIn, 0.2 + 32 * 60 / 146, 1e-6, 'the incoming is at its play_from on the drop');
+})();
+
 // ── snapping, bars, skip point ────────────────────────────────────────────
 (() => {
     // The analysed bar is 1.9355 s; the planner computed mix_out with a slightly
@@ -160,14 +179,48 @@ function grid(bpm, start, n, phase = 0, extra = {}) {
     near(twL.loop.regionStart, A.downbeats[71], 1e-9, 'loop starts 9 bars before the mix');
     near(twL.loop.regionEnd, A.downbeats[79], 1e-9, 'loop ends a bar before the mix');
     near(twL.loop.startAt, A.downbeats[72], 1e-9, 'the mix downbeat plays the loop from its bar 1 (9 bars on, mod 8)');
+    // A downbeat list with a half bar just before the mix (go loco 1321): the loop still ends 4 beats before
+    // the mix downbeat and spans 32 beats, so the bar before the mix (a fill) never plays in it.
+    const Ah = C.normalizeGrid({ bpm: 124, beats: A.beats.slice(), downbeats: A.downbeats.map((d, i) => i < 80 ? d + (A.downbeats[80] - A.downbeats[79]) / 2 : d), bar_seconds: A.bar_seconds || 4 * 60 / 124 }, null);
+    const twH = C.transitionWindow(outL, Ah, inT, B);
+    const kMix = C.beatPhase(A.beats, twH.startOut);
+    near(C.beatPhase(A.beats, twH.loop.regionEnd), kMix - 4, 1e-6, 'half-bar grid: loop ends 4 beats before the mix');
+    near(C.beatPhase(A.beats, twH.loop.regionStart), kMix - 36, 1e-6, 'half-bar grid: loop spans 32 beats');
+    near(C.beatPhase(A.beats, twH.loop.startAt), kMix - 32, 1e-6, 'half-bar grid: the mix downbeat plays the loop from its bar 1');
     const beatBefore = C.posAtPhase(A.beats, C.beatPhase(A.beats, A.downbeats[71]) - 1);
     near(twL.glideEnd, beatBefore, 1e-9, 'tempo glide ends a beat before the loop starts (its last per-beat step lands before the loop)');
     near(twL.glideStart, C.barsFrom(A.downbeats, beatBefore, -4), 1e-9, 'and runs over the 4 bars before that');
     ok(JSON.stringify(twL.curves) === JSON.stringify(C.techniqueCurves('blend', 16, 122)), 'loop blend: blend curves');
     ok(!C.transitionWindow(outT, A, inT, B).loop && tw.glideEnd === tw.startOut, 'no loop technique: no loop, glide to the mix');
     ok(!C.transitionWindow(Object.assign({}, outT, { transition: { bars: 16, technique: 'loop_bass', tempo: 122, loop_bars: 5 } }), A, inT, B).loop, 'odd loop_bars: no loop');
+    // While the loop plays, the lock follows the loop's beats, not the muted deck: here the grid past the mix
+    // downbeat runs 1 % slower (a breakdown the tracker bridged at another tempo, 921 in the v5 run)
+    {
+        const k0 = A.beats.indexOf(A.downbeats[80]);
+        const As = C.normalizeGrid({ bpm: 124, beats: A.beats.map((b, i) => i > k0 ? A.beats[k0] + (b - A.beats[k0]) * 1.01 : b),
+                                     downbeats: A.downbeats.map(d => d > A.downbeats[80] ? A.downbeats[80] + (d - A.downbeats[80]) * 1.01 : d), bar_seconds: 240 / 124 }, null);
+        const t = C.transitionWindow(outL, As, inT, B), beat = 60 / 124, inBeat = k => C.posAtPhase(B.beats, C.beatPhase(B.beats, t.startIn) + k);
+        near(t.targetIn(C.posAtPhase(As.beats, C.beatPhase(As.beats, t.startOut) + 8)), inBeat(8), 1e-9, 'loop not on: the map follows the deck (its grid)');
+        ok(Math.abs(t.targetIn(t.startOut + 8 * beat) - inBeat(8)) > 0.002, 'loop not on: so 8 loop beats are not 8 incoming beats (the drift the loop had)');
+        t.loop.state = 'on';
+        near(t.targetIn(t.startOut), t.startIn, 1e-9, 'loop on: the downbeat still lands on the downbeat');
+        near(t.targetIn(t.startOut + 8 * beat), inBeat(8), 1e-9, 'loop on: 8 beats of the loop later, 8 incoming beats');
+        near(t.targetIn(t.startOut + 40 * beat), inBeat(40), 1e-9, 'loop on: past its wrap too (32 beats a loop)');
+        near(t.baseIn(t.startOut + 10 * beat), t.rateIn, 1e-9, 'loop on: base rate from the loop bars, not the slower grid past them');
+    }
+    // blend: the low bands' gains add to one at every point of the mix (-6 dB each halfway), so the bass
+    // never sags (crossing them in dB left both at -13 dB halfway: 10 dB less bass, v5 run 1387 -> 1321)
+    for (const B of [4, 8, 16, 32]) {
+        const bc = C.techniqueCurves('blend', B, 128), g = (pts, b) => Math.pow(10, C.valueAt(pts, b, 0) / 20);
+        let worst = 0;   // the KILL_DB floor (gain 0.05) at the ends adds up to 0.05
+        for (let b = 0.25; b < B - 0.25; b += 0.25) worst = Math.max(worst, Math.abs(g(bc.in.low, b) + g(bc.out.low, b) - 1));
+        // v10: the lows step on the swap downbeat (one bass at a time): the sum is one plus the KILL_DB floor throughout
+        ok(worst < 0.06 && C.valueAt(bc.in.low, B / 2 - 0.01, 0) === C.KILL_DB && C.valueAt(bc.in.low, B / 2, 0) === 0 && C.valueAt(bc.out.low, B / 2, 0) === C.KILL_DB
+           && C.valueAt(bc.in.low, 0, 0) === C.KILL_DB && C.valueAt(bc.out.low, B, 0) === C.KILL_DB && C.valueAt(bc.in.low, B, 0) === 0,
+           `blend ${B}: lows hand over at a constant sum (worst ${worst.toFixed(3)})`);
+    }
     const lb = C.techniqueCurves('loop_bass', 8, 122);
-    ok(lb.out.lp.length === 2 && lb.out.lp[1][0] === 1 && lb.out.lp[1][1] === 180 && lb.out.fader[0][0] === 4 && lb.in.low[1][0] === 4, 'loop bass: lowpass to 180 Hz over bar 1, basses swap on bar 4');
+    ok(lb.out.lp.length === 2 && lb.out.lp[1][0] === 2 && lb.out.lp[1][1] === 180 && lb.out.fader[0][0] === 4 && lb.in.low[1][0] === 4 && lb.in.fader[1][2] === 'eqp', 'loop bass (v9): lowpass to 180 Hz over the first quarter, basses swap on bar 4');
 })();
 
 // ── the phase lock, simulated: does the control law converge? ─────────────
@@ -378,32 +431,87 @@ function lockChecks(name, r) {
     near(v(bs, 'in', 'low', 8), 0, 1e-9, 'bass swap: incoming lows in on the middle downbeat');
     near(v(bs, 'out', 'low', 7.99), 0, 1e-9, 'bass swap: outgoing lows until the middle');
     near(v(bs, 'out', 'low', 8), K, 1e-9, 'bass swap: outgoing lows out on the middle downbeat');
+    ok(bs.edge === 0.025 && bs.edgeLead === 0.005, 'bass swap (v10): the low step is a 25 ms edge ramp ending 5 ms before the one');
     near(v(bs, 'in', 'fader', 0), 0, 1e-9, 'bass swap: incoming starts silent');
     near(v(bs, 'in', 'fader', 8), 1, 1e-9, 'bass swap: incoming full at the middle');
     near(v(bs, 'out', 'fader', 8), 1, 1e-9, 'bass swap: outgoing full at the middle');
     near(v(bs, 'out', 'fader', 16), 0, 1e-9, 'bass swap: outgoing gone at the end');
-    ok(v(bs, 'out', 'fader', 12) > 0.69 && v(bs, 'out', 'fader', 12) < 0.72, 'bass swap: outgoing falls equal-power over the whole second half (no late cut)');
-    ok(v(bs, 'out', 'high', 12) < -10 && v(bs, 'out', 'high', 12) > -16, 'bass swap: outgoing highs sink gradually after the swap');
-    near(v(bs, 'out', 'lp', 16), 700, 1e-6, 'bass swap: outgoing rolled off by a lowpass at the end');
-    ok(v(bs, 'in', 'fader', 2) > 0.69 && v(bs, 'in', 'fader', 2) < 0.72, 'equal power: sin(45°) halfway up');
-    near(v(bs, 'in', 'fader', 4), 1, 1e-9, 'bass swap: incoming fader up within a quarter (lows still cut)');
+    near(v(bs, 'out', 'fader', 10), 1, 1e-9, 'bass swap (v9): the outgoing fader stays up until it is thin');
+    ok(v(bs, 'out', 'fader', 12) > 0.85 && v(bs, 'out', 'fader', 12) < 0.88 && v(bs, 'out', 'fader', 14) > 0.49 && v(bs, 'out', 'fader', 14) < 0.51, 'bass swap: then equal-power to the end (no late cut)');
+    near(v(bs, 'out', 'high', 6), 0, 1e-9, 'bass swap (v10): outgoing highs whole until an eighth before the swap');
+    near(v(bs, 'out', 'high', 8), -6, 1e-9, 'bass swap (v10): -6 dB on the swap against the incoming\'s -3 (equal power with its -9 before)');
+    near(v(bs, 'out', 'mid', 8), -4, 1e-9, 'bass swap (v10): outgoing mids -4 on the swap against the incoming\'s -4 -> 0');
+    near(v(bs, 'in', 'fader', 6), 1, 1e-9, 'bass swap (v10): the incoming at full by the eighth before the swap');
+    near(v(bs, 'out', 'high', 10), -9, 1e-9, 'bass swap (v10): -9 dB an eighth after the swap');
+    near(v(bs, 'out', 'high', 14), -20, 1e-9, 'bass swap (v10): the outgoing highs down 20 dB by the last eighth, 1.4 dB a bar');
+    near(v(bs, 'out', 'mid', 12), -6, 1e-9, 'bass swap (v10): outgoing mids -6 dB a quarter after the swap');
+    near(v(bs, 'out', 'mid', 16), -12, 1e-9, 'bass swap (v10): ... -12 at the end');
+    near(v(bs, 'in', 'high', 0), -9, 1e-9, 'bass swap (v10): incoming highs held back 9 dB at the start');
+    near(v(bs, 'in', 'high', 4), -9, 1e-9, 'bass swap (v10): held back for the first quarter');
+    near(v(bs, 'in', 'mid', 6), -4, 1e-9, 'bass swap (v10): incoming mids held at -4 dB until the eighth before the swap');
+    near(v(bs, 'in', 'mid', 7), -2, 1e-9, 'bass swap (v10): ... and open over that eighth');
+    near(v(bs, 'in', 'high', 8), -3, 1e-9, 'bass swap (v10): incoming highs -3 dB on the swap');
+    near(v(bs, 'in', 'high', 10), 0, 1e-9, 'bass swap (v10): ... full an eighth later');
+    near(v(bs, 'in', 'hp', 0), 220, 1e-9, 'bass swap (v9): the incoming runs through its highpass until the swap (one kick only)');
+    near(v(bs, 'in', 'hp', 7.75), 220, 1e-9, 'bass swap (v9): ... up to the last beat before it');
+    near(v(bs, 'in', 'hp', 8), C.HP_OFF, 1e-9, 'bass swap (v9): ... and is open on the swap');
+    near(v(bs, 'out', 'hp', 8), C.HP_OFF, 1e-9, 'bass swap (v9): the outgoing is whole up to the swap');
+    near(v(bs, 'out', 'hp', 8.25), 220, 1e-6, 'bass swap (v9): ... and through its highpass one beat later');
+    near(v(bs, 'out', 'hp', 12), 400, 1e-6, 'bass swap (v9): ... thinning on');
+    { let worst = -99; const p = db => Math.pow(10, db / 10);
+      for (let b = 0.5; b < 16; b += 0.5) worst = Math.max(worst, 10 * Math.log10(v(bs, 'in', 'fader', b) ** 2 * p(v(bs, 'in', 'high', b)) + v(bs, 'out', 'fader', b) ** 2 * p(v(bs, 'out', 'high', b))));
+      ok(worst < 1.3, `bass swap (v9): the two top ends never add up to more than one and a bit (${worst.toFixed(1)} dB; was +3)`); }
+    ok(!bs.out.lp.length, 'bass swap (v10): no lowpass exit');
+    near(v(bs, 'out', 'hp', 16), 1200, 1e-6, 'bass swap (v10): the outgoing leaves through a rising highpass');
+    near(v(bs, 'in', 'fader', 1), 0.2, 1e-9, 'bass swap (v10): the incoming is heard from bar 1');
+    near(v(bs, 'in', 'fader', 2), 0.5, 1e-9, 'bass swap (v10): equal power from 0.2 to 0.8 over the first quarter');
+    near(v(bs, 'in', 'fader', 4), 0.8, 1e-9, 'bass swap (v10): 0.8 for the phrase before the swap');
+    const b8 = C.techniqueCurves('bass_swap', 8, 140);
+    ok(!b8.in.mid.length && v(b8, 'in', 'high', 3.74) === -6 && v(b8, 'in', 'high', 4) === 0 && v(b8, 'out', 'high', 4) === -9
+       && v(b8, 'in', 'fader', 4) === 1 && v(b8, 'out', 'fader', 4) === 1 && v(b8, 'in', 'low', 3.74) === K && v(b8, 'in', 'low', 4) === 0,
+       'bass swap 8 (v10): a fader blend with the lows and highs switched in the one beat before the swap, no EQ exit');
+    // v10: a hotter incoming bass (fx.low_trim_db, levels.low_trim) comes in under full and opens over the last eighth
+    const bt = C.techniqueCurves('bass_swap', 16, 122, { swap_at: 0.25, low_trim_db: 3 });
+    near(v(bt, 'in', 'low', 3.99), K, 1e-9, 'trimmed swap: lows killed before the swap');
+    near(v(bt, 'in', 'low', 4), -3, 1e-9, 'trimmed swap: 3 dB under full on the swap');
+    near(v(bt, 'in', 'low', 13.99), -3, 1e-9, 'trimmed swap: held until the last eighth');
+    near(v(bt, 'in', 'low', 15), -1.5, 1e-9, 'trimmed swap: opening over the last eighth');
+    near(v(bt, 'in', 'low', 16), 0, 1e-9, 'trimmed swap: full as the mix ends (the engine then sets the defaults)');
+    near(v(C.techniqueCurves('bass_swap', 16, 122, { swap_at: 0.25, low_trim_db: 9 }), 'in', 'low', 4), -4, 1e-9, 'trim capped at 4 dB');
+    near(v(C.techniqueCurves('blend', 16, 122, { low_trim_db: 2 }), 'in', 'low', 8), -2, 1e-9, 'a blend takes the trim too (on its middle swap)');
     const bq = C.techniqueCurves('bass_swap', 16, 122, { swap_at: 0.25 });
     near(v(bq, 'in', 'low', 3.99), K, 1e-9, 'bass swap at a quarter: incoming lows killed before bar 4');
     near(v(bq, 'in', 'low', 4), 0, 1e-9, 'bass swap at a quarter: incoming lows in on bar 4');
     near(v(bq, 'out', 'low', 4), K, 1e-9, 'bass swap at a quarter: outgoing lows out on bar 4');
     near(v(bq, 'out', 'fader', 4), 1, 1e-9, 'bass swap at a quarter: outgoing fades from bar 4');
-    ok(v(bq, 'out', 'fader', 10) > 0.69 && v(bq, 'out', 'fader', 10) < 0.72, 'bass swap at a quarter: equal-power fade to the end');
+    ok(v(bq, 'out', 'fader', 6) === 1 && v(bq, 'out', 'fader', 10) > 0.80 && v(bq, 'out', 'fader', 10) < 0.82, 'bass swap at a quarter: equal-power fade to the end');
     near(v(C.techniqueCurves('bass_swap', 16, 122, { swap_at: 7 }), 'in', 'low', 8), 0, 1e-9, 'bass swap: a swap_at out of range means the middle');
     ok(C.hasStepAt(bs.in.low, 8, 0) && !C.hasStepAt(bs.in.low, 4, 0), 'step detection');
 
+    {   // setCurve: a browser without cancelAndHoldAtTime (Firefox) gets ramps it can cancel, never a curve event
+        const evs = [], ff = { setValueAtTime: (v, t) => evs.push(['set', v, t]), linearRampToValueAtTime: (v, t) => evs.push(['ramp', v, t]),
+                               setValueCurveAtTime: () => evs.push(['curve']) };
+        C.setCurve(ff, Float32Array.from([0, 0.5, 1]), 10, 2);
+        ok(evs[0][0] === 'set' && evs[0][1] === 0 && evs[0][2] === 10 && evs.length === 3 && evs.every(e => e[0] !== 'curve'), 'setCurve without cancelAndHoldAtTime: ramps, no curve event');
+        near(evs[1][1], 0.5, 1e-9, 'setCurve ramps: the middle point'); near(evs[1][2], 11, 1e-9, 'setCurve ramps: at its time');
+        near(evs[2][1], 1, 1e-9, 'setCurve ramps: ends on the last value'); near(evs[2][2], 12, 1e-9, 'setCurve ramps: at the end');
+        const long = []; C.setCurve({ setValueAtTime: () => 0, linearRampToValueAtTime: (v, t) => long.push(t) }, new Float32Array(1600).fill(1), 0, 8);
+        ok(long.length === 800 && Math.abs(long[799] - 8) < 1e-9, `setCurve ramps: 100 a second at most (${long.length})`);
+        const cr = []; C.setCurve({ cancelAndHoldAtTime: () => 0, setValueCurveAtTime: (c, t, d) => cr.push([c.length, t, d]) }, new Float32Array(16), 3, 4);
+        ok(cr.length === 1 && cr[0][1] === 3 && cr[0][2] === 4, 'setCurve with cancelAndHoldAtTime: the native curve');
+    }
     const bl = C.techniqueCurves('blend', 32, 120);
     for (const bar of [8, 16, 20]) {
         const a = v(bl, 'in', 'fader', bar), b = v(bl, 'out', 'fader', bar);
         ok(a * a + b * b > 0.95, `blend: no loudness dip at bar ${bar} (${(a * a + b * b).toFixed(2)})`);
     }
-    near(v(bl, 'in', 'fader', 24), 1, 1e-9, 'blend: incoming full at 3/4');
-    near(v(bl, 'out', 'fader', 8), 1, 1e-9, 'blend: outgoing holds the first quarter');
-    near(v(bl, 'in', 'low', 16), K / 2, 1e-9, 'blend: lows handed over gradually');
+    near(v(bl, 'in', 'fader', 16), 1, 1e-9, 'blend (v9): incoming full at the middle');
+    near(v(bl, 'out', 'fader', 20), 1, 1e-9, 'blend (v9): outgoing fader up until it is thin');
+    ok(v(bl, 'in', 'low', 15.99) === K && v(bl, 'in', 'low', 16) === 0 && v(bl, 'out', 'low', 16) === K, 'blend (v10): the lows step on the middle downbeat, one bass at a time');
+    ok(v(bl, 'in', 'low', 15) === K && v(bl, 'out', 'low', 15) === 0 && v(bl, 'in', 'low', 17) === 0 && v(bl, 'out', 'low', 17) === K, 'blend (v9): the lows change hands within two bars round the middle, one bassline before and after');
+    near(v(bl, 'in', 'high', 4), -9, 1e-9, 'blend (v10): incoming highs held back 9 dB');
+    ok(v(bl, 'in', 'hp', 15.74) === 220 && v(bl, 'in', 'hp', 16) === C.HP_OFF && v(bl, 'out', 'hp', 16) === C.HP_OFF && Math.abs(v(bl, 'out', 'hp', 16.25) - 220) < 1e-6, 'blend (v10): the deck without the bass runs through its highpass, handed over in the swap beat');
+    near(v(bl, 'out', 'high', 28), -20, 1e-9, 'blend (v10): outgoing highs down 20 dB by the last eighth');
 
     const fi = C.techniqueCurves('filter', 16, 120);
     near(v(fi, 'out', 'hp', 0), C.HP_OFF, 1e-9, 'filter: highpass open at the start');
@@ -418,9 +526,10 @@ function lockChecks(name, r) {
     const eo = C.techniqueCurves('echo_out', 8, 120);
     near(eo.echoDelay, 0.5, 1e-12, 'echo delay = one beat at the transition tempo');
     near(v(eo, 'out', 'echo', 5.99), 0, 1e-9, 'echo: send closed before the tail');
-    ok(v(eo, 'out', 'echo', 7.99) > 0.85, 'echo: send open just before the cut');
+    ok(v(eo, 'out', 'echo', 7.99) > 0.58, 'echo: send open just before the cut');
     near(v(eo, 'out', 'echo', 8), 0, 1e-9, 'echo: send closed on the cut');
-    near(v(eo, 'out', 'fader', 7.99), 1, 1e-9, 'echo: dry until the cut');
+    near(v(eo, 'out', 'fader', 5.99), 1, 1e-9, 'echo: dry full before the tail');
+    ok(Math.abs(v(eo, 'out', 'fader', 7.99) - 0.5) < 0.01, 'echo: dry at half under the tail (the beat-synced repeats add in step: +6 dB swell otherwise)');
     near(v(eo, 'out', 'fader', 8), 0, 1e-9, 'echo: dry cut on the downbeat');
     near(v(eo, 'in', 'fader', 7.99), 0, 1e-9, 'echo: incoming waits');
     near(v(eo, 'in', 'fader', 8), 1, 1e-9, 'echo: incoming drops in on the cut');
@@ -432,7 +541,8 @@ function lockChecks(name, r) {
 
     // Events: a step becomes "ramp to the old value, jump at the same instant".
     const evs = C.automationEvents(bs, { bar: 8 }, 32).filter(e => e.deck === 'in' && e.param === 'low');
-    ok(evs.length === 2 && evs[0].type === 'lin' && evs[0].value === K && evs[1].type === 'set' && evs[1].value === 0, 'step events');
+    ok(evs.length === 2 && evs[0].type === 'lin' && evs[0].value === K && Math.abs(evs[0].dt + 0.03) < 1e-9
+       && evs[1].type === 'lin' && evs[1].value === 0 && Math.abs(evs[1].dt + 0.005) < 1e-9, 'step events (v10: the EQ blend edge, a 25 ms ramp ending 5 ms before the one)');
     const evf = C.automationEvents(fi, { bar: 4 }, 16).filter(e => e.param === 'hp' && e.deck === 'out');
     ok(evf.length === 1 && evf[0].type === 'exp', 'frequencies ramp exponentially');
     const ev0 = C.automationEvents(bs, { bar: 0 }, 0);
@@ -452,7 +562,7 @@ function lockChecks(name, r) {
     const iG = C.normalizeGrid({ bpm: 140, beats: Array.from({ length: 400 }, (_, i) => 0.3 + i * 60 / 140), downbeats: Array.from({ length: 100 }, (_, i) => 0.3 + i * 240 / 140), duration: 200 }, { track_id: 2 });
     const wd = C.transitionWindow({ track_id: 1, mix_out: 96.5, transition: { technique: 'drop_in', bars: 1, tempo: 140 } }, oG, { track_id: 2, play_from: 55.157 }, iG);
     ok(wd.technique === 'drop_in' && wd.inFull === true && wd.rateIn === 1 && wd.rateOut === 1 && wd.startOut === 96.5 && Math.abs(wd.startIn - 55.157) < 1e-9, `drop_in window: out to its re-entry, in from its drop, own tempos (${wd.technique} ${wd.startOut} ${wd.startIn})`);
-    near(wd.overlap, 0.5, 1e-9, 'drop_in: the outgoing fades over one beat');
+    ok(wd.overlap > 0 && wd.overlap <= 0.01 && wd.endOut === wd.startOut, `drop_in: the outgoing is gone at mix_out (a ${wd.overlap * 1000} ms ramp ending there)`);
     const ws = C.transitionWindow({ track_id: 1, mix_out: 80.5, transition: { technique: 'breakdown_swap', bars: 4, tempo: 140 } }, oG, { track_id: 2, play_from: 10 }, iG);
     ok(ws.technique === 'breakdown_swap' && !ws.inFull && ws.points.length === 0, 'breakdown_swap window: no grid points, an equal-power crossfade');
     near(ws.overlap, 8, 1e-9, 'breakdown_swap: crossfade over 4 bars of the outgoing');
@@ -491,6 +601,20 @@ function lockChecks(name, r) {
     for (let i = 0; i < 101; i++) worst = Math.max(worst, Math.abs(sc.out[i] ** 2 + sc.in[i] ** 2 - 1));
     ok(sc.out[0] === 1 && sc.in[0] === 0 && Math.abs(sc.out[100]) < 1e-12 && Math.abs(sc.in[100] - 1) < 1e-12, 'segue curves: from out to in');
     near(worst, 0, 1e-6, 'segue curves: equal power all through');
+    // breakdown swap: the lows hand over on top of those faders (both basslines full never, no step)
+    const N = 257, lo = C.swapLowCurves(N);
+    let even = 0, both = 0, over = 0;
+    for (let i = 0; i < N - 1; i++) {
+        const x = i / (N - 1), fo = Math.cos(x * Math.PI / 2), fi = Math.sin(x * Math.PI / 2);
+        const outDb = 20 * Math.log10(fo) + lo.out[i], inLin = fi * Math.pow(10, lo.in[i] / 20);
+        // evenly, up to where the fader itself falls faster (the last 2 %: the shelf cannot boost)
+        even = Math.max(even, x <= 0.98 ? Math.abs(outDb + C.SWAP_LOW_FALL_DB * x) : Math.max(0, outDb + C.SWAP_LOW_FALL_DB * x));
+        if (outDb >= -6 && 20 * Math.log10(Math.max(inLin, 1e-9)) >= -6) both++;
+        over = Math.max(over, inLin - (1 - Math.pow(10, -C.SWAP_LOW_FALL_DB * x / 20)));
+    }
+    ok(even < 0.01, `breakdown swap lows: the outgoing's fall evenly in dB (worst ${even.toFixed(3)} dB)`);
+    ok(both === 0 && over < 1e-6, `breakdown swap lows: never both full (${both}), the incoming's never over the rest of one (${over})`);
+    ok(lo.out[0] === 0 && lo.in[0] === C.KILL_DB && lo.in[N - 1] === 0, 'breakdown swap lows: from the outgoing\'s to the incoming\'s');
     const c = C.techniqueCurves('segue', 1, 90);
     ok(!c.fx && ['low', 'mid', 'high', 'hp', 'lp', 'echo'].every(p => c.in[p].length === 0 && c.out[p].length === 0), 'segue: no EQ, filter or echo moves');
 })();
@@ -521,6 +645,12 @@ function lockChecks(name, r) {
     const et2 = C.techniqueCurves('echo_throw', 1, 128, { delay_beats: 9, feedback: 2, junk: 1 }).fx;
     ok(et2.delayBeats === 2 && et2.feedback === 0.8, 'echo throw settings kept in safe ranges');
     ok(C.techniqueCurves('brake', 1, 128).fx.beats === 2 && C.techniqueCurves('spinback', 1, 128).fx.beats === 1, 'brake 2 beats, spinback 1 beat by default');
+    { const sb = C.techniqueCurves('spinback', 1, 95).fx, silent = (1 - sb.length) * sb.beats * 60 / 95;
+      ok(silent > 0.02 && silent <= 0.041, `spinback: a breath of ${(silent * 1000).toFixed(0)} ms before the drop, never a dropout (v8 exits)`); }
+    { let bad = 0;      // every length a spinback can get: no NaN at the program's last point (float rounding)
+      for (let s = 0.2; s < 1.9; s += 0.000731) { const P = C.fxProgram('spinback', s, { peak: 3.5 });
+          if (![...P.rate, ...P.gain, ...P.lp].every(Number.isFinite)) bad++; }
+      ok(bad === 0, `spinback: the program is finite at every length (${bad} with NaN)`); }
     ok(C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 1 }).fx.beats === 1 && C.techniqueCurves('scratch_in', 1, 100, { scratch_beats: 7 }).fx.beats === 4
        && C.techniqueCurves('scratch_in', 2, 100, { scratch_beats: 8 }).fx.beats === 8 && C.techniqueCurves('scratch_in', 2, 100, { beats: 2 }).fx.beats === 2,
        'scratch: 1, 2, 4 or 8 beats, never longer than the transition');
@@ -528,11 +658,16 @@ function lockChecks(name, r) {
        && C.techniqueCurves('scratch_in', 1, 100, { pattern: 'transformer' }).fx.pattern === 'transformer', 'scratch: the planner pattern reaches the engine');
     const sc = C.techniqueCurves('scratch_in', 2, 100);
     near(v(sc, 'out', 'low', 1.49), 0, 1e-9, 'scratch: outgoing bass until the scratch');
-    near(v(sc, 'out', 'low', 1.5), C.KILL_DB, 1e-9, 'scratch: outgoing bass out under the scratch');
+    near(v(sc, 'out', 'low', 1.75), C.SCRATCH_DUCK_DB / 2, 1e-9, 'scratch: outgoing bass rides down under the scratch (v8 exits: never a 26 dB kill in one step)');
+    near(v(sc, 'out', 'low', 1.999), C.SCRATCH_DUCK_DB, 0.05, 'scratch: outgoing bass at SCRATCH_DUCK_DB at the drop');
+    ok(C.SCRATCH_DUCK_DB >= -12, 'scratch: the duck leaves the bass under the scratch (the music never drops out)');
     const rw = C.techniqueCurves('reverb_wash', 2, 120);
     near(v(rw, 'out', 'fader', 1), 1, 1e-9, 'reverb wash: dry full until the wash');
-    near(v(rw, 'out', 'fader', 1.5), Math.cos(Math.PI / 4), 1e-9, 'reverb wash: dry fades equal power over a bar');
+    near(v(rw, 'out', 'fader', 1.99), 1, 1e-9, 'reverb wash: dry full up to the drop (no hole before it)');
+    near(v(rw, 'out', 'fader', 2), 0, 1e-9, 'reverb wash: dry gone on the drop (the FX edge ramp just before it)');
     ok(rw.fx.decay === 3.5 && rw.fx.beats === 4, 'reverb wash: 3.5 s decay, 1 bar wash');
+    ok(C.techniqueCurves('reverb_wash', 2, 120, { decay_seconds: 4 }).fx.decay === 4 && C.techniqueCurves('reverb_wash', 2, 120, { decay: 5 }).fx.decay === 5,
+       'reverb wash: the plan\'s decay_seconds is used (decay as a fallback)');
     // a step on an FX: a 3 ms ramp ending on the beat, never a jump
     const evs = C.automationEvents(C.techniqueCurves('brake', 1, 120), { bar: 1 }, 4).filter(e => e.param === 'fader');
     ok(evs.length === 4 && evs.every(e => e.type === 'lin') && evs.filter(e => e.dt === -C.FX_EDGE - C.FX_EDGE_LEAD).length === 2 && evs.filter(e => e.dt === -C.FX_EDGE_LEAD).length === 2,
@@ -620,7 +755,8 @@ function lockChecks(name, r) {
     const e = C.eventPayload('p-1', 'feedback', { track_id: 3, next_track_id: 4, value: 'good', position: 12.345, junk: 1 }, 1766180000123);
     ok(e.plan_id === 'p-1' && e.type === 'feedback' && e.value === 'good' && e.position === 12.3 && e.at === 1766180000.123 && !('junk' in e), 'event payload');
     near(C.trimGain(-6), Math.pow(10, -6 / 20), 1e-12, 'trim from replay gain');
-    near(C.trimGain(-40), Math.pow(10, -15 / 20), 1e-12, 'trim clamped');
+    near(C.trimGain(-40), Math.pow(10, -20 / 20), 1e-12, 'trim clamped');
+    near(C.trimGain(-17.5), Math.pow(10, -17.5 / 20), 1e-12, 'a hot master is pulled down past -15 dB');
     near(C.normalizeGrid({ energy: -6.4, replay_gain: -13.4, beats: [] }).replayGain, C.LOUD_TARGET_DB + 6.4, 1e-9, 'trim from the loud part, not the whole track');
     near(C.normalizeGrid({ replay_gain: -13.4, beats: [] }).replayGain, -13.4, 1e-9, 'trim from replay gain without a loud level');
 })();
@@ -662,15 +798,15 @@ async function offlineTests() {
     near(inLow(7.995), K, 1e-3, 'rendered: incoming lows still killed 10 ms before the swap');
     near(inLow(8), 0, 1e-3, 'rendered: incoming lows in on the swap downbeat sample');
     near(outFader(4), 1, 1e-3, 'rendered: outgoing fader full in the first half');
-    near(outFader(12), Math.cos(Math.PI / 4), 0.01, 'rendered: outgoing fader equal power from the swap to the end (half way)');
-    near(outFader(14), Math.cos(3 * Math.PI / 8), 0.01, 'rendered: outgoing fader equal power from the swap to the end (3/4)');
+    near(outFader(12), Math.cos(Math.PI / 6), 0.01, 'rendered: outgoing fader equal power from bar 10 (thin by then, v9) to the end (1/3)');
+    near(outFader(14), Math.cos(Math.PI / 3), 0.01, 'rendered: outgoing fader equal power from bar 10 to the end (2/3)');
     near(outFader(16), 0, 1e-3, 'rendered: outgoing gone at the end');
     near(inFader(0), 0, 1e-3, 'rendered: blend starts silent');
-    ok(inFader(3) > 0.6 && inFader(3) < 0.75, `rendered: blend rising (${inFader(3).toFixed(3)})`);
+    ok(inFader(3) > 0.9 && inFader(3) < 0.95, `rendered: blend rising (${inFader(3).toFixed(3)})`);
     near(hp(2), Math.sqrt(C.HP_OFF * 300), 2, 'rendered: highpass sweep is exponential');
     near(hp(4), 300, 1, 'rendered: highpass past the bass on the middle downbeat');
     near(hp(8), 1500, 1, 'rendered: highpass at the top at the end');
-    ok(echo(3.99) > 0.8, 'rendered: echo send open before the cut');
+    ok(echo(3.99) > 0.55, 'rendered: echo send open before the cut (ECHO_OUT_SEND 0.6)');
     near(echo(4), 0, 1e-3, 'rendered: echo send closed on the cut sample');
     near(cut(-0.01), 0, 1e-3, 'rendered: cut silent before the downbeat');
     near(cut(0), 1, 1e-3, 'rendered: cut on the downbeat sample');

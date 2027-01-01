@@ -2,7 +2,7 @@
 (dj-perform-contract.md sections 2.1, 3 and 4; research: ~/platform-work/dj-perform-research.md
 sections 2, 5 and 6.3; measured: dj-perform-setstats.md sections 2 and 4).
 
-Multi-deck is an option the DJ picks when it fits the music, never a quota (Rainer: "it's up
+Multi-deck is an option the DJ picks when it fits the music, never a quota (the listener: "it's up
 to the DJ"). Restraint is pro taste: a deep house dinner gets nothing, a peak-time techno or
 hardcore set gets the measured rates. What a pro reaches for (research 2.1-2.5):
 

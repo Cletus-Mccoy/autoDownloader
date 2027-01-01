@@ -174,12 +174,12 @@ let gA = gridOf(A, OUT_BPM), gB = gridOf(B, IN_BPM);
 
 /** One mix with an FX. `mode`: 'normal', 'stop' (engine.stop() at `stopAt`
  *  beats after the effect starts), 'skip' (Skip while the effect is armed). */
-async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt = 0, mixAt = 5, early = 0, tempo = TEMPO }) {
-    const tag = `${technique} ${bars}${fx ? ' ' + JSON.stringify(fx) : ''}${mode !== 'normal' ? ' ' + mode : ''}${early ? ` grid ${early * 1000} ms early` : ''}`;
+async function fxMix({ technique, bars = 2, fx = null, mode = 'normal', stopAt = 0, mixAt = 5, early = 0, tempo = TEMPO, inFrom = 4 }) {
+    const tag = `${technique} ${bars}${fx ? ' ' + JSON.stringify(fx) : ''}${mode !== 'normal' ? ' ' + mode : ''}${early ? ` grid ${early * 1000} ms early` : ''}${inFrom !== 4 ? ` in from downbeat ${inFrom}` : ''}`;
     gA = gridOf(A, OUT_BPM, early); gB = gridOf(B, IN_BPM, early);
     const plan = { plan_id: 'fx', tracks: [
         { track_id: 1, bpm: OUT_BPM, play_from: gA.downbeats[0], mix_out: gA.downbeats[mixAt] + 0.01, transition: { bars, technique, tempo, fx } },
-        { track_id: 2, bpm: IN_BPM, play_from: gB.downbeats[4], mix_out: gB.downbeats[14], transition: null },
+        { track_id: 2, bpm: IN_BPM, play_from: gB.downbeats[inFrom], mix_out: gB.downbeats[14], transition: null },
     ] };
     const events = [];
     const engine = new window.DJEngine({
@@ -446,7 +446,9 @@ async function main() {
     // ── scratch in: the strokes, read back from B's ramp in the scratch, against the pattern
     // (built-in pattern; then the planner's pattern through DJTricks: a baby routine, vinyl on)
     for (const sfx of [null, { pattern: [['baby', 1], ['forward', 1]], scratch_beats: 2 }]) {
+        window.DJEngine.SCRATCH_LOWS = false;      // the ramp read back below is DC: the lows stay in for this measurement
         const res = await fxMix({ technique: 'scratch_in', fx: sfx });
+        window.DJEngine.SCRATCH_LOWS = undefined;
         const S = sfx ? window.DJTricks : C, tag = sfx ? 'scratch (planner pattern)' : 'scratch';
         const { R, F } = res;
         if (F && F.pattern) {
@@ -480,7 +482,15 @@ async function main() {
         } else ok(false, `${tag}: no pattern`);
         res.engine.stop(); await res.engine.ctx.close();
     }
-    // ── reverb wash: dry fades over a bar, wet tail rings on under the incoming track
+    // the scratch voice as shipped: its lows killed (a scratched kick would boom over the outgoing)
+    {
+        const res = await fxMix({ technique: 'scratch_in' });
+        const F = res.F, L = F && F.lows;
+        ok(L && L.type === 'lowshelf' && Math.abs(L.gain.value - C.SCRATCH_LOW_DB) < 1e-6 && C.SCRATCH_LOW_DB <= -20,
+           `scratch: lows killed (${L ? L.frequency.value.toFixed(0) + ' Hz ' + L.gain.value + ' dB' : 'no shelf'})`);
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── reverb wash: dry holds up to the drop, wet tail rings on under the incoming track
     {
         const res = await fxMix({ technique: 'reverb_wash' });
         const { R, F } = res;
@@ -490,7 +500,10 @@ async function main() {
             const tail = [0.1, 0.5, 1.0, 1.5, 2.0, 2.5].map(x => [x, R.rms(5, F.tDrop + x, F.tDrop + x + 0.1)]);
             const washed = R.rms(5, F.tDrop - beat, F.tDrop);
             log(`reverb: dry kicks k beats before the drop vs before the wash: ${dry.map(([k, v]) => `${k}:${v.toFixed(2)}`).join(' ')}; wet in the last beat ${db(washed)} dBFS, tail after the drop ${tail.map(([x, v]) => `${x}s:${db(v)}`).join(' ')} dBFS`);
-            ok(Math.abs(dry[1][1] - 1) < 0.05 && Math.abs(dry[3][1] - Math.cos(Math.PI / 4)) < 0.08 && dry[4][1] < 0.45, 'reverb: the dry track fades equal power over the wash bar');
+            // gone by the drop: the outgoing's downbeat there is not heard
+            const onDrop = R.peak(8, F.tDrop - 0.004, F.tDrop + 0.05);
+            log(`reverb: dry peak on the drop ${onDrop.toFixed(4)}`);
+            ok(dry.slice(1).every(([k, v]) => Math.abs(v - 1) < 0.05) && onDrop < 0.01, 'reverb: the dry track holds up to the drop and is gone on it');
             ok(tail[0][1] > 0.3 * washed && tail[2][1] > 0.02 * washed && tail[2][1] < tail[0][1] && tail[5][1] < tail[2][1], 'reverb: the tail rings on and decays');
             const late = R.rms(5, F.end - 0.1, F.end + 0.1);
             ok(late < 2e-3, `reverb: gone by its end (${late.toExponential(2)})`);
@@ -512,6 +525,13 @@ async function main() {
             const lastA = R.peak(8, F.tDrop - 0.004, F.tDrop + 0.05);
             ok(lastA < 0.01, `lag: the outgoing downbeat is not heard (dry ${lastA.toFixed(4)} after the drop)`);
         }
+        res.engine.stop(); await res.engine.ctx.close();
+    }
+    // ── v8 exits: the incoming dropped from its first downbeat (a hip hop record from the top) cannot pre-roll
+    // `bars` bars: its deck starts only when its position reaches 0. The effect and the outgoing's knobs are armed
+    // anyway (they were 'too late' and the mix played as a bare cut: hip hop 1627 -> 2451, 1605 -> 1624)
+    for (const o of [{ technique: 'echo_throw', bars: 2, inFrom: 0 }, { technique: 'scratch_in', bars: 2, fx: { scratch_beats: 4 }, inFrom: 0 }]) {
+        const res = await fxMix(o);
         res.engine.stop(); await res.engine.ctx.close();
     }
     // ── clean-up

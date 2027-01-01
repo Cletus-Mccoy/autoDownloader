@@ -38,17 +38,51 @@ def track_from_page(d):
     return audio, np.asarray(d["beats"], dtype=float), float(d["sr"])
 
 
+OFF_GRID_MS = 3.0     # a hit its own file puts this far from the track's usual place on its grid is not its kick
+
+
+def own_hits(kt, audio, beats, sr, tpl):
+    """(beats, lag ms): where the track's own file has each grid beat's hit, with its own template, against the beat
+    (NaN where the file has none), or None."""
+    if tpl is None or not len(beats):
+        return None
+    times, _score = kt.find_beats(audio, sr, tpl, np.asarray(beats, dtype=float))
+    return np.asarray(beats, dtype=float), (times - np.asarray(beats, dtype=float) - tpl["attack"]) * 1000.0
+
+
+def on_grid(own, positions):
+    """Per track position (s): True where its own file has a hit on the track's usual place on its grid (within
+    OFF_GRID_MS of its median), so a match there is the track's kick. v8 techswap (2026-12-24): go loco 1914 has a
+    section with almost no kick (113-140 s: 5 hits in 63 beats, all 6.6 ms early in the file itself; its kicks
+    elsewhere sit -0.1 ms); a mix there read those 5 hits against the incoming's kicks as a 7 ms flam, in both
+    browsers, although the engine played the file exactly on its grid. No own hits known: every position counts."""
+    pos = np.asarray(positions, dtype=float)
+    if own is None:
+        return np.ones(len(pos), dtype=bool)
+    beats, lag = own
+    ok = np.isfinite(lag)
+    if ok.sum() < 16:
+        return np.ones(len(pos), dtype=bool)
+    med = float(np.median(lag[ok]))
+    k = np.clip(np.searchsorted(beats, pos), 1, len(beats) - 1)
+    k = np.where(np.abs(beats[k - 1] - pos) < np.abs(beats[k] - pos), k - 1, k)
+    near = np.abs(beats[k] - pos) < 0.05
+    return ~near | (np.isfinite(lag[k]) & (np.abs(lag[k] - med) <= OFF_GRID_MS))
+
+
 class Templates:
-    """Per track id: its kicktime template (cached), from the isolated decode."""
+    """Per track id: its kicktime template (cached), from the isolated decode, and where its own file has its hits."""
 
     def __init__(self, kt):
         self.kt = kt
         self.tpl = {}
         self.info = {}
+        self.own = {}
 
     def add(self, tid, audio, beats, sr):
         tpl = self.kt.track_template(audio, beats, sr)
         self.tpl[tid] = tpl
+        self.own[tid] = own_hits(self.kt, audio, beats, sr, tpl)
         own = self.kt.grid_offsets(audio, beats, sr)        # the grid against the file itself (should be ~0)
         self.info[tid] = {"attack_ms": None if tpl is None else round(tpl["attack"] * 1000, 2),
                           "grid_vs_own_file_ms": None if own is None else own["median_ms"],

@@ -192,7 +192,7 @@ const store = {
     set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
 const artEl = (t, cls) => t && t.has_art
-    ? `<img class="${cls} art" loading="lazy" src="/api/art/${t.id}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'${cls} art'}))">`
+    ? `<img class="${cls} art" loading="lazy" src="/api/art/${t.id}?s=${cls.includes('w-full') ? 320 : 96}" alt="" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'${cls} art'}))">`
     : `<div class="${cls} art"></div>`;
 
 
@@ -786,7 +786,7 @@ function updateNowPlaying() {
     $('np-title').textContent = t ? t.title : 'Nothing playing';
     $('np-artist').textContent = t ? (t.artist || 'Unknown artist') : ' ';
     $('np-art').outerHTML = (t && t.has_art)
-        ? `<img id="np-art" class="w-14 h-14 rounded art" src="/api/art/${t.id}" alt="" onerror="this.style.visibility='hidden'">`
+        ? `<img id="np-art" class="w-14 h-14 rounded art" src="/api/art/${t.id}?s=128" alt="" onerror="this.style.visibility='hidden'">`
         : '<div id="np-art" class="w-14 h-14 rounded art"></div>';
     document.title = t ? `${t.title} — ${t.artist || 'Music'}` : 'Music Player';
     $('ytmove-btn').classList.toggle('hidden', !(t && t.source === 'ytmusic'));
