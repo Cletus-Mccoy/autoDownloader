@@ -218,6 +218,8 @@ def _thumb(path, data, size):
                  "-vf", f"scale={size}:{size}:force_original_aspect_ratio=decrease",
                  "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "pipe:1"],
                 input=data, capture_output=True, timeout=15).stdout
+        except subprocess.TimeoutExpired:
+            out = b""              # not tried again on every page load: it would hold one of the two places each time
         except (OSError, subprocess.SubprocessError):
             return None
         if not out or len(out) >= len(data):

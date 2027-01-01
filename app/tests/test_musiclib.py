@@ -221,6 +221,23 @@ def test_art_thumbnail_is_small_and_kept(lib_client, data_dir, monkeypatch):
     assert lib_client.get(f"/api/art/{tid}?s=96").data == r.data and len(calls) == 1   # made once
 
 
+def test_a_cover_that_takes_too_long_is_tried_once(monkeypatch, tmp_path):
+    from collections import OrderedDict
+    import musiclib_api as api
+    monkeypatch.setattr(api, "_THUMBS", OrderedDict())
+    monkeypatch.setattr(api, "_thumbs_bytes", 0)
+    tries = []
+
+    def ffmpeg(*a, **k):
+        tries.append(1)
+        raise api.subprocess.TimeoutExpired("ffmpeg", 15)
+    monkeypatch.setattr(api.subprocess, "run", ffmpeg)
+    song = tmp_path / "song.mp3"
+    song.write_bytes(b"")
+    assert not api._thumb(str(song), b"y" * 5000, 96) and not api._thumb(str(song), b"y" * 5000, 96)      # the cover itself is sent
+    assert len(tries) == 1
+
+
 def test_thumbnails_run_two_at_a_time_and_stay_within_their_bytes(monkeypatch, tmp_path):
     import threading
     import time

@@ -2,6 +2,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from dj import planner, rulebook
 from dj.tools import endings_fill as ef
@@ -74,3 +75,43 @@ def test_unreadable_files_do_not_stall_a_limited_run(tmp_path, monkeypatch):
     con.commit()
     con.close()
     assert ef.main(args) == 0 and "1" in ef.read(str(out)) and set(ef.read(str(out))["_failed"]) == {"2"}
+
+
+@pytest.mark.parametrize("tool", ["timbre", "endings"])
+def test_a_night_on_which_nothing_can_be_measured_sets_no_file_aside(tmp_path, monkeypatch, capsys, tool):
+    """Ten failures in a row, or no ffmpeg at all: not the files' fault."""
+    import sqlite3
+    from dj.tools import timbre_fill
+    store, out = tmp_path / "dj.db", tmp_path / "out.json"
+    con = sqlite3.connect(store)
+    con.execute("CREATE TABLE analysis (track_id INTEGER PRIMARY KEY, root TEXT, relpath TEXT, size INTEGER)")
+    con.executemany("INSERT INTO analysis VALUES (?, ?, ?, 100)", [(k, str(tmp_path), f"{k}.mp3") for k in range(1, 31)])
+    con.commit()
+    con.close()
+    for k in range(1, 31):
+        (tmp_path / f"{k}.mp3").write_bytes(b"")
+    pool = [{"track_id": k, "playlist": "Rock", "duration": 200.0, "bpm": 120.0} for k in range(1, 31)]
+    good, asked, error = set(), [], [OSError("read error")]
+
+    def measure(path, _):
+        k = int(path.rsplit("/", 1)[1][:-4])
+        asked.append(k)
+        if k not in good:
+            raise error[0]
+        return {"kind": "hard", "sound_end": 1.0} if tool == "endings" else {"slices": [{"t": 0.0}]}
+    mod = ef if tool == "endings" else timbre_fill
+    monkeypatch.setattr(mod.planner, "load_pool", lambda *a, **k: pool)
+    monkeypatch.setattr(*((ef, "measure") if tool == "endings" else (timbre_fill.timbre, "measure")), measure)
+    args = ["--library", "x", "--store", str(store), "--out", str(out), "--no-cooldown", "--styles", "rock"]
+    aside = lambda: {int(k) for k in mod.read(str(out))["_failed" if tool == "endings" else "failed"]}
+    assert mod.main(args) == 1 and asked == list(range(1, 11)) and aside() == set()
+    assert "10 files in a row" in capsys.readouterr().out
+    asked.clear()
+    good.update({3, 5})                                      # 1, 2 and 4 are the files' own; then the share goes away
+    assert mod.main(args) == 1 and asked == list(range(1, 16)) and aside() == {1, 2, 4}
+    asked.clear()
+    error[0] = FileNotFoundError(2, "No such file or directory", "ffmpeg")
+    assert mod.main(args) == 1 and asked == [6] and aside() == {1, 2, 4}
+    good.update(range(1, 31))                                # all is well again: the others are measured, those three rest
+    asked.clear()
+    assert mod.main(args) == 0 and asked == list(range(6, 31)) and aside() == {1, 2, 4}

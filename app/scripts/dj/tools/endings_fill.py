@@ -23,7 +23,7 @@ songs, world, ambient; ffmpeg at 11.025 kHz mono, RMS per 0.25 s) and writes, pe
 
 planner.attach_endings reads the file from next to the DJ store (or DJ_ENDINGS_FILE) at pool load.
 Done tracks are skipped (same file size and VERSION), files that failed rest for a month
-(tools/failures.py), the file is rewritten every --every tracks (atomic), so
+(tools/failures.py; ten in a row stop the run), the file is rewritten every --every tracks (atomic), so
 it is safe to stop and start again. Pauses between minute :50 and :00 of every hour
 (--no-cooldown runs through). Reads the stores read-only; writes only --out.
 """
@@ -146,6 +146,7 @@ def main(argv=None):
     doc["_version"] = VERSION
     bad = doc.setdefault("_failed", {})
     con = sqlite3.connect(f"file:{args.store}?mode=ro", uri=True)
+    run = failures.Run(bad)
     done = failed = absent = 0
     started = time.time()
     for t in sorted(wanted, key=lambda t: t["track_id"]):
@@ -165,28 +166,34 @@ def main(argv=None):
         if args.limit and done + failed >= args.limit:
             break
         cooldown(not args.no_cooldown)
+        error = None
         try:
             e = measure(path, float(t.get("duration") or 0.0))
         except Exception as ex:          # one bad file must not stop the batch
-            e = None
+            e, error = None, ex
             print(f"endings: {t['track_id']} failed: {type(ex).__name__}: {str(ex)[:200]}", flush=True)
         if e is None:
             failed += 1
-            failures.record(bad, key, size)
+            if run.failed(key, size, error):
+                break
         else:
             e["size"], e["v"] = size, VERSION
             doc[key] = e
-            bad.pop(key, None)
+            run.worked(key)
             done += 1
         if (done + failed) % args.every == 0:
             write(args.out, doc)
             print(f"endings: {done} done, {failed} failed, {time.time() - started:.0f} s", flush=True)
+    run.settle()
     write(args.out, doc)
     kinds = {}
     for k, v in doc.items():
         if isinstance(v, dict) and v.get("kind"):
             kinds[v["kind"]] = kinds.get(v["kind"], 0) + 1
     print(f"endings: finished, {done} measured, {failed} failed, {absent} not there, {kinds} in {args.out}, {time.time() - started:.0f} s", flush=True)
+    if run.why:
+        print(f"endings: stopped, {run.why}: not the files' fault, so none of them is set aside", flush=True)
+        return 1
     return 0
 
 

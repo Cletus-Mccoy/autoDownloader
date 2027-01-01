@@ -24,7 +24,8 @@ def main(argv=None):
     both = ["--library", os.path.join(args.data_dir, "library.db"), "--store", store, "--limit", str(args.limit), "--no-cooldown"]
     timbre = os.getenv("DJ_TIMBRE_FILE", "").strip() or os.path.join(dj, "timbre.json")
     endings = os.getenv("DJ_ENDINGS_FILE", "").strip() or os.path.join(dj, "endings.json")
-    return timbre_fill.main(both + ["--out", timbre]) or endings_fill.main(both + ["--out", endings])
+    codes = [timbre_fill.main(both + ["--out", timbre]), endings_fill.main(both + ["--out", endings])]      # one that stops does not keep the other from its work
+    return max(codes)
 
 
 if __name__ == "__main__":
