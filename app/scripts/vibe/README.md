@@ -111,12 +111,21 @@ default and a name is never taken as a hint). From then on:
   out of the overlap, typical-track and groups views;
 - a liked song in it does not also show up under New likes.
 
+A song is listed once, also when it is in two marked playlists or in a normal
+one as well. *Keep* holds for all marked playlists it is in.
+
 Nothing moves until you move it. A song you put in the playlist shows up after
 the next nightly run, which is when the library is read. The choice is stored
 as playlist ids in `data/vibe/review_playlists.json`.
 
+The guesses need a trained model and at least two playlists that are not
+marked. With all, or all but one, marked the nightly plan step stops before it
+reaches them: the songs are still listed, without a guess or with the last one.
+
 Env knobs: `VIBE_SORTER=false` disables steps 1-2; `VIBE_MAX_NEW_AUDIO` changes
-the nightly fetch cap.
+the nightly fetch cap. The cap is per step: training, routing and the guesses for
+a playlist to sort out each have their own, so a night can fetch up to three
+times as much.
 
 ## Modules
 

@@ -44,6 +44,23 @@ def without(lib, ids):
     return {**lib, "playlists": [p for p in lib.get("playlists", []) if p.get("id") not in ids]}
 
 
+def titles(lib, ids):
+    """The marked playlists' titles: what a model calls them."""
+    return {p["title"] for p in lib.get("playlists", []) if p.get("id") in ids}
+
+
+def cached_titles():
+    """The same from the cached library, for a step that does not read the library itself."""
+    ids = load()
+    if not ids:
+        return set()
+    try:
+        with open(os.path.join(config.DATA_DIR, os.path.basename(config.LIBRARY_FILE)), encoding="utf-8") as f:
+            return titles(json.load(f), ids)
+    except (OSError, ValueError):
+        return set()
+
+
 def waiting(lib, ids):
     """Every song in a marked playlist, with that playlist as `current`."""
     return [{**t, "current": p["title"]}

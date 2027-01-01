@@ -206,7 +206,7 @@ def run(bundle, thresholds, execute=False, import_dir=None, review_dir=None, lib
     it goes to review. Without a map the playlist's download folder is used.
     limit: handle at most this many new files; the rest stay for the next run."""
     from download import BASE_DIR, folder_name
-    from . import route
+    from . import review, route
 
     import_dir = import_dir or IMPORT_DIR
     review_dir = review_dir or REVIEW_DIR
@@ -243,6 +243,7 @@ def run(bundle, thresholds, execute=False, import_dir=None, review_dir=None, lib
     existing = [tags(p) for p in audio_files(library_dir, skip=(import_dir, review_dir))]
     log(f"{len(todo)} new or changed file(s); library has {len(existing)} tracks; "
         f"model {bundle.get('backend', '?')} trained {bundle.get('trained_at', '?')}")
+    never = review.cached_titles()   # a playlist "to sort out" is never a place to file into
     decisions = []
     stamp = datetime.datetime.utcnow().isoformat()
 
@@ -269,7 +270,7 @@ def run(bundle, thresholds, execute=False, import_dir=None, review_dir=None, lib
 
         vid = "local-" + digest[:16]
         track = {"videoId": vid, "artist": artist, "title": title}
-        placed, queued = route.decide({vid: vector}, [track], bundle, thresholds, shortlist)
+        placed, queued = route.decide({vid: vector}, [track], bundle, thresholds, shortlist, never=never)
         ext = os.path.splitext(path)[1].lower()
         folder = None
         if placed:

@@ -819,6 +819,15 @@ def _record_remodel_decision(video_id, **fields):
     os.replace(tmp, _paths().REMODEL_DECISIONS_FILE)
 
 
+def _kept_in(decision):
+    """The playlists the owner said this song stays in. A record from before
+    `kept` existed knows one, in `from`."""
+    kept = set(decision.get("kept") or ())
+    if decision.get("action") == "keep":
+        kept.add(decision.get("from"))
+    return kept
+
+
 def _remodel_entry(row, waiting=False):
     return {
         "videoId": row.get("videoId"),
@@ -838,28 +847,31 @@ def _remodel_entry(row, waiting=False):
 def sort_remodel():
     from scripts.vibe import review
     decided = _remodel_decisions()
+    kept = {video_id: _kept_in(d) for video_id, d in decided.items()}
     lib = _read_json(_paths().VIBE_LIBRARY_FILE, None) or {}
     marked = _marked_ids()
-    marked_titles = sorted(p["title"] for p in lib.get("playlists", []) if p["id"] in marked)
+    marked_titles = sorted(review.titles(lib, marked))
     rows = _remodel_rows()
     guesses = {r.get("videoId"): r for r in rows if r.get("waiting")}
 
     # Only "keep" hides a waiting song. One that was moved out and is back in
-    # the pile was put there again to be sorted again.
+    # the pile was put there again to be sorted again. A song in two piles is
+    # one question, so it is listed once.
+    piles = {}
+    for t in review.waiting(lib, marked):
+        if t["current"] not in kept.get(t["videoId"], ()):
+            piles.setdefault(t["videoId"], t)
     waiting = [{**guesses.get(t["videoId"], {}), "videoId": t["videoId"], "artist": t.get("artist"),
-                "title": t.get("title"), "current": t["current"]}
-               for t in review.waiting(lib, marked)
-               if (decided.get(t["videoId"], {}).get("action"), decided.get(t["videoId"], {}).get("from"))
-               != ("keep", t["current"])]
+                "title": t.get("title"), "current": t["current"]} for t in piles.values()]
     waiting.sort(key=lambda r: -float(r.get("p_suggested") or 0))
     tracks = [_remodel_entry(row, waiting=True) for row in waiting]
     for row in rows:
         video_id, current = row.get("videoId"), row.get("current")
-        if row.get("waiting") or current in marked_titles:
+        if row.get("waiting") or current in marked_titles or video_id in piles:
             continue
         # A kept track stays hidden while it sits in that playlist; a moved
         # one reappears only if the next plan flags it in its new home.
-        if decided.get(video_id, {}).get("from") == current:
+        if decided.get(video_id, {}).get("from") == current or current in kept.get(video_id, ()):
             continue
         tracks.append(_remodel_entry(row))
     _mark_playable(tracks)
@@ -962,8 +974,10 @@ def _move_between_playlists(video_id, current, target, title=None, artist=None):
         f.write(json.dumps({**record, "source": "ui",
                             "moved_at": datetime.datetime.utcnow().isoformat()},
                            ensure_ascii=False) + "\n")
+    # What was kept elsewhere stays kept; the two playlists of this move start afresh.
+    kept = _kept_in(_remodel_decisions().get(video_id, {})) - {current, target}
     _record_remodel_decision(video_id, action="move", **{"from": current},
-                             to=target)
+                             to=target, **({"kept": sorted(kept)} if kept else {}))
     _log_decision({"kind": "remodel", "videoId": video_id, "playlist": target,
                    "from": current, "title": title, "artist": artist})
     return None
@@ -975,7 +989,13 @@ def sort_remodel_keep():
     video_id, current = body.get("videoId"), body.get("current")
     if not video_id or not current:
         return jsonify({"error": "videoId and current are required"}), 400
-    _record_remodel_decision(video_id, action="keep", **{"from": current})
+    # A song can be in more playlists than the card names. "Keep" on a pile's
+    # card answers for every pile it is in, and an earlier keep is not forgotten.
+    from scripts.vibe import review
+    piles = {t["current"] for t in review.waiting(_read_json(_paths().VIBE_LIBRARY_FILE, None) or {}, _marked_ids())
+             if t["videoId"] == video_id}
+    kept = _kept_in(_remodel_decisions().get(video_id, {})) | {current} | (piles if current in piles else set())
+    _record_remodel_decision(video_id, action="keep", **{"from": current}, kept=sorted(kept))
     _log_decision({"kind": "remodel_keep", "videoId": video_id,
                    "playlist": current})
     return jsonify({"ok": True})

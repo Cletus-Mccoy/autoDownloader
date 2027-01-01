@@ -151,3 +151,124 @@ def test_a_kept_song_is_hidden_but_one_put_back_is_listed_again(client, page):
 def test_the_page_offers_the_choice(client, page):
     html = client.get("/sort/misfiled").get_data(as_text=True)
     assert "Playlists to sort out" in html and "/api/sort/remodel/playlist" in html
+
+
+class _SureOfThePile:
+    """A model from before the mark: certain that everything belongs in the pile."""
+    def predict_proba(self, X):
+        return np.array([[0.97, 0.02, 0.01]] * len(X))
+
+
+OLD_BUNDLE = {"backend": "mfcc", "classes": [PILE, "Techno", "Jazz"], "pipeline": _SureOfThePile(),
+              "trained_at": "before the mark", "n_train": 7, "top1": 1, "top3": 1}
+THRESHOLDS = {PILE: {"threshold": 0.5}, "Techno": {"threshold": 0.5}, "Jazz": {"threshold": 0.5}}
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_an_old_model_never_files_into_a_playlist_marked_since(cli, monkeypatch, marked):
+    # Training can fail after the mark (too little left to learn from); the old model then stays in use.
+    config.ensure_dirs()
+    review.save({"PP"} if marked else set())
+    monkeypatch.setattr(route, "load_bundle", lambda: (OLD_BUNDLE, THRESHOLDS))
+    monkeypatch.setattr(library, "load_library", lambda refresh=True: _lib())
+    monkeypatch.setattr(route, "vectors_for", lambda tracks, bundle, **k: {t["videoId"]: np.ones(3) for t in tracks})
+    placed = []
+    monkeypatch.setattr(route, "place", lambda placements, lib: (placed.extend(placements), (len(placements), 0))[1])
+    monkeypatch.setattr("sys.argv", ["vibe_route.py", "--execute"])
+    route.main()
+    with open(route.queue_path(), encoding="utf-8") as f:
+        queued = json.load(f)["tracks"]
+    if marked:
+        assert placed == [] and [t["videoId"] for t in queued] == ["n1"]
+        assert [o["playlist"] for o in queued[0]["options"]] == ["Techno", "Jazz"]
+    else:
+        assert [(p["videoId"], p["playlist"]) for p in placed] == [("n1", PILE)] and queued == []
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_the_local_import_does_not_file_into_it_either(cli, tmp_path, marked):
+    from vibe import local_import
+    review.save({"PP"} if marked else set())
+    (cli / "library.json").write_text(json.dumps(_lib()), encoding="utf-8")
+    dirs = {k: tmp_path / k for k in ("import", "review", "music")}
+    for d in dirs.values():
+        d.mkdir()
+    (dirs["import"] / "A - Song.mp3").write_bytes(b"1")
+    counts = local_import.run(OLD_BUNDLE, THRESHOLDS, execute=True, import_dir=str(dirs["import"]),
+                              review_dir=str(dirs["review"]), library_dir=str(dirs["music"]),
+                              embed_fn=lambda path: np.ones(3), log=lambda *_: None)
+    assert (counts["filed"], counts["review"]) == ((0, 1) if marked else (1, 0))
+
+
+def _plan(monkeypatch, lib, guesses):
+    """Run `vibe_remodel.py plan` with a stand-in for the model of filed songs."""
+    config.ensure_dirs()
+    rows = [{**_track(v), "label": "Techno"} for v in ("t1", "t2")]
+    os.makedirs(config.EMBED_DIR, exist_ok=True)
+    np.savez(os.path.join(config.EMBED_DIR, "effnet.npz"), t1=np.ones(3), t2=np.ones(3))
+    monkeypatch.setattr(remodel.sweep, "load_cached", lambda *a, **k: (np.ones((2, 3)), np.array(["Techno"] * 2), {}, {}))
+    monkeypatch.setattr(library, "load_library", lambda refresh=False: lib)
+    monkeypatch.setattr(library, "labelled_tracks", lambda *a, **k: (rows, {}))
+    monkeypatch.setattr(remodel, "find_candidates", lambda *a: [{k: v for k, v in _row("t1", "Techno", "Jazz").items()
+                                                                if k != "waiting"}])
+    monkeypatch.setattr(remodel, "waiting_candidates", guesses)
+    monkeypatch.setattr("sys.argv", ["vibe_remodel.py", "plan"])
+    remodel.main()
+
+
+def test_a_failed_guess_step_keeps_the_guesses_of_last_night(cli, monkeypatch):
+    monkeypatch.setattr(config, "EMBED_DIR", str(cli / "embeddings"))
+    review.save({"PP"})
+    path = os.path.join(config.REPORT_DIR, remodel.REVIEW_FILE)
+    _plan(monkeypatch, _lib(), lambda *a: [_row("w1", PILE, "Techno", 1), _row("w2", PILE, "Jazz", 1)])
+    assert [r["videoId"] for r in remodel.read_review(path)] == ["w1", "w2", "t1"]
+
+    def fails(*a):
+        raise SystemExit("No trained model.")
+
+    lib = _lib()
+    lib["playlists"][0]["tracks"].pop(1)     # w2 was sorted since: its guess is not needed any more
+    with pytest.raises(SystemExit):
+        _plan(monkeypatch, lib, fails)
+    assert [(r["videoId"], r["suggested"]) for r in remodel.read_review(path)] == [("w1", "Techno"), ("t1", "Jazz")]
+
+
+def _keep(client, vid, current):
+    assert client.post("/api/sort/remodel/keep", json={"videoId": vid, "current": current}).status_code == 200
+
+
+def test_a_song_in_two_marked_playlists_is_one_card_and_one_answer(client, page):
+    lib = _lib()
+    lib["playlists"].append({"id": "P2", "title": "Second pile", "tracks": [_track("w1")]})
+    with open(page.VIBE_LIBRARY_FILE, "w") as f:
+        json.dump(lib, f)
+    _mark(client, True)
+    _mark(client, True, "Second pile")
+    assert [v for v, _, _ in _listed(client)].count("w1") == 1
+    _keep(client, "w1", PILE)
+    assert "w1" not in [v for v, _, _ in _listed(client)]
+
+
+def test_a_keep_in_one_playlist_does_not_undo_the_keep_in_another(client, page):
+    # w3 is in the pile and in Techno, where the model thinks it does not belong either.
+    with open(page.REMODEL_REVIEW_FILE, "a", newline="", encoding="utf-8") as f:
+        csv.DictWriter(f, fieldnames=remodel.FIELDS).writerow(_row("w3", "Techno", "Jazz"))
+    _mark(client, True)
+    assert [c for v, c, _ in _listed(client) if v == "w3"] == [PILE]
+    _keep(client, "w3", PILE)
+    assert [c for v, c, _ in _listed(client) if v == "w3"] == ["Techno"]
+    _keep(client, "w3", "Techno")
+    assert [c for v, c, _ in _listed(client) if v == "w3"] == []
+
+
+def test_a_move_forgets_only_the_keeps_of_its_own_two_playlists(client, page, monkeypatch):
+    import scripts.vibe.moves as moves
+    import scripts.ytmusic_auth as auth
+    monkeypatch.setattr(auth, "headers_to_ytmusic", lambda: None)
+    monkeypatch.setattr(moves, "move_track", lambda *a: None)
+    _keep(client, "w3", PILE)
+    _keep(client, "w3", "Techno")
+    assert client.post("/api/sort/remodel/move",
+                       json={"videoId": "w3", "current": "Techno", "target": "Jazz"}).status_code == 200
+    with open(page.REMODEL_DECISIONS_FILE) as f:
+        assert json.load(f)["w3"]["kept"] == [PILE]

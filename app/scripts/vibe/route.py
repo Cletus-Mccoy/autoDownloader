@@ -32,7 +32,7 @@ import numpy as np
 
 from ytmusic_auth import headers_to_ytmusic
 
-from . import audio, config, embed, library, model, moves
+from . import audio, config, embed, library, model, moves, review
 from .removals import dedupe_blocks
 
 PIECES_BACKEND = "effnet-loud9"   # pieces.BACKEND, without importing essentia here
@@ -102,12 +102,16 @@ def load_dedupe_blocks():
                          os.path.join(config.DATA_DIR, DUPES_DECISIONS_FILE))
 
 
-def decide(vectors, tracks, bundle, thresholds, shortlist, blocked=frozenset()):
+def decide(vectors, tracks, bundle, thresholds, shortlist, blocked=frozenset(), never=frozenset()):
     """Split tracks into confident placements and queue entries.
 
     blocked holds (playlist, videoId) placements a dedupe decision removed:
     those playlists are never offered for that track, so a track can't be
     placed back where it was deliberately taken out of.
+
+    never holds the titles of playlists marked "to sort out" (review.py). A
+    model from before the mark still has them as classes, and stays in use when
+    a later training run fails.
     """
     ids = [t["videoId"] for t in tracks if t["videoId"] in vectors]
     if not ids:
@@ -123,7 +127,7 @@ def decide(vectors, tracks, bundle, thresholds, shortlist, blocked=frozenset()):
     placements, queued = [], []
     for i, video_id in enumerate(ids):
         order = [j for j in np.argsort(-proba[i])
-                 if (str(classes[j]), video_id) not in blocked]
+                 if str(classes[j]) not in never and (str(classes[j]), video_id) not in blocked]
         if not order:
             continue
         best = classes[order[0]]
@@ -237,7 +241,7 @@ def main():
     vectors = vectors_for(pending, bundle, workers=args.workers,
                           max_new=args.max_new_audio, prune_audio=args.prune_audio)
     placements, queued = decide(vectors, pending, bundle, thresholds,
-                                args.shortlist, blocked)
+                                args.shortlist, blocked, never=review.titles(lib, review.load()))
 
     print(f"\n{len(placements)} confident placement(s), "
           f"{len(queued)} queued for review")

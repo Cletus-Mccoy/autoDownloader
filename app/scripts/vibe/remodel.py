@@ -105,16 +105,11 @@ def waiting_candidates(lib, ids, max_new=None):
     bundle, thresholds = route.load_bundle()
     vectors = route.vectors_for(songs, bundle, max_new=max_new)
     _dropped, blocked = route.load_dedupe_blocks()
-    # A model from before the playlist was marked still knows it as a class.
-    marked = {p["title"] for p in lib["playlists"] if p["id"] in ids}
-    placed, unsure = route.decide(vectors, songs, bundle, thresholds,
-                                  2 + len(marked), blocked)
+    placed, unsure = route.decide(vectors, songs, bundle, thresholds, 2, blocked,
+                                  never=review.titles(lib, ids))
     rows = []
     for song in placed + unsure:
-        options = [o for o in song["options"] if o["playlist"] not in marked]
-        if not options:
-            continue
-        first, second = (options + [{"playlist": "", "confidence": 0.0}])[:2]
+        first, second = (song["options"] + [{"playlist": "", "confidence": 0.0}])[:2]
         rows.append({
             "videoId": song["videoId"],
             "artist": song.get("artist") or "",
@@ -126,6 +121,15 @@ def waiting_candidates(lib, ids, max_new=None):
         })
     rows.sort(key=lambda r: -r["p_suggested"])
     return rows
+
+
+def earlier_guesses(path, lib, ids):
+    """Last run's rows for songs that are still waiting, so a guess step that
+    fails tonight leaves the page as it was."""
+    here = {(t["videoId"], t["current"]) for t in review.waiting(lib, ids)}
+    marked = review.titles(lib, ids)
+    return [r for r in read_review(path) if r.get("waiting")
+            and (r["videoId"], r["current"]) in here and r["suggested"] not in marked]
 
 
 def churn_summary(candidates):
@@ -282,7 +286,8 @@ def main():
                     n += 1
             print(f"Pre-filled `action` for {n} suggestion(s) at or above "
                   f"{args.accept_above}")
-        write_review(review_path, candidates)
+        marked = review.load()
+        write_review(review_path, earlier_guesses(review_path, lib, marked) + candidates)
         write_grouped_report(
             os.path.join(config.REPORT_DIR, "remodel_review.md"),
             candidates, len(rows))
@@ -302,7 +307,7 @@ def main():
               "ratio is the diagnostic.")
         # Last, and after the file is written: fetching a waiting song or a
         # missing model must not cost tonight's other proposals.
-        waiting = waiting_candidates(lib, review.load(), args.max_new_audio)
+        waiting = waiting_candidates(lib, marked, args.max_new_audio)
         if waiting:
             write_review(review_path, waiting + candidates)
             print(f"{len(waiting)} of them have a suggestion")
