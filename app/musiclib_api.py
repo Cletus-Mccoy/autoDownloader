@@ -5,6 +5,7 @@ import os
 
 from flask import Blueprint, Response, abort, current_app, jsonify, request, send_file
 
+from scripts import group_playlists
 from scripts.musiclib import download_name, extract_art
 
 bp = Blueprint("library", __name__)
@@ -105,6 +106,18 @@ def playlist_add(pid):
 def playlist_remove(pid, track_id):
     _, err = _playlist_call(_lib().remove_from_playlist, pid, track_id)
     return err or jsonify({"ok": True})
+
+
+@bp.route("/api/library/group-playlists")
+def groups():
+    """The kept groups of the sorter; read-only here, they are renamed and removed on the sorter page."""
+    return jsonify(group_playlists.overview(_lib(), current_app.config["get_group_playlists_file"]()))
+
+
+@bp.route("/api/library/group-playlists/<gid>")
+def group(gid):
+    found = group_playlists.detail(_lib(), current_app.config["get_group_playlists_file"](), gid)
+    return jsonify(found) if found else (jsonify({"error": "No such group"}), 404)
 
 
 @bp.route("/api/library/roots")

@@ -29,6 +29,7 @@
         .row-act:hover { color:#fff; background:rgba(255,255,255,.1); }
         @media (hover: none) { .row-act { opacity:1; } }
         .row:hover { background:rgba(255,255,255,.05); }
+        .row.missing { opacity:.45; cursor:default; }
         .row.playing { background:rgba(99,102,241,.15); }
         .row.playing .t-title { color:#a5b4fc; }
         .art { background:#1f2937; object-fit:cover; flex-shrink:0; }
@@ -282,7 +283,7 @@ function actionsHtml() {
         <button id="act-play" class="${b} bg-indigo-600 hover:bg-indigo-500">▶ Play</button>
         <button id="act-shuffle" class="${b} bg-gray-800 hover:bg-gray-700">🔀 Shuffle</button>
         ${local ? `<button id="act-rename" class="${b} bg-gray-800 hover:bg-gray-700">Rename</button><button id="act-delete" class="${b} bg-gray-800 hover:bg-red-900">Delete</button>` : ''}
-        ${view === 'playlist' && !local ? '<span class="text-xs text-gray-500">Synced from downloads</span>' : ''}
+        ${view === 'playlist' && !local ? `<span class="text-xs text-gray-500">${filter.kind === 'group' ? `Group in ${esc(filter.playlist || '')} · updated every night` : 'Synced from downloads'}</span>` : ''}
     </div>`;
 }
 
@@ -311,22 +312,31 @@ async function loadTracks(reset) {
 
 async function loadPlaylist(id) {
     const my = ++reqId;
-    const r = await fetch('/api/library/playlists/' + id);
+    const r = await fetch((filter.kind === 'group' ? '/api/library/group-playlists/' : '/api/library/playlists/') + id);
     if (my !== reqId) return;
     if (!r.ok) { refreshSidebarPlaylists(); return setView('playlists'); }
     const d = await r.json();
-    filter = { id: d.id, name: d.name, kind: d.kind };
+    filter = { id: d.id, name: d.name, kind: d.kind, playlist: d.playlist };
     $('view-title').textContent = d.name;
     listTracks = d.tracks; listPage = 2; listPages = 1;
     $('content').innerHTML = actionsHtml() + theadHtml(false) + '<div id="rows"></div><div id="more" class="text-center text-xs text-gray-500 py-4"></div>';
     appendRows(d.tracks, 0);
+    const missing = d.tracks.filter(t => t.available === false).length;
     const mins = Math.round(d.tracks.reduce((a, t) => a + (t.duration || 0), 0) / 60);
-    $('more').textContent = d.tracks.length ? `${d.tracks.length} track${d.tracks.length === 1 ? '' : 's'} · ${mins} min` : (d.kind === 'local' ? 'Empty — add songs with ＋' : 'No tracks.');
+    $('more').textContent = d.tracks.length ? `${d.tracks.length} track${d.tracks.length === 1 ? '' : 's'} · ${mins} min${missing ? ` · ${missing} not downloaded` : ''}` : (d.kind === 'local' ? 'Empty — add songs with ＋' : 'No tracks.');
 }
 
 function appendRows(tracks, offset) {
     const inLocalPl = view === 'playlist' && filter.kind === 'local';
-    const frag = tracks.map((t, i) => `
+    const frag = tracks.map((t, i) => t.available === false ? `
+        <div class="row missing" title="Not downloaded yet">
+            <span class="c-idx text-xs text-gray-500 text-right">${offset + i + 1}</span>
+            ${artEl(null, 'w-10 h-10 rounded')}
+            <div class="min-w-0"><div class="t-title text-sm font-medium truncate">${esc(t.title)}</div>
+                 <div class="m-artist text-xs text-gray-400 truncate">${esc(t.artist || 'Unknown artist')}</div></div>
+            <div class="c-artist text-xs text-gray-400 truncate">${esc(t.artist || 'Unknown artist')}</div>
+            <div class="c-album text-xs text-gray-500 truncate">Not downloaded</div><div class="c-added"></div><div></div><div></div>
+        </div>` : `
         <div class="row ${isPlaying(t) ? 'playing' : ''}" data-i="${offset + i}" data-id="${t.id}">
             <span class="c-idx text-xs text-gray-500 text-right">${offset + i + 1}</span>
             ${artEl(t, 'w-10 h-10 rounded')}
@@ -597,13 +607,19 @@ async function renderPlaylists() {
             ${ids.slice(0, 4).map(id => artEl({ id, has_art: 1 }, 'w-full aspect-square')).join('')}</div>`;
         return artEl(p.art_track_id ? { id: p.art_track_id, has_art: 1 } : null, 'w-full aspect-square rounded mb-2');
     };
-    const card = p => `<div class="card !p-2" data-pl="${p.id}" data-kind="${p.kind}" data-name="${esc(p.name)}">
+    const groups = await fetch('/api/library/group-playlists').then(r => r.ok ? r.json() : []).catch(() => []);
+    if (view !== 'playlists') return;
+    const card = p => `<div class="card !p-2" data-pl="${p.id}" data-kind="${p.kind}" data-name="${esc(p.name)}" data-playlist="${esc(p.playlist || '')}">
         ${cover(p)}
         <div class="text-xs font-semibold truncate" title="${esc(p.name)}">${esc(p.name)}</div>
-        <div class="text-[11px] text-gray-500 truncate">${p.tracks} track${p.tracks === 1 ? '' : 's'}${p.kind === 'folder' ? ' · from downloads' : ''}</div></div>`;
-    $('content').innerHTML = `<div class="grid gap-3" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))">
+        <div class="text-[11px] text-gray-500 truncate">${p.tracks} track${p.tracks === 1 ? '' : 's'}${p.kind === 'folder' ? ' · from downloads' : ''}${p.missing ? ` · ${p.missing} not downloaded` : ''}</div></div>`;
+    const grid = 'class="grid gap-3" style="grid-template-columns:repeat(auto-fill,minmax(140px,1fr))"';
+    const parents = [...new Set(groups.map(g => g.playlist))];
+    $('content').innerHTML = `<div ${grid}>
         <div class="card !p-2 flex items-center justify-center text-sm text-gray-400 aspect-square" style="border-style:dashed" data-newpl="1">＋ New playlist</div>
-        ${sidePlaylists.map(card).join('')}</div>`;
+        ${sidePlaylists.map(card).join('')}</div>
+        ${parents.map(name => `<h3 class="text-sm font-bold mt-6 mb-2">Groups in ${esc(name)}</h3>
+        <div ${grid}>${groups.filter(g => g.playlist === name).map(card).join('')}</div>`).join('')}`;
 }
 
 async function newPlaylist(trackIds = []) {
@@ -836,10 +852,11 @@ $('content').addEventListener('click', async e => {
         await fetch(`/api/library/playlists/${filter.id}/tracks/${id}`, { method: 'DELETE' });
         refreshSidebarPlaylists(); return loadPlaylist(filter.id);
     }
-    if (e.target.closest('#act-play') && listTracks.length) return playQueue(listTracks, 0);
-    if (e.target.closest('#act-shuffle') && listTracks.length) {
+    const playable = listTracks.filter(t => t.available !== false);      // a group also lists songs that are not downloaded
+    if (e.target.closest('#act-play') && playable.length) return playQueue(playable, 0);
+    if (e.target.closest('#act-shuffle') && playable.length) {
         shuffle = true; store.set('shuffle', true); syncModeButtons();
-        return playQueue(listTracks, Math.floor(Math.random() * listTracks.length));
+        return playQueue(playable, Math.floor(Math.random() * playable.length));
     }
     if (e.target.closest('#act-rename')) {
         const name = await askText({ title: 'Rename playlist', value: filter.name, confirm: 'Rename' });
@@ -851,11 +868,11 @@ $('content').addEventListener('click', async e => {
         return;
     }
     const row = e.target.closest('.row');
-    if (row) return playQueue(listTracks, Number(row.dataset.i));
+    if (row) return row.classList.contains('missing') ? undefined : playQueue(playable, playable.indexOf(listTracks[Number(row.dataset.i)]));
     const card = e.target.closest('.card');
     if (!card) return;
     if (card.dataset.newpl) { const id = await newPlaylist(); if (id) setView('playlist', { id, name: '', kind: 'local' }); return; }
-    if (card.dataset.pl) return setView('playlist', { id: Number(card.dataset.pl), name: card.dataset.name, kind: card.dataset.kind });
+    if (card.dataset.pl) return setView('playlist', { id: card.dataset.kind === 'group' ? card.dataset.pl : Number(card.dataset.pl), name: card.dataset.name, kind: card.dataset.kind, playlist: card.dataset.playlist });
     const f = card.dataset.by != null ? { by: card.dataset.by } : { credit: card.dataset.credit, album: card.dataset.album };
     setView('tracks', f);
 });

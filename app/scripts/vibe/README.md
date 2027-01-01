@@ -237,7 +237,9 @@ playlist its folder maps to, with the local model's file key as id. Shape
                          "similarity": 0.83}]}]}
 ```
 
-Readers only read that file. `GROUP_PLAYLISTS_M3U_DIR` (empty = off) makes the
+Readers only read that file. The player shows the groups under their playlist in
+its Playlists tab (`scripts/group_playlists.py`, `/api/library/group-playlists`),
+read-only. `GROUP_PLAYLISTS_M3U_DIR` (empty = off) makes the
 same step write one `.m3u` per group there, removing only `.m3u` files it wrote
 itself. When the media server sees the downloads somewhere else than this
 container does (say they are a folder inside the local library on the NAS but

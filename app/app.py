@@ -86,6 +86,7 @@ def get_library():
 
 
 app.config["get_library"] = get_library
+app.config["get_group_playlists_file"] = lambda: f"{VIBE_DIR}/group_playlists.json"
 app.register_blueprint(musiclib_bp)
 
 

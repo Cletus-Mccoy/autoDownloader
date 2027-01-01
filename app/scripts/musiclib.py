@@ -390,6 +390,11 @@ class Library:
         with self._conn() as c:
             return {r[0] for r in c.execute("SELECT DISTINCT ext_id FROM tracks WHERE ext_provider='youtube'")}
 
+    def all_rows(self):
+        """Every track of the index, the biggest file first."""
+        with self._conn() as c:
+            return c.execute("SELECT * FROM tracks ORDER BY size DESC, id").fetchall()
+
     def path_for_video(self, video_id):
         """The downloaded file of a YouTube id, or None; the biggest one when it is saved twice."""
         with self._conn() as c:
