@@ -21,6 +21,7 @@ Vectors are cached in embeddings/effnet-loud9.npz as a (9, 1280) array per
 videoId; shorter tracks have fewer rows.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -39,6 +40,8 @@ CHECKPOINT_EVERY = 50
 # Calling it once per piece pads each piece to a full batch (6x slower), so the
 # pieces are joined and each piece keeps the patches that lie wholly inside it.
 _HOP, _PATCH, _PATCH_HOP = 256, 128, 62
+
+FILE_IDS = "file_ids.json"       # downloaded_files' memory, in DATA_DIR
 
 FULL_AUDIO_DIR = os.path.join(config.DATA_DIR, "full_audio")
 
@@ -114,15 +117,49 @@ def embed_file(path):
 
 
 def downloaded_files(base=None):
-    """{videoId: path} for every downloaded track, from the tags yt-dlp wrote."""
+    """{videoId: path} for every downloaded track, from the tags yt-dlp wrote.
+
+    Opening every file takes minutes on a NAS and several nightly steps ask, so
+    the ids are remembered per file (size and time) and only new files are opened.
+    A song whose video YouTube replaced counts under its new id too.
+    """
+    import download
     import housekeeping
     base = base or housekeeping.BASE_DIR
     if not os.path.isdir(base):
         return {}
+    cache_file = os.path.join(config.DATA_DIR, FILE_IDS)
+    try:
+        with open(cache_file, encoding="utf-8") as f:
+            known = json.load(f)
+    except (OSError, ValueError):
+        known = {}
+    seen = {}
+
+    def read_id(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        stamp, old = [st.st_size, st.st_mtime_ns], known.get(path)
+        seen[path] = old if old and old[0] == stamp else [stamp, housekeeping.video_id(path)]
+        return seen[path][1]
+
     found = {}
-    for folder, disk in housekeeping.index_folders(base).items():
+    for folder, disk in housekeeping.index_folders(base, read_id).items():
         for vid, names in disk["files"].items():
             found.setdefault(vid, os.path.join(base, folder, names[0]))
+    if seen != known:
+        try:
+            tmp = cache_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(seen, f)
+            os.replace(tmp, cache_file)
+        except OSError:
+            pass                # only slower next time
+    for new, old in download.load_replaced().items():
+        if old in found:
+            found.setdefault(new, found[old])
     return found
 
 
