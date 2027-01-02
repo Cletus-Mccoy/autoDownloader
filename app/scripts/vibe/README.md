@@ -125,7 +125,10 @@ reaches them: the songs are still listed, without a guess or with the last one.
 Env knobs: `VIBE_SORTER=false` disables steps 1-2; `VIBE_MAX_NEW_AUDIO` changes
 the nightly fetch cap. The cap is per step: training, routing and the guesses for
 a playlist to sort out each have their own, so a night can fetch up to three
-times as much.
+times as much. A song that is downloaded already does not count: its snippet is
+cut out of its own file, without a request to YouTube, at most
+`VIBE_MAX_NEW_FROM_DOWNLOADS` (400) per step. Which file is which song is
+remembered in `data/vibe/file_ids.json`, so only new files are opened.
 
 ## Modules
 
@@ -305,7 +308,13 @@ playlist its folder maps to, with the local model's file key as id. Shape
                          "similarity": 0.83}]}]}
 ```
 
-Readers only read that file. The player shows the groups under their playlist in
+After it, `vibe_groups.py refresh` brings the proposals (`groups.json`) up to
+date: a playlist that is gone, renamed or kept drops out, a new one comes in, and
+one whose songs changed by a tenth (at least five) is looked at again. The others
+keep their groups, names and "Not now". `vibe_groups.py name --missing` then names
+the new groups when an LLM is set.
+
+Readers only read `group_playlists.json`. The player shows the groups under their playlist in
 its Playlists tab (`scripts/group_playlists.py`, `/api/library/group-playlists`),
 read-only. `GROUP_PLAYLISTS_M3U_DIR` (empty = off) makes the
 same step write one `.m3u` per group there, removing only `.m3u` files it wrote
