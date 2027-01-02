@@ -401,7 +401,7 @@ function renderPlaylists() {
                 <span class="text-gray-100 truncate">${esc(p.label)}</span></div></td>
             <td class="px-3 py-2.5 text-right"><div class="flex items-center gap-2 justify-end">
                 <div class="bar w-14 hidden sm:block"><i style="width:${(r.support || 0) / maxTracks * 100}%;background:#4b5563"></i></div>
-                <span class="num text-gray-300 w-8">${r.support ?? '—'}</span></div></td>
+                <span class="num text-gray-300 min-w-[2rem]" ${r.songs > r.support ? `title="The sorter learns from ${r.support} of the ${r.songs} songs"` : ''}>${r.support ?? '—'}${r.songs > r.support ? `<span class="text-gray-600">/${r.songs}</span>` : ''}</span></div></td>
             <td class="px-3 py-2.5 text-right"><span class="chip ${cls}" ${r.revoked ? `title="${esc(r.revoked)}"` : ''}>${label}</span></td>
             <td class="px-3 py-2.5 text-right num text-gray-300">${coh}</td>
             <td class="px-3 py-2.5 text-right num ${bleedTone}">${r.bleed === null ? '—' : pct(r.bleed)}</td>
@@ -606,14 +606,20 @@ const groupDot = i => `<i class="w-2.5 h-2.5 rounded-full flex-none" style="back
 
 const groupsKnown = name => !!(S.groups && (S.groups.playlists[name] || S.groups.confirmed[name]));
 const splitScore = name => S.overlap && S.overlap.splits && S.overlap.splits[name];
+const songCount = name => S.groups && S.groups.library ? S.groups.library[name] : undefined;
+const tooSmall = name => songCount(name) < 20;
 function splitChip(name) {
     if (groupsKnown(name)) return groupChip(name);
-    return splitScore(name) ? splitVerdict(splitScore(name)) : ['chip-mute', 'Not checked'];
+    if (splitScore(name)) return splitVerdict(splitScore(name));
+    return tooSmall(name) ? ['chip-mute', 'Too small to split'] : ['chip-mute', 'Not checked'];
 }
 // Waiting for names first, then by how clearly the playlist splits.
 function splitNames() {
     const g = S.groups || {playlists: {}, confirmed: {}}, score = n => (splitScore(n) || {score: 0}).score;
-    return [...new Set([...Object.keys((S.overlap && S.overlap.splits) || {}), ...Object.keys(g.playlists), ...Object.keys(g.confirmed)])]
+    // The library says which playlists there are: a proposal for one that was
+    // renamed or emptied since is not listed.
+    const lib = Object.keys(g.library || {});
+    return [...new Set([...(lib.length ? lib : [...Object.keys((S.overlap && S.overlap.splits) || {}), ...Object.keys(g.playlists)]), ...Object.keys(g.confirmed)])]
         .sort((a, b) => groupOrder(a) - groupOrder(b) || score(b) - score(a) || byNumber(a, b));
 }
 
@@ -627,10 +633,10 @@ function renderSplits() {
     if (!names.length) return head + empty('No playlist is big enough to split', 'A playlist needs about 20 embedded tracks before a split means anything, and 30 before groups are proposed.');
     if (!names.includes(S.splitSel)) S.splitSel = names[0];
     const list = names.map(name => {
-        const [cls, label] = splitChip(name), on = name === S.splitSel, n = (g.playlists[name] || splitScore(name) || {}).tracks;
+        const [cls, label] = splitChip(name), on = name === S.splitSel, n = songCount(name) ?? (g.playlists[name] || splitScore(name) || {}).tracks;
         return `<button data-act="split" data-name="${esc(name)}" class="w-full text-left p-3 rounded-xl border ${on ? 'border-indigo-500/70 bg-indigo-500/5' : 'border-gray-800 hover:bg-gray-800/40'} transition-colors">
             <div class="flex items-center gap-2"><span class="text-[13px] text-gray-100 font-medium truncate">${esc(parts(name).label)}</span><span class="chip ${cls} ml-auto flex-none">${esc(label)}</span></div>
-            ${n ? `<div class="text-[11px] text-gray-500 mt-1 num">${n} tracks</div>` : ''}</button>`;
+            ${n ? `<div class="text-[11px] text-gray-500 mt-1 num">${plural(n, 'song')}</div>` : ''}</button>`;
     }).join('');
     return head + `<div class="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-5">
         <div id="split-list" class="card p-4 max-h-[40vh] lg:max-h-[78vh] overflow-y-auto">
@@ -727,7 +733,8 @@ function drawScatter(points) {
 // drops them later. Confirmed groups never re-cluster, so they stay the same
 // groups as the library grows. Nothing here touches YouTube or a file.
 const groupsDismissed = new Set(store.get('groupsDismissed', []));
-const proposalKey = name => name + '|' + ((S.groups && S.groups.at) || '');
+// A proposal keeps its own date when the nightly run leaves it alone, so what was set aside stays set aside.
+const proposalKey = name => name + '|' + ((S.groups && ((S.groups.playlists[name] || {}).at || S.groups.at)) || '');
 
 function groupOrder(name) {
     const g = S.groups, p = g.playlists[name], conf = g.confirmed[name];
@@ -747,7 +754,7 @@ function groupChip(name) {
 }
 function groupsWaiting() {
     if (!S.groups) return 0;
-    return Object.keys(S.groups.playlists).filter(n => groupOrder(n) === 0).length;
+    return splitNames().filter(n => groupOrder(n) === 0).length;
 }
 
 function jobLine() {
@@ -778,7 +785,8 @@ function groupDetail(name) {
         ? `<details class="card px-5 py-3 mb-5"><summary class="text-[12px] text-gray-400"><span class="caret">▸</span> The last run proposed ${esc(p.verdict)} here: open to keep a different set (it replaces the groups above)</summary>
             <div class="-mx-5 -mb-3 mt-3">${proposalCard(name, p, true)}</div></details>`
         : proposalCard(name, p, false);
-    else if (!conf && !p) html += `<div class="card p-5 text-[12px] text-gray-400">${g.at
+    else if (!conf && !p) html += `<div class="card p-5 text-[12px] text-gray-400">${tooSmall(name)
+        ? `${plural(songCount(name), 'song')}: too few to split. Groups are looked for from 30 songs on.` : g.at
         ? 'Not checked for groups: at the last run it had fewer than 30 tracks to go by, or it is newer than that run.'
         : 'Not checked for groups yet. Look for groups checks every playlist with 30 or more tracks.'}</div>`;
     else if (!conf && p) html += `<div class="card p-5"><h2 class="text-sm font-semibold text-white mb-1">${esc(groupsTitle(name))}</h2>

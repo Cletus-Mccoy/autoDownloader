@@ -243,6 +243,7 @@ def sort_stats():
         "nightly_cap": _int_env("VIBE_MAX_NEW_AUDIO", 50),
         "vectors": have_vectors,
     }
+    songs = {p["title"]: len({t["videoId"] for t in p.get("tracks", [])}) for p in lib.get("playlists", [])}
     rows = []
     for playlist, rule in sorted(thresholds.items()):
         activity = by_playlist.get(playlist, {})
@@ -252,6 +253,7 @@ def sort_stats():
             "precision": rule.get("precision"),
             "recall": rule.get("recall"),
             "support": rule.get("support"),
+            "songs": songs.get(playlist),
             "revoked": rule.get("revoked"),
             "auto": activity.get("auto", 0),
             "manual": activity.get("manual", 0),
@@ -609,6 +611,15 @@ def _groups_job_start(steps):
     return True
 
 
+def _library_counts():
+    """{title: songs} of every playlist as it is now, the ones the sorter leaves out not included."""
+    from scripts.vibe import config, review
+    lib = review.without(_read_json(_paths().VIBE_LIBRARY_FILE, None) or {}, _marked_ids())
+    excludes = _sorter_excludes()
+    return {p["title"]: len({t["videoId"] for t in p.get("tracks", [])}) for p in lib.get("playlists", [])
+            if p["title"] not in config.EXCLUDED_TITLES and not any(x in p["title"].lower() for x in excludes)}
+
+
 @bp.route("/api/sort/groups")
 def sort_groups():
     """The proposed groups per playlist, the confirmed ones, the background run and the splits."""
@@ -622,13 +633,14 @@ def sort_groups():
         for g in prop.get("groups") or []:
             gs.append({**{k: v for k, v in g.items() if k != "centroid"},
                        "examples": [dict(e) for e in g.get("examples") or []]})
-        playlists[title] = {**prop, "groups": gs}
+        playlists[title] = {**{k: v for k, v in prop.items() if k != "songs"}, "groups": gs}
     _mark_playable(e for p in playlists.values() for g in p["groups"] for e in g["examples"])
     with _groups_job_lock:
         job = dict(_groups_job)
     return jsonify(_json_safe({
         "at": proposals.get("at"),
         "playlists": playlists,
+        "library": _library_counts(),
         "confirmed": {t: [{"name": g["name"], "confirmed_at": g.get("confirmed_at")} for g in gs]
                       for t, gs in confirmed.items()},
         "job": job,

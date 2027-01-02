@@ -241,6 +241,19 @@ def _with_local(lib, vectors, exclude=(), local=None, local_vectors=None, min_tr
     return out
 
 
+def _proposal(rows, M, **kw):
+    found = split(M, **kw)
+    if found is None:
+        return {"tracks": len(rows), "verdict": "one sound", "groups": []}
+    labels, centres, sil, chance = found
+    stab = stability(M, labels, len(centres))
+    if stab < MIN_STABILITY:
+        return {"tracks": len(rows), "verdict": "unstable", "stability": round(stab, 3), "groups": []}
+    return {"tracks": len(rows), "verdict": f"{len(centres)} groups",
+            "silhouette": round(sil, 3), "chance": round(chance, 3), "stability": round(stab, 3),
+            "groups": _describe(rows, M, labels, centres)}
+
+
 def discover(lib, vectors, exclude=(), skip=(), local=None, local_vectors=None, **kw):
     """{title: proposal} for every playlist big enough to split.
 
@@ -249,24 +262,40 @@ def discover(lib, vectors, exclude=(), skip=(), local=None, local_vectors=None, 
     A playlist with few YouTube tracks but many local files in its folder can
     split only this way.
     """
-    out = {}
+    return {title: _proposal(rows, M, **kw)
+            for title, (rows, M) in _with_local(lib, vectors, exclude, local, local_vectors).items()
+            if title not in skip}
+
+
+# A playlist is looked at again once this share of its songs, and at least
+# CHANGED_MIN of them, came or went. Less than that keeps the groups and the
+# names the owner may be looking at.
+CHANGED_SHARE = 0.1
+CHANGED_MIN = 5
+
+
+def _changed(before, now):
+    moved = len(set(before) ^ set(now))
+    return moved >= max(CHANGED_MIN, CHANGED_SHARE * len(now))
+
+
+def refresh(old, lib, vectors, at, exclude=(), skip=(), local=None, local_vectors=None, force=False, **kw):
+    """(the proposals brought up to date, the titles looked at again).
+
+    Playlists that are gone, renamed, too small or skipped (kept groups) drop
+    out. One whose songs hardly changed keeps its proposal as it is. force looks
+    at every playlist again."""
+    out, again = {}, []
     for title, (rows, M) in _with_local(lib, vectors, exclude, local, local_vectors).items():
         if title in skip:
             continue
-        found = split(M, **kw)
-        if found is None:
-            out[title] = {"tracks": len(rows), "verdict": "one sound", "groups": []}
-            continue
-        labels, centres, sil, chance = found
-        stab = stability(M, labels, len(centres))
-        if stab < MIN_STABILITY:
-            out[title] = {"tracks": len(rows), "verdict": "unstable", "stability": round(stab, 3),
-                          "groups": []}
-            continue
-        out[title] = {"tracks": len(rows), "verdict": f"{len(centres)} groups",
-                      "silhouette": round(sil, 3), "chance": round(chance, 3), "stability": round(stab, 3),
-                      "groups": _describe(rows, M, labels, centres)}
-    return out
+        songs = sorted(r["videoId"] for r in rows)
+        prop = old.get(title)
+        if force or not prop or "songs" not in prop or _changed(prop["songs"], songs):
+            prop = {**_proposal(rows, M, **kw), "at": at, "songs": songs}
+            again.append(title)
+        out[title] = prop
+    return out, again
 
 
 # ------------------------------------------------------------- membership ---
