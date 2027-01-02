@@ -7,7 +7,10 @@ import sys
 import json
 import time
 import subprocess
+import difflib
+import re
 import shutil
+import unicodedata
 from pathlib import Path
 from dotenv import load_dotenv
 import ytmusic_auth
@@ -23,6 +26,11 @@ AUDIO_CODEC = os.getenv("YT_DLP_CODEC", "mp3")
 NORMALIZE_AUDIO = os.getenv("YT_DLP_NORMALIZE", "false").lower() == "true"
 
 UNSUPPORTED_TITLES = {"Liked Music", "Episodes for Later"}
+
+# Videos YouTube replaced (see follow_replaced): {new id: old id}, and how many of
+# them one run fetches, so a first run does not pull a backlog in one go.
+REPLACED_FILE = os.getenv("YT_REPLACED_FILE", "/app/data/replaced_videos.json")
+REPLACED_MAX = int(os.getenv("YT_REPLACED_MAX", "50"))
 
 
 def yt_dlp_binary():
@@ -194,7 +202,7 @@ def download_playlist(playlist):
         "--audio-quality", f"{AUDIO_QUALITY}K",
         "--download-archive", archive_file,
         "--output", f"{playlist_dir}/%(artist)s - %(title)s.%(ext)s",
-        url,
+        *(playlist.get("urls") or [url]),
         "--embed-thumbnail",
         "--embed-metadata",
         "--yes-playlist",
@@ -232,6 +240,92 @@ def download_playlist(playlist):
     except Exception as e:
         print(f"\n✗ Error: {e}")
         return False
+
+
+def stored_ids(url):
+    """The video ids as the playlist itself stores them, replaced ones included."""
+    cookie = get_cookie_header()
+    cookies = write_cookies_file(cookie) if cookie else None
+    cmd = [yt_dlp_binary(), "--flat-playlist", "--ignore-errors", "--no-warnings", "--print", "id", url]
+    out = subprocess.run(cmd + (["--cookies", cookies] if cookies else []),
+                         capture_output=True, text=True, timeout=300)
+    return out.stdout.split()
+
+
+def replaced_ids(stored, shown):
+    """What stands where another id was: ({new: old}, {new: [possible old ones]}).
+
+    Both lists follow the playlist's order, so a stretch of the same length pairs
+    one to one. A stretch of another length (a dead video is only in the stored
+    list) leaves several candidates."""
+    pairs, loose = {}, {}
+    for op, a, b, c, d in difflib.SequenceMatcher(None, stored, shown, autojunk=False).get_opcodes():
+        if op == "replace" and b - a == d - c:
+            pairs.update(zip(shown[c:d], stored[a:b]))
+        elif op in ("replace", "insert"):
+            loose.update({new: stored[a:b] for new in shown[c:d]})
+    return pairs, loose
+
+
+def _plain(text):
+    return "".join(c for c in unicodedata.normalize("NFKD", text or "").lower() if c.isalnum())
+
+
+def _has_file(title, names):
+    """Is there a file with this title? Text in brackets is left out."""
+    want = _plain(re.sub(r"[(\[].*?[)\]]", "", title or "")) or _plain(title)
+    return bool(want) and any(want in _plain(n) for n in names)
+
+
+def load_replaced():
+    try:
+        with open(REPLACED_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def follow_replaced(playlist, ytmusic, limit=None):
+    """Fetch the songs whose video YouTube replaced. Returns how many it asked for.
+
+    YouTube sometimes takes a song's video away and puts another one in its place.
+    The playlist keeps the old id, and yt-dlp asks for that one ("Video
+    unavailable") every night, while YouTube Music plays the new one. So the two
+    lists are laid next to each other, and the new id is fetched, unless the song
+    was downloaded before its video was replaced.
+    """
+    tracks = [t for t in ytmusic.get_playlist(playlist["id"], limit=None).get("tracks") or []
+              if t.get("videoId")]
+    pairs, loose = replaced_ids(stored_ids(playlist["url"]), [t["videoId"] for t in tracks])
+    if not pairs and not loose:
+        return 0
+    if pairs:
+        known = load_replaced()
+        if any(known.get(new) != old for new, old in pairs.items()):
+            tmp = REPLACED_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({**known, **pairs}, f, indent=1)
+            os.replace(tmp, REPLACED_FILE)
+
+    from housekeeping import ARCHIVE, AUDIO_EXT, read_archive
+    folder = os.path.join(BASE_DIR, folder_name(playlist["title"]))
+    have = set(read_archive(os.path.join(folder, ARCHIVE)))
+    names = [n for n in os.listdir(folder) if n.lower().endswith(AUDIO_EXT)] if os.path.isdir(folder) else []
+    want = []
+    for t in tracks:
+        vid = t["videoId"]
+        if vid in have or t.get("isAvailable") is False:
+            continue
+        if pairs.get(vid) and pairs[vid] not in have or vid in loose and not _has_file(t.get("title"), names):
+            want.append(vid)
+    want = list(dict.fromkeys(want))
+    now = want if limit is None else want[:max(0, limit)]
+    if want:
+        print(f"{len(want)} song(s) whose video was replaced on YouTube, fetching {len(now)}")
+    if now:
+        download_playlist({**playlist, "count": len(now),
+                           "urls": [f"https://music.youtube.com/watch?v={vid}" for vid in now]})
+    return len(now)
 
 
 def download_url(url):
@@ -278,8 +372,16 @@ def main():
     else:
         print(f"\n▶ Downloading all {len(playlists)} playlist(s)")
 
+    left, ytmusic = REPLACED_MAX, None
     for playlist in playlists:
         download_playlist(playlist)
+        if left <= 0 or playlist["title"] in UNSUPPORTED_TITLES:
+            continue
+        try:
+            ytmusic = ytmusic or headers_to_ytmusic()
+            left -= follow_replaced(playlist, ytmusic, limit=left)
+        except Exception as e:      # an extra: it never costs the other playlists their night
+            print(f"replaced videos of {playlist['title']} not checked: {type(e).__name__}: {e}")
 
 
 if __name__ == "__main__":

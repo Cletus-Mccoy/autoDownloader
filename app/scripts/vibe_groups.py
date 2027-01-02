@@ -1,6 +1,7 @@
 """Entrypoint: sub-groups inside playlists, found by sound (see vibe/groups.py).
 
     python app/scripts/vibe_groups.py discover            # propose groups, writes groups.json
+    python app/scripts/vibe_groups.py refresh             # the same, only for playlists whose songs changed
     python app/scripts/vibe_groups.py show                # print the proposals and confirmed groups
     python app/scripts/vibe_groups.py name                # LLM proposes names (VIBE_LLM_URL, VIBE_LLM_MODEL)
     python app/scripts/vibe_groups.py confirm "Hiphop" --names "1=Jazzy boom-bap,2=90s gangsta"
@@ -86,8 +87,12 @@ def main():
     d.add_argument("--backend")
     d.add_argument("--exclude", nargs="*", default=[])
     d.add_argument("--redo", action="store_true", help="also re-split playlists with confirmed groups")
+    r = sub.add_parser("refresh")
+    r.add_argument("--backend")
+    r.add_argument("--exclude", nargs="*", default=[])
     sub.add_parser("show")
-    sub.add_parser("name")
+    w = sub.add_parser("name")
+    w.add_argument("--missing", action="store_true", help="only groups that were never offered a name")
     c = sub.add_parser("confirm")
     c.add_argument("title")
     c.add_argument("--names")
@@ -113,18 +118,22 @@ def main():
     proposals = groups.load(groups.GROUPS_FILE, {})
     confirmed = groups.load(groups.CONFIRMED_FILE, {})
 
-    if args.cmd == "discover":
+    if args.cmd in ("discover", "refresh"):
         import download
         backend = _backend(args.backend)
         lib, vectors = _inputs(backend)
         local, local_vectors = _local_inputs(backend, download.BASE_DIR)
-        skip = () if args.redo else tuple(confirmed)
-        found = groups.discover(lib, vectors, exclude=args.exclude, skip=skip,
-                                local=local, local_vectors=local_vectors)
-        proposals = {"backend": backend, "at": datetime.datetime.now().isoformat(timespec="seconds"),
-                     "playlists": found}
+        skip = () if getattr(args, "redo", False) else tuple(confirmed)
+        now = datetime.datetime.now().isoformat(timespec="seconds")
+        # Vectors of another backend cannot be compared with the stored centres.
+        everything = args.cmd == "discover" or proposals.get("backend") != backend
+        found, again = groups.refresh(proposals.get("playlists") or {}, lib, vectors, now,
+                                      exclude=args.exclude, skip=skip, local=local,
+                                      local_vectors=local_vectors, force=everything)
+        proposals = {"backend": backend, "at": now, "playlists": found}
         groups.save(groups.GROUPS_FILE, proposals)
         _print(proposals, confirmed)
+        print(f"{len(again)} of {len(found)} playlists looked at again")
 
     elif args.cmd == "show":
         _print(proposals, confirmed)
@@ -136,6 +145,8 @@ def main():
         for title, prop in proposals.get("playlists", {}).items():
             gs = prop.get("groups") or []
             if not gs or title in confirmed:
+                continue
+            if args.missing and any(g.get("proposed_name") for g in gs):
                 continue
             try:
                 reply = groups.ask_llm(groups.name_prompt(title, gs), *llm)

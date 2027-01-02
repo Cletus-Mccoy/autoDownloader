@@ -129,8 +129,9 @@ def deliberately_removed():
     return ids
 
 
-def index_folders(base):
+def index_folders(base, read_id=None):
     """{folder: {videoId: filename}} for every playlist folder on disk."""
+    read_id = read_id or video_id
     index = {}
     for entry in sorted(os.listdir(base)):
         folder = os.path.join(base, entry)
@@ -141,7 +142,7 @@ def index_folders(base):
             path = os.path.join(folder, name)
             if not name.lower().endswith(AUDIO_EXT):
                 continue
-            vid = video_id(path)
+            vid = read_id(path)
             if vid is None:
                 unreadable.append(name)
             else:

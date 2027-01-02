@@ -174,6 +174,50 @@ def fetch_one(track, cookies_path=None):
     return snippet_path(video_id) if is_cached(video_id) else None
 
 
+# Songs cut out of the downloads per run. No YouTube request, so far above the
+# fetch cap; it only keeps a first night from embedding a whole library at once.
+MAX_FROM_DOWNLOADS = int(os.getenv("VIBE_MAX_NEW_FROM_DOWNLOADS", "400"))
+
+
+def cut_from_file(path, video_id):
+    """The snippet fetch_one would download, cut out of the song's own file. None when unreadable."""
+    out = os.path.join(config.AUDIO_DIR, f"{video_id}.{config.SNIPPET_FORMAT}")
+    tmp = os.path.join(config.AUDIO_DIR, f"{video_id}.part.{config.SNIPPET_FORMAT}")
+    try:
+        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                "-of", "csv=p=0", path], capture_output=True, text=True, timeout=60)
+        start, end = _window(float(probe.stdout.strip() or 0))
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(end - start),
+                        "-i", path, "-vn", "-b:a", config.SNIPPET_BITRATE, tmp],
+                       capture_output=True, check=True, timeout=120)
+        os.replace(tmp, out)
+        return out
+    except (OSError, ValueError, subprocess.SubprocessError):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return None
+
+
+def from_downloads(tracks):
+    """({videoId: snippet}, the ids left for a later run) for the tracks that are
+    downloaded already: no reason to ask YouTube for a minute of a song on the disk."""
+    from . import pieces
+    sources = pieces.downloaded_files() if tracks else {}
+    own = [t for t in tracks if t["videoId"] in sources]
+    todo = spread_over_labels(own)[:MAX_FROM_DOWNLOADS]
+    made = {}
+    for t in todo:
+        path = cut_from_file(sources[t["videoId"]], t["videoId"])
+        if path:
+            made[t["videoId"]] = path
+    if own:
+        print(f"  {len(made)} cut from the downloaded files"
+              + (f", {len(own) - len(todo)} left for a later run" if len(own) > len(todo) else ""))
+    return made, {t["videoId"] for t in own} - {t["videoId"] for t in todo}
+
+
 def spread_over_labels(tracks):
     """Reorder tracks so the playlists ("label") take turns.
 
@@ -215,6 +259,10 @@ def fetch_many(tracks, workers=3, max_new=None):
     pending = [t for t in tracks if not is_cached(t["videoId"])]
     cached = {t["videoId"]: snippet_path(t["videoId"])
               for t in tracks if is_cached(t["videoId"])}
+    # A file that cannot be read still gets its chance at YouTube below.
+    own, waiting = from_downloads(pending)
+    cached.update(own)
+    pending = [t for t in pending if t["videoId"] not in own and t["videoId"] not in waiting]
     pending, unavailable = skip_until_retry(pending)
     if unavailable:
         print(f"  {len(unavailable)} skipped as unavailable (retried after "

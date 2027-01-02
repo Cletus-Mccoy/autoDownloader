@@ -109,6 +109,22 @@ def group_playlists_argv():
     return [sys.executable, "/app/scripts/vibe_groups.py", "nightly"]
 
 
+# The Splits tab is made of stored proposals. Without this step they stayed as
+# they were the last time somebody pressed the button: playlists that had been
+# renamed or split since were still listed, with the old song counts.
+SPLITS_TIMEOUT = 3600
+
+
+def splits_steps():
+    """Bring the proposed groups up to date: only playlists whose songs changed
+    are looked at again, and only new groups get a name (when an LLM is set)."""
+    script = "/app/scripts/vibe_groups.py"
+    steps = [("Renewing the proposed groups", [sys.executable, script, "refresh"])]
+    if os.getenv("VIBE_LLM_URL") and os.getenv("VIBE_LLM_MODEL"):
+        steps.append(("Naming new groups", [sys.executable, script, "name", "--missing"]))
+    return steps
+
+
 # sys.executable, never a bare "python3": cron runs this with PATH=/usr/bin:/bin,
 # where python3 is Debian's 3.13 with no packages. The 2026-09-17 03:00 run
 # died in all three steps with ModuleNotFoundError that way.
@@ -195,6 +211,10 @@ def run_downloader():
             # A hung NAS read must not hold up the rest of the night.
             if not _step("Updating group playlists", group_playlists_argv(), f, timeout=GROUP_PLAYLISTS_TIMEOUT):
                 failed.append("group playlists")
+            for name, argv in splits_steps():
+                if not _step(name, argv, f, timeout=SPLITS_TIMEOUT):
+                    failed.append(name.lower())
+                    break
 
     if lock:
         lock.close()    # the DJ steps below can take hours and read no playlists

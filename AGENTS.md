@@ -19,11 +19,11 @@ autoDownloader is a self-hosted YouTube Music service in one Docker container:
 | `app/app.py` | Flask app: player, downloads, auth. The music library API is the blueprint in `app/musiclib_api.py`, the Resident DJ the one in `app/dj_api.py`. |
 | `app/sort_api.py` | Sorter pages and `/api/sort/...`, registered from `app.py` with `sort_api.register`. The file paths stay in `app.py` (`sorter_paths`). A new top-level module also needs its `COPY` line in `app/Dockerfile`. |
 | `app/templates/` | `player.html` (entrypoint); `sort*.html` are the sorter pages, loaded in an iframe inside the player; `crontab` |
-| `app/scripts/scheduler.py` | Nightly pipeline. Order matters: retrain the sorter, sort liked tracks, find misfiled tracks, then download playlists. Sorter failures are logged and stepped over, so downloads still run. |
+| `app/scripts/scheduler.py` | Nightly pipeline. Order matters: retrain the sorter, sort liked tracks, find misfiled tracks, then download playlists, then renew the groups. Sorter failures are logged and stepped over, so downloads still run. |
 | `app/scripts/cron_run.py` | What cron starts: restores the container environment from PID 1 (cron drops it), then runs `scheduler.py`. New nightly settings need nothing extra here. |
 | `app/scripts/artists.py` | Which artists a track is listed under in the player: YouTube Music's own list first, careful text rules second |
 | `app/scripts/group_playlists.py` | The sorter's kept groups as read-only playlists in the player, read from `data/vibe/group_playlists.json` |
-| `app/scripts/download.py` | yt-dlp per playlist |
+| `app/scripts/download.py` | yt-dlp per playlist. Then the songs whose video YouTube replaced: the playlist keeps the old id, so they are fetched by the id YouTube Music shows (`follow_replaced`, at most `YT_REPLACED_MAX`, 50, per night; pairs in `data/replaced_videos.json`) |
 | `app/scripts/ytmusic_auth.py` | Loading auth headers, merged with the yt-dlp cookie jar |
 | `app/scripts/vibe/` | Sorter package. Read its `README.md`. `app/scripts/vibe_*.py` are the command-line entry points. |
 | `app/tests/` | pytest suite |
@@ -65,7 +65,7 @@ State lives in JSON files under `/app/data` (there's no database). The data fold
 ## Vibe sorter
 
 - **Model:** discogs-effnet embeddings (CPU, essentia-tensorflow) and a classifier per playlist. Two models compete in every nightly training run:
-  - **One-vector model:** one effnet vector per track from a 60 s middle snippet (capped at `VIBE_MAX_NEW_AUDIO` new snippets per night). The Stats, overlap and typical-track views always use this cache (`vectors_backend` in `thresholds.json`), and the review pages play a snippet only when the song itself is not downloaded.
+  - **One-vector model:** one effnet vector per track from a 60 s middle snippet (cut from the downloaded file when there is one; the others capped at `VIBE_MAX_NEW_AUDIO` new snippets per night). The Stats, overlap and typical-track views always use this cache (`vectors_backend` in `thresholds.json`), and the review pages play a snippet only when the song itself is not downloaded.
   - **Piece model** (`effnet-loud9`, `vibe/pieces.py` and `model.PieceModel`): the 9 loudest 10 s pieces of the whole track, a classifier on every piece, combined by geometric mean, times an artist vote. Audio comes from the downloaded MP3s; only tracks not downloaded yet are fetched whole and deleted after embedding. The backlog fills at `VIBE_PIECES_MAX_NEW` tracks per night.
   - **The choice:** the piece model is only tried once 95% of training tracks have piece vectors, and it routes only when the nested evaluation shows it places more tracks unattended without falling under the precision bar. `thresholds.json` records both candidates and which one won.
 - **Goal:** the owner has 25+ playlists, and each track goes into exactly one. Optimise **precision on the tracks the sorter files automatically**, not overall accuracy. Tracks it isn't confident about stay in Liked.
